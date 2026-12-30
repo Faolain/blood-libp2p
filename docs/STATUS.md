@@ -1,12 +1,13 @@
 # What was tested, and what wasn't
 
-As of 29 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 and js-libp2p 3.6.2, the newest at that time.
+As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 and js-libp2p 3.6.2, the newest at that time.
 
 ## Tested
 
 | What | Result |
 |---|---|
-| The tests of all packages, on Linux x86-64 | all pass |
+| The tests of all packages, on Linux x86-64 and on macOS with Apple silicon | all 1756 pass on both |
+| The programs of [Getting started](GETTING-STARTED.md) against each other, on both systems | all pass |
 | Every pair of go, rust, js and Blood over QUIC, TCP with Noise, TCP with TLS, and WebSocket with Noise | all 173 supported cases on each |
 | Gossip through a hub of mixed peers, private networks, rendezvous with rust | all pass, no message lost or doubled |
 | gossipsub 1.0 to 1.3, every pair of implementation and version, and partial messages with go and rust | all pass |
@@ -35,7 +36,7 @@ As of 29 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 ## Not tested
 
 - **Production.** Nobody has used it in an application for real yet.
-- **macOS since 27 December.** Two tests that counted on Linux failed there then. They were changed, and haven't run on a Mac again.
+- **The QUIC shim under the sanitizers on macOS.** That check runs on Linux only.
 - **More than 24 hours** without a stop.
 - **Two home networks**, with a hole punch between them.
 - **A router that really opens ports.** The one we asked offers none of the protocols.
@@ -49,5 +50,7 @@ As of 29 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 - WebTransport servers with a certificate from an authority, as an alternative to libp2p's own
 - Hole punching through IPv6 firewalls
 - TURN over TLS 1.2
+- Post-quantum key exchange over TCP and WebSocket, with Noise or TLS. QUIC, WebTransport and WebRTC have it
+- Post-quantum signatures: no key type of libp2p has them yet
 - Resuming TLS sessions ([why](SPEED.md#opening-connections))
 - In a browser: ICE restarts, and what the [comparison](BROWSER-API.md) marks as different or missing
