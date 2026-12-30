@@ -129,6 +129,56 @@ test "two nodes that speak only TLS identify and ping each other" {
     }
 }
 
+/// How two nodes with these settings agree on a connection, as `security key-exchange` on both sides, or why the dial failed
+priv fn agreed(move ours: Config, move theirs: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockCalls, Quic, std.test.Asserts } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let a: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), ..ours }, test_seed(51))?
+    let b: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(2)), ..theirs }, test_seed(52))?
+    let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+    a.dial_peer(b.peer_id(), [at])?
+    let (said, heard) = ("", "")
+    for _ in 0..4000 {
+        if a.poll(.Some(MS))? is .Some(e) {
+            match e {
+                .Connected(c) => said = "${c.security} ${c.key_exchange}"
+                .DialFailed { .. } => {
+                    said = "no"
+                    heard = "no"
+                }
+                _ => {}
+            }
+        }
+        if b.poll(.Some(MS))? is .Some(e) { if e is .Connected(c) { heard = "${c.security} ${c.key_exchange}" } }
+        if !said.is_empty() && !heard.is_empty() { break }
+    }
+    a.kill()
+    b.kill()
+    assert said == heard
+    said
+}
+
+priv fn test_config() -> Config { Config { key: p2p.peer.Keypair.ed25519(test_seed(1)) } }
+
+test "the settings choose post-quantum key exchange: TLS has it by default, Noise when asked" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let plain = test_config()
+        assert agreed(plain.clone(), plain.clone())? == "/noise X25519"
+        let tls = Config { security: [p2p.tls.PROTOCOL], ..test_config() }
+        assert agreed(tls.clone(), plain.clone())? == "/tls/1.0.0 X25519MLKEM768"
+        let classical = Config { tls: p2p.tls.Options { groups: [.X25519, .P256] }, ..test_config() }
+        assert agreed(tls.clone(), classical.clone())? == "/tls/1.0.0 X25519"
+        let strict = Config { security: [p2p.tls.PROTOCOL], tls: p2p.tls.Options { groups: [.X25519MLKEM768] }, ..test_config() }
+        assert agreed(strict.clone(), plain.clone())? == "/tls/1.0.0 X25519MLKEM768"
+        assert agreed(strict, classical)? == "no"
+        let any = Config { security: [p2p.noise.HYBRID_PROTOCOL_ID, p2p.noise.PROTOCOL_ID], ..test_config() }
+        assert agreed(any.clone(), any.clone())? == "${p2p.noise.HYBRID_PROTOCOL_ID} X25519MLKEM768"
+        // Both ways, a peer without it still connects, unless the plain handshake is left out.
+        assert agreed(any.clone(), plain.clone())? == "/noise X25519" && agreed(plain.clone(), any.clone())? == "/noise X25519"
+        let only = Config { security: [p2p.noise.HYBRID_PROTOCOL_ID], ..test_config() }
+        assert agreed(only.clone(), any)? == "${p2p.noise.HYBRID_PROTOCOL_ID} X25519MLKEM768"
+        assert agreed(only.clone(), plain.clone())? == "no" && agreed(plain, only)? == "no"
+    }
+}
+
 test "two nodes talk over a WebSocket" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
         let a: Node = test_node(1)?

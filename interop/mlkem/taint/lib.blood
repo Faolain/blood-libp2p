@@ -1,0 +1,26 @@
+namespace p2p.mlkemtaint
+
+@export("kem_keygen")
+pub fn keygen(seed: [u8], mut ek: [u8], mut dk: [u8]) -> i32 {
+    let s: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut s, seed)
+    let (public, secret) = p2p.mlkem.mlkem768_keygen_from_seed(s)
+    let _ = std.slice.copy_bytes(mut ek, public.to_bytes())
+    let _ = std.slice.copy_bytes(mut dk, secret.to_bytes())
+    0
+}
+
+@export("kem_encaps")
+pub fn encaps(ek: [u8], m: [u8], mut ct: [u8], mut ss: [u8]) -> i32 {
+    let r: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut r, m)
+    let .Ok(key) = try p2p.mlkem.Mlkem768EncapsKey.from_bytes(ek) else { return 1 }
+    p2p.mlkem.mlkem768_encaps_deterministic_into(key, r, mut ct, mut ss)
+    0
+}
+
+@export("kem_decaps")
+pub fn decaps(dk: [u8], ct: [u8], mut ss: [u8]) -> i32 {
+    let .Ok(key) = try p2p.mlkem.Mlkem768DecapsKey.from_bytes(dk) else { return 1 }
+    if (try p2p.mlkem.mlkem768_decaps_into(key, ct, mut ss)).is_ok() { 0 } else { 2 }
+}

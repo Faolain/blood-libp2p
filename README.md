@@ -16,7 +16,7 @@ node, a single-threaded reactor that a program polls for events.
 |---|---|
 | A node | `swarm`, with `engines` for QUIC, WebTransport and WebRTC |
 | Addresses, keys, peer IDs | `multi`, `peer` |
-| Secure channels, multiplexing | `noise`, `tls`, `pnet`, `mss`, `yamux`; for old peers `mplex`, for tests `plaintext` |
+| Secure channels, multiplexing | `noise`, `tls` (both with `mlkem` against quantum computers, `noise` as a draft), `pnet`, `mss`, `yamux`; for old peers `mplex`, for tests `plaintext` |
 | Transports | TCP in `swarm`, `ws`, `quic`, `webtransport` over `h3`, `webrtc` over `sctp` and `ice` |
 | Opening ports on a home router | `portmap` |
 | A web certificate from `libp2p.direct` (AutoTLS) | `autotls`, over `h1` |

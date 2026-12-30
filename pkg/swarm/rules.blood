@@ -115,4 +115,6 @@ pub fn Node.set_yamux(mut n: Node, config: p2p.yamux.Config) { n.cfg.yamux = .So
 
 pub fn Node.set_noise(mut n: Node, move options: p2p.noise.Options) { n.cfg.noise = options }
 
+pub fn Node.set_tls(mut n: Node, move options: p2p.tls.Options) { n.cfg.tls = options }
+
 pub fn Node.set_per_relay(mut n: Node, count: u64) { n.cfg.per_relay = count }

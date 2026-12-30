@@ -27,15 +27,17 @@ pub fn Secure.start(mut c: Secure, name: str, side: Side, config: LinkConfig, se
     }
     if has_sockets() && name == p2p.tls.PROTOCOL && config.identity is .Some(id) {
         let role: p2p.tls.Role = if side is .Dialer { .Dialer } else { .Listener }
-        c.tls.push(p2p.tls.Channel.with_identity(role, move id.duplicate(), config.expect.clone(), move muxers, seed, unix_s))
+        c.tls.push(p2p.tls.Channel.with_identity(role, move id.duplicate(), config.expect.clone(), move muxers, config.tls.clone(), seed, unix_s))
         c.tls[0].start(mut tx) catch { e => fail LinkError.Tls(e) }
         return
     }
-    if name != p2p.noise.PROTOCOL_ID { fail .NoIdentity }
+    let hybrid = has_sockets() && name == p2p.noise.HYBRID_PROTOCOL_ID
+    if name != p2p.noise.PROTOCOL_ID && !hybrid { fail .NoIdentity }
     let role: p2p.noise.Role = if side is .Dialer { .Dialer } else { .Listener }
     let noise = p2p.noise.Config { key: config.key.clone(), expect: config.expect.clone(), muxers }
     let options = config.noise.clone()
     options.outside = config.outside
+    options.hybrid = hybrid
     c.noise.push(p2p.noise.Channel.with_options(role, move noise, move options, seed))
     c.noise[0].start(mut tx) catch { e => fail LinkError.Noise(e) }
 }
@@ -67,6 +69,13 @@ pub fn Secure.remote_peer(c: Secure) -> Option<p2p.peer.PeerId> {
 pub fn Secure.muxer(c: Secure) -> Option<str> {
     if c.is_none() || c.is_bare() { return .None }
     if c.is_noise() { c.noise[0].muxer() } else { c.tls[0].muxer() }
+}
+
+/// How the keys were agreed on, once they are. See [[Connection]]`.key_exchange`.
+pub fn Secure.key_exchange(c: Secure) -> str {
+    if c.is_none() || c.is_bare() { return "" }
+    if c.is_noise() { return if c.noise[0].is_hybrid() { "X25519MLKEM768" } else { "X25519" } }
+    if c.tls[0].group() is .Some(g) { g.name() } else { "" }
 }
 
 /// Decrypts what is whole in `rx`. TLS may have an answer or an alert to send, also on failure.

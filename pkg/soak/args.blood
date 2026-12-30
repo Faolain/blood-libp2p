@@ -15,6 +15,8 @@ pub struct Args {
     /// Peers to stay connected with, and a relay to hold a slot at
     pub join: str = ""
     pub relay: str = ""
+    /// `node`: a file that `p2p.keep` holds, from which it has its state again after a restart, or none
+    pub state: str = ""
     /// Milliseconds between messages it publishes and between keys it provides or looks for, or 0
     pub publish: u64 = 0
     pub provide: u64 = 0
@@ -48,6 +50,7 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
             "--on" => a.on = v
             "--join" => a.join = v
             "--relay" => a.relay = v
+            "--state" => a.state = v
             "--to" => a.to = v
             "--acts" => a.acts = v
             _ => {

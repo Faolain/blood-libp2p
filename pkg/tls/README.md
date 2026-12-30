@@ -13,7 +13,9 @@ exactly one peer certificate and check its CertificateVerify. The caller compare
 ## Covers
 
 - Certificates as specs/tls/tls.md defines them: made with a P-256 key, and strictly checked.
-- X25519 and P-256, HelloRetryRequest, the three AES-GCM and ChaCha20 suites, mutual
+- X25519MLKEM768 (RFC 10024), X25519 and P-256, best first, from `Options.groups`. A dialer sends shares for the first two at
+  once, which makes its hello some 1,500 bytes long. A listener asks a dialer that has the first but sent no share for it to send one.
+- HelloRetryRequest, the three AES-GCM and ChaCha20 suites, mutual
   authentication, KeyUpdate, alerts and close_notify.
 - Early muxer negotiation by ALPN. Without a common muxer, `muxer` is `None`.
 
@@ -38,7 +40,8 @@ other value. By default the changes that cost a signature check get nine values,
 ## Known gaps
 
 - Live handshakes with go-, rust- and js-libp2p are not tested here. Certificates they made are.
-- Not audited. Constant-time behaviour is that of `std.crypto` and Anomaly's `tls`.
+- `[.X25519MLKEM768]` alone refuses peers without it; the default doesn't. Certificates and signatures are classical.
+- Not audited, ML-KEM ([p2p.mlkem](../mlkem/README.md)) least of all. Constant-time behaviour is that of `std.crypto` and Anomaly's `tls`.
 - `Channel` and `Identity` hold secrets in ordinary memory and are not zeroed when dropped. Use
   `Channel.wipe` and `Identity.wipe`.
 - A dialer accepts a server that does not ask for its certificate, and is then not known to it.

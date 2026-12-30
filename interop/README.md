@@ -30,6 +30,9 @@ user with an empty environment. Nothing here runs them on the Mac.
 - `lan/trial.py` joins nodes with two DHTs, one for the local network, in go, js and Blood: a house behind a router and servers on an internet, in network
   namespaces of the VM. It also cuts the line, and kills a server that comes back from its file. Its programs are `peers/go/cmd/lanlab`,
   `peers/js/lanlab.js` and `pkg/lanlab`.
+- `mlkem/check.py` runs `pkg/mlkem` against NIST's vectors, Wycheproof and OpenSSL, and has Valgrind look for branches on secrets.
+  `mlkem/tls/run.py` connects Blood to OpenSSL over TLS with a choice of key exchanges, and `mlkem/cost.py` measures what the hybrid ones cost.
+- `groups.py` says which key exchange Blood agrees on with go, rust and js.
 - `metrics` has the real Prometheus and promtool read what a Blood node tells of itself.
 - `setup/` installs what the VM needs. `vectors/` holds the data files.
 
@@ -49,7 +52,8 @@ at `peers/blood/bin/peer` or set `BLOOD_PEER`. Every option takes a value.
 | `--mode` | `listen` | `listen` or `dial` |
 | `--do` | `ping` | the behaviour, below |
 | `--transport` | `tcp` | `tcp`, `ws` or `quic` |
-| `--security` | `noise` | `noise`, `tls` or `plaintext`, which is no security at all. Ignored by `quic` |
+| `--security` | `noise` | `noise`, `tls` or `plaintext`, which is no security at all. Ignored by `quic`. Blood also has `noise-hybrid`, the draft with ML-KEM-768, and `noise-any`, which offers that and then `noise` |
+| `--groups` | the default | key exchanges for `tls`, best first, from `X25519MLKEM768,X25519,P-256` (Blood) |
 | `--muxer` | `yamux` | `yamux`, `mplex`, or both with a comma. For checks, go and js take a list such as `other,yamux`, where `other` is yamux under a second name |
 | `--seed` | 32 zero bytes | Ed25519 identity seed, 64 hex digits |
 | `--identity` | | instead of a seed, a private key of any type: the protobuf of the peer-ids spec, in hex |

@@ -19,7 +19,9 @@ test "the key schedule gives the secrets of RFC 8448 §3" {
     assert t_hex_of(derive(h, master, "s ap traffic", finished)) == "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"
 }
 
-fn t_hello() -> Vec<u8> { write_client_hello(t_seed(1), t_seed(2), X25519, t_seed(3), ["/yamux/1.0.0", "libp2p"], "") }
+fn t_x25519_share() -> Share { Share { group: X25519, key: std.slice.to_vec(t_seed(3)) } }
+
+fn t_hello() -> Vec<u8> { write_client_hello(t_seed(1), t_seed(2), [X25519, P256], [t_x25519_share()], ["/yamux/1.0.0", "libp2p"], "") }
 
 test "a ClientHello reads back as written, with no server name (specs/tls/tls.md)" {
     let hello = t_hello()

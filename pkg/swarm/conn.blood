@@ -185,6 +185,7 @@ priv fn place(mut n: Node, fd: i32, quic: Option<QuicRef>, side: Side, addr: p2p
         insecure: if quic is .None { n.cfg.insecure.clone() } else { .None }
         relayed: quic is .None && fd < 0
         noise: n.cfg.noise.clone()
+        tls: n.cfg.tls.clone()
         ws: ws.clone()
         psk: if quic is .None { n.cfg.psk.clone() } else { .None }
     }
@@ -619,6 +620,7 @@ priv fn describe(n: Node, c: u64, peer: p2p.peer.PeerId) -> Connection {
             }
             .None => n.conns[c].link.security()
         }
+        key_exchange: if n.conns[c].quic is .None { n.conns[c].link.key_exchange() } else { "" }
         muxer: match n.conns[c].quic {
             .Some(q) => match q.kind {
                 .Quic => "/quic-v1"

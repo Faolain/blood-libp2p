@@ -13,6 +13,7 @@ Package {
         Dep { name: "p2p.multi" }
         Dep { name: "p2p.gossipsub", caps: [.Fs] }
         Dep { name: "p2p.kad", caps: [.Fs] }
+        Dep { name: "p2p.keep", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
         Dep { name: "p2p.proto", caps: [.Fs] }
         Dep { name: "p2p.peer", caps: [.Fs] }
         Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }

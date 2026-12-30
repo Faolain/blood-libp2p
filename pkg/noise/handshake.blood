@@ -1,6 +1,11 @@
 namespace p2p.noise
 
 pub const PROTOCOL: str = "Noise_XX_25519_ChaChaPoly_SHA256"
+/// XX with the modifier `hfs`: an ML-KEM key goes with the first ephemeral key, so that the secrecy needs only one of the two to hold.
+pub const HYBRID_PROTOCOL: str = "Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256"
+
+/// Browsers do without it, for the size of their download.
+priv fn has_hybrid() -> bool { !(std.os.target() is .Wasm) }
 
 /// The bare XX handshake, with no framing and no libp2p payload. WebRTC-direct and WebTransport
 /// run it with their own `prologue`.
@@ -8,6 +13,14 @@ pub const PROTOCOL: str = "Noise_XX_25519_ChaChaPoly_SHA256"
 /// ```text
 /// -> e
 /// <- e, ee, s, es
+/// -> s, se
+/// ```
+///
+/// With [[Handshake.hybrid]] it is this instead, where `e1` is an ML-KEM key and `ekem1` the ciphertext made with it:
+///
+/// ```text
+/// -> e, e1
+/// <- e, ee, ekem1, s, es
 /// -> s, se
 /// ```
 ///
@@ -23,13 +36,31 @@ pub struct Handshake {
     priv rs: [u8; 32]
     /// Messages handled so far, in either direction. `DEAD` after a failure or `split`.
     priv step: u8
+    /// For the hybrid handshake only, and otherwise empty: the random bytes for our part of ML-KEM until that is done
+    priv kem_seed: Vec<u8>
+    /// The dialer's ML-KEM key, on the dialer's side
+    priv kem: Vec<p2p.mlkem.Mlkem768DecapsKey>
+    /// The same on the listener's side, until it has answered
+    priv kem_remote: Vec<u8>
+    priv is_hybrid: bool
 }
 
 priv const DEAD: u8 = 255
 
 /// `s` and `e` are X25519 private keys. `e` must be fresh random bytes for every handshake.
 pub fn Handshake.new(role: Role, prologue: [u8], s: [u8; 32], e: [u8; 32]) -> Handshake {
-    let sym = SymmetricState.new(PROTOCOL)
+    Handshake.named(PROTOCOL, role, prologue, s, e, [])
+}
+
+/// The handshake with ML-KEM-768. `kem_seed` is as fresh as `e` and independent of it.
+pub fn Handshake.hybrid(role: Role, prologue: [u8], s: [u8; 32], e: [u8; 32], kem_seed: [u8; 64]) -> Handshake {
+    // The listener needs only half of it: 32 bytes for one encapsulation.
+    let seed = std.slice.to_vec(kem_seed[0..if role == Role.Dialer { 64 } else { 32 }])
+    Handshake.named(HYBRID_PROTOCOL, role, prologue, s, e, move seed)
+}
+
+priv fn Handshake.named(protocol: str, role: Role, prologue: [u8], s: [u8; 32], e: [u8; 32], move kem_seed: Vec<u8>) -> Handshake {
+    let sym = SymmetricState.new(protocol)
     sym.mix_hash(prologue)
     Handshake {
         role
@@ -41,6 +72,10 @@ pub fn Handshake.new(role: Role, prologue: [u8], s: [u8; 32], e: [u8; 32]) -> Ha
         re: [0; 32]
         rs: [0; 32]
         step: 0
+        is_hybrid: !kem_seed.is_empty()
+        kem_seed
+        kem: []
+        kem_remote: []
     }
 }
 
@@ -68,6 +103,7 @@ pub fn Handshake.is_my_turn(h: Handshake) -> bool {
 pub fn Handshake.wipe(mut h: Handshake) {
     std.mem.volatile_zero(mut h.s)
     std.mem.volatile_zero(mut h.e)
+    h.wipe_kem()
     h.sym.wipe()
     h.step = DEAD
 }
@@ -82,19 +118,67 @@ priv fn mix_dh(mut sym: SymmetricState, secret: [u8; 32], public: [u8; 32]) fail
 }
 
 /// Bytes a message adds around its payload.
-priv fn overhead(step: u8) -> u64 {
-    match step {
-        0 => 32
-        1 => 96
+priv fn overhead(h: Handshake) -> u64 {
+    match h.step {
+        0 => if h.is_hybrid { 32 + p2p.mlkem.MLKEM768_EK_LEN } else { 32 }
+        1 => if h.is_hybrid { 96 + SEALED_KEM } else { 96 }
         _ => 64
     }
+}
+
+/// The ciphertext of ML-KEM travels encrypted, under the key from `ee`.
+priv const SEALED_KEM: u64 = 1104
+
+priv fn Handshake.wipe_kem(mut h: Handshake) {
+    h.kem_seed.zeroize()
+    h.kem_seed = []
+    for key in mut h.kem { key.wipe() }
+    h.kem = []
+    h.kem_remote = []
+}
+
+/// `e1`: makes the dialer's ML-KEM key and sends its public half, in the clear like `e`.
+priv fn write_e1(mut h: Handshake, mut out: std.bytes.Bytes) fails { Error } {
+    let seed: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut seed)
+    let _ = std.slice.copy_bytes(mut seed, h.kem_seed)
+    h.kem.push(p2p.mlkem.Mlkem768DecapsKey.from_seed(seed))
+    h.sym.encrypt_and_hash(h.kem[0].encaps_key().to_bytes(), mut out)?
+}
+
+/// `ekem1`: the listener makes a secret for the dialer's ML-KEM key. The ciphertext goes out before the secret is mixed in.
+priv fn write_ekem1(mut h: Handshake, mut out: std.bytes.Bytes) fails { Error } {
+    let key = p2p.mlkem.Mlkem768EncapsKey.from_bytes(h.kem_remote) catch { _ => fail Error.BadKemKey }
+    let m: [u8; 32] = [0; 32]
+    let shared: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut m)
+    defer std.mem.volatile_zero(mut shared)
+    let _ = std.slice.copy_bytes(mut m, h.kem_seed)
+    let sealed: [u8; 1088] = [0; 1088]
+    p2p.mlkem.mlkem768_encaps_deterministic_into(key, m, mut sealed, mut shared)
+    h.sym.encrypt_and_hash(sealed, mut out)?
+    h.sym.mix_key(shared)
+    h.wipe_kem()
+}
+
+priv fn read_ekem1(mut h: Handshake, sealed: [u8]) fails { Error } {
+    let plain = std.bytes.Bytes.with_capacity(SEALED_KEM)
+    h.sym.decrypt_and_hash(sealed, mut plain)?
+    let shared: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut shared)
+    if h.kem.is_empty() { fail .BadState }
+    // A wrong ciphertext gives another secret, and what comes next doesn't decrypt.
+    p2p.mlkem.mlkem768_decaps_into(h.kem[0], plain, mut shared) catch { _ => fail Error.BadState }
+    h.sym.mix_key(shared)
+    h.wipe_kem()
 }
 
 /// Appends our next message, carrying `payload`. Message 1 is sent in the clear.
 pub fn Handshake.write_message(mut h: Handshake, payload: [u8], mut out: std.bytes.Bytes) fails { Error } {
     if !h.is_my_turn() { fail .BadState }
     // Checked before any key is mixed, so the caller may retry with less.
-    if payload.len() > MAX_MESSAGE - overhead(h.step) { fail .MessageTooLarge }
+    if payload.len() > MAX_MESSAGE - overhead(h) { fail .MessageTooLarge }
+    if h.is_hybrid && h.step == 0 && payload.len() > 0 { fail .EarlyPayload }
     write_step(mut h, payload, mut out) catch {
         err => {
             h.wipe()
@@ -109,8 +193,10 @@ priv fn write_step(mut h: Handshake, payload: [u8], mut out: std.bytes.Bytes) fa
         out.push_bytes(h.e_pub)
         h.sym.mix_hash(h.e_pub)
     }
+    if has_hybrid() && h.is_hybrid && h.step == 0 { write_e1(mut h, mut out)? }
     if h.step == 1 {
         mix_dh(mut h.sym, h.e, h.re)?
+        if has_hybrid() && h.is_hybrid { write_ekem1(mut h, mut out)? }
         h.sym.encrypt_and_hash(h.s_pub, mut out)?
         mix_dh(mut h.sym, h.s, h.re)?
     }
@@ -144,18 +230,30 @@ priv fn read_static(mut h: Handshake, sealed: [u8]) fails { Error } {
 
 priv fn read_step(mut h: Handshake, message: [u8], mut payload: std.bytes.Bytes) fails { Error } {
     if message.len() > MAX_MESSAGE { fail .MessageTooLarge }
-    if message.len() < overhead(h.step) { fail .Truncated }
+    if message.len() < overhead(h) { fail .Truncated }
     let at: u64 = 0
     if h.step < 2 {
         let _ = std.slice.copy_bytes(mut h.re, message[0..32])
         h.sym.mix_hash(message[0..32])
         at = 32
     }
+    if has_hybrid() && h.is_hybrid && h.step == 0 {
+        let key = message[32..]
+        // Nobody could tell who sent more than the key, and no honest dialer does.
+        if key.len() != p2p.mlkem.MLKEM768_EK_LEN { fail .EarlyPayload }
+        h.sym.mix_hash(key)
+        h.kem_remote = std.slice.to_vec(key)
+        at = message.len()
+    }
     if h.step == 1 {
         mix_dh(mut h.sym, h.e, h.re)?
-        read_static(mut h, message[32..80])?
+        if has_hybrid() && h.is_hybrid {
+            read_ekem1(mut h, message[32..32 + SEALED_KEM])?
+            at += SEALED_KEM
+        }
+        read_static(mut h, message[at..at + 48])?
         mix_dh(mut h.sym, h.e, h.rs)?
-        at = 80
+        at += 48
     }
     if h.step == 2 {
         read_static(mut h, message[0..48])?

@@ -68,7 +68,7 @@ priv fn guest(a: Args, to: p2p.multi.Multiaddr, i: u64, turn: u64, now: u64) -> 
     let quic: bool = to.transport() is .QuicV1 | .WebTransport
     let own: str = if quic { "/ip4/$ip/udp/0/quic-v1" } else if to.transport() is .Ws { "/ip4/$ip/tcp/0/ws" } else { "/ip4/$ip/tcp/0" }
     let _ = n.listen(address(own)?) catch { _ => fail stop("a guest can't listen on $own") }
-    start_services(mut n, a.acts, true)?
+    start_services(mut n, a.acts, true, false)?
     n.dial(to) catch { _ => fail stop("a guest can't dial") }
     let acts: Vec<str> = [x.clone() for x in parts(a.acts) if x != "none"]
     Guest { node: n, acts, until: now + 20_000 * MS, met: false, vanishes: a.vanish > 0 && turn % a.vanish == a.vanish - 1, leaving: false }

@@ -11,6 +11,7 @@ priv fn print_connected(c: p2p.swarm.Connection) needs { std.sys.Stdio } {
     l.str("addr", c.addr.to_text())
     l.bool("relayed", c.relayed)
     l.str("security", c.security)
+    l.str("key_exchange", c.key_exchange)
     l.str("muxer", c.muxer)
     l.bool("early_muxer", c.early_muxer)
     l.print()
@@ -78,6 +79,17 @@ priv fn threads_of(argv: Vec<str>) -> u64 {
     1
 }
 
+priv fn tls_options(groups: str) -> p2p.tls.Options fails { Stop } {
+    if groups.is_empty() { return p2p.tls.Options {} }
+    let out: Vec<p2p.tls.Group> = []
+    for name in groups.split(",") {
+        let known: Vec<p2p.tls.Group> = [g for g in [p2p.tls.Group.X25519MLKEM768, p2p.tls.Group.X25519, p2p.tls.Group.P256] if g.name() == name]
+        if known.is_empty() { fail halt("args", "--groups $name") }
+        out.push(known[0])
+    }
+    p2p.tls.Options { groups: out }
+}
+
 priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
     let a: Args = Args.parse(argv) catch { Usage { message } => fail halt("args", message) }
     check_supported(a)?
@@ -93,7 +105,13 @@ priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.
         dns_servers: p2p.swarm.dns_servers_of(std.sys.Fs.read_text("/etc/resolv.conf") ?? "")
         muxers: muxers(a)
         insecure: if a.security == "plaintext" { .Some(p2p.plaintext.no_encryption_no_identity()) } else { .None }
-        security: [if a.security == "tls" { "/tls/1.0.0" } else { "/noise" }]
+        security: match a.security {
+            "tls" => ["/tls/1.0.0"]
+            "noise-hybrid" => [p2p.noise.HYBRID_PROTOCOL_ID]
+            "noise-any" => [p2p.noise.HYBRID_PROTOCOL_ID, p2p.noise.PROTOCOL_ID]
+            _ => [p2p.noise.PROTOCOL_ID]
+        }
+        tls: tls_options(a.groups)?
         hole_punching: a.do == "dcutr"
         // On loopback there are only private addresses. Elsewhere the default holds. Never copy this to a public
         // node: it makes the node dial inside its own network whenever a peer asks.
@@ -217,7 +235,8 @@ priv fn check_supported(a: Args) fails { Stop } {
     if muxers(a).len() != a.muxer.split(",").len() { fail halt("args", "unknown muxer ${a.muxer}") }
     let known: Vec<str> = ["tcp", "ws", "wss", "quic", "webtransport", "webrtc-direct", "webrtc"]
     if !known.contains(a.transport) { fail halt("unsupported", "transport ${a.transport}") }
-    if a.security != "noise" && a.security != "tls" && a.security != "plaintext" { fail halt("unsupported", "security ${a.security}") }
+    let known: Vec<str> = ["noise", "tls", "plaintext", "noise-hybrid", "noise-any"]
+    if !known.contains(a.security) { fail halt("unsupported", "security ${a.security}") }
     if !a.psk.is_empty() && (a.transport == "quic" || a.transport.starts_with("web")) { fail halt("unsupported", "a private network over ${a.transport}") }
     let calls: Vec<str> = ["ping", "identify", "echo", "perf", "http"]
     if a.transport == "webrtc" && !calls.contains(a.do) { fail halt("unsupported", "${a.do} over /webrtc") }

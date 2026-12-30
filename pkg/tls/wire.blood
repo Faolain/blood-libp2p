@@ -25,10 +25,12 @@ priv const TLS13: u16 = 0x0304
 priv const LEGACY_VERSION: u16 = 0x0303
 priv const X25519: u16 = 0x001d
 priv const P256: u16 = 0x0017
+/// ML-KEM-768 together with X25519 (RFC 10024)
+priv const HYBRID: u16 = 0x11ec
 priv const ECDSA_P256_SHA256: u16 = 0x0403
 
-/// The largest handshake message read. libp2p's are a few hundred bytes; a hello with a
-/// post-quantum share is under two thousand.
+/// The largest handshake message read. libp2p's are a few hundred bytes; a hello with
+/// post-quantum shares is under two thousand.
 priv const MAX_MESSAGE: u64 = 32768
 /// The most extensions one block may hold: comfortably over what any stack sends.
 priv const MAX_BLOCK_EXTENSIONS: u64 = 64
@@ -380,7 +382,8 @@ priv fn share_entry(group: u16, key: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn write_client_hello(random: [u8], session_id: [u8], group: u16, share: [u8], alpn: [str], cookie: [u8]) -> Vec<u8> {
+/// `groups` are all that this side takes, and `shares` the ones it has made a key for.
+priv fn write_client_hello(random: [u8], session_id: [u8], groups: [u16], shares: [Share], alpn: [str], cookie: [u8]) -> Vec<u8> {
     let body: Vec<u8> = []
     body.push_u16_be(LEGACY_VERSION)
     body.push_bytes(random)
@@ -391,11 +394,13 @@ priv fn write_client_hello(random: [u8], session_id: [u8], group: u16, share: [u
     put8(mut body, [0])
     let ext: Vec<u8> = []
     put_ext(mut ext, EXT_VERSIONS, [2, 0x03, 0x04])
-    put_ext(mut ext, EXT_GROUPS, words_list([X25519, P256], []))
+    put_ext(mut ext, EXT_GROUPS, words_list(groups, []))
     put_ext(mut ext, EXT_SCHEMES, scheme_list())
-    let shares: Vec<u8> = []
-    put16(mut shares, share_entry(group, share))
-    put_ext(mut ext, EXT_KEY_SHARE, shares)
+    let entries: Vec<u8> = []
+    for s in shares { entries.push_bytes(share_entry(s.group, s.key)) }
+    let list: Vec<u8> = []
+    put16(mut list, entries)
+    put_ext(mut ext, EXT_KEY_SHARE, list)
     if alpn.len() > 0 { put_ext(mut ext, EXT_ALPN, name_list(alpn)) }
     if cookie.len() > 0 {
         let c: Vec<u8> = []

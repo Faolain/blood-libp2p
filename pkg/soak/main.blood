@@ -23,6 +23,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     }
 }
 
+/// What an earlier run wrote there: certificate and key in hex
+priv fn read_certificate(path: str) -> Option<p2p.swarm.WebCertificate> needs { std.sys.Fs } {
+    let words: Vec<str> = (std.sys.Fs.read_text(path) ?? "").split(" ")
+    if words.len() != 2 { return .None }
+    let certificate = std.enc.hex_decode_vec(words[0]) catch { _ => return .None }
+    let key = std.enc.hex_decode_vec(words[1]) catch { _ => return .None }
+    .Some(p2p.swarm.WebCertificate { certificate, key })
+}
+
 priv fn stop(what: str) -> Stop { Stop { message: what.clone() } }
 
 priv fn seed_of(n: u64) -> [u8; 32] {
@@ -43,7 +52,7 @@ priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Stop } {
 priv fn any_record(_key: [u8], _value: [u8], _unix_s: u64) -> bool { true }
 priv fn first_stays(_key: [u8], _old: [u8], _new: [u8]) -> bool { false }
 
-priv fn start_services(mut n: p2p.swarm.Node, on: str, server: bool) fails { Stop } {
+priv fn start_services(mut n: p2p.swarm.Node, on: str, server: bool, keep_changes: bool) fails { Stop } {
     if has(on, "gossip") {
         let score = p2p.gossipsub.ScoreConfig {}
         let cfg = p2p.gossipsub.Config { key: p2p.peer.Keypair.ed25519([0; 32]), ids: .Origin, score: if has(on, "score") { .Some(score) } else { .None } }
@@ -51,7 +60,7 @@ priv fn start_services(mut n: p2p.swarm.Node, on: str, server: bool) fails { Sto
         let _ = n.subscribe(TOPIC) catch { _ => fail stop("no topic") }
     }
     if has(on, "kad") {
-        let cfg = p2p.kad.Config { server, validators: [p2p.kad.Validator { name: "interop", check: any_record, better: first_stays }] }
+        let cfg = p2p.kad.Config { server, keep_changes, validators: [p2p.kad.Validator { name: "interop", check: any_record, better: first_stays }] }
         n.start_kad(KAD, move cfg, true) catch { _ => fail stop("no DHT") }
     }
     if has(on, "relay") { n.serve_relay(p2p.proto.relay.Config { allow_private: true }) catch { _ => fail stop("no relay") } }
@@ -90,7 +99,13 @@ priv fn Tally.hear(mut t: Tally, e: p2p.swarm.Event) {
 
 priv fn node(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, p2p.swarm.SockCalls, p2p.swarm.Quic, Heap } fails { Stop } {
     let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(seed_of(a.seed)), agent_version: "soak" }
+    // The hash of this certificate is part of the address for WebRTC Direct, which guests go on using.
+    let paper: str = "${a.state}.certificate"
+    if !a.state.is_empty() { cfg.web_certificate = read_certificate(paper) }
     let n: p2p.swarm.Node = p2p.swarm.Node.new(move cfg, random_seed()?) catch { _ => fail stop("no node") }
+    if !a.state.is_empty() && n.web_certificate() is .Some(c) {
+        std.sys.Fs.write(paper, std.bytes.of_str("${std.enc.hex_str(c.certificate)} ${std.enc.hex_str(c.key)}")) catch { _ => fail stop("can't write $paper") }
+    }
     let ways: Vec<(str, str)> = [
         ("tcp", "/tcp/${a.port}"), ("ws", "/tcp/${a.port + 1}/ws"), ("quic", "/udp/${a.port}/quic-v1")
         ("webtransport", "/udp/${a.port}/quic-v1/webtransport"), ("webrtc", "/udp/${a.port}/webrtc-direct")
@@ -100,7 +115,17 @@ priv fn node(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Po
         let bound = n.listen(address("/ip4/${a.ip}$tail")?) catch { _ => fail stop("can't listen for $kind") }
         say("{\"listening\":\"${bound.to_text()}/p2p/${n.peer_id().to_text()}\"}")
     }
-    start_services(mut n, a.on, true)?
+    let keeps: bool = !a.state.is_empty()
+    start_services(mut n, a.on, true, keeps)?
+    // One, or none without `--state`
+    let keepers: Vec<p2p.keep.Keeper> = []
+    if keeps {
+        n.start_known(p2p.swarm.KnownLimits {}, true)
+        let k = p2p.keep.Keeper.open(mut n, p2p.keep.Config { path: a.state.clone() }) catch { _ => fail stop("can't use ${a.state}") }
+        let was = k.loaded()
+        say("{\"state\":${was.entries},\"taken\":${was.taken},\"damaged\":${was.damaged}}")
+        keepers.push(move k)
+    }
     let friends: Vec<p2p.multi.Multiaddr> = [address(x)? for x in parts(a.join)]
     let relay: Option<p2p.multi.Multiaddr> = if a.relay.is_empty() { .None } else { .Some(address(a.relay)?) }
     if relay is .Some(r) { friends.push(r.clone()) }
@@ -141,10 +166,12 @@ priv fn node(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Po
             t.hear(e)
             if e is .Connected(c) && relay is .Some(r) && peer_in(r) == .Some(c.peer.clone()) { let _ = try n.reserve(c.peer) }
         }
+        for i in 0..keepers.len() { keepers[i].turn(mut n) catch { _ => { std.sys.Stdio.eprintln("the state can't be written") } } }
     }
     write_counts(n, t, (std.sys.Clock.now() - start) / (1000 * MS))
     Heap.trim()
     write_counts(n, t, (std.sys.Clock.now() - start) / (1000 * MS))
+    while (try keepers.pop()) is .Ok(k) { k.close(mut n) catch { _ => fail stop("the state can't be written") } }
     n.kill()
 }
 

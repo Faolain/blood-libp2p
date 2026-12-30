@@ -1,0 +1,63 @@
+/// `keygen SEED`, `encaps EK M`, `decaps DK C`, `ek EK` and `dk DK`, all in hex, or `time ROUNDS`. The answer is hex, `ok` or `bad`.
+namespace p2p.mlkemtool
+
+priv fn hex32(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, std.text.from_hex(s) ?? [])
+    out
+}
+
+priv fn answer(w: Vec<str>) -> str {
+    if w[0] == "time" { return timed(std.num.parse_u64(w[1]) ?? 1) }
+    let a: Vec<u8> = std.text.from_hex(w[1]) ?? []
+    try {
+        if w[0] == "keygen" {
+            let seed: [u8; 64] = [0; 64]
+            let _ = std.slice.copy_bytes(mut seed, a)
+            let (ek, dk) = p2p.mlkem.mlkem768_keygen_from_seed(seed)
+            return "${std.enc.hex_str(ek.to_bytes())} ${std.enc.hex_str(dk.to_bytes())}"
+        }
+        if w[0] == "ek" || w[0] == "encaps" {
+            let ek = p2p.mlkem.Mlkem768EncapsKey.from_bytes(a)?
+            if w[0] == "ek" { return "ok" }
+            let (c, k) = p2p.mlkem.mlkem768_encaps_deterministic(ek, hex32(w[2]))
+            return "${std.enc.hex_str(c)} ${std.enc.hex_str(k)}"
+        }
+        let dk = p2p.mlkem.Mlkem768DecapsKey.from_bytes(a)?
+        if w[0] == "dk" { return "ok" }
+        std.enc.hex_str(p2p.mlkem.mlkem768_decaps(dk, std.text.from_hex(w[2]) ?? [])?)
+    } catch { _ => "bad" }
+}
+
+/// Nanoseconds for one key generation, encapsulation and decapsulation each
+priv fn timed(rounds: u64) -> str {
+    let seed: [u8; 64] = [7; 64]
+    let ct: [u8; 1088] = [0; 1088]
+    let ss: [u8; 32] = [0; 32]
+    let from: u64 = std.perf.now_ns()
+    for i in 0..rounds {
+        seed[0] = (i & 255).to_u8()
+        let (ek, _) = p2p.mlkem.mlkem768_keygen_from_seed(seed)
+        ss[0] = ss[0] ^ ek.to_bytes()[0]
+    }
+    let one: u64 = std.perf.now_ns()
+    let (ek, dk) = p2p.mlkem.mlkem768_keygen_from_seed(seed)
+    for _ in 0..rounds {
+        let m: [u8; 32] = ss
+        p2p.mlkem.mlkem768_encaps_deterministic_into(ek, m, mut ct, mut ss)
+    }
+    let two: u64 = std.perf.now_ns()
+    for _ in 0..rounds {
+        p2p.mlkem.mlkem768_decaps_into(dk, ct, mut ss) ?? ()
+        ct[0] = ct[0] ^ ss[0]
+    }
+    let three: u64 = std.perf.now_ns()
+    "${(one - from) / rounds} ${(two - one) / rounds} ${(three - two) / rounds}"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    for line in (input.to_str() ?? "").lines() { std.sys.Stdio.write_out("${answer(line.split(" "))}\n")? }
+    0
+}

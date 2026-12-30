@@ -5,7 +5,10 @@ pub struct Args {
     pub mode: str = "listen"
     pub do: str = "ping"
     pub transport: str = "tcp"
+    /// `noise`, `tls`, `plaintext`, `noise-hybrid` (with ML-KEM only) or `noise-any` (that first, then the plain one)
     pub security: str = "noise"
+    /// For `tls`: the key exchanges it takes, best first, with commas between them. Empty leaves the default.
+    pub groups: str = ""
     pub muxer: str = "yamux"
     /// A private key in the protobuf of the peer-ids spec, in hex, instead of `seed`
     pub identity: str = ""
@@ -72,6 +75,7 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
             "--do" => a.do = v
             "--transport" => a.transport = v
             "--security" => a.security = v
+            "--groups" => a.groups = v
             "--muxer" => a.muxer = v
             "--identity" => a.identity = v
             "--seed" => a.seed = v

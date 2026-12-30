@@ -1,0 +1,159 @@
+/// Shares of X25519MLKEM768 that no honest peer sends.
+namespace p2p.tls
+
+const T_EK: u64 = 1184
+const T_CT: u64 = 1088
+
+/// What our listener says to a dialer's `share` for the group.
+fn t_listener_says(share: [u8]) -> str {
+    let l = Handshake.new(.Listener, Settings { credential: .Host(t_key(2)), alpn: ["libp2p"] }, t_seed(5), T_NOW)
+    let hello = write_client_hello(t_seed(1), t_seed(2), [HYBRID, X25519], [Share { group: HYBRID, key: std.slice.to_vec(share) }], ["libp2p"], "")
+    let said = t_error(try {
+        l.start()?
+        l.receive(hello)?
+    })
+    // Whatever was sent, it must have been before any key.
+    if said != "ok" { while l.poll() is .Some(e) { if !(e is .Send(_)) { return "a key" } } }
+    said
+}
+
+/// What our dialer says to a listener's `share` for the group.
+fn t_dialer_says(share: [u8]) -> str {
+    let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
+    let said = t_error(try {
+        d.start()?
+        d.receive(write_server_hello(t_seed(1), d.session_id, .Aes128GcmSha256, HYBRID, share))?
+    })
+    assert said == "ok" || d.kem.is_empty() && d.is_failed()
+    said
+}
+
+fn Handshake.is_failed(h: Handshake) -> bool { h.stage is .Failed }
+
+/// A good share for a listener, and for a dialer
+fn t_good_shares() -> Vec<Vec<u8>> fails { Error } {
+    let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
+    let l = Handshake.new(.Listener, Settings { credential: .Host(t_key(2)), alpn: ["libp2p"] }, t_seed(5), T_NOW)
+    d.start()?
+    l.start()?
+    let ours: Vec<u8> = own_shares(mut d)[0].key.clone()
+    let answer: Vec<u8> = []
+    let a = agree(l, HYBRID, ours, mut answer)?
+    let b = agree(d, HYBRID, answer, mut [])?
+    // ML-KEM's secret first, then X25519's: 64 bytes, the same on both sides.
+    assert a == b && a.len() == 64
+    let x: Vec<u8> = []
+    agree_classical(l, X25519, ours[T_EK..], mut x)?
+    assert a.view_range(32, 64).eq(x) && !a.view_range(0, 32).eq(x)
+    [ours, answer]
+}
+
+test "the shares of X25519MLKEM768 have the sizes and the order of RFC 10024" {
+    let good = t_good_shares()?
+    assert good[0].len() == 1216 && good[1].len() == 1120
+    assert good[0].view_range(T_EK, 1216).eq(x25519_share(Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: [] }, t_seed(4), T_NOW)))
+    assert t_listener_says(good[0]) == "ok" && t_dialer_says(good[1]) == "ok"
+}
+
+test "a share of any other length is refused" {
+    let good = t_good_shares()?
+    let bad = t_rule(.BadKeyShare)
+    for n in 1..good[0].len() { assert t_listener_says(good[0].view_range(0, n)) == bad }
+    for n in 1..good[1].len() { assert t_dialer_says(good[1].view_range(0, n)) == bad }
+    for more in [1u64, 32, 1088, 4000] {
+        let long = good[0].clone()
+        long.push_bytes(Vec.zeroed_u8(more))
+        assert t_listener_says(long) == bad
+        let long = good[1].clone()
+        long.push_bytes(Vec.zeroed_u8(more))
+        assert t_dialer_says(long) == bad
+    }
+    // Each side's share sent back to it
+    assert t_listener_says(good[1]) == bad && t_dialer_says(good[0]) == bad
+}
+
+test "an X25519 share of low order is refused in the hybrid group too" {
+    let good = t_good_shares()?
+    for point in [0u8, 1] {
+        let ours = good[0].clone()
+        let theirs = good[1].clone()
+        for i in 0..32 {
+            ours[T_EK + i] = 0
+            theirs[T_CT + i] = 0
+        }
+        ours[T_EK] = point
+        theirs[T_CT] = point
+        assert t_listener_says(ours) == t_rule(.BadKeyShare) && t_dialer_says(theirs) == t_rule(.BadKeyShare)
+    }
+}
+
+test "an ML-KEM key with a coefficient that isn't reduced is refused with illegal_parameter" {
+    let good = t_good_shares()?
+    for i in 0..T_EK / 3 - 11 {
+        if i % 7 != 0 { continue }
+        for odd in [false, true] {
+            let bad = good[0].clone()
+            // 3329, the first one that is too large, in the first or second half of three bytes
+            if odd {
+                bad[3 * i + 1] = bad[3 * i + 1] & 0x0f | 0x10
+                bad[3 * i + 2] = 0xd0
+            } else {
+                bad[3 * i] = 0x01
+                bad[3 * i + 1] = bad[3 * i + 1] & 0xf0 | 0x0d
+            }
+            assert t_listener_says(bad) == t_rule(.BadKeyShare)
+        }
+    }
+    assert broken(.BadKeyShare).alert() == .Some(47)
+}
+
+test "an altered ciphertext gives another secret, and nothing sent under it is taken" {
+    let good = t_good_shares()?
+    let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
+    d.start()?
+    let right = agree(d, HYBRID, good[1], mut [])?
+    for at in 0..T_CT {
+        if at % 17 != 0 { continue }
+        let bad = good[1].clone()
+        bad[at] = bad[at] ^ 0x40
+        // No failure to tell the sender of it: the secret is a different one, the same each time.
+        let wrong = agree(d, HYBRID, bad, mut [])?
+        assert wrong.len() == 64 && !wrong.view_range(0, 32).eq(right.view_range(0, 32)) && wrong == agree(d, HYBRID, bad, mut [])?
+    }
+    let p = t_plain_pair()?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    // Record header 5, message header 4, version 2, random 32, session 33, suite 2, compression 1, extensions 2, version 6, key_share 8
+    p.to_d.set(95 + 100, p.to_d.byte(95 + 100) ^ 1)
+    let said = t_error(try { let _ = p.d.handshake(mut p.to_d, mut p.to_l)? })
+    assert said == t_rule(.BadRecordMac)
+}
+
+test "a listener can't be made to choose a group that the dialer has no share for" {
+    // A ServerHello for a group that was not offered, or offered without a share
+    for group in [P256, 0x0018, 0x11ed] {
+        let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
+        d.start()?
+        assert t_error(try d.receive(write_server_hello(t_seed(1), d.session_id, .Aes128GcmSha256, group, t_seed(3)))) == t_rule(.IllegalParameter)
+    }
+    // A retry for a group whose share the dialer has sent already, or that it doesn't have
+    for group in [HYBRID, X25519, 0x0018, 0x11eb] {
+        let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
+        d.start()?
+        assert t_error(try d.receive(write_server_hello(RETRY_RANDOM, d.session_id, .Aes128GcmSha256, group, ""))) == t_rule(.IllegalParameter)
+    }
+}
+
+test "random changes to the hybrid hello and its answer trap nowhere" (seed: u64) {
+    let good = t_good_shares()?
+    let x = seed | 1
+    for side in [0u64, 1] {
+        let bad = good[side].clone()
+        for _ in 0..4 {
+            x = t_next(mut x)
+            let at: u64 = x % bad.len()
+            bad[at] = bad[at] ^ (x >> 40 & 255).to_u8()
+        }
+        let said = if side == 0 { t_listener_says(bad) } else { t_dialer_says(bad) }
+        assert said == "ok" || said == t_rule(.BadKeyShare)
+    }
+}

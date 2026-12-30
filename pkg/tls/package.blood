@@ -7,6 +7,7 @@ Package {
     test_caps: [.Clock]
     caps: [.Fs]
     deps: [
+        Dep { name: "p2p.mlkem" }
         Dep { name: "p2p.peer", caps: [.Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]

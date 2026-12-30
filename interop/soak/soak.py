@@ -3,14 +3,16 @@
 in the network namespace `soak` (see network.sh), which has no way out.
 
   soak.py run DIR BIN SECONDS     starts everything, records every minute, sums up every hour and at the end
+      [RESTART]                   after so many seconds node b is stopped and started again, with the state it kept
   soak.py sum DIR                 sums up what has been recorded so far
 
 DIR/record.jsonl has a line per minute, DIR/NAME.log what each program says, DIR/events.log starts, ends and crashes,
-DIR/summary.txt the result. Nothing is ever started again.
+DIR/summary.txt the result. What crashes is not started again. On purpose, only node b is, and a peer of go, rust or js once it has
+PEER_LIMIT kB of memory, so that a small machine lasts for the whole run. PEERS names the folder with the go, rust and js peers.
 """
-import json, os, random, re, resource, signal, subprocess, sys, threading, time
+import json, os, random, re, resource, shutil, signal, subprocess, sys, threading, time
 
-PEERS = '/srv/interop/ws/interop/peers'
+PEERS = os.environ.get('PEERS', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../peers'))
 NODES = ['a', 'b', 'c']
 WAYS = {'tcp': '/tcp/4000/p2p/', 'ws': '/ws/p2p/', 'quic': '/quic-v1/p2p/', 'webtransport': '/webtransport/', 'webrtc': '/webrtc-direct/'}
 # What the crowds do. Those with pubsub stay out of the DHT, or they would all know each other: then every newcomer passes
@@ -19,6 +21,9 @@ ACTS = {'tcp': 'gossip,push,reserve', 'ws': 'kad,push', 'quic': 'gossip,push', '
 HOUR = 3600
 # The peers of the others write down every message.
 LOG_LIMIT = 8_000_000
+# Our nodes write a line of 2 KB each minute.
+NODE_LOG_LIMIT = 200_000_000
+PEER_LIMIT = int(os.environ.get('PEER_LIMIT', 2_000_000))
 
 
 def as_peer(args):
@@ -27,9 +32,8 @@ def as_peer(args):
             'PATH=/opt/node/bin:/usr/bin:/bin', 'LD_LIBRARY_PATH=/usr/local/lib', 'HOME=/tmp', *args]
 
 
-def keep(pipe, path):
+def keep(pipe, path, left):
     """Writes down what a program says, up to a limit, and goes on reading so that it never waits."""
-    left = LOG_LIMIT
     with open(path, 'ab', buffering=0) as f:
         while data := pipe.read1(65536):
             f.write(data[:left])
@@ -37,12 +41,14 @@ def keep(pipe, path):
 
 
 class Run:
-    def __init__(self, folder, binary, seconds):
-        self.d, self.bin, self.seconds = folder, binary, seconds
+    def __init__(self, folder, binary, seconds, restart):
+        self.d, self.bin, self.seconds, self.restart_at = folder, binary, seconds, restart
         self.start = time.time()
-        self.kids, self.short, self.tally = {}, [], {}
+        self.kids, self.args, self.short, self.tally = {}, {}, [], {}
         self.gone, self.ending, self.stopped = set(), False, False
         os.makedirs(folder)
+        os.makedirs(f'{folder}/state')
+        shutil.chown(f'{folder}/state', 'peer', 'peer')
 
     def event(self, text):
         with open(f'{self.d}/events.log', 'a') as f:
@@ -50,10 +56,30 @@ class Run:
 
     def begin(self, name, args):
         kid = subprocess.Popen(as_peer(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-        self.kids[name] = kid
+        self.kids[name], self.args[name] = kid, args
+        limit = NODE_LOG_LIMIT if name in NODES else LOG_LIMIT
         for pipe, end in ((kid.stdout, 'log'), (kid.stderr, 'err')):
-            threading.Thread(target=keep, args=(pipe, f'{self.d}/{name}.{end}'), daemon=True).start()
+            threading.Thread(target=keep, args=(pipe, f'{self.d}/{name}.{end}', limit), daemon=True).start()
         self.event(f'start {name}: pid {self.kids[name].pid}: {" ".join(args)}')
+
+    def again(self, name, why):
+        """Stops it as an operator would, and starts it with the same command line."""
+        kid = self.kids[name]
+        self.event(f'restart {name}: {why}')
+        kid.terminate()
+        try: status = kid.wait(30)
+        except subprocess.TimeoutExpired:
+            kid.kill()
+            status = f'{kid.wait()}, killed after 30 s'
+        self.event(f'{name} ended with status {status}')
+        self.begin(name, self.args[name])
+
+    def tend(self):
+        if self.restart_at and time.time() - self.start >= self.restart_at and 'b' not in self.gone:
+            self.restart_at = 0
+            self.again('b', 'planned')
+        for name in ('go', 'rust', 'js'):
+            if name not in self.gone and memory(self.kids[name].pid).get('Rss', 0) > PEER_LIMIT: self.again(name, 'it is over PEER_LIMIT')
 
     def address(self, name, want):
         path = f'{self.d}/{name}.log'
@@ -77,7 +103,8 @@ class Run:
         every = 'tcp,ws,quic,webtransport,webrtc'
         self.node('a', 1, ['--on', f'{every},gossip,score,kad,relay,autonat', '--join', ','.join(others), '--publish', '1000', '--provide', '20000'])
         a = self.address('a', WAYS['tcp'])
-        self.node('b', 2, ['--on', f'{every},gossip,kad,relay,autonat,reach', '--join', ','.join([a, *others]), '--publish', '3000', '--provide', '15000'])
+        self.node('b', 2, ['--on', f'{every},gossip,kad,relay,autonat,reach', '--join', ','.join([a, *others]), '--publish', '3000', '--provide', '15000',
+                         '--state', f'{self.d}/state/b'])
         # c has only its transports and a place at a, so it shows what connections alone cost.
         self.node('c', 3, ['--on', every, '--relay', a, '--join', self.address('b', WAYS['quic'])])
         for w, pat in WAYS.items():
@@ -101,6 +128,7 @@ class Run:
             if now >= next_record:
                 next_record += 60
                 self.record()
+                self.tend()
             if now >= next_sum:
                 next_sum += HOUR
                 summary(self.d, False)
@@ -162,14 +190,36 @@ class Run:
                'visits': [sum(x[i] for x in self.tally.values()) for i in (0, 1)], 'procs': {}}
         for name, p in self.kids.items():
             try:
-                roll = open(f'/proc/{p.pid}/smaps_rollup').read()
-                kb = {k: int(v) for k, v in re.findall(r'^(\w+): +(\d+) kB', roll, re.M)}
+                kb = memory(p.pid)
                 stat = open(f'/proc/{p.pid}/stat').read().rsplit(')', 1)[1].split()
                 row['procs'][name] = {'rss': kb['Rss'], 'private': kb['Private_Clean'] + kb['Private_Dirty'], 'fds': len(os.listdir(f'/proc/{p.pid}/fd')),
                                       'cpu': (int(stat[11]) + int(stat[12])) / os.sysconf('SC_CLK_TCK')}
             except (OSError, KeyError) as e:
                 row['procs'][name] = {'gone': str(e)}
         with open(f'{self.d}/record.jsonl', 'a') as f: f.write(json.dumps(row) + '\n')
+
+
+def memory(pid):
+    try: roll = open(f'/proc/{pid}/smaps_rollup').read()
+    except OSError: return {}
+    return {k: int(v) for k, v in re.findall(r'^(\w+): +(\d+) kB', roll, re.M)}
+
+
+def books(d, name):
+    """What a node wrote about itself, with times since the start of the run: after a restart its own begin at 0 again."""
+    starts = [int(x.split()[2]) for x in open(f'{d}/events.log', errors='replace') if f' start {name}: ' in x]
+    out, n, was = [], 0, -1
+    for x in lines(f'{d}/{name}.log'):
+        if 't' not in x: continue
+        if x['t'] < was: n += 1
+        was = x['t']
+        out.append({**x, 't': x['t'] + (starts[n] if n else 0)})
+    return out
+
+
+def window(last):
+    """From when on growth is judged: the later half of a long run, else the last 12 hours without the first one"""
+    return max(HOUR, min(last - 12 * HOUR, last / 2))
 
 
 def lines(path):
@@ -197,9 +247,9 @@ def slope(pts):
 
 
 def table_row(name, pts, last):
-    """The values at some times, the last, the largest, and the growth over the last 12 hours without the first one"""
+    """The values at some times, the last, the largest, and the growth since `window`"""
     at = [next((y for t, y in pts if t >= x), '-') for x in (600, HOUR, 6 * HOUR, 12 * HOUR)]
-    k = slope([p for p in pts if p[0] >= max(HOUR, last - 12 * HOUR)])
+    k = slope([p for p in pts if p[0] >= window(last)])
     grows = f'{k[0]:+.4g} +- {k[1]:.2g}' if k else 'too early'
     return f'{name:26}' + ''.join(f'{x:>11}' for x in [*at, pts[-1][1], max(y for _, y in pts)]) + f'{grows:>24}'
 
@@ -207,7 +257,7 @@ def table_row(name, pts, last):
 def verdict(d, last):
     out = []
     for name in NODES:
-        k = slope([(x['t'], x['heap_used'] / 1024) for x in lines(f'{d}/{name}.log') if max(HOUR, last - 12 * HOUR) <= x.get('t', -1) <= last])
+        k = slope([(x['t'], x['heap_used'] / 1024) for x in books(d, name) if window(last) <= x['t'] <= last])
         if not k:
             out.append(f'  {name}: too little data')
             continue
@@ -222,12 +272,14 @@ def summary(d, final):
     if not rows: return
     load = [r for r in rows if not r['rest']]
     last = load[-1]['t']
+    again = [x for x in open(f'{d}/events.log', errors='replace') if ' restart ' in x]
     crashes = [x[:600] for x in open(f'{d}/events.log', errors='replace') if ' CRASH ' in x or 'recorder failed' in x]
     ends = [x for w in WAYS for x in lines(f'{d}/churn-{w}.log')[-1:]]
     head = f'{"":26}' + ''.join(f'{x:>11}' for x in ('10 min', '1 h', '6 h', '12 h', 'last', 'largest')) + f'{"growth per hour":>24}'
     out = [f'{"FINAL" if final else "SO FAR"}: {last / HOUR:.1f} hours of load, {len(load)} records', '',
-           'Over the last 12 hours, the first hour of the run left out:', *verdict(d, last), '',
+           f'From hour {window(last) / HOUR:.1f} on:', *verdict(d, last), '',
            f'crashes: {len(crashes)}', *('  ' + x.strip() for x in crashes),
+           f'restarts on purpose: {len(again)}', *('  ' + x.strip() for x in again),
            f'short peers of go, rust and js: {load[-1]["visits"][0]} good, {load[-1]["visits"][1]} failed',
            f'Blood peers that came and went: {sum(x.get("made", 0) for x in ends)}, connected {sum(x.get("met", 0) for x in ends)}', '',
            'From outside, memory in kB. "+-" is twice the standard error.', head]
@@ -235,10 +287,12 @@ def summary(d, final):
         mine = [(r['t'], r['procs'][name]) for r in load if 'rss' in r['procs'].get(name, {})]
         if not mine: continue
         for what in ('rss', 'private', 'fds'): out.append(table_row(f'{name} {what}', [(t, x[what]) for t, x in mine], last))
-        out.append(f'{name} cpu: {100 * (mine[-1][1]["cpu"] - mine[0][1]["cpu"]) / max(1, mine[-1][0] - mine[0][0]):.1f} % of one')
+        # Less than before means a new process.
+        used = sum(y[1]['cpu'] - x[1]['cpu'] if y[1]['cpu'] >= x[1]['cpu'] else y[1]['cpu'] for x, y in zip(mine, mine[1:]))
+        out.append(f'{name} cpu: {100 * used / max(1, mine[-1][0] - mine[0][0]):.1f} % of one')
     out += ['', "The nodes' own books. heap_used is what malloc has handed out, without fragmentation. If it grows without an end,", 'something is kept for ever.']
     for name in NODES:
-        log = [x for x in lines(f'{d}/{name}.log') if x.get('t', last + 1) <= last]
+        log = [x for x in books(d, name) if x['t'] <= last]
         if not log: continue
         out += ['', f'node {name:21}{head[26:]}']
         for key in log[-1]:
@@ -258,7 +312,7 @@ def main():
         return
     # A crowd is one process, and each of its peers needs a dozen files.
     resource.setrlimit(resource.RLIMIT_NOFILE, (65536, 65536))
-    run = Run(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    run = Run(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]) if len(sys.argv) > 5 else 0)
 
     def stop(*_): run.stopped = True
     signal.signal(signal.SIGTERM, stop)

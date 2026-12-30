@@ -1,0 +1,10 @@
+/// Answers one line at a time with `p2p.mlkem`, for ../check.py.
+Package {
+    name: "p2p.mlkemtool"
+    version: "0.1.0"
+    entry: "p2p.mlkemtool.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "p2p.mlkem" }
+    ]
+}

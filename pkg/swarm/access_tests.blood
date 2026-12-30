@@ -383,10 +383,12 @@ test "datagrams from a blocked address are dropped, and only calls stop sending 
                 let to: std.sys.SocketAddr = at_home(sock_port(n.udp[u].fd)?)
                 n.block(net("127.0.0.0/8")?)
                 for i in 0..3 { assert sock_send_to(far, to, std.bytes.Bytes.from_vec(letter(i, mail()[i].1))) is .Moved(_) }
+                all_arrived()?
                 receive_udp(mut n, u)
                 assert come(n, u) == (0, 0)
                 // The goodbye of a connection that is being closed has to get there, a question for a new way of a call doesn't.
                 for _ in 0..8 { send_udp(mut n) }
+                all_arrived()?
                 let all: Vec<(u64, u64)> = mail()
                 let (got, quiet): (std.bytes.Bytes, u64) = (std.bytes.Bytes.new(), 0)
                 for i in 0..all.len() {
@@ -399,6 +401,7 @@ test "datagrams from a blocked address are dropped, and only calls stop sending 
                 n.cfg.stun_servers = [at_home(3478)]
                 n.block(net("10.0.0.0/8")?)
                 for i in 0..3 { assert sock_send_to(far, to, std.bytes.Bytes.from_vec(letter(i, mail()[i].1))) is .Moved(_) }
+                all_arrived()?
                 receive_udp(mut n, u)
                 assert come(n, u) == (3, 0)
                 n.kill()

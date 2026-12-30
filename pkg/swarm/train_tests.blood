@@ -15,6 +15,17 @@ priv fn letter(i: u64, len: u64) -> Vec<u8> { [((i * 7 + k * 13 + k / 256) & 255
 
 priv fn at_home(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port) }
 
+/// Waits until all that was sent on this machine so far has arrived. macOS hands datagrams over in a thread of its own, in the order
+/// they were sent, so one sent now arrives behind them.
+priv fn all_arrived() needs { std.sys.Net, std.sys.Clock, SockCalls } fails { std.sys.IoError } {
+    let fd: i32 = sock_udp(at_home(0))?
+    defer sock_close(fd)
+    assert sock_send_to(fd, at_home(sock_port(fd)?), b"last") is .Moved(_)
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    while sock_recv_from(fd, mut got, 16) is .None { assert std.sys.Clock.now() < end }
+}
+
 @derive(Copy)
 priv struct Post {
     /// How many of [[mail]] went out
@@ -111,6 +122,7 @@ test "datagrams sent together arrive as they are, whatever their sizes and recei
                 send_udp(mut n)
                 assert n.udp_busy
                 for _ in 0..4 { send_udp(mut n) }
+                all_arrived()?
                 assert n.udp[u].to is .None && n.udp[u].spare_to is .None
                 let all: Vec<(u64, u64)> = mail()
                 let got: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -161,6 +173,7 @@ test "datagrams that come joined reach the engine one by one, whatever their siz
                     }
                     assert sock_send_to(from, to, load) is .Moved(_)
                 }
+                all_arrived()?
                 for _ in 0..8 { receive_udp(mut n, u) }
                 assert come(n, u) == (all.len(), 0)
                 n.kill()

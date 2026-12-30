@@ -5,6 +5,7 @@ Package {
     // p2p.peer passes on the `.Fs` of Anomaly's `tls`. Nothing here uses it.
     caps: [.Fs]
     deps: [
+        Dep { name: "p2p.mlkem" }
         Dep { name: "p2p.multi" }
         Dep { name: "p2p.peer", caps: [.Fs] }
     ]

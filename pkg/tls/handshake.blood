@@ -26,12 +26,45 @@ pub enum Credential {
     Ready(Identity)
 }
 
+/// A way to agree on a key.
+@derive(Copy, Eq, Show)
+pub enum Group {
+    /// X25519 together with ML-KEM-768 (RFC 10024): who records the traffic today can't read it with a quantum computer later.
+    X25519MLKEM768
+    X25519
+    P256
+}
+
+priv fn Group.code(g: Group) -> u16 {
+    match g {
+        .X25519MLKEM768 => HYBRID
+        .X25519 => X25519
+        .P256 => P256
+    }
+}
+
+pub fn Group.name(g: Group) -> str {
+    match g {
+        .X25519MLKEM768 => "X25519MLKEM768"
+        .X25519 => "X25519"
+        .P256 => "P-256"
+    }
+}
+
+/// What few callers change.
+pub struct Options {
+    /// Best first. A peer that has none of them can't connect, so `[.X25519MLKEM768]` alone keeps out everybody without
+    /// post-quantum key exchange.
+    pub groups: Vec<Group> = [.X25519MLKEM768, .X25519, .P256]
+}
+
 pub struct Settings {
     pub credential: Credential
     /// The peer that must be at the other end. A dialer that knows it must set it.
     pub expect: Option<p2p.peer.PeerId> = .None
     /// ALPN names, most preferred first. libp2p always ends with "libp2p".
     pub alpn: Vec<str>
+    pub options: Options = Options {}
 }
 
 @derive(Copy, Eq, Show)
@@ -68,8 +101,14 @@ pub struct Handshake {
     /// one hash works for every suite and for HelloRetryRequest.
     priv transcript: Vec<u8>
     priv suite: Option<tls.CipherSuite>
-    /// The group a HelloRetryRequest asked for, once one was sent or received.
-    priv retry: Option<u16>
+    /// What this side takes, best first.
+    priv groups: Vec<u16>
+    /// The groups whose shares count now: those in a dialer's last hello, or the one a listener asked for or agreed to.
+    priv shares: Vec<u16>
+    /// Whether a HelloRetryRequest was sent or received.
+    priv retried: bool
+    /// The dialer's ML-KEM key. In a `Vec` because it is large, and because few handshakes keep it for long.
+    priv kem: Vec<p2p.mlkem.Mlkem768DecapsKey>
     priv session_id: Vec<u8>
     /// The first ClientHello's random and suites, which the second must repeat.
     priv hello_random: Vec<u8>
@@ -92,7 +131,9 @@ pub struct Handshake {
 /// key, random and certificate of this connection comes from it. `unix_s` judges the peer's
 /// certificate and dates ours.
 pub fn Handshake.new(role: Role, move settings: Settings, seed: [u8; 32], unix_s: u64) -> Handshake {
-    let Settings { credential, expect, alpn: offers } = settings
+    let Settings { credential, expect, alpn: offers, options } = settings
+    let groups: Vec<u16> = []
+    for g in options.groups { if !groups.contains(g.code()) { groups.push(g.code()) } }
     let host: Option<p2p.peer.Keypair> = .None
     let identity = Identity { der: [], scalar: [0; 32] }
     match move credential {
@@ -101,7 +142,7 @@ pub fn Handshake.new(role: Role, move settings: Settings, seed: [u8; 32], unix_s
     }
     Handshake {
         dialer: role is .Dialer, stage: .Idle, expect, offers, host, identity, seed, unix_s, events: [], inbox: [],
-        rekeyed: false, transcript: [], suite: .None, retry: .None, session_id: [],
+        rekeyed: false, transcript: [], suite: .None, groups, shares: [], retried: false, kem: [], session_id: [],
         hello_random: [], hello_suites: [], requested: false, shared_secret: [], read_secret: [], write_secret: [],
         next_read: [], next_write: [], peer: .None, alpn: .None, update_asked: false,
     }
@@ -116,7 +157,7 @@ pub fn Handshake.start(mut h: Handshake) fails { Error } {
         total += 1 + name.len()
     }
     // Far under every length field, so no writer below can overflow one.
-    if total > MAX_MESSAGE / 2 { fail .Local }
+    if total > MAX_MESSAGE / 2 || h.groups.is_empty() { fail .Local }
     if !h.dialer {
         h.stage = .ClientHello
         return
@@ -124,7 +165,10 @@ pub fn Handshake.start(mut h: Handshake) fails { Error } {
     // The middlebox compatibility mode every TCP stack uses (RFC 8446 §D.4).
     h.session_id = Vec.zeroed_u8(32)
     expand_seed(h.seed, "p2p session", mut h.session_id)
-    send_client_hello(mut h, X25519, [])
+    // A share of each kind that is cheap, so that nobody has to ask. P-256 is for those who have neither.
+    for g in h.groups { if g != P256 { h.shares.push(g) } }
+    if h.shares.is_empty() { h.shares.push(P256) }
+    send_client_hello(mut h, [])
     h.stage = .ServerHello
 }
 
@@ -160,6 +204,13 @@ pub fn Handshake.protocol(h: Handshake) -> Option<str> {
     if h.stage is .Done { h.alpn.clone() } else { .None }
 }
 
+/// How the key was agreed on, only once the handshake is done.
+pub fn Handshake.group(h: Handshake) -> Option<Group> {
+    if !(h.stage is .Done) { return .None }
+    for g in [Group.X25519MLKEM768, Group.X25519, Group.P256] { if h.shares.contains(g.code()) { return .Some(g) } }
+    .None
+}
+
 /// Whether the peer asked for a KeyUpdate that `update_keys` has not answered yet.
 pub fn Handshake.owes_update(h: Handshake) -> bool { h.update_asked }
 
@@ -191,6 +242,8 @@ pub fn Handshake.wipe(mut h: Handshake) {
 priv fn wipe_ephemeral(mut h: Handshake) {
     std.mem.volatile_zero(mut h.seed)
     h.shared_secret.zeroize()
+    for key in mut h.kem { key.wipe() }
+    h.kem = []
     h.transcript = []
     h.inbox = []
     h.identity.wipe()
@@ -317,36 +370,106 @@ priv fn fold_transcript(mut h: Handshake, hash: tls.HashAlg) {
     h.transcript = message(HS_MESSAGE_HASH, hash_of(hash, h.transcript))
 }
 
-/// This side's public share for `group`.
-priv fn own_share(h: Handshake, group: u16) -> Vec<u8> {
+priv const X25519_LEN: u64 = 32
+
+/// This side's X25519 key, which serves both groups that have one, as in Go.
+priv fn x25519_secret(h: Handshake, mut out: [u8; 32]) { expand_seed(h.seed, "p2p x25519", mut out) }
+
+priv fn x25519_share(h: Handshake) -> Vec<u8> {
     let secret: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut secret)
-    if group == X25519 {
-        expand_seed(h.seed, "p2p x25519", mut secret)
-        return std.slice.to_vec(std.crypto.x25519_public(secret))
-    }
+    x25519_secret(h, mut secret)
+    std.slice.to_vec(std.crypto.x25519_public(secret))
+}
+
+priv fn p256_share(h: Handshake) -> Vec<u8> {
+    let secret: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut secret)
     expand_scalar(h.seed, "p2p p256", mut secret)
     let point = Vec.zeroed_u8(65)
     tls.p256_public_into(secret, mut point)
     point
 }
 
-/// The (EC)DHE secret with the peer's share (§7.4), refusing a bad point and an all-zero result.
-priv fn agree(h: Handshake, group: u16, theirs: [u8]) -> Vec<u8> fails { Error } {
-    let secret: [u8; 32] = [0; 32]
-    defer std.mem.volatile_zero(mut secret)
-    let out = Vec.zeroed_u8(32)
-    if group == X25519 {
-        if theirs.len() != 32 { fail broken(.BadKeyShare) }
-        expand_seed(h.seed, "p2p x25519", mut secret)
-        std.crypto.x25519_shared_into(secret, tls.array32(theirs), mut out) catch { _ => fail broken(.BadKeyShare) }
-        return out
+/// The dialer's ML-KEM key, made when it is first needed. A second hello has to repeat it.
+priv fn kem_share(mut h: Handshake) -> Vec<u8> {
+    if h.kem.is_empty() {
+        let seed: [u8; 64] = [0; 64]
+        defer std.mem.volatile_zero(mut seed)
+        expand_seed(h.seed, "p2p mlkem768", mut seed)
+        h.kem.push(p2p.mlkem.Mlkem768DecapsKey.from_seed(seed))
     }
-    expand_scalar(h.seed, "p2p p256", mut secret)
-    let shared = tls.p256_shared(secret, theirs) catch { _ => fail broken(.BadKeyShare) }
-    let _ = std.slice.copy_bytes(mut out, shared.expose())
-    shared.wipe()
+    std.slice.to_vec(h.kem[0].encaps_key().to_bytes())
+}
+
+/// The key_exchange of each group in `shares`, for a ClientHello.
+priv fn own_shares(mut h: Handshake) -> Vec<Share> {
+    let x: Vec<u8> = if h.shares.contains(X25519) || h.shares.contains(HYBRID) { x25519_share(h) } else { [] }
+    let out: Vec<Share> = []
+    for i in 0..h.shares.len() {
+        let group = h.shares[i]
+        out.push(Share { group, key: match group {
+            HYBRID => {
+                let both = kem_share(mut h)
+                both.push_bytes(x)
+                both
+            }
+            X25519 => x.clone()
+            _ => p256_share(h)
+        } })
+    }
     out
+}
+
+/// Appends the (EC)DHE secret with the peer's share (§7.4) to `secret`, refusing a bad point and an all-zero result.
+priv fn agree_classical(h: Handshake, group: u16, theirs: [u8], mut secret: Vec<u8>) fails { Error } {
+    let own: [u8; 32] = [0; 32]
+    let shared: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut own)
+    defer std.mem.volatile_zero(mut shared)
+    if group == P256 {
+        expand_scalar(h.seed, "p2p p256", mut own)
+        let point = tls.p256_shared(own, theirs) catch { _ => fail broken(.BadKeyShare) }
+        let _ = std.slice.copy_bytes(mut shared, point.expose())
+        point.wipe()
+    } else {
+        if theirs.len() != X25519_LEN { fail broken(.BadKeyShare) }
+        x25519_secret(h, mut own)
+        std.crypto.x25519_shared_into(own, tls.array32(theirs), mut shared) catch { _ => fail broken(.BadKeyShare) }
+    }
+    secret.push_bytes(shared)
+}
+
+/// The secret with the peer's share. A listener's answer to it goes into `answer`.
+priv fn agree(h: Handshake, group: u16, theirs: [u8], mut answer: Vec<u8>) -> Vec<u8> fails { Error } {
+    // Room for both secrets from the start: a `Vec` that grows leaves its bytes behind.
+    let secret: Vec<u8> = Vec.with_capacity(64)
+    errdefer secret.zeroize()
+    if group != HYBRID {
+        agree_classical(h, group, theirs, mut secret)?
+        if !h.dialer { answer = if group == P256 { p256_share(h) } else { x25519_share(h) } }
+        return secret
+    }
+    // RFC 10024 §4: ML-KEM comes first here, in the shares and in the secret.
+    let kem_len = if h.dialer { p2p.mlkem.MLKEM768_CT_LEN } else { p2p.mlkem.MLKEM768_EK_LEN }
+    if theirs.len() != kem_len + X25519_LEN { fail broken(.BadKeyShare) }
+    let shared: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut shared)
+    if h.dialer {
+        if h.kem.is_empty() { fail broken(.InternalError) }
+        p2p.mlkem.mlkem768_decaps_into(h.kem[0], theirs[0..kem_len], mut shared) catch { _ => fail broken(.InternalError) }
+    } else {
+        let key = p2p.mlkem.Mlkem768EncapsKey.from_bytes(theirs[0..kem_len]) catch { _ => fail broken(.BadKeyShare) }
+        let m: [u8; 32] = [0; 32]
+        defer std.mem.volatile_zero(mut m)
+        expand_seed(h.seed, "p2p mlkem768 m", mut m)
+        answer = Vec.zeroed_u8(p2p.mlkem.MLKEM768_CT_LEN)
+        p2p.mlkem.mlkem768_encaps_deterministic_into(key, m, mut answer, mut shared)
+        answer.push_bytes(x25519_share(h))
+    }
+    secret.push_bytes(shared)
+    agree_classical(h, X25519, theirs[kem_len..], mut secret)?
+    secret
 }
 
 /// Derives the handshake traffic secrets over ClientHello..ServerHello and installs them.
@@ -416,10 +539,10 @@ priv fn finish(mut h: Handshake) fails { Error } {
 
 // ---- dialer ----
 
-priv fn send_client_hello(mut h: Handshake, group: u16, cookie: [u8]) {
+priv fn send_client_hello(mut h: Handshake, cookie: [u8]) {
     let random = Vec.zeroed_u8(32)
     expand_seed(h.seed, "p2p random", mut random)
-    let hello = write_client_hello(random, h.session_id, group, own_share(h, group), h.offers, cookie)
+    let hello = write_client_hello(random, h.session_id, h.groups, own_shares(mut h), h.offers, cookie)
     send(mut h, hello)
 }
 
@@ -430,25 +553,25 @@ priv fn on_server_hello(mut h: Handshake, whole: [u8]) fails { Error } {
     let suite = tls.CipherSuite.from_code(hello.suite) ?? fail broken(.IllegalParameter)
     if h.suite is .Some(before) && before != suite { fail broken(.IllegalParameter) }
     if hello.retry {
-        if h.retry.is_some() { fail broken(.SecondHelloRetry) }
-        // The X25519 share was refused, so only P-256 is a change; a cookie alone keeps the share.
-        let group = X25519
+        if h.retried { fail broken(.SecondHelloRetry) }
+        // It must ask for a group that we have and sent no share for (§4.2.8); a cookie alone keeps the shares.
         if hello.share is .Some(s) {
-            if s.group != P256 { fail broken(.IllegalParameter) }
-            group = P256
+            if !h.groups.contains(s.group) || h.shares.contains(s.group) { fail broken(.IllegalParameter) }
+            h.shares = [s.group]
         } else if hello.cookie.len() == 0 {
             fail broken(.IllegalParameter)
         }
         h.suite = .Some(suite)
-        h.retry = .Some(group)
+        h.retried = true
         fold_transcript(mut h, suite.hash())
         h.transcript.push_bytes(whole)
-        send_client_hello(mut h, group, hello.cookie)
+        send_client_hello(mut h, hello.cookie)
         return
     }
     let .Some(share) = hello.share else { fail broken(.MissingExtension) }
-    if share.group != (h.retry ?? X25519) { fail broken(.IllegalParameter) }
-    let shared = agree(h, share.group, share.key)?
+    if !h.shares.contains(share.group) { fail broken(.IllegalParameter) }
+    let shared = agree(h, share.group, share.key, mut [])?
+    h.shares = [share.group]
     h.suite = .Some(suite)
     h.transcript.push_bytes(whole)
     install_handshake_keys(mut h, shared)?
@@ -493,24 +616,27 @@ priv fn on_client_hello(mut h: Handshake, whole: [u8]) fails { Error } {
     if !hello.schemes.contains(ECDSA_P256_SHA256) { fail broken(.NoCommonSignature) }
     let alpn = choose_alpn(h, hello.alpn)?
 
+    // Any share is better than a round trip to ask for another, but that against a quantum computer is worth one.
+    let wanted: Vec<u16> = if h.groups[0] == HYBRID && hello.groups.contains(HYBRID) { [HYBRID] } else { h.groups.clone() }
     let share: Option<Share> = .None
-    if h.retry is .Some(asked) {
+    if h.retried {
         // The second hello repeats the first but for its share (§4.1.2).
         if !hello.random.view_of().eq(h.hello_random) || !hello.session_id.view_of().eq(h.session_id) || hello.suites != h.hello_suites {
             fail broken(.IllegalParameter)
         }
-        if hello.shares.len() != 1 || hello.shares[0].group != asked { fail broken(.IllegalParameter) }
+        if hello.shares.len() != 1 || hello.shares[0].group != h.shares[0] { fail broken(.IllegalParameter) }
         share = .Some(hello.shares[0].clone())
     } else {
-        for g in [X25519, P256] {
-            for s in hello.shares { if share.is_none() && s.group == g { share = .Some(s.clone()) } }
-        }
+        for g in wanted { for s in hello.shares { if share.is_none() && s.group == g { share = .Some(s.clone()) } } }
     }
     h.suite = .Some(suite)
     h.alpn = alpn
     let .Some(theirs) = share else {
-        let group: u16 = if hello.groups.contains(X25519) { X25519 } else if hello.groups.contains(P256) { P256 } else { fail broken(.NoCommonGroup) }
-        h.retry = .Some(group)
+        let common: Vec<u16> = wanted.filter { g => hello.groups.contains(g) }
+        if common.is_empty() { fail broken(.NoCommonGroup) }
+        let group = common[0]
+        h.retried = true
+        h.shares = [group]
         h.hello_random = hello.random.clone()
         h.hello_suites = hello.suites.clone()
         h.session_id = hello.session_id.clone()
@@ -519,12 +645,14 @@ priv fn on_client_hello(mut h: Handshake, whole: [u8]) fails { Error } {
         send(mut h, write_server_hello(RETRY_RANDOM, h.session_id, suite, group, ""))
         return
     }
-    let shared = agree(h, theirs.group, theirs.key)?
+    let answer: Vec<u8> = []
+    let shared = agree(h, theirs.group, theirs.key, mut answer)?
+    h.shares = [theirs.group]
     h.transcript.push_bytes(whole)
     h.session_id = hello.session_id.clone()
     let random = Vec.zeroed_u8(32)
     expand_seed(h.seed, "p2p random", mut random)
-    send(mut h, write_server_hello(random, h.session_id, suite, theirs.group, own_share(h, theirs.group)))
+    send(mut h, write_server_hello(random, h.session_id, suite, theirs.group, answer))
     install_handshake_keys(mut h, shared)?
     shared.zeroize()
 

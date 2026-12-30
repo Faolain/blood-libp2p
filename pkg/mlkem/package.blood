@@ -1,0 +1,6 @@
+/// ML-KEM-768 (FIPS 203) in pure Blood, for the hybrid key exchanges of `p2p.tls` and `p2p.noise`.
+Package {
+    name: "p2p.mlkem"
+    version: "0.1.0"
+    caps: []
+}

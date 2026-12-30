@@ -2,6 +2,9 @@
 namespace p2p.noise
 
 pub const PROTOCOL_ID: str = "/noise"
+/// The handshake with ML-KEM-768 as well as X25519. A DRAFT: https://github.com/libp2p/specs/pull/727 leaves this name open, so it may
+/// change, and then peers with the old one no longer meet here. It is written nowhere else.
+pub const HYBRID_PROTOCOL_ID: str = "/noise-mlkem768-hfs/0.1.0"
 
 priv const SIGNATURE_PREFIX: str = "noise-libp2p-static-key:"
 
@@ -27,6 +30,8 @@ pub struct Options {
     pub credit: Option<u64> = .None
     /// The owner signs with our Ed25519 key and checks the signatures of others, as [[Channel.question]] asks.
     pub outside: bool = false
+    /// The handshake of [[HYBRID_PROTOCOL_ID]] instead of the plain one. Both sides must have agreed on it. Not in browsers.
+    pub hybrid: bool = false
 }
 
 /// What a channel waits for: our signature over `text`, or whether `signature` is the one that the Ed25519 `key` made over it.
@@ -71,7 +76,13 @@ pub fn Channel.with_options(role: Role, move cfg: Config, move options: Options,
     let e = std.crypto.hmac_sha256(seed, b"p2p.noise ephemeral")
     defer std.mem.volatile_zero(mut s)
     defer std.mem.volatile_zero(mut e)
-    let shake = Handshake.new(role, options.prologue, s, e)
+    let shake = if has_hybrid() && options.hybrid {
+        let k: [u8; 64] = [0; 64]
+        defer std.mem.volatile_zero(mut k)
+        std.crypto.hmac_sha256_into(seed, b"p2p.noise mlkem768 d", mut k[0..32])
+        std.crypto.hmac_sha256_into(seed, b"p2p.noise mlkem768 z", mut k[32..64])
+        Handshake.hybrid(role, options.prologue, s, e, k)
+    } else { Handshake.new(role, options.prologue, s, e) }
     Channel {
         role
         cfg
@@ -289,6 +300,9 @@ pub fn Channel.remote_key(c: Channel) -> Option<p2p.peer.PublicKey> {
 pub fn Channel.muxer(c: Channel) -> Option<str> {
     if c.phase == Phase.Open { c.muxer.clone() } else { .None }
 }
+
+/// Whether the keys come from ML-KEM as well.
+pub fn Channel.is_hybrid(c: Channel) -> bool { c.options.hybrid && has_hybrid() }
 
 /// The certificate hashes the listener reported, for a dialer.
 pub fn Channel.remote_certhashes(c: Channel) -> Vec<Vec<u8>> {

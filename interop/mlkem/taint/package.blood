@@ -1,0 +1,10 @@
+/// `p2p.mlkem` for a C program, so that Valgrind can follow the secrets: ../check.py taint.
+Package {
+    name: "p2p.mlkemtaint"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["kem_*"] }
+    caps: []
+    deps: [
+        Dep { name: "p2p.mlkem" }
+    ]
+}

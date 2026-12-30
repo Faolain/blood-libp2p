@@ -45,7 +45,9 @@ pub struct Config {
     /// [[SockCalls.sign]] and [[SockCalls.check]] do what handshakes and Identify need with Ed25519. See [[p2p.peer.has_ed25519]].
     /// While it has yet to answer, each [[Node.poll]] asks again at once, so poll without waiting then.
     pub outside_keys: bool = false
-    /// Security protocols, best first.
+    /// Security protocols, best first. `p2p.noise.HYBRID_PROTOCOL_ID` in front of the others also offers Noise with ML-KEM-768, for
+    /// connections over TCP, WebSocket and relays. That is a draft, so few peers have it and its name may change. An attacker on the
+    /// line can have two peers settle for a later one in the list, so whoever must have it leaves out the others.
     pub security: Vec<str> = [p2p.noise.PROTOCOL_ID, p2p.tls.PROTOCOL]
     /// What yamux does, unless it follows `limits`. More streams than those allow it can't have.
     pub yamux: Option<p2p.yamux.Config> = .None
@@ -60,6 +62,9 @@ pub struct Config {
     pub insecure: Option<p2p.plaintext.Insecure> = .None
     /// Goes with the Noise handshakes over TCP, over WebSocket and through relays.
     pub noise: p2p.noise.Options = p2p.noise.Options {}
+    /// The same for TLS over TCP and WebSocket and through relays: above all which key exchanges it takes. By default that is X25519 with
+    /// ML-KEM-768 first, and X25519 and P-256 alone for peers that have nothing else.
+    pub tls: p2p.tls.Options = p2p.tls.Options {}
     /// Connections that one relay may bring us at once
     pub per_relay: u64 = 128
     /// The key of a private network. Only nodes with the same key can connect, and not over QUIC.
@@ -317,6 +322,9 @@ pub struct Connection {
     pub relayed: bool
     pub limit: Option<p2p.proto.relay.Limit>
     pub security: str
+    /// How the keys were agreed on: `X25519MLKEM768`, which should hold against quantum computers, `X25519` or `P-256`. Known for connections over
+    /// TCP and WebSocket and through relays; empty for the others, whose TLS is OpenSSL's.
+    pub key_exchange: str
     pub muxer: str
     pub early_muxer: bool
     /// The dial that ends with this connection

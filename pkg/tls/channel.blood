@@ -60,20 +60,20 @@ pub struct Channel {
 /// is the wall clock.
 pub fn Channel.new(role: Role, move cfg: Config, seed: [u8; 32], unix_s: u64) -> Channel {
     let Config { key, expect, muxers } = cfg
-    Channel.with_credential(role, .Host(key), expect, muxers, seed, unix_s)
+    Channel.with_credential(role, .Host(key), expect, muxers, Options {}, seed, unix_s)
 }
 
 /// `new`, with a certificate made before by `Identity.generate`, which makes the handshake cheaper.
-pub fn Channel.with_identity(role: Role, move identity: Identity, move expect: Option<p2p.peer.PeerId>, move muxers: Vec<str>, seed: [u8; 32], unix_s: u64) -> Channel {
-    Channel.with_credential(role, .Ready(identity), expect, muxers, seed, unix_s)
+pub fn Channel.with_identity(role: Role, move identity: Identity, move expect: Option<p2p.peer.PeerId>, move muxers: Vec<str>, move options: Options, seed: [u8; 32], unix_s: u64) -> Channel {
+    Channel.with_credential(role, .Ready(identity), expect, muxers, options, seed, unix_s)
 }
 
-priv fn Channel.with_credential(role: Role, move credential: Credential, move expect: Option<p2p.peer.PeerId>, move muxers: Vec<str>, seed: [u8; 32], unix_s: u64) -> Channel {
+priv fn Channel.with_credential(role: Role, move credential: Credential, move expect: Option<p2p.peer.PeerId>, move muxers: Vec<str>, move options: Options, seed: [u8; 32], unix_s: u64) -> Channel {
     let alpn = muxers.clone()
     alpn.push("libp2p")
     let dialer = role is .Dialer
     Channel {
-        core: Handshake.new(role, Settings { credential, expect, alpn }, seed, unix_s),
+        core: Handshake.new(role, Settings { credential, expect, alpn, options }, seed, unix_s),
         muxers, read: half_none(), write: half_none(), pending: std.bytes.Bytes.new(), dialer,
         sent_ccs: false, sent_hello: false, idle: 0, wants_rekey: false, peer_closed: false, ended: false,
     }
@@ -125,6 +125,9 @@ pub fn Channel.muxer(c: Channel) -> Option<str> {
     let .Some(name) = c.core.protocol() else { return .None }
     if c.muxers.contains(name) { .Some(name) } else { .None }
 }
+
+/// How the key was agreed on, once the handshake is done.
+pub fn Channel.group(c: Channel) -> Option<Group> { c.core.group() }
 
 /// Appends `plain` to `tx` as sealed records, after anything `flush` would send.
 pub fn Channel.seal(mut c: Channel, plain: [u8], mut tx: std.bytes.Bytes) fails { Error } {

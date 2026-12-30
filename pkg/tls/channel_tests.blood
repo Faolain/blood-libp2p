@@ -263,7 +263,7 @@ test "Anomaly's TLS client reads our listener's flight up to the name it cannot 
     let roots = tls.TrustStore.new()
     roots.insert_der(id.cert_der())?
     let config = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["libp2p"] }
-    let l = Channel.with_identity(.Listener, id, .None, [], t_seed(5), T_NOW)
+    let l = Channel.with_identity(.Listener, id, .None, [], Options {}, t_seed(5), T_NOW)
     let to_l = std.bytes.Bytes.new()
     let to_c = std.bytes.Bytes.new()
     l.start(mut to_c)?
@@ -291,40 +291,71 @@ test "Anomaly's TLS client reads our listener's flight up to the name it cannot 
     assert t_error(try { let _ = l.handshake(mut to_l, mut to_c)? }).starts_with("Error.Alert")
 }
 
-/// The dialer's hello as from a client with no share or group this listener has but P-256.
-fn t_without_x25519(mut p: Pair) -> bool {
-    let hello = p.d.core.transcript.clone()
-    let patched: u64 = 0
-    for i in 0..hello.len() - 10 {
-        // supported_groups: X25519 becomes secp384r1. key_share: so does its group.
-        if hello.view_range(i, i + 10).eq([0, 10, 0, 6, 0, 4, 0, 0x1d, 0, 0x17]) {
-            hello[i + 7] = 0x18
-            patched += 1
-        }
-        if hello.view_range(i, i + 8).eq([0, 51, 0, 38, 0, 36, 0, 0x1d]) {
-            hello[i + 7] = 0x18
-            patched += 1
-        }
-    }
-    p.to_l.clear()
-    tls.push_plain_record(tls.RecordKind.Handshake, 0x0301, hello, mut p.to_l)
-    p.d.core.transcript = hello
-    patched == 2
+fn t_grouped(role: Role, key: u8, move expect: Option<p2p.peer.PeerId>, move groups: Vec<Group>) -> Channel fails { Error } {
+    let id = Identity.generate(t_key(key), t_seed(key + 60), T_NOW)?
+    Channel.with_identity(role, id, expect, [YAMUX], Options { groups }, t_seed(key + 80), T_NOW)
 }
 
-test "our listener asks for P-256 when it must, and the handshake completes" {
+fn t_group_pair(move dialer: Vec<Group>, move listener: Vec<Group>) -> Pair fails { Error } {
+    t_pair(t_grouped(.Dialer, 1, .Some(t_id(2)), dialer)?, t_grouped(.Listener, 2, .None, listener)?)?
+}
+
+test "every choice of groups on both sides ends in the best common one, or says that there is none" {
+    let q: Group = .X25519MLKEM768
+    let x: Group = .X25519
+    let p: Group = .P256
+    let lists: Vec<Vec<Group>> = [[q, x, p], [q, x], [q, p], [x, p], [q], [x], [p], [p, x, q], [x, q]]
+    for ours in lists {
+        for theirs in lists {
+            let pair = t_group_pair(ours.clone(), theirs.clone())?
+            assert pair.d.group().is_none() && pair.l.group().is_none()
+            if !ours.any({ g => theirs.contains(g) }) {
+                assert t_error(try { t_connect(mut pair)? }) != "ok"
+                assert !pair.l.core.is_done() && !pair.d.core.is_done()
+                continue
+            }
+            t_connect(mut pair)?
+            let .Some(group) = pair.l.group() else { assert false }
+            assert pair.d.group() == .Some(group) && ours.contains(group) && theirs.contains(group)
+            // Both want it most, or the listener does and the dialer has it.
+            if theirs[0] == q && ours.contains(q) { assert group == q }
+            // The dialer has sent a share of all but P-256, so only for that one the listener has to ask.
+            assert pair.l.core.retried == (group == p && ours.len() > 1) && pair.d.core.retried == pair.l.core.retried
+            assert t_says(mut pair.d, mut pair.l, "agreed")? == "agreed" && t_says(mut pair.l, mut pair.d, "yes")? == "yes"
+        }
+    }
+}
+
+test "no groups at all is a mistake of ours" {
+    let to_l = std.bytes.Bytes.new()
+    let d = t_grouped(.Dialer, 1, .None, [])?
+    assert t_error(try d.start(mut to_l)) == "${Error.Local}"
+}
+
+/// A dialer that knows the group with ML-KEM but has sent a share for X25519 only
+fn t_shy_pair() -> Pair fails { Error } {
     let p = t_plain_pair()?
-    assert t_without_x25519(mut p)
+    p.d.core.shares = [X25519]
+    p.d.core.events = []
+    p.d.core.transcript = []
+    p.to_l.clear()
+    p.d.sent_hello = false
+    send_client_hello(mut p.d.core, "")
+    run_events(mut p.d)
+    hand_over(mut p.d, mut p.to_l)
+    p
+}
+
+test "a dialer that knows the post-quantum group but sent no share for it is asked for one" {
+    let p = t_shy_pair()?
     t_connect(mut p)?
-    assert p.l.core.retry == .Some(P256)
-    assert p.d.core.retry == .Some(P256)
-    assert p.l.remote_peer() == .Some(t_id(1))
-    assert t_says(mut p.d, mut p.l, "after a retry")? == "after a retry"
+    assert p.l.core.retried && p.d.core.retried
+    assert p.l.group() == .Some(.X25519MLKEM768) && p.d.group() == .Some(.X25519MLKEM768)
+    assert p.l.remote_peer() == .Some(t_id(1)) && t_says(mut p.d, mut p.l, "after a retry")? == "after a retry"
 }
 
 test "a second hello must repeat the first" {
-    let p = t_plain_pair()?
-    assert t_without_x25519(mut p)
+    let p = t_group_pair([.X25519, .P256], [.P256])?
     p.l.handshake(mut p.to_l, mut p.to_d)?
     p.d.handshake(mut p.to_d, mut p.to_l)?
     // Record header, message header, version, then the random. The dialer's CCS comes first.
@@ -339,10 +370,10 @@ test "a peer must prove it holds the certificate's key" {
     let other: [u8; 32] = [0; 32]
     expand_scalar(t_seed(77), "p2p cert key", mut other)
     stolen.scalar = other
-    let as_listener = t_pair(t_channel(.Dialer, 1, .Some(t_id(2)), []), Channel.with_identity(.Listener, stolen.duplicate(), .None, [], t_seed(5), T_NOW))?
+    let as_listener = t_pair(t_channel(.Dialer, 1, .Some(t_id(2)), []), Channel.with_identity(.Listener, stolen.duplicate(), .None, [], Options {}, t_seed(5), T_NOW))?
     as_listener.l.handshake(mut as_listener.to_l, mut as_listener.to_d)?
     assert t_error(try { let _ = as_listener.d.handshake(mut as_listener.to_d, mut as_listener.to_l)? }) == t_rule(.BadCertificateVerify)
-    let as_dialer = t_pair(Channel.with_identity(.Dialer, stolen, .None, [], t_seed(5), T_NOW), t_channel(.Listener, 1, .None, []))?
+    let as_dialer = t_pair(Channel.with_identity(.Dialer, stolen, .None, [], Options {}, t_seed(5), T_NOW), t_channel(.Listener, 1, .None, []))?
     as_dialer.l.handshake(mut as_dialer.to_l, mut as_dialer.to_d)?
     as_dialer.d.handshake(mut as_dialer.to_d, mut as_dialer.to_l)?
     assert t_error(try { let _ = as_dialer.l.handshake(mut as_dialer.to_l, mut as_dialer.to_d)? }) == t_rule(.BadCertificateVerify)

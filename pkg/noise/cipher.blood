@@ -32,6 +32,10 @@ pub enum Error {
     MissingCerthash
     /// Our identity key couldn't sign.
     SignFailed
+    /// Message 1 of the hybrid handshake carries a payload.
+    EarlyPayload
+    /// The dialer's ML-KEM key isn't one: a coefficient is too large.
+    BadKemKey
 }
 
 /// The longest Noise message, tags included.

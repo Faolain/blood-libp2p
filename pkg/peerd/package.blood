@@ -22,6 +22,8 @@ Package {
         Dep { name: "p2p.kad", caps: [.Fs] }
         Dep { name: "p2p.proto", caps: [.Fs] }
         Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.noise", caps: [.Fs] }
+        Dep { name: "p2p.tls", caps: [.Fs] }
         Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }
         Dep { name: "p2p.engines", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
         Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }

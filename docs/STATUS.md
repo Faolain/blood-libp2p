@@ -6,13 +6,15 @@ As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 
 | What | Result |
 |---|---|
-| The tests of all packages, on Linux x86-64 and on macOS with Apple silicon | all 1756 pass on both |
+| The tests of all packages, on Linux x86-64 and on macOS with Apple silicon | all pass on both |
 | The programs of [Getting started](GETTING-STARTED.md) against each other, on both systems | all pass |
 | Every pair of go, rust, js and Blood over QUIC, TCP with Noise, TCP with TLS, and WebSocket with Noise | all 173 supported cases on each |
 | Gossip through a hub of mixed peers, private networks, rendezvous with rust | all pass, no message lost or doubled |
 | gossipsub 1.0 to 1.3, every pair of implementation and version, and partial messages with go and rust | all pass |
 | Provider records in the DHT, in every pair | 297 of 300; the three went from rust to js |
 | The DHT next to go, with 1950 go servers and 50 of ours | all of the 20 nearest peers found; with 30% of the peers gone 3.8 s for a lookup, go 10.0 s |
+| Post-quantum key exchange (X25519MLKEM768) in TLS over TCP | go, rust and js all choose it, as dialer and as listener; OpenSSL too. Our ML-KEM-768 gives NIST's results, and is [unaudited](../pkg/mlkem/README.md) |
+| The draft of the same for Noise, off by default | works with the drafts of js and rust, which aren't released |
 | WebRTC Direct with go, js, rust, Chrome, Firefox and WebKit | all but one case with rust |
 | WebTransport with go, Chrome, Firefox and Safari | all pass |
 | Calls over a relay, through 16 pairs of simulated routers, over TURN by UDP, TCP and TLS | pass where the routers allow it: [the table](../interop/webrtc/README.md) |
@@ -50,7 +52,9 @@ As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 - WebTransport servers with a certificate from an authority, as an alternative to libp2p's own
 - Hole punching through IPv6 firewalls
 - TURN over TLS 1.2
-- Post-quantum key exchange over TCP and WebSocket, with Noise or TLS. QUIC, WebTransport and WebRTC have it
+- Post-quantum key exchange with Noise as the others will have it. The specification is a draft, and so is ours, off by default. TLS over TCP, QUIC,
+  WebTransport and WebRTC have it
+- Post-quantum key exchange in a browser over WebSocket and relays, where Noise is all there is
 - Post-quantum signatures: no key type of libp2p has them yet
 - Resuming TLS sessions ([why](SPEED.md#opening-connections))
 - In a browser: ICE restarts, and what the [comparison](BROWSER-API.md) marks as different or missing

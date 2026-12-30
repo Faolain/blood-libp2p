@@ -68,6 +68,7 @@ pub struct LinkConfig {
     /// The pipe leads through a relay. It is not trusted, so `insecure` won't do there.
     pub relayed: bool = false
     pub noise: p2p.noise.Options = p2p.noise.Options {}
+    pub tls: p2p.tls.Options = p2p.tls.Options {}
     /// Speak WebSocket below everything else. Only a dialer needs its fields.
     pub ws: Option<p2p.ws.Config> = .None
     /// Encrypt everything above the WebSocket, or the socket, with the key of a private network.
@@ -211,6 +212,8 @@ pub fn Link.peer(l: Link) -> Option<p2p.peer.PeerId> { l.peer.clone() }
 pub fn Link.security(l: Link) -> str { l.security.clone() }
 
 pub fn Link.muxer(l: Link) -> str { if has_plex(l) { p2p.mplex.PROTOCOL } else { p2p.yamux.PROTOCOL } }
+
+pub fn Link.key_exchange(l: Link) -> str { l.secure.key_exchange() }
 
 /// Whether the handshake settled the muxer.
 pub fn Link.early_muxer(l: Link) -> bool { l.early }

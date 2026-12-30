@@ -253,7 +253,12 @@ Both are off unless the config asks for them.
 - **No ALPN from the other side:** we continue, as go does.
 - **A server that never asks for our certificate:** we continue as dialer, as go does. We still
   check the server's identity in full.
-- **Key exchange:** X25519 and P-256 only, so a peer that insists on post-quantum can't connect to us.
+- **Key exchange:** X25519MLKEM768 (RFC 10024) first, then X25519 and P-256. A dialer sends shares for the first two at once, both with
+  the same X25519 key, as go does. A listener asks a dialer that lists the hybrid group but sent no share for it to send one, which costs
+  that dialer a round trip. No SecP256r1MLKEM768 or SecP384r1MLKEM1024.
+- **Randomness for ML-KEM:** the key seed of 64 bytes and the 32 bytes of an encapsulation come from the connection's one fresh seed of 32
+  bytes through HKDF, or HMAC in Noise, like every other key here. FIPS 203 wants them straight from an approved generator.
+- **ML-KEM is unaudited:** it is Anomaly's draft with small changes, checked as [its README](../pkg/mlkem/README.md) says.
 
 ## Settled by the reference vectors
 

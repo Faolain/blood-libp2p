@@ -235,7 +235,7 @@ fn t_message_all(whole: [u8]) needs { std.test.Asserts } {
 }
 
 test "every value at every byte of a ClientHello" {
-    t_message_all(write_client_hello(t_seed(1), t_seed(2), X25519, t_seed(3), ["/yamux/1.0.0", "libp2p"], "a cookie"))
+    t_message_all(write_client_hello(t_seed(1), t_seed(2), [X25519, P256], [t_x25519_share()], ["/yamux/1.0.0", "libp2p"], "a cookie"))
 }
 
 test "every value at every byte of a ServerHello and a HelloRetryRequest" {
@@ -306,5 +306,5 @@ test "a retry with the largest cookie that fits is answered" {
     tls.push_plain_record(tls.RecordKind.Handshake, 0x0303, message(HS_SERVER_HELLO, body), mut p.to_d)
     p.to_l.clear()
     assert !p.d.handshake(mut p.to_d, mut p.to_l)?
-    assert p.to_l.len() > 32000 && p.d.core.retry == .Some(X25519)
+    assert p.to_l.len() > 32000 && p.d.core.retried && p.d.core.shares == [HYBRID, X25519]
 }

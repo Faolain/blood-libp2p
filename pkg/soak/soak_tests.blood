@@ -8,8 +8,8 @@ priv fn parse_error(argv: Vec<str>) -> str {
 }
 
 test "options are read, and wrong ones are named" {
-    let a: Args = Args.parse(["churn", "--to", "x,y", "--rate", "200", "--acts", "kad"])?
-    assert a.mode == "churn" && parts(a.to) == ["x", "y"] && a.rate == 200
+    let a: Args = Args.parse(["churn", "--to", "x,y", "--rate", "200", "--acts", "kad", "--state", "/s"])?
+    assert a.mode == "churn" && parts(a.to) == ["x", "y"] && a.rate == 200 && a.state == "/s"
     assert has(a.acts, "kad") && !has(a.acts, "ka") && !has(a.acts, "gossip")
     assert parts("").is_empty()
     assert parse_error([]) == "node or churn, then options with values"
