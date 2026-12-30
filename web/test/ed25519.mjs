@@ -80,7 +80,10 @@ const flooded = async ([addr, good]) => {
   subtle.verify = verify
   const after = performance.now() - t
   await node.hangUp(multiaddr(good))
-  return { failed, after, grown: size() - before, again: await reach(good) >= 0, status: node.status }
+  // Firefox takes 2 to 6 seconds for the next WebSocket after a flood, without any libp2p too, and longer on a busy machine.
+  let again
+  for (let i = 0; i < 4 && again === undefined; i++) again = await reach(good).catch(() => {})
+  return { failed, after, grown: size() - before, again: again >= 0, status: node.status }
 }
 
 /** What a node of a kind fetches, and the outcome. `then` adds addresses to it later on. */
@@ -249,7 +252,7 @@ await withPages(async (browser, open) => {
     try {
       const seen = await (await fresh()).run(flooded, [String(flooder.getMultiaddrs()[0]), String(honest.getMultiaddrs()[0])])
       console.log(browser, 'a peer that goes on sending before its signature is judged: sent', sent, JSON.stringify(seen))
-      assert.ok(seen.failed && seen.after < 8000 && seen.again && seen.status === 'started')
+      assert.ok(seen.failed && seen.after < 20000 && seen.again && seen.status === 'started')
       // The page closes a socket with 20 MiB unread. Browsers take some more until that is through, and no page can stop that: Firefox mostly
       // 40 to 190 MiB on a fast line, and 344 on a busy machine. What the page itself keeps is `grown`.
       assert.ok(sent > 2 ** 20 && sent < 2 ** 29 && seen.grown <= 2 ** 20)

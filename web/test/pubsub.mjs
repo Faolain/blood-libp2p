@@ -200,6 +200,8 @@ async function scenarios (page, module, carried) {
       return left
     }, String(b.getMultiaddrs()[0]))
     await page.waitForFunction(() => p.getSubscribers('t').length === 2, null, { timeout: 8000 })
+    // Until it has heard of the page's subscription as well, it would publish to nobody.
+    await until(() => b.services.pubsub.getSubscribers('t').length === 1, 'the page at the peer')
     await b.services.pubsub.publish('t', Uint8Array.of(9)).catch(() => {})
     await until(() => a.seen.some(s => s[2] === 9), 'through the page again')
     a.services.pubsub.unsubscribe('t')

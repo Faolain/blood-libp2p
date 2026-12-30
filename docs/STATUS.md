@@ -33,7 +33,7 @@ As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 ### Browsers
 
 `web/test/verify.sh` runs 58 groups of tests in Chrome, Firefox and WebKit, among them js-libp2p's own tests. All pass, with the differences that [`known.mjs`](../web/test/known.mjs) lists.
-Two of them, `behind` and `ed25519`, flood a page with data and fail at times when the machine is busy or Firefox falls behind.
+One of them, `behind`, floods a page with data and fails when the machine is overloaded, with js-libp2p in the page too.
 [The comparison](BROWSER-API.md) goes through js-libp2p's API member by member. Two of js-libp2p's examples and Helia run on it by changing imports.
 
 In three of the groups the peers misbehave: they stall, flood the page, name others than themselves, and send what is broken at every layer, one thing at a time and

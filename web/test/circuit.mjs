@@ -94,6 +94,8 @@ await withPages(async (browser, open) => {
       samples.push(await page.evaluate(scenario, [module, ...relays.map(addressOf)]))
       console.log(browser, module, JSON.stringify(samples.at(-1)))
     } catch (err) {
+      // js-libp2p gives up closing a call after a second, and `faultOf` counts a channel after two.
+      await new Promise(resolve => setTimeout(resolve, 1500))
       const known = more && browser === 'webkit' && module === '/reference.js' && await faultOf(page)
       if (!known) throw err
       console.log('KNOWN', browser, module, err.message, '|', known)

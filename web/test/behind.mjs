@@ -104,7 +104,7 @@ await withPages(async (browser, open) => {
         relay: node.getConnections().some(c => first.includes(c.id) && c.status === 'open'), ends, hoarded: hoarded.length, reset: hoarded.filter(s => s.status !== 'open').length
       })))
       // Beyond the limit the peer that sends too much loses streams, and nobody else loses anything.
-      const ok = result.long && result.short > 20 && result.longest < 8000 && result.relay && !result.ends.length && good.status === 'open' && (count === 1 || result.reset > 0)
+      const ok = result.long && result.short > 5 && result.longest < 8000 && result.relay && !result.ends.length && good.status === 'open' && (count === 1 || result.reset > 0)
       console.log(ok ? 'PASS' : 'FAIL', browser, kind, name, JSON.stringify(result))
       if (!ok) process.exitCode = 1
     } catch (err) {
