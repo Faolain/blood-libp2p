@@ -20,6 +20,7 @@ run_group types web/node_modules/.bin/tsc -p web
 run_group public node web/test/public.mjs
 run_group boundary node --test web/test/boundary.mjs
 run_group parts node --test web/test/parts.mjs
+run_group guard node --test web/test/guard.mjs
 run_group kad-store node --test web/test/kad-store.mjs
 run_group compliance node web/test/suite.mjs compliance
 run_group upstream node web/test/suite.mjs upstream
@@ -32,6 +33,8 @@ run_group relay-init node --test web/test/relay-init.mjs
 run_group relay env DESTINATIONS=$BROWSERS node web/test/relay.mjs
 run_group calls node web/test/calls.mjs
 run_group abandoned node web/test/abandoned.mjs
+# It needs sudo for its network namespaces.
+run_group restart node web/test/restart.mjs
 run_group circuit node web/test/circuit.mjs
 run_group oneway node web/test/oneway.mjs
 run_group bundlers node web/test/bundlers.mjs
@@ -48,6 +51,10 @@ run_group dht node web/test/dht.mjs
 run_group keys node web/test/keys.mjs
 run_group ed25519 node web/test/ed25519.mjs
 run_group hostile node web/test/hostile.mjs
+run_group secrets node web/test/secrets.mjs
+run_group hybrid node web/test/hybrid.mjs
+run_group gates node web/test/gates.mjs
+run_group misuse node web/test/misuse.mjs
 run_group ondemand node web/test/ondemand.mjs
 run_group transports node web/test/transports.mjs
 run_group logger node web/test/logger.mjs

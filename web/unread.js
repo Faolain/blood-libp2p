@@ -3,6 +3,8 @@
 // help. That is the rule of the swarm's `Limits.memory`. Connections whose peer isn't proven yet count together, as if they were one peer's.
 const MOST = 64 * 1048576
 const holders = new Set()
+// How the page's own connections and muxers hear whose they are
+export const prove = Symbol('prove')
 let held = 0
 
 // The largest connection of the peer that holds the most

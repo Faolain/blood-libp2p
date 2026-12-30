@@ -37,17 +37,13 @@ priv fn has_perf() -> bool { true.black_box() }
 @inline(never)
 priv fn has_punching() -> bool { true.black_box() }
 
-/// Restarting WebRTC calls
-@inline(never)
-priv fn has_restarting() -> bool { true.black_box() }
-
 /// Being a relay
 @inline(never)
 priv fn has_relaying() -> bool { true.black_box() }
 
 priv fn is_punching(n: Node) -> bool { n.cfg.hole_punching && has_punching() }
 
-priv fn is_restarting(n: Node) -> bool { n.cfg.webrtc_restart && has_restarting() }
+priv fn is_restarting(n: Node) -> bool { n.cfg.webrtc_restart && has_transports() }
 
 /// One address of a network interface that is up.
 @derive(Copy, Eq, Show)

@@ -1,5 +1,5 @@
 import { error } from './values.js'
-import { Events, StreamCloseEvent, lastMove, heard } from './stream.js'
+import { Events, StreamCloseEvent, lastMove, heard, reviving } from './stream.js'
 import { isDirect } from './manager.js'
 import { select, handle } from './mss.js'
 import { progress } from './util.js'
@@ -8,6 +8,7 @@ const muxers = new WeakMap()
 /** When data last moved on a connection, or 0 */
 export const lastMoved = conn => lastMove(muxers.get(conn))
 export const heardOn = conn => heard(muxers.get(conn))
+export const revives = conn => reviving(muxers.get(conn))
 
 export class Connection extends Events {
   [Symbol.for('@libp2p/connection')] = true

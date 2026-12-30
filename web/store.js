@@ -92,7 +92,8 @@ export function peerKey (id) {
   if (!isPeerId(id) || id.type == null) throw error('InvalidParametersError', 'Invalid PeerId')
   return new Key(prefix + id.toCID())
 }
-const peerOf = key => peerIdFromString(String(key).slice(prefix.length))
+const nameOf = key => String(key).slice(prefix.length)
+const peerOf = key => peerIdFromString(nameOf(key))
 
 function withKey (id, raw) {
   if (id.publicKey || !raw) return id
@@ -223,6 +224,9 @@ class Lock {
   }
 }
 
+// How many peers a store keeps. Peers name others as they like, and each of those would stay for hours.
+const MOST = 4096
+
 class PeerStore {
   #components
   #init
@@ -231,6 +235,10 @@ class PeerStore {
   // Connected peers never expire. The number tells a new connection from the one whose end is being written down.
   #connected = new Map()
   #count = 0
+  // The names of all peers in the datastore, the one that was written longest ago first
+  #names = new Set()
+  #limit = MOST
+  #trimming = false
   constructor (components, init) {
     this.#components = components
     this.#init = { addressFilter: () => true, maxAddressAge: 3600000, maxPeerAge: 21600000, maxAddresses: 100, ...init }
@@ -240,8 +248,46 @@ class PeerStore {
     components.events.addEventListener('peer:disconnect', ({ detail }) => { this.#left(detail) })
   }
   get [Symbol.toStringTag] () { return '@libp2p/peer-store' }
-  start () {}
+  start () {
+    this.#recall().catch(err => this.#log.error('could not count the peers of the datastore - %e', err))
+  }
   stop () {}
+  async #recall () {
+    const before = []
+    for await (const key of this.#components.datastore.queryKeys({ prefix })) before.push(nameOf(key))
+    this.#names = new Set([...before, ...this.#names])
+    this.#trim()
+  }
+  async #read (id) {
+    try { return decodePeer(await this.#components.datastore.get(peerKey(id))) } catch (err) { if (err.name !== 'NotFoundError') throw err }
+  }
+  #note (id) {
+    if (this.#self(id)) return
+    const name = nameOf(peerKey(id))
+    this.#names.delete(name)
+    this.#names.add(name)
+    this.#trim()
+  }
+  // Forgets the oldest ones beyond the limit, but none that is connected or has a tag. If too many have one, the limit moves.
+  async #trim () {
+    if (this.#trimming || this.#names.size <= this.#limit) return
+    this.#trimming = true
+    const { datastore } = this.#components
+    try {
+      for (const name of this.#names) {
+        if (this.#names.size <= this.#limit) return
+        const id = peerIdFromString(name)
+        await this.#locked(id, true, undefined, async () => {
+          if (this.#self(id) || this.#connected.has(String(id))) return
+          const raw = await this.#read(id)
+          if (raw && [...raw.tags.values()].some(({ expiry }) => expiry == null || expiry >= Date.now())) return
+          if (raw) await datastore.delete(peerKey(id))
+          this.#names.delete(name)
+        })
+      }
+      this.#limit = this.#names.size + MOST / 16
+    } catch (err) { this.#log.error('could not forget old peers - %e', err) } finally { this.#trimming = false }
+  }
   async afterStop () { await Promise.all([...this.#connected.values()].map(([id]) => this.#left(id))) }
   async #locked (id, write, opts, fn) {
     const name = String(id)
@@ -268,6 +314,7 @@ class PeerStore {
         try {
           const peer = decodePeer(await datastore.get(peerKey(id)))
           await datastore.put(peerKey(id), encodePeer({ ...peer, updated: Date.now() }))
+          this.#note(id)
         } catch (err) { if (err.name !== 'NotFoundError') throw err } finally {
           if (this.#connected.get(String(id))?.[1] === count) this.#connected.delete(String(id))
         }
@@ -296,7 +343,11 @@ class PeerStore {
     return { id: peer.id, multiaddrs: peer.addresses.map(a => a.multiaddr) }
   }
   async delete (id, opts) {
-    await this.#locked(id, false, opts, async () => { if (!this.#self(id)) await this.#components.datastore.delete(peerKey(id), opts) })
+    await this.#locked(id, false, opts, async () => {
+      if (this.#self(id)) return
+      await this.#components.datastore.delete(peerKey(id), opts)
+      this.#names.delete(nameOf(peerKey(id)))
+    })
   }
   async * #all (query = {}) {
     const { datastore } = this.#components
@@ -342,6 +393,7 @@ class PeerStore {
           old.updated <= now - this.#init.maxPeerAge / 10 || old.updated > now) {
         peer.updated = now
         await this.#components.datastore.put(peerKey(id), encodePeer(peer), opts)
+        this.#note(id)
       } else peer.updated = old.updated
       const detail = { peer: shown(id, peer, this.#age(id)), previous: existing?.peer }
       detail.updated = changed || detail.peer.addresses.length !== existing.peer.addresses.length

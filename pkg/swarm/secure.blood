@@ -31,7 +31,7 @@ pub fn Secure.start(mut c: Secure, name: str, side: Side, config: LinkConfig, se
         c.tls[0].start(mut tx) catch { e => fail LinkError.Tls(e) }
         return
     }
-    let hybrid = has_sockets() && name == p2p.noise.HYBRID_PROTOCOL_ID
+    let hybrid = name == p2p.noise.HYBRID_PROTOCOL_ID && p2p.noise.has_hybrid()
     if name != p2p.noise.PROTOCOL_ID && !hybrid { fail .NoIdentity }
     let role: p2p.noise.Role = if side is .Dialer { .Dialer } else { .Listener }
     let noise = p2p.noise.Config { key: config.key.clone(), expect: config.expect.clone(), muxers }

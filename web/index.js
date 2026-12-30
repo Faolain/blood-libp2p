@@ -13,6 +13,8 @@ import { Events } from './stream.js'
 export { privateKeyFromProtobuf, privateKeyFromRaw, privateKeyToProtobuf, publicKeyFromProtobuf, publicKeyFromRaw, publicKeyToProtobuf, multiaddr, isMultiaddr, registry, V, isPeerId, peerIdFromString, peerIdFromMultihash, peerIdFromCID, peerIdFromPrivateKey, peerIdFromPublicKey, generateKeyPair, generateKeyPairFromSeed } from './values.js'
 import { noise, yamux } from './upgrade.js'
 export { noise, yamux }
+export { noiseHFS } from './upgrade.js'
+export { NOISE_HFS_PROTOCOL_ID } from './init.js'
 import { defaultComponents, checkServiceDependencies } from './components.js'
 import { MemoryDatastore } from './datastore.js'
 import { persistentPeerStore } from './store.js'

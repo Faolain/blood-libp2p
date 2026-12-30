@@ -14,7 +14,7 @@ As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 | Provider records in the DHT, in every pair | 297 of 300; the three went from rust to js |
 | The DHT next to go, with 1950 go servers and 50 of ours | all of the 20 nearest peers found; with 30% of the peers gone 3.8 s for a lookup, go 10.0 s |
 | Post-quantum key exchange (X25519MLKEM768) in TLS over TCP | go, rust and js all choose it, as dialer and as listener; OpenSSL too. Our ML-KEM-768 gives NIST's results, and is [unaudited](../pkg/mlkem/README.md) |
-| The draft of the same for Noise, off by default | works with the drafts of js and rust, which aren't released |
+| The draft of the same for Noise, off by default | works with the drafts of js and rust, which aren't released; in a browser, over WebSocket and relays, with js's |
 | WebRTC Direct with go, js, rust, Chrome, Firefox and WebKit | all but one case with rust |
 | WebTransport with go, Chrome, Firefox and Safari | all pass |
 | Calls over a relay, through 16 pairs of simulated routers, over TURN by UDP, TCP and TLS | pass where the routers allow it: [the table](../interop/webrtc/README.md) |
@@ -32,8 +32,13 @@ As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 
 ### Browsers
 
-`web/test/verify.sh` runs 52 groups of tests in Chrome, Firefox and WebKit, among them js-libp2p's own tests. All pass, with the differences that [`known.mjs`](../web/test/known.mjs) lists.
+`web/test/verify.sh` runs 58 groups of tests in Chrome, Firefox and WebKit, among them js-libp2p's own tests. All pass, with the differences that [`known.mjs`](../web/test/known.mjs) lists.
+Two of them, `behind` and `ed25519`, flood a page with data and fail at times when the machine is busy or Firefox falls behind.
 [The comparison](BROWSER-API.md) goes through js-libp2p's API member by member. Two of js-libp2p's examples and Helia run on it by changing imports.
+
+In three of the groups the peers misbehave: they stall, flood the page, name others than themselves, and send what is broken at every layer, one thing at a time and
+then for a minute at random. An honest peer has to be answered all along, the page has to stay within its limits, and nothing may be left. Another group has a gater that refuses,
+fails or never answers, at each stage on each transport. These are our own tests. Nobody else has reviewed the module.
 
 ## Not tested
 
@@ -44,7 +49,8 @@ As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 - **A router that really opens ports.** The one we asked offers none of the protocols.
 - **An iPhone.**
 - **Real network cards at full speed**, and long distances.
-- **ICE restarts with other implementations.** libp2p has no protocol for them, so ours works only between two nodes of ours, and is off by default.
+- **ICE restarts with other implementations.** libp2p has no protocol for them, so ours works only between two nodes of ours. It is on in web pages and off in native nodes.
+- **ICE restarts on a real phone.** Between two pages and with native nodes they pass in Chrome, Firefox and WebKit, with paths that really break, on one machine.
 - **AutoTLS over months**, at the usual time of a renewal.
 
 ## Missing
@@ -54,7 +60,6 @@ As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 - TURN over TLS 1.2
 - Post-quantum key exchange with Noise as the others will have it. The specification is a draft, and so is ours, off by default. TLS over TCP, QUIC,
   WebTransport and WebRTC have it
-- Post-quantum key exchange in a browser over WebSocket and relays, where Noise is all there is
 - Post-quantum signatures: no key type of libp2p has them yet
 - Resuming TLS sessions ([why](SPEED.md#opening-connections))
-- In a browser: ICE restarts, and what the [comparison](BROWSER-API.md) marks as different or missing
+- In a browser: what the [comparison](BROWSER-API.md) marks as different or missing

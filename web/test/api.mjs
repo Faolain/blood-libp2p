@@ -79,6 +79,7 @@ console.log('One row per declared member name, including inherited members. Over
 console.log('Same in the core packages means that a page got the same answers from both, in the scenario of `web/test/members.mjs` that is named. Differs includes partial implementations.')
 for (const [key, [status, note]] of rows) if (/differs|missing/.test(status) && !classes[/\(([a-z])\)$/.exec(note)?.[1]]) throw Error(`No class for ${key}: ${note}`)
 console.log('Missing includes options without an implementation and interface types without a browser counterpart.')
+console.log('Internal to js-libp2p is what its declarations name, but nobody outside of the package can make or get.')
 console.log(`A letter says why a difference stays: ${Object.entries(classes).map(([k, why]) => `(${k}) ${why}`).join('; ')}.`)
 const counts = new Map()
 for (const [state] of rows.values()) counts.set(state, (counts.get(state) ?? 0) + 1)

@@ -17,12 +17,24 @@ go once `std.crypto` has them.
 
 ## Constant time
 
-Nothing branches on a secret, looks it up in a table or divides it. Valgrind followed the secrets through an x86-64 build
-(`interop/mlkem/check.py taint`) and found one such branch: whether a decapsulation key given to `from_bytes` is well formed.
-The handshakes don't call that. In key generation it also names the sampling of the matrix, whose seed is public.
+Nothing branches on a secret, looks it up in a table or divides it. That was looked for in what the compilers made of it, each time in key
+generation, encapsulation and decapsulation, with ciphertexts that fit and others:
 
-Not shown: the same for arm64 and WebAssembly, whose compilers may do otherwise; anything about power or radiation; and that no copy of
-a secret stays in a register or on the stack after it has been wiped.
+- **x86-64:** Valgrind followed the secrets (`interop/mlkem/check.py taint`) and found one such branch: whether a decapsulation key given to `from_bytes`
+  is well formed. The handshakes don't call that. In key generation it also names the sampling of the matrix, whose seed is public.
+- **WebAssembly, the file that pages load:** an interpreter followed the secrets (`web/test/secrets.mjs`, on each run of the browser tests). It found one branch,
+  which every handshake took: giving out the public key first checked that the secret one wasn't all zeros. That is gone. It counts `select` as a branch too,
+  as engines may make one of it.
+- **arm64 Linux:** the same instructions and the same addresses for 50 secrets each, in an emulator (`interop/mlkem/check.py trace`), and no division.
+
+What that can't promise:
+
+- **In a browser nothing is certain.** The engine compiles the file once more, with rules of its own, and WebAssembly has no way to ask for constant time. We know of
+  nothing in our code that would tempt it, but it may do otherwise in any version, and other code of a page can measure time.
+- A program that Apple's or a newer compiler builds may differ from those above. arm64 on a Mac wasn't looked at by itself.
+- Processors may take longer to multiply some numbers, as small 32-bit ones do.
+- Nothing is known about power or radiation, nor that no copy of a secret stays in a register or on the stack after it has been wiped. A page's JavaScript
+  and the engine may keep copies as well.
 
 ## Cost
 
@@ -37,4 +49,4 @@ the first pong: `interop/mlkem/cost.py`.
 ## Tests
 
 `vector_tests.blood` has NIST's ACVP vectors: all 25 for keys, and a few of the others, which are long. `interop/mlkem/check.py` runs all of
-them, Wycheproof's, and random keys against OpenSSL in both directions.
+them, Wycheproof's, and random keys against OpenSSL in both directions, with a build for this machine, for WebAssembly or for arm64.

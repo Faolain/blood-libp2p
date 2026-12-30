@@ -42,7 +42,7 @@ export class DialQueue {
   constructor (components, init = {}) {
     this.#components = components
     this.#init = {
-      maxParallelDials: 100, maxDialQueueLength: 500, maxPeerAddrsToDial: 25, dialTimeout: 10000, addressDialTimeout: 6000, resolvers: { dnsaddr: dnsaddrResolver },
+      maxParallelDials: 50, maxDialQueueLength: 500, maxPeerAddrsToDial: 25, dialTimeout: 10000, addressDialTimeout: 6000, resolvers: { dnsaddr: dnsaddrResolver },
       ...Object.fromEntries(Object.entries(init).filter(([, v]) => v !== undefined))
     }
     this.#log = components.logger.forComponent('libp2p:connection-manager:dial-queue')
@@ -278,7 +278,7 @@ export class ConnectionManager {
   #recent = new Map()
   constructor (components, init = {}) {
     this.#components = components
-    this.#init = { ...init, maxConnections: init.maxConnections ?? 300 }
+    this.#init = { ...init, maxConnections: init.maxConnections ?? 100 }
     if (this.#init.maxConnections < 1) throw tooFew()
     this.#log = components.logger.forComponent('libp2p:connection-manager')
     this.#allow = (init.allow ?? []).map(ipNet)

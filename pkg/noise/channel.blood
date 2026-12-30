@@ -3,7 +3,7 @@ namespace p2p.noise
 
 pub const PROTOCOL_ID: str = "/noise"
 /// The handshake with ML-KEM-768 as well as X25519. A DRAFT: https://github.com/libp2p/specs/pull/727 leaves this name open, so it may
-/// change, and then peers with the old one no longer meet here. It is written nowhere else.
+/// change, and then peers with the old one no longer meet here. Only `NOISE_HFS_PROTOCOL_ID` in web/init.js has it too.
 pub const HYBRID_PROTOCOL_ID: str = "/noise-mlkem768-hfs/0.1.0"
 
 priv const SIGNATURE_PREFIX: str = "noise-libp2p-static-key:"
@@ -30,7 +30,7 @@ pub struct Options {
     pub credit: Option<u64> = .None
     /// The owner signs with our Ed25519 key and checks the signatures of others, as [[Channel.question]] asks.
     pub outside: bool = false
-    /// The handshake of [[HYBRID_PROTOCOL_ID]] instead of the plain one. Both sides must have agreed on it. Not in browsers.
+    /// The handshake of [[HYBRID_PROTOCOL_ID]] instead of the plain one. Both sides must have agreed on it, and [[has_hybrid]] must be true.
     pub hybrid: bool = false
 }
 

@@ -104,3 +104,30 @@ test "addresses for calls are taken apart and put together" {
     for bad in ["$relay/webrtc", "$relay/p2p/${peer.to_text()}", "/ip4/1.2.3.4/udp/1/webrtc-direct"] { assert call_target(p2p.multi.Multiaddr.parse(bad)?) is .None }
     assert call_address(p2p.multi.Multiaddr.parse("/ip4/1.2.3.4/tcp/1")?) is .None && call_address(back) is .None
 }
+
+test "an ICE restart in a page changes the names of the peer's description and nothing else" {
+    let fresh = CHROMIUM.replace("v6Uc", "new+").replace("ittaAnlCp8wXVe85MUJXBAVq", "an0therPassw0rd/OfTheIce")
+    for (part, setup) in [(0u8, Setup.Either), (1, Setup.Client), (2, Setup.Server)] {
+        // The part in an answer is what it was at first, whatever the answer says.
+        for said in ["actpass", "active", "passive"] {
+            if (said == "actpass") != (part == 0) { continue }
+            let .Some(text) = browser_restart(CHROMIUM, fresh.replace("actpass", said), part) else { assert false }
+            let want = described(CHROMIUM)
+            want.ufrag = "new+"
+            want.pwd = "an0therPassw0rd/OfTheIce"
+            want.setup = setup
+            assert sdp_read(text) == .Some(want)
+        }
+    }
+    let answer = fresh.replace("actpass", "active")
+    assert browser_restart(CHROMIUM, fresh, 1) is .None && browser_restart(CHROMIUM, answer, 0) is .None
+    // Another certificate, another section, and names that aren't any
+    for change in [("3B:DB", "3B:DC"), ("mid:0", "mid:1"), ("new+", "new"), ("new+", "new:"), ("an0therPassw0rd", "an0ther passw0rd"), ("an0therPassw0rd/OfTheIce", "short")] {
+        assert fresh.contains(change.0) && browser_restart(CHROMIUM, fresh.replace(change.0, change.1), 0) is .None
+    }
+    // A line of its own is lost.
+    assert browser_restart(CHROMIUM, fresh.replace("new+", "new+\r\na=x"), 0) == browser_restart(CHROMIUM, fresh, 0)
+    // One more certificate beside the known one doesn't get in.
+    let .Some(two) = browser_restart(CHROMIUM, fresh.replace("a=setup", "a=fingerprint:sha-256 ${someone()}\r\na=setup"), 0) else { assert false }
+    assert described(two).certs == described(CHROMIUM).certs
+}

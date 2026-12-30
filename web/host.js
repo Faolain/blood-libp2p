@@ -10,6 +10,7 @@ const files = {
   main: new URL('./libp2p.wasm', import.meta.url),
   ed25519: new URL('./libp2p-ed25519.wasm', import.meta.url),
   keys: new URL('./libp2p-keys.wasm', import.meta.url),
+  mlkem: new URL('./libp2p-mlkem.wasm', import.meta.url),
   tools: new URL('./libp2p-tools.wasm', import.meta.url),
   transports: new URL('./libp2p-transports.wasm', import.meta.url),
   gossipsub: new URL('./libp2p-gossipsub.wasm', import.meta.url),
@@ -99,7 +100,7 @@ class Bytes {
 
 // One isolated wasm instance and descriptor table per node. Never call an
 // application listener from an import, even when WebSocket throws synchronously.
-export function reactor ([mod, ...parts], seed, wake, allow, invoke, flags, { dials, dialTimeout, pending, inboundUpgradeTimeout, gate, upgrade, prove }) {
+export function reactor ([mod, ...parts], seed, wake, allow, invoke, flags, { dials, dialTimeout, pending, inboundUpgradeTimeout, gate, upgrade, ended = () => {}, prove }) {
   // The connection manager keeps to the page's limit. This one only bounds the memory.
   const settings = [1000, dials, dialTimeout, 10000, 1, 1, pending, inboundUpgradeTimeout]
   const decisions = new Map()
@@ -157,17 +158,23 @@ export function reactor ([mod, ...parts], seed, wake, allow, invoke, flags, { di
     return fd
   }
   let input, command, key, status, results, active = true
-  function decide (key, timeout, run) {
+  // What the gater says: 0 until it has answered, and no if it takes too long. The same question comes again until then, so one that hasn't
+  // come for a while is that of a dial or a stream that is over. Each connection has a group of its own, so that it can only use up its
+  // own share, and one more is for our dials.
+  function decide (group, most, key, timeout, run) {
     const now = performance.now()
-    const previous = decisions.get(key)
+    const all = decisions.get(group) ?? new Map()
+    const previous = all.get(key)
     if (previous) {
-      if (previous.result || now >= previous.until) decisions.delete(key)
+      previous.asked = now
+      if (previous.result || now >= previous.until) all.delete(key)
       return now >= previous.until ? -1 : previous.result
     }
-    for (const [k, v] of decisions) if (v.until + 10000 < now) decisions.delete(k)
-    if (decisions.size >= 256) return -1
-    const entry = { result: 0, until: now + timeout }
-    decisions.set(key, entry)
+    if (all.size >= most) for (const [k, { asked }] of all) if (now - asked > 5000) all.delete(k)
+    if (all.size >= most) return -1
+    decisions.set(group, all)
+    const entry = { result: 0, asked: now, until: now + timeout }
+    all.set(key, entry)
     Promise.resolve().then(() => active && run()).then(
       ok => { entry.result = ok ? 1 : -1 }, () => { entry.result = -1 }
     ).finally(() => { if (active) wake() })
@@ -204,12 +211,17 @@ export function reactor ([mod, ...parts], seed, wake, allow, invoke, flags, { di
       // What the page dials itself has been approved. Never invoke a user
       // callback on the wasm stack.
       if (gate.known(addr, peer)) return 1
-      return decide(id + '/' + addr + '/' + peer, dialTimeout, () => gate.ask(addr, peer))
+      return decide('dials', 256 + dials, id + '/' + addr + '/' + peer, dialTimeout, () => gate.ask(addr, peer))
     },
     web_upgrade (id, stage, p, n, q, size) {
       const addr = decoder.decode(view(p, n))
       const peer = decoder.decode(view(q, size))
-      return decide('u' + id + '/' + stage, stage % 2 ? inboundUpgradeTimeout : dialTimeout, () => upgrade(id, stage, addr, peer))
+      return decide(id, 32, stage, stage % 2 ? inboundUpgradeTimeout : dialTimeout, () => upgrade(id, stage, addr, peer))
+    },
+    web_relayed (id, stream, p, n, q, size) {
+      const relay = decoder.decode(view(p, n))
+      const peer = decoder.decode(view(q, size))
+      return decide(id, 32, 'stream ' + stream, inboundUpgradeTimeout, () => gate.relayed(relay, peer))
     },
     web_sign (id, t, tn, out, max) {
       const made = ask(id, 'sign', view(t, tn))
@@ -219,7 +231,11 @@ export function reactor ([mod, ...parts], seed, wake, allow, invoke, flags, { di
       return 1
     },
     web_check: (id, k, kn, t, tn, s, sn) => ask(id, 'check', view(k, kn), view(t, tn), view(s, sn)),
-    web_unask (id) { questions.delete(id) },
+    web_unask (id) {
+      questions.delete(id)
+      decisions.delete(id)
+      ended(id)
+    },
     web_proven (fd, p, n) { sockets.get(fd)?.unread.prove(view(p, n)) },
     // For a peer with an RSA or ECDSA key: 0 until the code for them is there.
     web_keys () {

@@ -7,13 +7,17 @@
   check.py openssl ROUNDS   random keys, both ways, and altered ciphertexts, with libcrypto 3.5 or later (LIBCRYPTO)
   check.py taint            has Valgrind look for branches and addresses that depend on a secret
   check.py time ROUNDS      microseconds per operation, for us and for OpenSSL
+  check.py wasm ...         the same for a WebAssembly build in Node, such as: check.py wasm vectors DIR
+  check.py arm ...          and for one for arm64 Linux in qemu-aarch64, with the C library of gcc-aarch64-linux-gnu
+  check.py trace QEMU N     compares where the arm64 build goes and what it touches for N secrets each. QEMU is the source of qemu 9 or later with
+                            qemu-aarch64 in its folder `build`, made by: configure --target-list=aarch64-linux-user --enable-plugins
 """
 import collections, ctypes, hashlib, json, os, pathlib, re, secrets, shutil, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 WORK = pathlib.Path(os.environ.get("MLKEM_WORK", "/tmp/blood-mlkem"))
-TOOL = WORK / "mlkemtool"
+TOOL = [WORK / "mlkemtool"]
 FILES = """from github.com/usnistgov/ACVP-Server gen-val/json-files: ML-KEM-keyGen-FIPS203-internalProjection.json, ML-KEM-encapDecap-FIPS203-internalProjection.json
 from github.com/C2SP/wycheproof testvectors_v1: wp-mlkem_768_*.json; from github.com/C2SP/CCTV ML-KEM/unluckysample: unlucky-768.txt"""
 
@@ -30,12 +34,12 @@ def workspace(name):
 
 
 def build():
-    TOOL.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["blood", "build", "p2p.mlkemtool.main", "--release", "-o", str(TOOL)], cwd=workspace("tool"), check=True)
+    WORK.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["blood", "build", "p2p.mlkemtool.main", "--release", "-o", TOOL[0]], cwd=workspace("tool"), check=True)
 
 
 def ask(lines):
-    out = subprocess.run([str(TOOL)], input="\n".join(lines) + "\n", capture_output=True, text=True, check=True).stdout.splitlines()
+    out = subprocess.run(TOOL, input="\n".join(lines) + "\n", capture_output=True, text=True, check=True).stdout.splitlines()
     assert len(out) == len(lines), (len(out), len(lines))
     return out
 
@@ -251,6 +255,55 @@ def taint():
         for where, n in places.items(): print(f"   {n} x {where}")
 
 
+def trace(qemu, rounds):
+    """Every instruction and every address, but for the sampling of the matrix, whose seed is public and depends on the secret of the key"""
+    ws, qemu = workspace("taint"), pathlib.Path(qemu).resolve()
+    run = lambda *args: subprocess.run(args, cwd=ws, check=True, capture_output=True, text=True).stdout
+    run("blood", "build", "p2p.mlkemtaint", "--release", "--symbols", "--target", "aarch64-unknown-linux-gnu", "--emit", "staticlib", "--emit-header", "kem.h", "-o", "libkem.a")
+    run("aarch64-linux-gnu-gcc", "-O1", "-static", "-I.", "pkg/mlkemtaint/trace.c", "libkem.a", "-lm", "-lpthread", "-ldl", "-o", "trace")
+    flags = run("pkg-config", "--cflags", "glib-2.0").split()
+    run("gcc", "-shared", "-fPIC", "-O2", f"-I{qemu}/include/qemu", *flags, str(HERE / "trace.c"), "-o", "trace.so")
+    symbols = {name: address for address, _, name in re.findall(r"^(\w+) (\w) (.+)$", run("aarch64-linux-gnu-nm", "trace"), re.M)}
+    code = run("aarch64-linux-gnu-objdump", "-d", "--no-show-raw-insn", "trace")
+    after = [int(a, 16) + 4 for a in re.findall(r"^ +(\w+):\tbl\t.*mlkem_sample_ntt", code, re.M)]
+    skip = next(a for name, a in symbols.items() if "mlkem_sample_ntt" in name)
+    marks = [f"on=0x{symbols['kem_on']}", f"off=0x{symbols['kem_off']}", f"skip=0x{skip}", *(f"back={a:#x}" for a in after)]
+    divisions = collections.Counter()
+    for body in re.findall(r"^\w+ <(blood[^>]*(?:mlkem|keccak|Keccak|ct_copy)[^>]*)>:\n((?:.+\n)+)", code, re.M): divisions[len(re.findall(r"\t[us]div\t", body[1]))] += 1
+    print(f"{sum(divisions.values())} functions, {sum(k * n for k, n in divisions.items())} divisions")
+    bad = 0
+    for job in ("control", "keygen", "encaps", "decaps"):
+        seen = collections.Counter()
+        for n in range(rounds):
+            p = subprocess.run(["setarch", "-R", str(qemu / "build/qemu-aarch64"), "-plugin", ",".join(["./trace.so", *marks]), "./trace", job, str(n)], cwd=ws, capture_output=True, text=True, check=True)
+            seen[re.search(r"^trace (.*)$", p.stderr, re.M)[1]] += 1
+        print(f"{job}: {rounds} secrets, {len(seen)} traces, instructions: {', '.join(sorted({s.split(' ')[1] for s in seen}))}")
+        # The first one branches on a secret on purpose.
+        bad += (len(seen) == 1) == (job == "control")
+    return bad
+
+
+def other(name, build):
+    """What `vectors`, `openssl` and `time` do, with p2p.mlkem built for something else than this machine"""
+    global TOOL
+    ws = workspace(name)
+    TOOL = build(ws)
+
+
+def wasm(ws):
+    subprocess.run(["blood", "build", "p2p.mlkemtaint", "--opt", "z", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "kem.wasm"], cwd=ws, check=True)
+    return ["node", HERE / "wasm.mjs", ws / "kem.wasm"]
+
+
+def arm(ws):
+    subprocess.run(["blood", "build", "p2p.mlkemtool.main", "--release", "--target", "aarch64-unknown-linux-gnu", "-o", "tool"], cwd=ws, check=True)
+    return ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu", ws / "tool"]
+
+
+match sys.argv[1:]:
+    case ["wasm", *rest] if rest: other("taint", wasm); sys.argv[1:] = rest
+    case ["arm", *rest] if rest: other("tool", arm); sys.argv[1:] = rest
+
 match sys.argv[1:]:
     case ["build"]: build()
     case ["vectors", folder]: sys.exit(bool(vectors(folder)))
@@ -258,4 +311,5 @@ match sys.argv[1:]:
     case ["openssl", rounds]: sys.exit(bool(openssl(int(rounds))))
     case ["taint"]: taint()
     case ["time", rounds]: timing(int(rounds))
+    case ["trace", qemu, rounds]: sys.exit(bool(trace(qemu, int(rounds))))
     case _: sys.exit(__doc__ + FILES)

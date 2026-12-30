@@ -24,6 +24,7 @@ export class Relays {
   #refused = new Set()
   #discovery
   #topology
+  #stopped = false
   // `ask` gets a place at a relay that we are connected to, and `release` gives it back.
   constructor (node, { ask, release, discoveryFilter, reservationConcurrency = 1, reservationCompletionTimeout = 5000, maxReservationQueueLength = 100 }) {
     this.#node = node
@@ -37,6 +38,7 @@ export class Relays {
     this.#store = node.logger.forComponent('libp2p:circuit-relay:transport:reservation-store')
   }
   async start () {
+    this.#stopped = false
     this.#topology = await this.#node.registrar.register(RELAY_V2_HOP_CODEC, { filter: this.#filter, onConnect: peer => this.#found(peer) })
     this.#again().catch(err => this.#store.error('failed to clean up and redial old relays during afterStart - %e', err))
   }
@@ -51,6 +53,7 @@ export class Relays {
     this.#check()
   }
   stop () {
+    this.#stopped = true
     this.#node.registrar.unregister(this.#topology)
     if (this.#discovery) this.#end()
     this.#queue.abort(error('AbortError'))
@@ -123,10 +126,26 @@ export class Relays {
       this.#store('removing relay reservation with %p from local store', peer)
       this.#held.delete(id)
       if (listener.searching) this.#wanted.push(listener)
+      else this.#back(peer, listener)
     }
     listener.reached(peer, addrs)
     this.#check()
     this.#tag(peer, addrs.length ? expire : undefined).catch(err => this.#store.error('could not remove relay %p - %e', peer, err))
+  }
+  // Whoever listens at one relay has no other. js-libp2p leaves it without one, so a page that has changed networks couldn't be called again.
+  async #back (peer, listener) {
+    for (let wait = 500; !listener.closed && !this.#stopped; wait = Math.min(2 * wait, 30000)) {
+      try { return await this.add(peer, listener) } catch {}
+      await new Promise(resolve => {
+        const timer = setTimeout(go, wait)
+        function go () {
+          clearTimeout(timer)
+          globalThis.removeEventListener?.('online', go)
+          resolve()
+        }
+        globalThis.addEventListener?.('online', go)
+      })
+    }
   }
   #end () {
     this.#log('stop discovery')

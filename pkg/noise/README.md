@@ -18,7 +18,7 @@ protocol ID `HYBRID_PROTOCOL_ID` isn't settled and may change, and then older pe
   both sides settle for `/noise`. To rule that out, leave `/noise` out of the list.
 - Message 1 carries no payload, in either direction. Anything after its two keys is refused.
 - It adds 1,184 bytes to message 1 and 1,104 to message 2. Identities are still signed classically.
-- Browsers and WebRTC, WebTransport and QUIC don't use it.
+- WebRTC, WebTransport and QUIC don't use it, as they encrypt by themselves. A web page asks for it with [`noiseHFS()`](../../web/README.md#against-quantum-computers).
 - [p2p.mlkem](../mlkem/README.md) is unaudited.
 
 ## Rules it keeps

@@ -25,7 +25,7 @@ node, a single-threaded reactor that a program polls for events.
 | A file for what a node should have again after a restart | `keep` |
 | identify, ping, relay, hole punching, AutoNAT, perf, fetch, rendezvous | `proto` |
 | secp256k1 by libsecp256k1 instead of our own | `secp_native` |
-| A node in a web page, through WebAssembly (partial) | `web`, with the [ES module](web/README.md) |
+| A node in a web page, through WebAssembly, with nearly all of js-libp2p's browser API | `web`, with the [ES module](web/README.md) |
 | Metrics for Prometheus | `metrics` |
 | Small programs to learn from | `examples` |
 | Test programs | `peerd`, `webrtc_peer`, `kadlab`, `lanlab`, `soak` |

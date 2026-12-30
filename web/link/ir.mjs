@@ -66,11 +66,9 @@ for (const [name, { present }] of Object.entries(parts)) {
 // The steps of ChaCha20 and Poly1305 for long data. std wants them inlined, but at `--opt z` Blood 0.0.25 leaves
 // that to LLVM (anomalyco/blood 10103), and as calls they take twice the time.
 const steps = ['cc_qr', 'cc_batch_col', 'cc_batch_diag', 'cc_batch_init', 'cc_batch_add', 'cc_batch_words_mac', 'cc_batch_xor_512', 'cc_transpose8', 'cc_transpose_xor8', 'cc_poly_step_raw']
-const quick = steps.flatMap(name => {
-  const found = [...functions.keys()].filter(f => functions.get(f).name === 'std.crypto.' + name)
-  if (!found.length) throw Error('No longer in std: ' + name)
-  return found
-})
+const quick = steps.flatMap(name => [...functions.keys()].filter(f => functions.get(f).name === 'std.crypto.' + name))
+// Which of them Blood has put into their callers by itself changes with the rest of the program. If most are gone, std has other names for them.
+if (quick.length < steps.length / 2) throw Error('No longer in std: ' + steps.join())
 for (const f of quick) lines[functions.get(f).at] = lines[functions.get(f).at].replace(/ (#\d+)(?=[^#]*$)/, ' alwaysinline $1')
 
 // LLVM would put a function with one caller into it, whatever its size. The browser then optimizes 60 KB at once when

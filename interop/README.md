@@ -31,6 +31,7 @@ user with an empty environment. Nothing here runs them on the Mac.
   namespaces of the VM. It also cuts the line, and kills a server that comes back from its file. Its programs are `peers/go/cmd/lanlab`,
   `peers/js/lanlab.js` and `pkg/lanlab`.
 - `mlkem/check.py` runs `pkg/mlkem` against NIST's vectors, Wycheproof and OpenSSL, and has Valgrind look for branches on secrets.
+  `check.py wasm` and `check.py arm` do the same with builds for WebAssembly and arm64, and `check.py trace` looks for such branches in the one for arm64.
   `mlkem/tls/run.py` connects Blood to OpenSSL over TLS with a choice of key exchanges, and `mlkem/cost.py` measures what the hybrid ones cost.
 - `groups.py` says which key exchange Blood agrees on with go, rust and js.
 - `metrics` has the real Prometheus and promtool read what a Blood node tells of itself.

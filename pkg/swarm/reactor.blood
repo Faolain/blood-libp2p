@@ -54,7 +54,7 @@ priv fn wait_ns(n: Node, until: u64) -> Option<u64> needs { Quic } {
     if !n.gossip.is_empty() { next = std.num.min(next, n.gossip[0].next_tick) }
     next = std.num.min(next, std.num.min(std.num.min(n.look_at, mdns_due(n)), std.num.min(std.num.min(punches_due(n), reach_due(n)), portmap_due(n))))
     next = std.num.min(next, std.num.min(std.num.min(std.num.min(autotls_due(n), restarts_due(n)), webs_due(n)), errands_due(n)))
-    next = std.num.min(next, std.num.min(judged_due(n), rank_due(n)))
+    next = std.num.min(next, std.num.min(doubts_due(n), std.num.min(judged_due(n), rank_due(n))))
     next = std.num.min(next, scrapes_due(n))
     if n.changed { next = std.num.min(next, n.push_at) }
     if n.count_at != 0 { next = std.num.min(next, n.count_at) }
@@ -72,7 +72,8 @@ priv fn settle(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, S
         run_joining(mut n)
         run_calls(mut n)
     }
-    if !n.restarts.is_empty() && has_restarting() { run_restarts(mut n) }
+    if !n.restarts.is_empty() && has_transports() { run_restarts(mut n) }
+    if !n.doubts.is_empty() && has_transports() { run_doubts(mut n) }
     count_quic(mut n)
     enforce_memory(mut n)
     run_judged(mut n)

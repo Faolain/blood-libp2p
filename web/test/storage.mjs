@@ -65,7 +65,8 @@ try {
               throw Error('Expected remote reset')
             } catch (e) { if (e.name !== 'StreamResetError') throw e }
           }
-          if (gates.length !== 4 || gates[1][2] !== String(reader.peerId) || !relay.endsWith(gates[1][1])) throw Error(JSON.stringify(gates))
+          const order = ['denyInboundRelayedConnection', 'denyInboundConnection', 'denyInboundEncryptedConnection', 'denyInboundUpgradedConnection']
+          if (String(gates.map(g => g[0])) !== String(order) || gates[0][2] !== String(reader.peerId) || !relay.endsWith(gates[0][1])) throw Error(JSON.stringify(gates))
           if (invoked) throw Error('Inbound handler was invoked')
           return [answer.length, found, Date.now() - reserved, !c.direct && c.remotePeer.equals(writer.peerId)]
         } finally { await Promise.all([writer.stop(), reader.stop()]) }

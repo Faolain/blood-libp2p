@@ -32,7 +32,8 @@ priv enum Handler {
     RelayDial { m: p2p.proto.relay.Connect, dial: u64, target: Target }
     SlotAsk(p2p.proto.relay.Reserve)
     /// A relay bringing a connection to us
-    StopAsked(p2p.proto.relay.Accept)
+    /// `held` is what the host has yet to decide about.
+    StopAsked { m: p2p.proto.relay.Accept, held: Option<p2p.proto.relay.AcceptEvent> }
     /// As the relay: a peer's request, our question to its target, and the streams once joined
     HopAsked(p2p.proto.relay.Hop)
     StopAsk { m: p2p.proto.relay.Stop, hop: StreamId }
@@ -497,7 +498,7 @@ priv fn serve(mut n: Node, c: u64, s: u64, name: str, peer: p2p.peer.PeerId) -> 
     }
     if name == p2p.proto.relay.STOP_PROTOCOL && !n.held.is_empty() && has_transports() {
         if n.conns[c].via is .Some(_) || find_held(n, peer) is .None { return .None }
-        return .Some(.StopAsked(p2p.proto.relay.Accept.new(n.now, n.cfg.stream_timeout_ns)))
+        return .Some(.StopAsked { m: p2p.proto.relay.Accept.new(n.now, n.cfg.stream_timeout_ns), held: .None })
     }
     if name == SIGNALING_PROTOCOL && is_callable(n) {
         return if has_transports() && may_call(mut n, c, s) { .Some(.Signaling(ConnId { raw: 0 })) } else { .None }
@@ -592,7 +593,7 @@ priv fn handle(mut n: Node, c: u64, s: u64) needs { SockCalls, Quic } {
         }
         .RelayDial { m, dial, target } => if has_transports() { relay_dialing(mut n, c, s, move m, dial, move target) }
         .SlotAsk(m) => if has_transports() { slot_asked(mut n, c, s, move m) }
-        .StopAsked(m) => if has_transports() { stop_asked(mut n, c, s, move m) }
+        .StopAsked { m, held } => if has_transports() { stop_asked(mut n, c, s, move m, move held) }
         .HopAsked(m) => if has_relaying() { hop_asked(mut n, c, s, move m) }
         .PunchLead(m) => if has_punching() { punch_leading(mut n, c, s, move m) }
         .PunchFollow(m) => if has_punching() { punch_following(mut n, c, s, move m) }

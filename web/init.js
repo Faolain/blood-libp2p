@@ -1,6 +1,6 @@
 // The options of the transports, of yamux and of Noise.
 import { check, positive, unsupported } from './options.js'
-import { error } from './values.js'
+import { equal, error } from './values.js'
 
 const callback = (path, fn) => { if (fn !== undefined && typeof fn !== 'function') unsupported(path) }
 const whole = (path, n, max) => { if (n !== 0) positive(path, n, max) }
@@ -19,6 +19,7 @@ function rtc (name, options) {
   positive(name + '.dataChannel.maxBufferedAmount', channel.maxBufferedAmount)
   positive(name + '.dataChannel.finAckTimeout', channel.finAckTimeout, 2147483647)
   whole(name + '.maxEarlyStreams', options.maxEarlyStreams)
+  if (options.iceRestart !== undefined && typeof options.iceRestart !== 'boolean') unsupported(name + '.iceRestart')
 }
 // js-libp2p's own. Only webRTC() asks them, as a page behind a NAT has no other way to learn its address.
 const stun = ['stun:stun.l.google.com:19302', 'stun:global.stun.twilio.com:3478', 'stun:stun.cloudflare.com:3478', 'stun:stun.services.mozilla.com:3478']
@@ -31,7 +32,8 @@ const known = {
     positive(name + '.bufferedAmountPollInterval', o.bufferedAmountPollInterval, 2147483647)
   }],
   webTransport: [['certificates'], () => {}],
-  webRTC: [channels, rtc],
+  // iceRestart is ours: false for calls that end with their path, as in js-libp2p.
+  webRTC: [[...channels, 'iceRestart'], rtc],
   webRTCDirect: [['dialerVersion', ...channels, 'certificate', 'certificateDatastoreKey', 'certificateKeychainName', 'certificateLifespan', 'certificateRenewalThreshold'], rtc],
   circuitRelayTransport: [['discoveryFilter', 'maxInboundStopStreams', 'maxOutboundStopStreams', 'reservationConcurrency', 'maxReservationQueueLength', 'reservationCompletionTimeout'], (name, o) => {
     if (o.discoveryFilter !== undefined) for (const k of ['has', 'add', 'remove']) callback(name + '.discoveryFilter.' + k, o.discoveryFilter?.[k] ?? null)
@@ -71,16 +73,37 @@ export function yamuxSettings (options) {
   return JSON.stringify(row.map(n => String(Math.floor(Math.min(n, 4294967295)))))
 }
 
+/** The Noise with ML-KEM-768. A DRAFT, https://github.com/libp2p/specs/pull/727, and so is this name. p2p.noise has it too. */
+export const NOISE_HFS_PROTOCOL_ID = '/noise-mlkem768-hfs/0.1.0'
+/**
+ * What of the page's encrypters the swarm offers. `standard` says whether it can take their place. It can't if another one comes first, or if there
+ * are two kinds of Noise with settings of their own. `flags` are for Blood: 64 is Noise with ML-KEM first, 256 the same last, and 128 no plain Noise.
+ */
+export function security (encrypters) {
+  const all = [...encrypters]
+  const noises = all.filter(e => e?.noise?.key instanceof Uint8Array)
+  const alike = ({ noise }) => ['key', 'prologue'].every(k => equal(noise[k], noises[0].noise[k]))
+  const standard = all[0]?.standard === true && noises.every(e => e.standard && alike(e))
+  const names = all.map(e => e?.protocol)
+  const at = names.indexOf(NOISE_HFS_PROTOCOL_ID)
+  if (at < 0) return { standard, flags: 0 }
+  const plain = names.indexOf('/noise')
+  return { standard, flags: (!standard ? 0 : plain >= 0 && plain < at ? 256 : 64) | (plain < 0 ? 128 : 0) }
+}
+
 const ours = {}
 /** Notes which cryptography is what Blood does by itself. */
 export const blooded = crypto => { ours.crypto = crypto; return crypto }
-export function noiseOptions (options = {}) {
-  const { staticNoiseKey: key, prologueBytes: prologue, extensions, crypto } = check('noise', options, ['staticNoiseKey', 'prologueBytes', 'extensions', 'crypto'])
-  if (key !== undefined && !(key instanceof Uint8Array && key.length === 32)) unsupported('noise.staticNoiseKey (expected 32 bytes)')
-  if (prologue !== undefined && !(prologue instanceof Uint8Array)) unsupported('noise.prologueBytes')
-  const { webtransportCerthashes: certhashes = [] } = check('noise.extensions', extensions, ['webtransportCerthashes'])
-  if (crypto !== undefined && typeof crypto?.generateX25519KeyPair !== 'function') unsupported('noise.crypto')
-  return { key: key ?? new Uint8Array(), prologue: prologue ?? new Uint8Array(), certhashes, crypto, brought: certhashes.length > 0 || (crypto && crypto !== ours.crypto) }
+export function noiseOptions (options = {}, hybrid = false) {
+  const name = hybrid ? 'noiseHFS' : 'noise'
+  const { staticNoiseKey: key, prologueBytes: prologue, extensions, crypto } = check(name, options, ['staticNoiseKey', 'prologueBytes', 'extensions', 'crypto', ...hybrid ? ['kem'] : []])
+  if (key !== undefined && !(key instanceof Uint8Array && key.length === 32)) unsupported(name + '.staticNoiseKey (expected 32 bytes)')
+  if (prologue !== undefined && !(prologue instanceof Uint8Array)) unsupported(name + '.prologueBytes')
+  const { webtransportCerthashes: certhashes = [] } = check(name + '.extensions', extensions, ['webtransportCerthashes'])
+  if (crypto !== undefined && typeof crypto?.generateX25519KeyPair !== 'function') unsupported(name + '.crypto')
+  // Ours is the only one there is.
+  if (hybrid && options.kem !== undefined) unsupported(name + '.kem')
+  return { key: key ?? new Uint8Array(), prologue: prologue ?? new Uint8Array(), certhashes, crypto, hybrid, brought: certhashes.length > 0 || (crypto && crypto !== ours.crypto) }
 }
 
 /** Hands the swarm the options that are its own business, before it dials. `parts` are transports, muxers and encrypters. */

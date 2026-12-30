@@ -250,8 +250,9 @@ await withPages(async (browser, open) => {
       const seen = await (await fresh()).run(flooded, [String(flooder.getMultiaddrs()[0]), String(honest.getMultiaddrs()[0])])
       console.log(browser, 'a peer that goes on sending before its signature is judged: sent', sent, JSON.stringify(seen))
       assert.ok(seen.failed && seen.after < 8000 && seen.again && seen.status === 'started')
-      // The page closes a socket with 20 MiB unread. Browsers take some more until that is through, Firefox 40 MiB.
-      assert.ok(sent > 2 ** 20 && sent < 2 ** 27 && seen.grown <= 2 ** 20)
+      // The page closes a socket with 20 MiB unread. Browsers take some more until that is through, and no page can stop that: Firefox mostly
+      // 40 to 190 MiB on a fast line, and 344 on a busy machine. What the page itself keeps is `grown`.
+      assert.ok(sent > 2 ** 20 && sent < 2 ** 29 && seen.grown <= 2 ** 20)
     } finally { await flooder.stop(); await honest.stop() }
     for (const lost of [false, true]) {
       const peer = await js.createLibp2p({ addresses: { listen: ['/ip4/127.0.0.1/tcp/0/ws'] }, transports: [js.webSockets()], connectionEncrypters: [js.noise()], streamMuxers: [js.yamux()], services: { identify: js.identify(), push: js.identifyPush(), ping: js.ping() } })

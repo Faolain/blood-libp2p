@@ -21,6 +21,10 @@ export const parts = {
     entries: [/^p2p\.peer\.(rsa_(verify|sign|private_check)|ecdsa_(verify|sign|private_read))$/],
     present: /^p2p\.peer\.has_rare_keys$/
   },
+  mlkem: {
+    entries: [/^p2p\.mlkem\./, /^p2p\.noise\.((write|read)_(e1|ekem1)|Handshake\.(hybrid|wipe_kem))$/, /^p2p\.web\.run_kem$/],
+    present: /^p2p\.noise\.has_hybrid$/
+  },
   tools: {
     entries: [/^p2p\.web\.(start_secure|run_secure|stretch)$/],
     present: /^p2p\.web\.has_tools$/
@@ -44,6 +48,7 @@ export const parts = {
       /^p2p\.swarm\.(dial_(relayed|call|quic)|call_(addr|failed|through)|slot_addrs|udp_for|run_(engines|joining|calls)|(send|receive|close)_udp|close_own)$/,
       /^p2p\.swarm\.(pull|push|tunnel|leave_tunnel|relay_(tick|reached|unreached|left|dialing|stream_lost)|slot_asked|stop_asked|signal|ask_call|may_call)$/,
       /^p2p\.swarm\.(punch_(met|missed)|climb_left|note_(seen|end)|forget_witness|own_places)$/,
+      /^p2p\.swarm\.(run_(restarts|doubts)|restart_stream|restarted|want_restart|moved_away|may_restart|doubt)$/,
       /^p2p\.swarm\.Node\.(reserve|release)$/,
       /^p2p\.proto\.relay\.Accept\.new$/,
       /^p2p\.web\.frame$/
@@ -103,13 +108,6 @@ export const unused = [
     setting: /hole_punching/,
     present: /^p2p\.swarm\.has_punching$/,
     entries: [/^p2p\.swarm\.(punch_(tick|dial|places|setup|leading|follow|following)|may_lead|start_climb|climb|climb_failed|listening_port)$/]
-  },
-  {
-    name: 'restarting WebRTC',
-    starts: /^$/,
-    setting: /webrtc_restart/,
-    present: /^p2p\.swarm\.has_restarting$/,
-    entries: [/^p2p\.swarm\.(run_restarts|restart_stream|restarted|want_restart|moved_away|may_restart)$/]
   },
   {
     name: 'relay server',

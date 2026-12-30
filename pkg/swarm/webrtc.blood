@@ -185,7 +185,10 @@ priv fn we_call(n: Node, c: u64, ours: Vec<p2p.peer.PeerId>) -> bool {
 priv fn start_call(mut n: Node, c: u64, k: Calling) -> Option<u64> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
     let peer: p2p.peer.PeerId = n.conns[c].peer.clone()?
     let answering: bool = k.dial == 0
-    if direct(n, peer) is .Some(_) || n.connection_count() >= n.cfg.limits.connections { return .None }
+    // Whoever calls has no direct connection. If we see one, its path has died and we don't know yet. One more call may take its
+    // place, but not a third: each costs a place in the engine.
+    let others: u64 = [id for id in n.connections(peer) if n.conns[id.raw & SLOT_MASK].via is .None].len()
+    if others > (if answering { 1 } else { 0 }) || n.connection_count() >= n.cfg.limits.connections { return .None }
     if answering {
         if n.inbound >= n.cfg.limits.inbound || n.upgrading >= n.cfg.limits.upgrading || punch_spent(n, peer) { return .None }
         count_punch(mut n, peer, CALL_WINDOW_NS)
@@ -304,8 +307,13 @@ priv fn pass_dial(mut n: Node, dial: u64, peer: p2p.peer.PeerId) -> bool {
 priv fn call_through(mut n: Node, x: u64) {
     let .Some(k) = n.conns[x].call.clone() else { return }
     n.conns[x].call = .None
+    if n.conns[x].side is .Listener {
+        for id in n.connections(k.peer) { if n.conns[id.raw & SLOT_MASK].via is .None { doubt(mut n, id.raw & SLOT_MASK) } }
+    }
     if n.cfg.webrtc_restart { n.look_at = std.num.min(n.look_at, n.now) }
     let .Some((c, s)) = stream_at(n, k.stream) else { return }
+    // What the peer has said of itself holds here too, also if the relay goes before it says so again.
+    if n.conns[c].info.clone() is .Some(info) { keep_info(mut n, x, info, info_bytes(info)) }
     abandon(mut n, c, s)
     wake_stream(mut n, c, s)
 }

@@ -103,6 +103,8 @@ priv struct Conn {
     /// Bytes received and queued since its last turn, and since the last count
     grown: u64
     uncounted: u64
+    /// Something has come from the peer since [[doubt]]
+    spoke: bool
     /// The dial it belongs to, or 0.
     dial: u64
     /// The dial that wants to call the peer over this relayed connection, and at which address
@@ -227,6 +229,7 @@ priv fn place(mut n: Node, fd: i32, quic: Option<QuicRef>, side: Side, addr: p2p
         said: 0
         used: 0
         grown: 0
+        spoke: false
         uncounted: 0
         dial
         caller: .None
@@ -295,6 +298,7 @@ priv fn fill(mut n: Node, c: u64, hangup: bool) needs { std.sys.Net, SockCalls }
     match flow {
         .Moved(got) => {
             n.conns[c].grown += got
+            n.conns[c].spoke = true
             n.conns[c].heft = got
             saw_bytes(mut n, 0, got)
         }
@@ -696,7 +700,7 @@ priv fn close_conn(mut n: Node, c: u64, why: Reason) needs { std.sys.Net, std.sy
         sock_close(n.conns[c].fd)
     }
     n.timers.set(c, .None)
-    if n.cfg.outside_keys { SockCalls.unask(conn_id(n, c).raw) }
+    SockCalls.unask(conn_id(n, c).raw)
     if n.conns[c].call is .Some(_) && has_transports() { call_failed(mut n, c) }
     for s in 0..n.conns[c].streams.len() {
         if n.conns[c].streams[s].live { lose_stream(mut n, c, s, false) }

@@ -18,6 +18,7 @@ const reference = new Map([...(await readFile('web/test/reference.js', 'utf8')).
 const small = ['createLibp2p', 'webSockets', 'noise', 'yamux', 'identify', 'ping']
 const configurations = {
   'WS, identify, ping': small,
+  '+ Noise with ML-KEM': [...small, 'noiseHFS'],
   '+ gossipsub': [...small, 'gossipsub'],
   '+ gossipsub, DHT': [...small, 'gossipsub', 'kadDHT'],
   '+ WebRTC, relay': [...small, 'webRTC', 'circuitRelayTransport'],
@@ -26,10 +27,11 @@ const configurations = {
   'everything, with AutoNAT': ['gossipsub', 'kadDHT', 'webRTC', 'autoNAT']
 }
 // As in engine.js. The parts `keys` and `tools` aren't in here: a page loads them when it meets an RSA or ECDSA key, or for Noise by itself.
-const parts = { gossipsub: ['ed25519', 'gossipsub'], kadDHT: ['kad-dht'], autoNAT: ['autonat', 'transports'], webRTC: ['ed25519', 'transports'], circuitRelayTransport: ['ed25519', 'transports'] }
+const parts = { noiseHFS: ['mlkem'], gossipsub: ['ed25519', 'gossipsub'], kadDHT: ['kad-dht'], autoNAT: ['autonat', 'transports'], webRTC: ['ed25519', 'transports'], circuitRelayTransport: ['ed25519', 'transports'] }
 for (const [title, names] of Object.entries(configurations)) {
   const files = await read(['libp2p.wasm', ...[...new Set(names.flatMap(name => parts[name] ?? []))].map(name => `libp2p-${name}.wasm`)])
   const all = title.startsWith('everything')
   print(title, [await bundle('', `export ${all ? '*' : `{ ${names} }`} from './index.js'`), ...files])
-  print('  js-libp2p', [all ? await bundle('web/test/reference.js') : await bundle('', names.map(name => `export { ${name} } from '${reference.get(name)}'`).join('\n'))])
+  // js-libp2p has it in a draft only.
+  if (!names.includes('noiseHFS')) print('  js-libp2p', [all ? await bundle('web/test/reference.js') : await bundle('', names.map(name => `export { ${name} } from '${reference.get(name)}'`).join('\n'))])
 }

@@ -7,6 +7,8 @@ priv fn mac(hash: u8, key: [u8], data: [u8]) -> Vec<u8> {
 }
 
 /// Compatibility helper for callers of crypto/keys.keyStretcher. Not part of Noise.
+// In its caller it would be in every page's download, and web/link/guard.mjs couldn't tell.
+@inline(never)
 priv fn stretch(secret: [u8], spec: [u8]) -> i32 needs { Host } {
     // SHA-512 comes with Ed25519.
     if spec.len() == 2 && spec[0] == 3 && !p2p.peer.has_ed25519() { return -1 }

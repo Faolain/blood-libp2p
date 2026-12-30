@@ -154,6 +154,7 @@ priv fn give_back(mut n: Node, move w: LinkWork) {
         n.conns[c].advanced = true
         n.conns[c].heft = count
         n.conns[c].grown += count
+        if count > 0 { n.conns[c].spoke = true }
     }
     if flow is .Failed || take && flow is .Ended {
         n.conns[c].ending = .Some(.Remote)

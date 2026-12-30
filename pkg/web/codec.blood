@@ -123,6 +123,15 @@ priv fn frame(op: u32, data: [u8], extra: [u8]) -> i32 needs { Host } {
         emit(answer)
         Host.result(prologue)
         emit(local)
+    } else if op == 12 {
+        // The peer's part in DTLS, the length of what it said when the call began, that, and what it says now
+        if extra.len() != 3 || extra[0] > 2 { return -1 }
+        let split = std.bytes.load_u16_be(extra, 1).to_u64()
+        if split > data.len() { return -1 }
+        let .Ok(first) = try std.text.from_utf8_slice(data[..split]) else { return -1 }
+        let .Ok(fresh) = try std.text.from_utf8_slice(data[split..]) else { return -1 }
+        let .Some(text) = p2p.webrtc.browser_restart(first, fresh, extra[0]) else { return -1 }
+        emit(text)
     } else if op == 8 {
         let rx = std.bytes.Bytes.new()
         rx.push_bytes(data)

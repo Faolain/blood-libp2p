@@ -17,7 +17,7 @@ pub fn Node.counts(n: Node) -> Vec<(str, u64)> needs { Quic } {
         ("used_bytes", n.used), ("buffer_bytes", buffers), ("events", n.events.len()), ("timers", n.timers.len())
         ("dials", n.dials.len()), ("attempts", n.attempts.len() + n.lookups.len()), ("udp_sockets", n.udp.len()), ("turn_streams", n.lines.len())
         ("relay_joints", n.joints.len() + n.joining.len()), ("relay_held", n.held.len() + n.relay_waits.len())
-        ("punches", n.climbs.len() + n.punches.len() + n.punched.len() + n.calls.len() + n.restarts.len()), ("seen", n.seen.len())
+        ("punches", n.climbs.len() + n.punches.len() + n.punched.len() + n.calls.len() + n.restarts.len() + n.doubts.len()), ("seen", n.seen.len())
     ]
     if has_lists(n) { out.push(("access", n.access[0].blocked.len() + n.access[0].allowed.len())) }
     if is_judged(n) { out.push(("judging", n.judging[0].asked.len())) }

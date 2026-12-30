@@ -3,7 +3,8 @@
 /// new call. The messages are those of `/webrtc-signaling/0.0.1`, after one of our own that says which call is meant.
 ///
 /// libp2p has no protocol for this. Its signaling stream ends with the call, and js-libp2p would take one that comes
-/// later for a new call. So this one has a name of its own, which others refuse, and is off by default.
+/// later for a new call. So this one has a name of its own, and is off by default. A peer that hasn't named it in Identify is
+/// never asked.
 namespace p2p.swarm
 
 priv const RESTART_PROTOCOL: str = "/blood-libp2p/webrtc-restart/0.0.1"
@@ -13,10 +14,17 @@ priv const RESTART_AGAIN_NS: u64 = 2_000_000_000
 /// How long the relay and the peer may take to answer. A relayed connection that is slower has probably died like the
 /// path.
 priv const RESTART_ANSWER_NS: u64 = 4_000_000_000
+/// The same on a relayed connection that was there before, which the peer may have lost with its old network. A new one is
+/// quickly made.
+priv const RESTART_OLD_NS: u64 = 2_000_000_000
 /// The one who was called leaves it to the other for this long, who can connect to the relay.
 priv const RESTART_YIELD_NS: u64 = 1_000_000_000
 /// How often to look whether there is a relayed connection by now
 priv const RESTART_LOOK_NS: u64 = 100_000_000
+/// Without a network a dial may fail at once, again and again.
+priv const RESTART_DIAL_NS: u64 = 1_000_000_000
+/// How long a connection may leave a question without an answer
+priv const DOUBT_NS: u64 = 3_000_000_000
 /// Two names, of at most 256 bytes each (RFC 8839 §5.4), and what is between them
 priv const NAMES_MAX: u64 = 513
 
@@ -32,6 +40,8 @@ priv struct Restart {
     /// When to do something next, and when to give up
     at: u64
     until: u64
+    /// When the relay may be dialed again
+    dial_at: u64
 }
 
 priv fn is_call(n: Node, c: u64) -> bool {
@@ -44,11 +54,59 @@ priv fn has_restarts(n: Node) -> bool {
     false
 }
 
-/// The path of call `x` is of no use any more.
-priv fn want_restart(mut n: Node, x: u64) {
-    if n.down || !is_call(n, x) || n.restarts.any({ r => r.conn == conn_id(n, x) }) { return }
+/// A connection that has been asked for a sign of life
+@derive(Copy)
+priv struct Doubt { conn: ConnId, stream: StreamId, until: u64 }
+
+/// Finds out whether connection `c` is still alive, and ends it if not. A question makes sure that there is something to
+/// hear, and whatever comes will do, as an answer may have to wait behind other data.
+priv fn doubt(mut n: Node, c: u64) {
+    let id: ConnId = conn_id(n, c)
+    if n.doubts.any({ d => d.conn == id }) { return }
+    let .Some(s) = start_stream(mut n, c, [n.rules.ping.name.clone()], .Drain) else { return }
+    n.conns[c].streams[s].small = true
+    n.conns[c].spoke = false
+    n.doubts.push(Doubt { conn: id, stream: stream_id(n, c, s), until: n.now.saturating_add(DOUBT_NS) })
+}
+
+priv fn doubts_due(n: Node) -> u64 {
+    let due: u64 = std.u64.MAX
+    for d in n.doubts { due = std.num.min(due, d.until) }
+    due
+}
+
+priv fn run_doubts(mut n: Node) {
+    for d in std.mem.replace(mut n.doubts, []) {
+        let .Some((c, s)) = stream_at(n, d.stream) else { continue }
+        if n.conns[c].streams[s].agreed || (n.conns[c].spoke && n.now >= d.until) {
+            drop_stream(mut n, d.stream)
+        } else if n.now < d.until {
+            n.doubts.push(d)
+        } else {
+            cut(mut n, c)
+            wake(mut n, c)
+        }
+    }
+}
+
+/// Whether the peer has said that it restarts calls.
+priv fn can_restart(n: Node, peer: p2p.peer.PeerId) -> bool {
+    n.connections(peer).any({ id => n.conns[id.raw & SLOT_MASK].info is .Some(i) && i.protocols.contains(RESTART_PROTOCOL) })
+}
+
+/// The path of call `x` is of no use any more. False if nothing can be done about it.
+priv fn want_restart(mut n: Node, x: u64) -> bool {
+    if n.down || !is_call(n, x) { return false }
+    if n.restarts.any({ r => r.conn == conn_id(n, x) }) { return true }
+    let .Some(peer) = n.conns[x].peer.clone() else { return false }
+    if !can_restart(n, peer) { return false }
+    // Whatever took the path away may have taken the relay too, and we need that one now, or a new connection to it.
+    if n.conns[x].addr.split_circuit() is .Some(path) && path.relay.split_peer().1 is .Some(raw) && (try p2p.peer.PeerId.from_bytes(raw)) is .Ok(relay) {
+        if direct(n, relay) is .Some(c) { doubt(mut n, c) }
+    }
     let wait: u64 = if n.conns[x].side is .Dialer { 0 } else { RESTART_YIELD_NS }
-    n.restarts.push(Restart { conn: conn_id(n, x), stream: .None, answering: false, begun: false, at: n.now.saturating_add(wait), until: n.now.saturating_add(RESTART_NS) })
+    n.restarts.push(Restart { conn: conn_id(n, x), stream: .None, answering: false, begun: false, at: n.now.saturating_add(wait), until: n.now.saturating_add(RESTART_NS), dial_at: 0 })
+    true
 }
 
 /// This machine doesn't have these addresses any more. Whatever began there has lost its way back, and TCP would wait for
@@ -56,7 +114,7 @@ priv fn want_restart(mut n: Node, x: u64) {
 priv fn moved_away(mut n: Node, gone: Vec<std.sys.IpAddr>) needs { SockCalls } {
     if gone.is_empty() { return }
     for c in 0..n.conns.len() {
-        if is_call(n, c) { want_restart(mut n, c) }
+        if is_call(n, c) { let _ = want_restart(mut n, c) }
         if n.conns[c].fd < 0 || n.conns[c].state is .Free { continue }
         if SockCalls.own(n.conns[c].fd) is .Some(own) && gone.contains(plain_ip(own.ip())) {
             if n.conns[c].ending is .None { n.conns[c].ending = .Some(.Remote) }
@@ -71,7 +129,7 @@ priv fn may_restart(mut n: Node, c: u64, s: u64) -> bool {
     let .Some(peer) = n.conns[c].peer.clone() else { return false }
     if n.conns[c].via is .None || n.down || !n.connections(peer).any({ id => is_call(n, id.raw & SLOT_MASK) }) { return false }
     let until: u64 = n.now.saturating_add(RESTART_ANSWER_NS)
-    n.restarts.push(Restart { conn: ConnId { raw: 0 }, stream: .Some(stream_id(n, c, s)), answering: true, begun: false, at: until, until })
+    n.restarts.push(Restart { conn: ConnId { raw: 0 }, stream: .Some(stream_id(n, c, s)), answering: true, begun: false, at: until, until, dial_at: 0 })
     true
 }
 
@@ -119,9 +177,12 @@ priv fn restart_step(mut n: Node, mut r: Restart) -> bool needs { SockCalls, Qui
     let .Some((c, s)) = stream_at(n, id) else {
         if r.begun && conn_slot(n, r.conn) is .Some(x) && n.conns[x].quic is .Some(q) { Quic.signal_ended(q.engine, q.conn, n.now) }
         restart_later(mut r, n.now)
+        // Another relayed connection may do better at once.
+        if conn_slot(n, id.conn) is .None { r.at = n.now }
         return !r.answering
     }
     if r.begun { return true }
+    let gone: bool = false
     if n.conns[c].streams[s].agreed && (!r.answering || restart_named(mut n, c, s, mut r)) {
         if restart_begin(mut n, c, s, mut r) { return true }
     } else if n.now < r.at && !n.conns[c].streams[s].io.ended {
@@ -129,9 +190,11 @@ priv fn restart_step(mut n: Node, mut r: Restart) -> bool needs { SockCalls, Qui
     } else if !r.answering && !n.conns[c].streams[s].agreed {
         // Not even the relay says anything.
         n.conns[c].ending = .Some(.Remote)
+        gone = true
     }
     drop_stream(mut n, id)
     restart_later(mut r, n.now)
+    if gone { r.at = n.now }
     !r.answering
 }
 
@@ -151,13 +214,16 @@ priv fn restart_open(mut n: Node, mut r: Restart) {
         if n.conns[c].via is .None || n.conns[c].ending is .Some(_) { continue }
         if start_stream(mut n, c, [RESTART_PROTOCOL], .Signaling(ConnId { raw: 0 })) is .Some(s) {
             r.stream = .Some(stream_id(n, c, s))
-            r.at = n.now.saturating_add(RESTART_ANSWER_NS)
+            r.at = n.now.saturating_add(if r.dial_at == 0 { RESTART_OLD_NS } else { RESTART_ANSWER_NS })
         }
         return
     }
-    if n.conns[x].side is .Listener || n.dials.any({ d => d.peer == .Some(peer.clone()) }) { return }
-    if (try start_dial(mut n, .Some(peer), [relayed_addr(n.conns[x].addr)], Named { until: r.until })) is .Ok(_) {
-        // Nobody has asked for it, so nobody is told if it fails.
+    if n.conns[x].side is .Listener || n.now < r.dial_at || n.dials.any({ d => d.peer == .Some(peer.clone()) }) { return }
+    // The relay may still try the peer on a connection that is dead, so the first dial ends early. Later it has another.
+    let patience: u64 = if r.dial_at == 0 { RESTART_OLD_NS } else { RESTART_ANSWER_NS }
+    if (try start_dial(mut n, .Some(peer), [relayed_addr(n.conns[x].addr)], Named { until: std.num.min(r.until, n.now.saturating_add(patience)) })) is .Ok(_) {
+        r.dial_at = n.now.saturating_add(RESTART_DIAL_NS)
+        // Nobody has asked for this dial, so nobody is told if it fails.
         let d: u64 = n.dials.len() - 1
         n.dials[d].quiet = true
     }
@@ -201,9 +267,13 @@ priv fn restart_begin(mut n: Node, c: u64, s: u64, mut r: Restart) -> bool needs
     let x: u64 = r.conn.raw & SLOT_MASK
     let .Some(q) = n.conns[x].quic else { return false }
     let .Some(peer) = n.conns[c].peer.clone() else { return false }
-    let .Some(ips) = call_ips(n) else { return false }
-    let .Some(here) = socket_places(n, q.socket, ips) else { return false }
-    seen_places(n, c, q.socket, mut here)
+    let here: Vec<WebPlace> = []
+    if !Quic.managed_ice() {
+        let .Some(ips) = call_ips(n) else { return false }
+        let .Some(places) = socket_places(n, q.socket, ips) else { return false }
+        here = places
+        seen_places(n, c, q.socket, mut here)
+    }
     let names: Option<(Vec<u8>, Vec<u8>)> = Quic.web_names(q.engine, q.conn)
     if !Quic.web_restart(q.engine, q.conn, n.udp[q.socket].local, peer, here, r.answering, n.now) { return false }
     if !r.answering && names is .Some((own, theirs)) { p2p.multi.put_frame(mut n.conns[c].streams[s].io.tx, names_of(own, theirs)) }

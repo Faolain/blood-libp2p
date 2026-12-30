@@ -1,11 +1,13 @@
-// The Noise handshake, XX_25519_ChaChaPoly_SHA256, for an application that brings its own cryptography or certificate hashes. It only
-// loads for one that does. https://github.com/libp2p/specs/tree/master/noise
-import { bring, bytes, equal, error, isRare, peerIdFromPublicKey, publicKeyFromProtobuf, publicKeyToProtobuf, text } from './values.js'
+// The Noise handshake, XX_25519_ChaChaPoly_SHA256, for an application that brings its own cryptography or certificate hashes, and the draft of
+// it with ML-KEM-768. It only loads for one that does. https://github.com/libp2p/specs/tree/master/noise
+import { bring, bytes, equal, error, invoke, isRare, peerIdFromPublicKey, publicKeyFromProtobuf, publicKeyToProtobuf, text } from './values.js'
 import { Stream } from './stream.js'
 import { fields, message } from './store.js'
 import { reader } from './mss.js'
 import { join } from './util.js'
 import { pureJsCrypto } from './helpers.js'
+import { NOISE_HFS_PROTOCOL_ID } from './init.js'
+import { random } from './host.js'
 
 const none = new Uint8Array()
 const most = 65535
@@ -38,17 +40,31 @@ class Cipher {
   }
 }
 
+// Whoever brings cryptography has none for this, so it is always Blood's: `web_kem`.
+const [encapsulationKey, sealedKem] = [1184, 1088 + tag]
+function kem (op, ...parts) {
+  const data = join(...parts)
+  try {
+    const [status, results] = invoke((e, ...args) => e.web_kem(op, ...args), data)
+    if (status < 0) throw fails('Invalid ML-KEM-768 key')
+    return results
+  } finally { data.fill(0) }
+}
+
 class Handshake {
   #crypto
   #cipher
-  #chain = bytes('Noise_XX_25519_ChaChaPoly_SHA256')
-  #hash = this.#chain
+  #chain
+  #hash
   #own
   #fresh
+  #seed
   #theirs
-  constructor (crypto, prologue, own) {
+  constructor (crypto, prologue, own, hybrid) {
     this.#crypto = crypto
     this.#own = own
+    this.#chain = hybrid ? crypto.hashSHA256(bytes('Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256')) : bytes('Noise_XX_25519_ChaChaPoly_SHA256')
+    this.#hash = this.#chain
     this.#cipher = new Cipher(crypto)
     this.#mix(prologue)
   }
@@ -59,9 +75,16 @@ class Handshake {
     const shared = this.#crypto.generateX25519SharedKey({ static: this.#own, fresh: this.#fresh }[ours].privateKey, this.#theirs[theirs]).subarray(0, 32)
     // A key of low order makes a secret that anybody knows.
     if (shared.every(b => !b)) throw fails('Invalid public key')
-    const [chain, key] = this.#crypto.getHKDF(this.#chain, shared)
+    this.#mixKey(shared)
+  }
+  #mixKey (secret) {
+    const [chain, key] = this.#crypto.getHKDF(this.#chain, secret)
     this.#chain = chain
     this.#cipher = new Cipher(this.#crypto, key)
+  }
+  #mixKem (secret) {
+    this.#mixKey(secret)
+    secret.fill(0)
   }
   seal (data) {
     const sealed = this.#cipher.seal(this.#hash, data)
@@ -84,6 +107,31 @@ class Handshake {
     this.#theirs = { fresh: data.slice(0, 32) }
     this.#mix(this.#theirs.fresh)
     return data.subarray(32)
+  }
+  // The dialer's key for ML-KEM, in the clear like the one before it. All else of the first message comes from no honest peer.
+  sendKem () {
+    this.#seed = random(64)
+    return this.seal(kem(0, this.#seed)[0])
+  }
+  takeKem (data) {
+    if (data.length !== encapsulationKey) throw fails('message has another length than its keys')
+    this.#theirs.kem = this.open(data).slice()
+    return none
+  }
+  // The listener's answer to it, whose secret goes into all that follows
+  sendAnswer () {
+    const [answer, secret] = kem(1, this.#theirs.kem, random(32))
+    const sealed = this.seal(answer)
+    this.#mixKem(secret)
+    return sealed
+  }
+  takeAnswer (data) {
+    if (data.length < sealedKem) throw fails('message is not long enough')
+    // Another ciphertext makes another secret, and what comes next doesn't open.
+    const [secret] = kem(2, this.#seed, this.open(data.slice(0, sealedKem)))
+    this.#seed.fill(0)
+    this.#mixKem(secret)
+    return data.subarray(sealedKem)
   }
   sendStatic () { return this.seal(this.#own.publicKey) }
   takeStatic (data) {
@@ -115,18 +163,20 @@ async function meet (payload, remote, expected) {
 }
 
 async function shake (conn, key, outbound, own, { signal, remotePeer }, muxers) {
-  const { crypto = pureJsCrypto } = own
+  const { crypto = pureJsCrypto, hybrid } = own
+  if (hybrid) await bring('mlkem', !outbound)
   const pair = own.pair ??= own.key.length ? crypto.generateX25519KeyPairFromSeed(own.key) : crypto.generateX25519KeyPair()
   const input = reader(conn, frame)
   const send = async data => { if (!conn.send(framed(data))) await conn.onDrain?.({ signal }) }
-  const state = new Handshake(crypto, own.prologue, pair)
+  const state = new Handshake(crypto, own.prologue, pair, hybrid)
   try {
     const payload = await introduce(key, pair, own.certhashes, muxers)
     let who
     if (outbound) {
-      await send(join(state.sendFresh(), state.seal(none)))
+      await send(join(state.sendFresh(), hybrid ? state.sendKem() : none, state.seal(none)))
       let rest = state.takeFresh(await input.read(signal))
       state.secret('fresh', 'fresh')
+      if (hybrid) rest = state.takeAnswer(rest)
       rest = state.takeStatic(rest)
       state.secret('fresh', 'static')
       who = await meet(state.open(rest), state.remote, remotePeer)
@@ -134,9 +184,11 @@ async function shake (conn, key, outbound, own, { signal, remotePeer }, muxers) 
       state.secret('static', 'fresh')
       await send(join(last, state.seal(payload)))
     } else {
-      state.open(state.takeFresh(await input.read(signal)))
-      const fresh = state.sendFresh()
+      const first = state.takeFresh(await input.read(signal))
+      state.open(hybrid ? state.takeKem(first) : first)
+      let fresh = state.sendFresh()
       state.secret('fresh', 'fresh')
+      if (hybrid) fresh = join(fresh, state.sendAnswer())
       const answer = state.sendStatic()
       state.secret('static', 'fresh')
       await send(join(fresh, answer, state.seal(payload)))
@@ -155,7 +207,7 @@ export async function secure (conn, key, outbound, own, opts = {}, muxers = [], 
   const { sender, receiver, remotePeer, remoteExtensions } = await shake(conn, key, outbound, own, opts, muxers)
   let live = true
   let buf = none
-  const stream = new Stream('', '/noise', conn.direction, {
+  const stream = new Stream('', own.hybrid ? NOISE_HFS_PROTOCOL_ID : '/noise', conn.direction, {
     write (data) {
       for (let at = 0; at < data.length; at += most - tag) {
         if (!conn.send(framed(sender.seal(none, data.slice(at, at + most - tag))))) stream.writableNeedsDrain = true

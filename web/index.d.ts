@@ -36,7 +36,7 @@ export function webRTC(options?: object): (components: Components) => Transport
 export function webRTCDirect(options?: object): (components: Components) => Transport
 export function circuitRelayTransport(options?: object): (components: Components) => Transport
 export function webSockets(options?: object): (components: Components) => Transport
-export { identify, identifyPush, ping, fetch, autoNAT, dcutr, bootstrap, kadDHT, gossipsub, noise, yamux } from './services.js'
+export { identify, identifyPush, ping, fetch, autoNAT, dcutr, bootstrap, kadDHT, gossipsub, noise, noiseHFS, NOISE_HFS_PROTOCOL_ID, yamux } from './services.js'
 export function connectionGater(options?: ConnectionGater): Partial<ConnectionGater>
 
 export type BrowserNode<T extends ServiceMap = ServiceMap> = Libp2p<T>

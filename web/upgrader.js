@@ -1,8 +1,13 @@
 import { error } from './values.js'
 import { Connection } from './connection.js'
 import { peerOf } from './net.js'
+import { security } from './init.js'
 import { select, handle } from './mss.js'
 import { tracked, progress, both, race } from './util.js'
+import { prove } from './unread.js'
+
+// A connection that isn't to be has nobody else to end it. With wrong options it hasn't been used, and the page may try again.
+function drop (maConn, err, { skipEncryption, remotePeer }) { if (maConn.status === 'open' && (!skipEncryption || remotePeer)) maConn.abort(err) }
 
 export class Upgrader {
   #components
@@ -30,9 +35,14 @@ export class Upgrader {
     const id = setTimeout(() => timer.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), this.#init.inboundUpgradeTimeout ?? 10000)
     return Object.assign(both(signal, timer.signal), { clear: () => clearTimeout(id) })
   }
-  async gate (method, ...args) {
-    if (await this.#components.connectionGater[method]?.(...args) === true) throw error('ConnectionInterceptedError', `The multiaddr connection is blocked by gater.${method}`)
+  /** Asks the gater. One that throws, or that hasn't answered when the signal says so, refuses as well. */
+  async gate (method, args, signal) {
+    signal?.throwIfAborted()
+    const asked = async () => this.#components.connectionGater[method]?.(...args)
+    if (await race(asked(), signal) === true) throw error('ConnectionInterceptedError', `The multiaddr connection is blocked by gater.${method}`)
   }
+  // A transport of the page's may give no signal.
+  #patience ({ signal }) { return signal ?? AbortSignal.timeout(this.#init.inboundUpgradeTimeout ?? 10000) }
   async counted (direction, fn) {
     this.count('dials', direction)
     try { return await fn() } catch (err) {
@@ -56,9 +66,12 @@ export class Upgrader {
       await this.counted('inbound', async () => {
         accepted = connectionManager.acceptIncomingConnection(maConn)
         if (!accepted) throw error('ConnectionDeniedError', 'Connection denied')
-        await race(this.gate('denyInboundConnection', maConn), signal)
+        await this.gate('denyInboundConnection', [maConn], signal)
         await this.#upgrade(maConn, 'inbound', { ...opts, signal })
       })
+    } catch (err) {
+      drop(maConn, err, opts)
+      throw err
     } finally {
       signal.clear()
       if (accepted) connectionManager.afterUpgradeInbound()
@@ -67,12 +80,15 @@ export class Upgrader {
   async upgradeOutbound (maConn, opts = {}) {
     return this.counted('outbound', async () => {
       const peer = peerOf(maConn.remoteAddr)
-      if (peer) await race(this.gate('denyOutboundConnection', peer, maConn), opts.signal)
-      return this.#upgrade(maConn, opts.initiator === false ? 'inbound' : 'outbound', opts)
+      if (peer) await this.gate('denyOutboundConnection', [peer, maConn], this.#patience(opts))
+      return await this.#upgrade(maConn, opts.initiator === false ? 'inbound' : 'outbound', opts)
+    }).catch(err => {
+      drop(maConn, err, opts)
+      throw err
     })
   }
   // The node's own Noise and Yamux carry its services once they are what the page prefers. Anything else runs in the page.
-  get standard () { return [this.#encrypters, this.#muxers].every(map => map.values().next().value?.standard === true) }
+  get standard () { return security(this.#encrypters.values()).standard && this.#muxers.values().next().value?.standard === true }
   async #upgrade (maConn, direction, opts) {
     const { metrics, connectionProtector, engine, peerId } = this.#components
     metrics?.trackMultiaddrConnection(maConn)
@@ -85,14 +101,18 @@ export class Upgrader {
     if (!opts.skipEncryption) secured = await this.#encrypt(raw, direction, { ...opts, remotePeer: expected })
     else if (!opts.remotePeer) throw error('InvalidMultiaddrError', `${direction} connection that skipped encryption must have a peer id`)
     const { connection: stream, remotePeer } = secured
-    const refuse = err => { maConn.abort(err); throw err }
-    if (expected && !opts.skipEncryption && !expected.equals(remotePeer)) refuse(error('UnexpectedPeerError', `Expected remote peer ${expected} but connected to ${remotePeer}`))
-    if (remotePeer.equals(peerId)) refuse(error('InvalidPeerIdError', 'Can not dial self'))
+    if (expected && !opts.skipEncryption && !expected.equals(remotePeer)) throw error('UnexpectedPeerError', `Expected remote peer ${expected} but connected to ${remotePeer}`)
+    if (remotePeer.equals(peerId)) throw error('InvalidPeerIdError', 'Can not dial self')
     const deny = direction === 'inbound' ? 'denyInbound' : 'denyOutbound'
-    await this.gate(deny + 'EncryptedConnection', remotePeer, maConn)
+    const signal = this.#patience(opts)
+    await this.gate(deny + 'EncryptedConnection', [remotePeer, maConn], signal)
     const factory = opts.muxerFactory ?? secured.streamMuxer ?? await this.#multiplex(stream, direction, opts)
     const muxer = factory?.createStreamMuxer(stream)
-    await this.gate(deny + 'UpgradedConnection', remotePeer, maConn)
+    await this.gate(deny + 'UpgradedConnection', [remotePeer, maConn], signal)
+    // The gater may have ended it by itself.
+    if (['closing', 'closed', 'aborted'].includes(maConn.status)) throw error('ConnectionClosedError')
+    // Everything that this peer leaves unread counts together from here on.
+    for (const part of [maConn, muxer]) part?.[prove]?.(remotePeer.toMultihash().bytes)
     return this.open({ id, direction, maConn, stream, muxer, remotePeer, cryptoProtocol: secured.protocol, limits: opts.limits })
   }
   // Tells the node about a connection that is ready.

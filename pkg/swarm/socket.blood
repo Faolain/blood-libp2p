@@ -13,6 +13,9 @@ pub shareable service SockCalls {
     /// Before protocol traffic (0 outbound, 1 inbound), then before opening
     /// the authenticated connection (2, 3). Same decisions as dial_gate.
     fn upgrade_gate(_id: u64, _stage: u32, _addr: p2p.multi.Multiaddr, _peer: Option<p2p.peer.PeerId>) -> i32 { 1 }
+    /// Before we take a connection that `relay` brings on stream `stream` of connection `id`, from `peer`, or so the relay says. Same
+    /// decisions as dial_gate. Only that peer can complete the handshake then.
+    fn relayed_gate(_id: u64, _stream: u64, _relay: p2p.peer.PeerId, _peer: p2p.peer.PeerId) -> i32 { 1 }
     /// Signs `text` with our Ed25519 key into `out`, for connection `id`: 1, or 0 while it isn't done, or less if it can't be. This and
     /// the next two are only called with `outside_keys`.
     fn sign(_id: u64, _text: [u8], mut _out: [u8]) -> i32 { -1 }

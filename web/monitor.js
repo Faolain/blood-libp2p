@@ -1,4 +1,4 @@
-import { lastMoved, heardOn } from './connection.js'
+import { lastMoved, heardOn, revives } from './connection.js'
 import { bytes, error } from './values.js'
 import { random } from './host.js'
 import { both } from './util.js'
@@ -90,6 +90,8 @@ export class ConnectionMonitor {
           // On a slow line a ping waits behind the data of the others. While that moves the peer is alive, and if it stops, the next ping tells.
           // After a loss WebRTC may hand nothing on for seconds, but packets still come: more than a ping alone would bring from a page that hangs.
           if (err.name === 'TimeoutError' && (lastMoved(conn) >= start || await heardOn(conn) - await before > 2048)) return
+          // It has lost its path a moment ago, and a restart is under way.
+          if (err.name === 'TimeoutError' && revives(conn)) return
           // The page is pinging this peer itself.
           if (err.name === 'TooManyOutboundProtocolStreamsError') return
           if (this.#init.abortConnectionOnPingFailure) conn.abort(err)

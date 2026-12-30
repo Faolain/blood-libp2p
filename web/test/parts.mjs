@@ -191,6 +191,8 @@ const ways = [
   ['keys', 'p2p.peer.PublicKey.verify', 'p2p.peer.rsa_verify', 'has_rare_keys'],
   ['keys', 'p2p.peer.Keypair.sign', 'p2p.peer.ecdsa_sign', 'has_rare_keys'],
   ['tools', 'p2p.web.noise', 'p2p.web.run_secure', 'has_tools'],
+  ['mlkem', 'p2p.web.kem', 'p2p.web.run_kem', 'has_hybrid'],
+  ['mlkem', 'p2p.noise.Handshake.wipe', 'p2p.noise.Handshake.wipe_kem', 'has_hybrid'],
   ['gossipsub', 'p2p.swarm.Node.poll', 'p2p.swarm.gossip_tick', 'is_gossiping'],
   ['gossipsub', 'p2p.swarm.handle', 'p2p.swarm.gossip_read', 'has_gossipsub'],
   ['kad-dht', 'p2p.web.service', 'p2p.web.dht_call', 'has_dht'],

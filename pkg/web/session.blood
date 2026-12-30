@@ -8,6 +8,11 @@ priv shareable extern service Sessions {
     fn call(engine: u64, answering: u32) -> u64 = "web_call";
     fn signal(conn: u64, kind: u32, data: [u8]) = "web_signal";
     fn control(conn: u64, mut data: [u8]) -> i32 = "web_control";
+    // Begins an ICE restart: 0 for one that we ask for, 1 for the peer's, 2 for the peer's unless ours is under way. 1 if it goes ahead
+    fn restart(conn: u64, how: u32) -> i32 = "web_restart";
+    fn forgo(conn: u64) = "web_forgo";
+    // The ICE names of a call, ours and the peer's, with a colon between
+    fn names(conn: u64, mut data: [u8]) -> i32 = "web_names";
     fn next(engine: u64) -> u64 = "web_next";
     // Keeps back what else the peer does, but not its end.
     fn hold(conn: u64, on: u32) = "web_hold";
@@ -103,6 +108,8 @@ priv fn session_event(mut e: Engine, bits: u64) -> Option<p2p.swarm.QuicEvent> n
     let id = (bits & 0xffff_ffff) >> 4
     let kind = bits & 15
     if kind == 8 { return .Some(.Signal { conn }) }
+    if kind == 11 { return .Some(.Quiet { conn }) }
+    if kind == 12 || kind == 13 { return .Some(.Restarted { conn, ok: kind == 12 }) }
     if kind == 9 && e.calls.remove(conn) is .Some((peer, inbound)) {
         // The relayed connection that brought the certificate's hash has proven it.
         Sessions.proven(conn, peer.view_bytes())
@@ -212,6 +219,24 @@ priv layer Transport: p2p.swarm.Quic needs { p2p.swarm.Quic, Sessions, Host } {
             if n <= 0 { break }
             tx.push_bytes(buf[0..n.to_u64()])
         }
+    }
+    fn signal_ended(_engine: u64, conn: u64, _now: u64) { Sessions.signal(conn, 98, []) }
+    fn web_restart(engine: u64, conn: u64, _local: std.sys.SocketAddr, peer: p2p.peer.PeerId, _here: Vec<p2p.swarm.WebPlace>, answering: bool, _now: u64) -> bool {
+        if !answering { return Sessions.restart(conn, 0) == 1 }
+        // Of two at once, that of the greater ID goes on.
+        let e = std.hot.box_take<Engine>(engine)
+        let greater = std.bytes.cmp(e.key.peer_id().to_bytes(), peer.to_bytes()) == std.Ordering.Greater
+        std.hot.box_put(engine, move e)
+        Sessions.restart(conn, if greater { 2 } else { 1 }) == 1
+    }
+    fn web_forgo(_engine: u64, conn: u64) { Sessions.forgo(conn) }
+    fn web_names(_engine: u64, conn: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let buf: [u8; 513] = [0; 513]
+        let n = Sessions.names(conn, mut buf).to_u64()
+        let at: u64 = 0
+        while at < n && buf[at] != ':' { at += 1 }
+        if at >= n { return .None }
+        .Some((buf[0..at].to_vec(), buf[at + 1..n].to_vec()))
     }
     fn poll(engine: u64, _now: u64, _unix_s: u64) -> Option<p2p.swarm.QuicEvent> {
         // The swarm goes on asking the place of an engine that it has stopped.

@@ -295,6 +295,8 @@ pub service Quic {
     /// A new way for a call that is up, over a new signaling stream, which works like the first. We ask for it, or take what
     /// `peer` asks, who again must have been proven.
     fn web_restart(_engine: u64, _conn: u64, _local: std.sys.SocketAddr, _peer: p2p.peer.PeerId, _here: Vec<WebPlace>, _answering: bool, _now: u64) -> bool { false }
+    /// Nobody restarts a call that is [[QuicEvent]]`.Quiet`: the program doesn't, or the peer can't.
+    fn web_forgo(_engine: u64, _conn: u64) {}
     /// What tells a call, as it is now, from others with the same peer: our name for it, and the peer's
     fn web_names(_engine: u64, _conn: u64) -> Option<(Vec<u8>, Vec<u8>)> { .None }
     // Streams to TURN servers over TCP and TLS, for calls. The engine numbers them.

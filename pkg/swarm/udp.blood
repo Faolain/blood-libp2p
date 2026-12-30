@@ -250,7 +250,7 @@ priv fn dial_quic(mut n: Node, dial: u64, addr: p2p.multi.Multiaddr, expect: Opt
         .WebRtc => Quic.web_dial(engine, n.udp[u].local, to, certhashes(addr), expect, n.now)
     }
     let .Some(conn) = begun else { return .Some(.ConnectFailed) }
-    let c: u64 = place(mut n, -1, .Some(QuicRef { socket: u, engine, conn, kind }), .Dialer, addr, .None, dial, .None, [0; 32], .None)
+    let c: u64 = place(mut n, -1, .Some(QuicRef { socket: u, engine, conn, kind }), .Dialer, addr, expect, dial, .None, [0; 32], .None)
     n.conns[c].bound = kind is .Quic && n.udp[u].addr is .Some(_)
     n.udp[u].by_conn.insert(conn, c)
     .None
@@ -334,6 +334,7 @@ priv fn on_quic(mut n: Node, u: u64, move e: QuicEvent) needs { Quic } {
         .Stream { conn, event } => {
             let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
             n.conns[c].inbox.push_back(event)
+            n.conns[c].spoke = true
             wake(mut n, c)
         }
         .Datagram { conn, bytes } => {
@@ -356,10 +357,13 @@ priv fn on_quic(mut n: Node, u: u64, move e: QuicEvent) needs { Quic } {
         }
         .Signal { conn } => {
             let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
-            let on: Option<StreamId> = if n.conns[c].call is .Some(k) { .Some(k.stream) } else if n.restarts.is_empty() || !has_restarting() { .None } else { restart_stream(n, conn_id(n, c)) }
+            let on: Option<StreamId> = if n.conns[c].call is .Some(k) { .Some(k.stream) } else if n.restarts.is_empty() || !has_transports() { .None } else { restart_stream(n, conn_id(n, c)) }
             if on is .Some(id) && stream_at(n, id) is .Some((oc, os)) { wake_stream(mut n, oc, os) }
         }
-        .Quiet { conn } => if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) { want_restart(mut n, c) }
+        .Quiet { conn } => {
+            if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) && want_restart(mut n, c) { return }
+            Quic.web_forgo(n.udp[u].engine, conn)
+        }
         .Restarted { conn, ok } => if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) { restarted(mut n, c, ok) }
         .Closed { conn, fault } => {
             let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }

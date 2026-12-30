@@ -176,6 +176,14 @@ export function sessions (view, wake, enabled, invoke) {
       web_signal (id, kind, p, n) {
         live.get(id)?.signal(kind, new TextDecoder().decode(view(p, n)))
       },
+      web_restart: (id, how) => Number(!!live.get(id)?.restart?.(how)),
+      web_forgo (id) { live.get(id)?.forgo?.() },
+      web_names (id, p, n) {
+        const data = new TextEncoder().encode(live.get(id)?.names?.() ?? '')
+        if (data.length > n) return 0
+        view(p, n).set(data)
+        return data.length
+      },
       web_control (id, p, n) {
         const data = live.get(id)?.controls.shift()
         if (!data || data.length > n) return 0
@@ -198,7 +206,8 @@ export function sessions (view, wake, enabled, invoke) {
       web_hold (id, on) { if (live.has(id)) live.get(id).held = on === 1 },
       web_stream (id) {
         const s = live.get(id)
-        if (!s || s.failed) return 0n
+        // A peer that opens too many loses the connection. We just go without.
+        if (!s || s.failed || s.streams.size >= 256) return 0n
         return attach(s, s.wt.createBidirectionalStream(), false)
       },
       web_put (id, stream, p, n) {

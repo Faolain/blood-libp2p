@@ -16,6 +16,7 @@ pub fn secure(role: u32, kind: u32, key: [u8], expected: [u8], own: [u8], prolog
     if has_tools() { start_secure(role, kind, key, expected, own, prologue, muxers) } else { 0 }
 }
 
+@inline(never)
 priv fn start_secure(role: u32, kind: u32, key: [u8], expected: [u8], own: [u8], prologue: [u8], muxers: [u8]) -> u64 needs { Host } {
     let t: p2p.peer.KeyType = match kind {
         0 => .Rsa
@@ -30,17 +31,24 @@ priv fn start_secure(role: u32, kind: u32, key: [u8], expected: [u8], own: [u8],
     let .Ok(pair) = try p2p.peer.Keypair.from_data(t, key) else { return 0 }
     let .Ok(names) = try std.text.from_utf8_slice(muxers) else { return 0 }
     let cfg = p2p.noise.Config { key: pair, expect, muxers: if names.is_empty() { [] } else { names.split("\n") } }
-    let options = p2p.noise.Options { prologue: prologue.to_vec() }
+    let options = p2p.noise.Options { prologue: prologue.to_vec(), hybrid: role & 2 != 0 }
+    if options.hybrid && !p2p.noise.has_hybrid() { return 0 }
     if own.len() == 32 {
         let known: [u8; 32] = [0; 32]
         for i in 0..32 { known[i] = own[i] }
         options.static_key = .Some(known)
     }
-    let channel = p2p.noise.Channel.with_options(if role == 0 { .Listener } else { .Dialer }, move cfg, move options, seed)
+    let channel = p2p.noise.Channel.with_options(if role & 1 == 0 { .Listener } else { .Dialer }, move cfg, move options, seed)
     let tx = std.bytes.Bytes.new()
     if (try channel.start(mut tx)).is_err() { return 0 }
     Host.result(tx)
-    std.hot.box_new(Secure { channel })
+    match std.hot.try_box_new(Secure { channel }) {
+        .Ok(raw) => raw
+        .Err(s) => {
+            s.channel.close()
+            0
+        }
+    }
 }
 
 /// How many whole messages there are
@@ -110,6 +118,44 @@ priv fn run_secure(raw: u64, op: u32, data: [u8]) -> i32 needs { Host } {
     code
 }
 
+/// ML-KEM-768 for the Noise that the page runs by itself. `op` 0 makes the encapsulation key of a seed of 64 bytes, 1 encapsulates for the key at
+/// the start of `data` with the 32 random bytes after it, and 2 opens the ciphertext that follows the seed. -1 if `data` can't be right.
+@export("web_kem")
+pub fn kem(op: u32, data: [u8]) -> i32 needs { Host } {
+    if p2p.noise.has_hybrid() { run_kem(op, data) } else { -1 }
+}
+
+@inline(never)
+priv fn run_kem(op: u32, data: [u8]) -> i32 needs { Host } {
+    let shared: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut shared)
+    if op == 1 {
+        if data.len() != p2p.mlkem.MLKEM768_EK_LEN + 32 { return -1 }
+        let .Ok(key) = try p2p.mlkem.Mlkem768EncapsKey.from_bytes(data[0..p2p.mlkem.MLKEM768_EK_LEN]) else { return -1 }
+        let m: [u8; 32] = [0; 32]
+        defer std.mem.volatile_zero(mut m)
+        let _ = std.slice.copy_bytes(mut m, data[p2p.mlkem.MLKEM768_EK_LEN..])
+        let sealed: [u8; 1088] = [0; 1088]
+        p2p.mlkem.mlkem768_encaps_deterministic_into(key, m, mut sealed, mut shared)
+        Host.result(sealed)
+        Host.result(shared)
+        return 0
+    }
+    if data.len() != 64 + if op == 0 { 0 } else { p2p.mlkem.MLKEM768_CT_LEN } { return -1 }
+    let seed: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut seed)
+    let _ = std.slice.copy_bytes(mut seed, data[0..64])
+    let key = p2p.mlkem.Mlkem768DecapsKey.from_seed(seed)
+    defer key.wipe()
+    if op == 0 {
+        Host.result(key.encaps_key().to_bytes())
+        return 0
+    }
+    if (try p2p.mlkem.mlkem768_decaps_into(key, data[64..], mut shared)).is_err() { return -1 }
+    Host.result(shared)
+    0
+}
+
 priv struct Mux {
     session: p2p.yamux.Session
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -122,7 +168,7 @@ pub fn mux(role: u32, settings: [u8]) -> u64 {
     cfg.ack_backlog = 1024
     cfg.max_total_window = std.num.max(cfg.max_total_window, 256 * cfg.max_window.to_u64())
     let session = p2p.yamux.Session.new(if role == 0 { .Listener } else { .Dialer }, cfg)
-    std.hot.box_new(Mux { session })
+    match std.hot.try_box_new(Mux { session }) { .Ok(raw) => raw, .Err(_) => 0 }
 }
 
 priv fn step_mux(mut m: Mux, op: u32, id: u32, data: [u8], mut tx: std.bytes.Bytes) -> i32 needs { Host } fails { p2p.yamux.Error } {

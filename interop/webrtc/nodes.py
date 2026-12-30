@@ -8,7 +8,7 @@ they reach the relay: tcp or quic. ROUNDS=N repeats each trial. SHOW=1 prints wh
     turn       both routers are strict, and the TURN server that the call goes over is killed. A second one is there
     healthy    nothing happens, for comparison
     without    like `moved`, but restarts are off: the transfer must fail
-    one-sided  like `moved`, but only the caller restarts: the other refuses the stream, and the transfer must fail
+    one-sided  like `moved`, but only the caller restarts: the other never said that it does, and the transfer must fail
     js         the caller restarts, js-libp2p doesn't, and nothing happens: a ping works as ever"""
 import json, os, queue, re, subprocess, sys, threading, time
 import calls, nat, routers

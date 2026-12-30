@@ -163,7 +163,8 @@ export default function (mark, { rows, packages, exported }) {
   shown('GossipsubOpts', 'maxOutboundBufferSize', 'wire: deaf peer, deaf peer and short buffer')
   shown('GossipsubOpts', 'metricsTopicStrToLabel', 'given: gossipsub counted as it is, gossipsub judged as it is')
   differs('GossipsubOpts', 'metricsRegister', 'Gets what became of messages, the meshes, the peers and their scores, under the same names. The other metrics are about the insides of js-libp2p, such as the sizes of its caches (d)')
-  missing('GossipsubOpts', 'messageCache', 'The cache is in Blood. The class that js-libp2p wants here is not exported, so a page can hardly have one. It is ignored with a warning (c)')
+  known('GossipsubOpts', 'messageCache')
+  mark('GossipsubOpts', 'messageCache', 'The type is a class with private fields, `MessageCache`, that no entry point of the package exports. `mcacheLength` and `mcacheGossip` set the size of the cache in both. If given anyway, it is ignored with a warning', 'internal to js-libp2p')
   shown('GossipSub', 'getTopics', 'pubsub: mesh')
 
   // The DHT

@@ -104,9 +104,9 @@ pub struct Config {
     /// others needs no setting. `punch_private` goes for calls too.
     pub webrtc: bool = false
     /// Whether to give a call a new path when its own has died, because this machine or the peer has moved, a router has
-    /// forgotten it or a TURN server is gone. Streams go on where they were. Both sides need it, and only this implementation has
-    /// it: no other has a way to restart a call, and they refuse the protocol. The one who called connects to
-    /// the peer through the relay again for this, which shows as a relayed connection.
+    /// forgotten it or a TURN server is gone. Streams go on where they were. Both sides need it, and Identify,
+    /// which says so. Only this implementation has it, and nobody else is asked. The one who called connects to the peer through
+    /// the relay again for this, which shows as a relayed connection. Pages have it on (web/README.md).
     pub webrtc_restart: bool = false
     /// STUN servers that calls ask for our address outside a NAT, at most four. Nobody is asked by default.
     pub stun_servers: Vec<std.sys.SocketAddr> = []
@@ -452,6 +452,8 @@ pub struct Node {
     priv asked_web: bool
     /// Calls that get another path
     priv restarts: Vec<Restart>
+    /// Connections that may be dead
+    priv doubts: Vec<Doubt>
     priv relay_waits: Vec<RelayWait>
     /// Relayed connections on their way to direct ones, dials planned with a peer, and where peers see us
     priv climbs: Vec<Climb>
@@ -549,6 +551,7 @@ pub fn Node.new(move config: Config, seed: [u8; 32]) -> Node needs { std.sys.Pol
         calls: []
         asked_web: false
         restarts: []
+        doubts: []
         relay_waits: []
         climbs: []
         punches: []

@@ -17,7 +17,7 @@ priv struct Score { made: u64 = 0, met: u64 = 0, failed: u64 = 0, acted: u64 = 0
 /// The address of guest `i`, spread over many networks as real peers are
 priv fn guest_ip(i: u64) -> str { "${45 + i % 8}.${i / 8 % 251}.${i / 2008 % 251}.${1 + i / 504_008 % 250}" }
 
-priv fn churn(a: Args) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+priv fn churn(a: Args) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, p2p.swarm.SockCalls, p2p.swarm.Quic, Heap } fails { Stop } {
     let to: Vec<p2p.multi.Multiaddr> = [address(x)? for x in parts(a.to)]
     if to.is_empty() || a.rate == 0 { fail stop("--to and --rate are needed") }
     let stopping = std.sys.Signals.open([.Term, .Int]) catch { _ => fail stop("no signals") }
@@ -28,6 +28,7 @@ priv fn churn(a: Args) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys
     let (next_at, say_at): (u64, u64) = (start, start + a.every * 1000 * MS)
     let s: Score = Score {}
     let guests: Vec<Guest> = []
+    let rested: u64 = 0
     // Another run gets other addresses.
     let base: u64 = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 * 64
     loop {
@@ -35,7 +36,12 @@ priv fn churn(a: Args) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys
         let over: bool = now >= end || (a.count > 0 && s.made >= a.count) || (std.sys.Signals.try_recv(stopping) ?? .None) is .Some(_)
         if over && guests.is_empty() { break }
         if over { end = std.num.min(end, now) }
-        if !over && now >= next_at && guests.len() < a.most {
+        let resting: bool = a.rest > 0 && s.made >= rested + a.rest
+        if resting && guests.is_empty() {
+            rested = s.made
+            say("{\"rest\":true,\"t\":${(now - start) / (1000 * MS)},\"made\":${s.made},\"failed\":${s.failed},${heap_line()}}")
+        }
+        if !over && !resting && now >= next_at && guests.len() < a.most {
             next_at = std.num.max(next_at + gap, now.saturating_sub(1000 * MS))
             if (try guest(a, to[s.made % to.len()], base + s.made, s.made, now)) is .Ok(g) { guests.push(g) } else { s.failed += 1 }
             s.made += 1
@@ -51,11 +57,18 @@ priv fn churn(a: Args) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys
         }
         if now >= say_at {
             say_at = now + a.every * 1000 * MS
-            say("{\"t\":${(now - start) / (1000 * MS)},\"made\":${s.made},\"met\":${s.met},\"failed\":${s.failed},\"acted\":${s.acted},\"here\":${guests.len()}}")
+            say("{\"t\":${(now - start) / (1000 * MS)},\"made\":${s.made},\"met\":${s.met},\"failed\":${s.failed},\"acted\":${s.acted},\"here\":${guests.len()},${heap_line()}}")
         }
         std.sys.Clock.sleep(std.time.millis(2))
     }
     say("{\"end\":true,\"made\":${s.made},\"met\":${s.met},\"failed\":${s.failed},\"acted\":${s.acted}}")
+}
+
+/// What the allocator says, for a line of JSON
+priv fn heap_line() -> str needs { Heap } {
+    let heap: [u64; 3] = [0; 3]
+    Heap.heap(mut heap)
+    "\"heap_used\":${heap[0]},\"heap_size\":${heap[1]}"
 }
 
 priv fn guest(a: Args, to: p2p.multi.Multiaddr, i: u64, turn: u64, now: u64) -> Guest needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {

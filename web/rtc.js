@@ -8,6 +8,15 @@ const CREDIT_MOST = 1048576
 // lines of an offer that it doesn't know into its answer.
 const ATTRIBUTE = kind => `a=blood-libp2p-credit-${kind ? 'answer' : 'offer'}:`
 const UNREAD = 16777216
+// How long a call whose path has died may wait for another one, from the last sign on. A page that has moved is back at its relay after about
+// 7 seconds in Firefox, and the dial that finds it there may have to wait for one before.
+const PATIENCE = 10000
+// The same limits as in pkg/webrtc/restart.blood: a peer may begin five restarts in a row and then one every thirty seconds.
+const RESTART_COST = 30000
+const RESTARTS = 5
+const RESTART_TIME = 10000
+// How long a restart may go on for that the peer has joined, when the call would end otherwise
+const RESTART_GRACE = 4000
 
 // Contents of a stream that the swarm has not taken, as a stream's reader.
 function store (unread, taken, overrun) {
@@ -232,10 +241,13 @@ function connect (s, options, addr, answering, controls, incoming, lost, invoke)
     if (dc.label === 'init') { dc.close(); return }
     incoming(channel(dc), true)
   }
+  let renewal
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') lost()
+    if (pc.connectionState === 'closed' || (pc.connectionState === 'failed' && !s.established)) lost()
+    else if (s.established) renewal.state(pc.connectionState)
     if (!addr && pc.connectionState === 'connected' && !s.established) {
       s.established = true
+      renewal = renewing(s, pc, answering, controls, lost, encode)
       // A dialer that opens nothing by itself still has to be answered.
       if (answering) setTimeout(started, 1000)
       controls(9)
@@ -247,7 +259,10 @@ function connect (s, options, addr, answering, controls, incoming, lost, invoke)
     return sum
   }
   s.wt = {
-    close: () => pc.close(),
+    close () {
+      renewal?.stop()
+      pc.close()
+    },
     async createBidirectionalStream () {
       // ICE/DTLS can be connected while SCTP is still starting. WebKit never
       // tells of the opening of a channel that is being created at the very
@@ -276,7 +291,8 @@ function connect (s, options, addr, answering, controls, incoming, lost, invoke)
     send(kind, desc.sdp + credit)
     await pc.setLocalDescription(desc)
   }
-  pc.onicecandidate = ({ candidate }) => { if (candidate) send(2, JSON.stringify(candidate)) }
+  // The stream for them is over once we are connected. A restart brings another.
+  pc.onicecandidate = ({ candidate }) => { if (candidate && (!s.established || renewal.busy())) send(2, JSON.stringify(candidate)) }
   let chain = Promise.resolve()
   if (answering) {
     setup = new Promise(resolve => { started = () => { setup = undefined; resolve() } })
@@ -290,6 +306,8 @@ function connect (s, options, addr, answering, controls, incoming, lost, invoke)
     chain = pc.createOffer().then(describe).catch(lost)
   }
   s.signal = (kind, value) => {
+    if (s.established) return renewal.signal(kind, value)
+    if (kind === 98) return
     chain = chain.then(async () => {
       if (s.closed) return
       if (kind === 2) {
@@ -297,9 +315,152 @@ function connect (s, options, addr, answering, controls, incoming, lost, invoke)
         return
       }
       if (kind !== (answering ? 0 : 1) || pc.remoteDescription) throw Error('Unexpected signaling message')
+      s.said = value
       s.credit = Number(value.split(ATTRIBUTE(kind))[1]?.split('\r')[0]) || undefined
       await pc.setRemoteDescription({ type: answering ? 'offer' : 'answer', sdp: value })
       if (answering) await describe(await pc.createAnswer())
     }).catch(lost)
+  }
+}
+
+// ICE restarts of a call that is up: another path, on which DTLS, SCTP and all streams go on. The swarm decides whether there is one and
+// brings the signaling stream (pkg/swarm/restart.blood), as only it knows whether the peer can do it.
+function renewing (s, pc, answering, controls, lost, encode) {
+  const part = desc => /^a=setup:(\w+)/m.exec(desc)?.[1] === 'active' ? 1 : 2
+  const ufrag = desc => /^a=ice-ufrag:(\S+)/m.exec(desc?.sdp ?? desc)?.[1]
+  // The local description loses this when we restart by ourselves.
+  const own = part(pc.localDescription?.sdp)
+  // What the peer said at first, and its part in DTLS, stand for as long as the connection does.
+  const first = new TextEncoder().encode(s.said)
+  const theirs = () => answering ? 3 - own : part(s.said)
+  let names, round, giving
+  let chain = Promise.resolve()
+  let [hope, calm, paid] = [0, 0, 0]
+  const settled = () => { names = ufrag(pc.currentLocalDescription) + ':' + ufrag(pc.currentRemoteDescription) }
+  settled()
+
+  // Asks the swarm for a restart. It says `forgo` if there can be none, and then all is as if we hadn't asked.
+  function quiet () {
+    hope = performance.now() + PATIENCE
+    controls(11)
+  }
+  // It tells of changed speeds too, and only some browsers have the type.
+  const link = globalThis.navigator?.connection
+  let type = link?.type
+  const changed = () => {
+    if (link.type === type) return
+    type = link.type
+    if (type !== 'none') quiet()
+  }
+  globalThis.addEventListener?.('online', quiet)
+  // The connection ends when the time is up, as without us. Only a restart that the peer has joined may still finish.
+  function judge () {
+    clearTimeout(giving)
+    if (pc.connectionState === 'connected') return
+    // Firefox takes DTLS and the channels down when it gives up. In others they wait for another path.
+    if (pc.connectionState === 'failed' && pc.sctp?.transport?.state === 'failed') return lost()
+    const left = Math.max(hope, round?.heard + RESTART_GRACE || 0) - performance.now()
+    if (left > 0) giving = setTimeout(judge, left)
+    else lost()
+  }
+  link?.addEventListener?.('change', changed)
+
+  const pair = async () => {
+    const all = [...(await pc.getStats()).values()]
+    const id = all.find(x => x.type === 'transport')?.selectedCandidatePairId
+    return all.find(x => x.type === 'candidate-pair' && (id ? x.id === id : x.selected))
+  }
+  function over (r, ok) {
+    if (round !== r || s.closed) return
+    round = undefined
+    clearTimeout(r.timer)
+    if (ok) settled()
+    else chain = chain.then(() => round || pc.signalingState !== 'have-local-offer' ? undefined : pc.setLocalDescription({ type: 'rollback' })).catch(() => {})
+    controls(ok ? 12 : 13)
+    if (hope) judge()
+  }
+  const next = (r, step) => { chain = chain.then(() => round === r && !s.closed ? step() : undefined).catch(() => over(r, false)) }
+  async function tell (r, desc) {
+    if (round !== r || s.closed) return
+    controls(8, encode(desc.type === 'offer' ? 5 : 6, desc.sdp)[0])
+    await pc.setLocalDescription(desc)
+  }
+  const add = async text => { try { await pc.addIceCandidate(JSON.parse(text)) } catch {} }
+  // The new path is there once another pair than the last is in use.
+  async function watch (r, old) {
+    while (round === r && !s.closed) {
+      const now = await pair().catch(() => {})
+      if (['connected', 'completed'].includes(pc.iceConnectionState) && now?.state === 'succeeded' && now.id !== old?.id) return over(r, true)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+  // `how` as in pkg/web/session.blood
+  s.restart = how => {
+    const now = performance.now()
+    if (s.closed || (round && (!how || (how === 2 && !round.answering && !round.heard)))) return false
+    if (how) {
+      paid = Math.max(paid, now) + RESTART_COST
+      if (paid > now + RESTARTS * RESTART_COST) {
+        paid -= RESTART_COST
+        return false
+      }
+    }
+    clearTimeout(round?.timer)
+    const r = round = { answering: !!how, held: [], words: 0 }
+    r.timer = setTimeout(() => over(r, false), RESTART_TIME)
+    s.controls.length = 0
+    next(r, async () => {
+      if (pc.signalingState === 'have-local-offer') await pc.setLocalDescription({ type: 'rollback' })
+      if (!how) await tell(r, await pc.createOffer({ iceRestart: true }))
+    })
+    return true
+  }
+  s.forgo = () => {
+    hope = 0
+    clearTimeout(giving)
+    if (pc.connectionState === 'failed') lost()
+  }
+  s.names = () => names
+  /** Whether the silence of this call has a reason that may soon be over */
+  s.reviving = () => !!round || performance.now() < Math.max(hope, calm)
+  return {
+    // More of them than the swarm takes would end the call.
+    busy: () => !!round && s.controls.length < 48,
+    state (now) {
+      if (now === 'connected' && hope) {
+        hope = 0
+        calm = performance.now() + 5000
+      }
+      // Some browsers skip the first of the two. The second is where they would have ended it.
+      if (now === 'disconnected' || (now === 'failed' && !hope)) quiet()
+      if (hope) judge()
+    },
+    signal (kind, value) {
+      const r = round
+      if (!r || (kind === 98 && r.heard)) return
+      next(r, async () => {
+        if (kind === 98) return r.heard || over(r, false)
+        if (kind === 2) {
+          if (++r.words <= 64) r.heard ? await add(value) : r.held.push(value)
+          return
+        }
+        if (r.heard || kind !== (r.answering ? 0 : 1)) throw Error('Unexpected signaling message')
+        r.heard = performance.now()
+        const fresh = new TextEncoder().encode(value)
+        const text = new TextDecoder().decode(encode(12, Uint8Array.of(...first, ...fresh), Uint8Array.of(r.answering ? 0 : theirs(), first.length >> 8, first.length & 255))[0])
+        if (ufrag(text) === ufrag(pc.currentRemoteDescription)) throw Error('Not a restart')
+        const old = await pair()
+        await pc.setRemoteDescription({ type: r.answering ? 'offer' : 'answer', sdp: text })
+        if (r.answering) await tell(r, await pc.createAnswer())
+        for (const c of r.held) await add(c)
+        watch(r, old)
+      })
+    },
+    stop () {
+      clearTimeout(giving)
+      clearTimeout(round?.timer)
+      globalThis.removeEventListener?.('online', quiet)
+      link?.removeEventListener?.('change', changed)
+    }
   }
 }

@@ -4,9 +4,9 @@ import { error, multiaddr, peerIdFromMultihash, peerIdFromString } from './value
 import { message, fields } from './store.js'
 import { messages, write, during } from './frames.js'
 import { RELAY_V2_HOP_CODEC } from './interface.js'
-import { Stream } from './stream.js'
+import { Carrier } from './stream.js'
 import { peerOf } from './net.js'
-import { progress } from './util.js'
+import { progress, race } from './util.js'
 
 const LONGEST = 65536
 const OK = 100
@@ -81,7 +81,7 @@ function carried (stream, remoteAddr, localAddr, input, limit) {
   const count = n => { if (left !== undefined) left = left > n ? left - BigInt(n) : 0n }
   // The swarm may be what writes here, and it can't be called back before it is done.
   const later = fn => Promise.resolve().then(fn).catch(err => stream.abort(err))
-  const conn = new Stream('', stream.protocol, stream.direction, {
+  const conn = new Carrier('', stream.protocol, stream.direction, {
     write (data) {
       const copy = data.slice()
       count(copy.length)
@@ -97,7 +97,10 @@ function carried (stream, remoteAddr, localAddr, input, limit) {
     conn.onData(data instanceof Uint8Array ? data : data.subarray())
   })
   stream.addEventListener('drain', () => conn.flushWrite())
-  stream.addEventListener('remoteCloseWrite', () => conn.remoteEnd())
+  stream.addEventListener('remoteCloseWrite', () => {
+    conn.remoteEnd()
+    conn.close().catch(() => {})
+  })
   stream.addEventListener('close', evt => conn.finish(evt.error))
   input.done()
   if (left === undefined && !until) return [conn]
@@ -156,7 +159,9 @@ export async function stop (node, holds, log, stream, connection) {
       caller = peerIdFromMultihash({ bytes: peer.id })
       peer.addrs.forEach(a => multiaddr(a))
     } catch { return await refuse(400) }
-    if (await connectionGater.denyInboundRelayedConnection?.(connection.remotePeer, caller) === true) return await refuse(202)
+    // A gater that throws refuses too, and one that never answers has the time of an upgrade.
+    const denied = async () => connectionGater.denyInboundRelayedConnection?.(connection.remotePeer, caller)
+    if (await race(denied(), signal) === true) return await refuse(202)
     await answer(OK)
     const [conn, limits] = carried(stream, connection.remoteAddr.encapsulate('/p2p-circuit/p2p/' + caller), addressManager.getAddresses()[0], input, limit)
     await upgrader.upgradeInbound(conn, { limits, signal })

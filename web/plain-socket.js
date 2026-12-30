@@ -1,14 +1,16 @@
 // A WebSocket of the page, for nodes with an encryption or a muxer of the page's making and for transports that were given other parts than
 // their node's. It only loads once there is such a one.
 import { socketURL } from './host.js'
-import { Stream } from './stream.js'
+import { Carrier } from './stream.js'
 import { error } from './values.js'
 import { bare } from './net.js'
 import { race } from './util.js'
+import { Unread, prove } from './unread.js'
 
-class SocketConnection extends Stream {
+class SocketConnection extends Carrier {
   constructor (socket, remoteAddr, log, { maxBufferedAmount: most = 4194304, bufferedAmountPollInterval: pause = 10 }) {
     let poll
+    const unread = new Unread(() => this.abort(error('StreamBufferError', 'Too much unread data')))
     super('', '', 'outbound', {
       write: data => {
         socket.send(data)
@@ -22,14 +24,20 @@ class SocketConnection extends Stream {
         }
         return data.length
       },
+      unread,
       async fin () { socket.close() },
       done () {
+        unread.end()
         clearInterval(poll)
         socket.close()
       }
     })
-    Object.assign(this, { remoteAddr, log })
-    socket.addEventListener('message', ({ data }) => this.onData(new Uint8Array(data)))
+    Object.assign(this, { remoteAddr, log, [prove]: peer => unread.prove(peer) })
+    // Text stands for no bytes, and a number in it would even be taken for a length.
+    socket.addEventListener('message', ({ data }) => {
+      if (data instanceof ArrayBuffer) this.onData(new Uint8Array(data))
+      else this.abort(error('ProtocolError', 'The peer sent text'))
+    })
     socket.addEventListener('close', ({ code, reason, wasClean }) => {
       log('closed - code %d, reason "%s", wasClean %s', code, reason, wasClean)
       if (!wasClean) return this.finish(error('StreamResetError'))

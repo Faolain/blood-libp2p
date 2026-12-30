@@ -15,6 +15,27 @@ pub fn browser_answer(offer: str, addr: p2p.multi.Multiaddr, version_one: bool) 
     .Some((text, noise_prologue(d.certs[0], hashes[0]), local))
 }
 
+/// What a page is to take for the peer's description in an ICE restart: `first`, which began the call, with the names of `fresh`. So the
+/// certificate can't change, whatever the peer says. `.None` if `fresh` isn't about this call, as in `is_same_call`. `part` is the peer's
+/// in DTLS, 1 for the client and 2 for the server, or 0 if `fresh` is an offer.
+pub fn browser_restart(first: str, fresh: str, part: u8) -> Option<str> {
+    let was = sdp_read(first)?
+    let d = sdp_read(fresh)?
+    if d.mid != was.mid || !d.certs.contains(was.certs[0]) || (part == 0) != (d.setup == Setup.Either) { return .None }
+    // Nothing but letters and digits gets into the text.
+    if !p2p.ice.is_ice(std.bytes.of_str(d.ufrag), 4) || !p2p.ice.is_ice(std.bytes.of_str(d.pwd), 22) { return .None }
+    was.ufrag = d.ufrag
+    was.pwd = d.pwd
+    // Firefox 162 names the wrong part in its answer, and goes on in the right one.
+    was.setup = match part {
+        0 => .Either
+        1 => .Client
+        _ => .Server
+    }
+    was.credit = .None
+    .Some(sdp_write(was, 1, 2))
+}
+
 /// The credit that a page gives on each stream at first. See [[Config]]`.credit`.
 pub const BROWSER_CREDIT: u64 = 262_144
 

@@ -63,6 +63,9 @@ export const heard = async muxer => {
   try { return await lines.get(muxer)?.heard() ?? NaN } catch { return NaN }
 }
 
+/** Whether a call is getting another path */
+export const reviving = muxer => !!lines.get(muxer)?.reviving?.()
+
 const gone = () => error('StreamClosedError', '')
 const ended = status => status === 'closing' || status === 'closed'
 const over = status => ['aborted', 'reset', 'closed'].includes(status)
@@ -182,8 +185,13 @@ export class Stream extends Events {
     if (!buf.byteLength || ended(this.readStatus)) return
     this.#lastActivity = Date.now()
     this.#in.push(buf)
-    this.readBufferLength += buf.byteLength
+    this.#hold(buf.byteLength)
     this.flushRead()
+  }
+  // Where nothing holds the sender back, what waits here counts towards the limit of the page.
+  #hold (n) {
+    this.readBufferLength += n
+    this.#io.unread?.add(n)
   }
   push (data) { this.#give(data, 'push') }
   unshift (data) { this.#give(data, 'unshift') }
@@ -191,7 +199,7 @@ export class Stream extends Events {
     if (ended(this.readStatus)) throw error('StreamStateError', `Cannot push data onto a stream that is ${this.readStatus}`)
     if (!data.byteLength) return
     this.#in[method](bytes(data))
-    this.readBufferLength += data.byteLength
+    this.#hold(data.byteLength)
     if (this.readStatus === 'paused' || !this.listenerCount('message')) this.#checkFull()
     else setTimeout(() => this.flushRead())
   }
@@ -217,7 +225,7 @@ export class Stream extends Events {
   }
   #clear () {
     this.#in = []
-    this.readBufferLength = 0
+    this.#hold(-this.readBufferLength)
   }
   #checkEnd () {
     if (this.readableEnded || this.readBufferLength || !(this.remoteWriteStatus === 'closed' || ended(this.readStatus))) return
@@ -323,5 +331,20 @@ export class Stream extends Events {
     this.#checkEnd()
     this.#io.done(Boolean(err) && local)
     this.dispatchEvent(err ? local ? new StreamAbortEvent(err) : new StreamResetEvent(err) : closeEvent())
+  }
+}
+
+// A connection that the page carries itself. It is over once we have closed it, whatever the other side says to that.
+export class Carrier extends Stream {
+  async close (opts) {
+    if (this.status !== 'open') return
+    this.status = 'closing'
+    try {
+      await super.close(opts)
+      this.finish()
+    } catch (err) {
+      this.abort(err)
+      throw err
+    }
   }
 }

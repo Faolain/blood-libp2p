@@ -1,7 +1,7 @@
 # Blood libp2p for browsers
 
-This ES module runs a Blood swarm in WebAssembly. It implements a subset of the
-js-libp2p 3.6.2 API. Check [the member table](../docs/BROWSER-API.md)
+This ES module runs a Blood swarm in WebAssembly. It has nearly all of
+js-libp2p 3.6.2's browser API. Check [the member table](../docs/BROWSER-API.md), which says of each member whether it is the same,
 and [what was tested](../docs/STATUS.md#browsers) before migrating.
 
 ## Build
@@ -18,7 +18,7 @@ Serve the top-level files `web/*.js` and `web/*.wasm` together over HTTPS
 or localhost. A page loads `libp2p.wasm` always, and `libp2p-gossipsub.wasm`,
 `libp2p-kad-dht.wasm` or `libp2p-autonat.wasm` only once it creates a node with that service.
 `libp2p-transports.wasm` is for nodes with relays, WebRTC, WebTransport or AutoNAT, and `libp2p-tools.wasm` for `noise()` used without a node and
-`keyStretcher`. `libp2p-keys.wasm` comes with the first RSA or ECDSA key that a page signs or checks with, its own or a peer's. Serve it in any case:
+`keyStretcher`. `libp2p-mlkem.wasm` is for nodes with [`noiseHFS()`](#against-quantum-computers). `libp2p-keys.wasm` comes with the first RSA or ECDSA key that a page signs or checks with, its own or a peer's. Serve it in any case:
 without it such peers can't connect.
 `libp2p-ed25519.wasm` is for nodes that use GossipSub, relays, WebRTC or WebTransport, or that have addresses to announce, and for all of them
 where the browser has no Ed25519 of its own (old versions, and pages without HTTPS). The module loads its wasm relative to `index.js` with top-level
@@ -106,6 +106,36 @@ keychain, HTTP and mplex ran unchanged on our node. What to expect:
 
 `node web/test/apps.mjs` repeats the two examples and Helia.
 
+## Against quantum computers
+
+Noise is all the encryption there is over WebSocket and through a relay, and its key exchange could be broken later by somebody who records the traffic today and
+has a quantum computer then. `noiseHFS()` agrees on a key with ML-KEM-768 as well. The name is that of js-libp2p's
+[draft](https://github.com/libp2p/js-libp2p/pull/3761).
+
+```js
+import { noiseHFS, noise, NOISE_HFS_PROTOCOL_ID } from './web/index.js'
+
+connectionEncrypters: [noiseHFS(), noise()]  // prefers it, and takes peers without it
+connectionEncrypters: [noiseHFS()]           // refuses peers without it
+
+connection.encryption === NOISE_HFS_PROTOCOL_ID  // whether this connection has it
+```
+
+- **It is a draft, and off unless you ask for it.** The [specification](https://github.com/libp2p/specs/pull/727) isn't settled, and neither is the
+  protocol ID, so a later version may no longer find older ones by it. No released go, rust or js has it. Our ML-KEM is [unaudited](../pkg/mlkem/README.md).
+- **With `noise()` next to it, a man in the middle can take it away.** The peers agree on the encrypter in the clear. Who can change the traffic strikes the
+  proposal out, and both go on with `/noise` as if the other didn't have it. He can't read or change that connection today, or pretend to be the peer. But he can
+  record it for his quantum computer. `connection.encryption` then says `/noise`, on both sides, and nothing tells why.
+- **With `noiseHFS()` alone that is impossible:** the node neither offers nor accepts `/noise`, and such a connection fails. The relays you use must have it too then.
+  Behind a relay without it, two pages with both kinds still have it between them.
+- **It doesn't cover WebTransport and WebRTC**, where the browser encrypts and Noise only proves who the peer is, if it takes part at all. `connection.encryption`
+  is `native` there. To rule them out leave out those transports.
+- Identities are still signed classically, which is no use to somebody who comes later.
+- It adds 2,288 bytes to a handshake, half a millisecond or so to both sides together, and a file of 9 KB to the download. Without that file the node doesn't start, or, where the page carries the
+  connections itself, they fail, whatever else is in the list.
+- It works with `noiseHFS({ crypto })` and other muxers as well, where the page carries the connection itself. ML-KEM is Blood's then, too: `kem`, with which the draft
+  takes another one, is refused.
+
 ## Scope
 
 - `createLibp2p` takes the options of js-libp2p 3.6.2, and what a page plugs in
@@ -114,7 +144,7 @@ keychain, HTTP and mplex ran unchanged on our node. What to expect:
   keeps the peer store over a reload. The
   [inventory](../docs/BROWSER-API.md) compares member by member, and says why
   each difference stays.
-- With our `noise()` and `yamux()` as the first encrypter and muxer, Blood
+- With our `noise()` or `noiseHFS()` and `yamux()` as the first encrypter and muxer, Blood
   carries the connections. With others, or with `noise({ crypto })`, the page
   carries them itself. All services work there except AutoNAT, with which a page
   only answers others anyway. For GossipSub the page then fetches one more
@@ -135,6 +165,13 @@ keychain, HTTP and mplex ran unchanged on our node. What to expect:
   them. A receiver listens on `['/p2p-circuit', '/webrtc']` and takes any relay
   that it meets, or names one with `relayAddress + '/p2p-circuit'`. The browser
   cannot serve a WS, WebTransport or Direct socket.
+- A `webRTC()` call goes on when its path dies, for example because the phone has
+  changed networks: the page restarts ICE, and open streams lose nothing. It takes
+  a Blood peer that has it too: another page of this module, or a native node with
+  `Config.webrtc_restart`. Both need `identify()`, and the relay has to be reachable
+  again. If no new path is found within some seconds, the call ends as it would
+  without this, and the page can dial anew.
+  `webRTC({ iceRestart: false })` turns it off.
 - The services take js-libp2p's options: identify, identifyPush, ping, fetch,
   bootstrap, gossipsub, kadDHT, autoNAT and dcutr. The [comparison](../docs/BROWSER-API.md)
   says for each option whether it does the same. One that nobody knows, such as
@@ -162,5 +199,12 @@ keychain, HTTP and mplex ran unchanged on our node. What to expect:
   that the peer that holds the most, over all its connections, loses its
   fullest stream, or a connection if that is a WebSocket.
 - Use trusted dial addresses. Private-address DHT operation is opt-in for closed
-  test networks. Browser DNS can hide the resolved IP. This build has incomplete
-  gater and resource controls and has not been validated for hostile networks.
+  test networks. Browser DNS can hide the resolved IP.
+- A `connectionGater` is asked at every stage at which js-libp2p asks one. It refuses if it throws, rejects or
+  doesn't answer in time.
+- What peers can make a page hold is bounded. Unless told otherwise a page keeps 100 connections, dials 50 peers at once and
+  lets 10 upgrade at once from outside. A connection has at most 512 streams, a swarm holds 32 MiB beside the 64 MiB above, and the peer store
+  4096 peers. If the module's own memory comes to 256 MiB the node stops with an error.
+- Our own tests run peers against a page that stall, flood it, and send broken data at every layer, some of it at random. An honest peer
+  was answered all along, and nothing was left afterwards. That is no audit: nobody outside of this project has reviewed the
+  code, and Blood's cryptography hasn't been audited either. Don't rely on it yet where an attack would do real harm.

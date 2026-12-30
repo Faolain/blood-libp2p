@@ -2,9 +2,9 @@ import { moduleForPage, reactor } from './host.js'
 import { generateKeyPairFromSeed, multiaddr, peerIdFromString, error, invoke, bring, isRare, bytes, text } from './values.js'
 import { Events, Stream, StreamCloseEvent, StreamAbortEvent, deferred, moved, follow } from './stream.js'
 import { bare, peerOf } from './net.js'
-import { progress } from './util.js'
+import { progress, race } from './util.js'
 import * as browser from './ed25519.js'
-import { configure } from './init.js'
+import { configure, security } from './init.js'
 
 // Whether the swarm has a use for the address, which a page's transport may have made up
 const known = ma => { try { return invoke((e, ...args) => e.web_codec(1, ...args), ma.bytes)[0] >= 0 } catch { return false } }
@@ -17,26 +17,29 @@ function whole (addr, peer, direction) {
   return multiaddr(named && peer && !addr.endsWith('/p2p/' + peer) ? addr + '/p2p/' + peer : addr)
 }
 
-// What the node's swarm has in place of a socket: upgraded already
+// What the node's swarm has in place of a socket. The gater sees it from the start, and everybody else once it is upgraded.
 class Link extends Events {
   status = 'open'
+  timeline = { open: Date.now() }
   #engine
-  #id
-  constructor (engine, id, init) {
+  // What the engine calls it once it is upgraded
+  id
+  constructor (engine) {
     super()
     this.#engine = engine
-    this.#id = id
-    Object.assign(this, { timeline: { open: Date.now() }, ...init })
   }
-  async close (opts) {
-    opts?.signal?.throwIfAborted()
+  async close ({ signal } = {}) {
+    signal?.throwIfAborted()
     if (this.status === 'open') {
       this.status = 'closing'
-      this.#engine.send(3, this.#id)
+      if (this.id) this.#engine.send(3, this.id)
     }
-    if (this.status === 'closing') await this.#engine.wait('close:' + this.#id, opts)
+    if (this.status === 'closing') await race(new Promise(resolve => this.addEventListener('close', resolve, { once: true })), signal)
   }
-  abort (err) { this.#engine.closed(this.#id, err ?? error('ConnectionAbortedError', 'Connection aborted'), true) }
+  abort (err = error('ConnectionAbortedError', 'Connection aborted')) {
+    if (this.id) this.#engine.closed(this.id, err, true)
+    else this.end(err, true)
+  }
   end (err, local) {
     if (this.timeline.close != null) return
     this.timeline.close = Date.now()
@@ -82,6 +85,8 @@ export class Engine {
   #streams = new Map()
   #dials = new Map()
   #attached = new Map()
+  // Connections on their way, by number, once the gater has been asked about them
+  #coming = new Map()
   #identified = new Map()
   #relays = new Map()
   #cut = new Set()
@@ -147,22 +152,26 @@ export class Engine {
     this.#lacking = !!prove
     if (transportManager.getTransports().some(t => signing.includes(t.name)) || this.#services.some(s => s.feature & 2)) parts.add('transports')
     if (isRare(type)) parts.add('keys')
+    const encrypters = [...upgrader.getConnectionEncrypters().values()]
+    const offered = security(encrypters).flags
+    if (offered & 320) parts.add('mlkem')
     const [modules] = await Promise.all([Promise.all(['main', ...!prove ? ['ed25519'] : [], ...parts].map(part => moduleForPage(part))), parts.has('transports') && bring('transports')])
     const transport = name => transportManager.getTransports().find(t => t.name === name)
     const keyType = peerId.type === 'secp256k1' ? 8 : peerId.type === 'RSA' ? 16 : 0
-    const flags = this.#services.reduce((all, s) => all | (s.feature ?? 0), keyType | (transport('webRTC') ? 4 : 0))
+    const flags = this.#services.reduce((all, s) => all | (s.feature ?? 0), keyType | (!transport('webRTC') ? 0 : transport('webRTC').options?.iceRestart === false ? 4 : 36) | offered)
     this.#host = reactor(modules, Uint8Array.of(agent.length, ...agent, ...this.#options.privateKey.raw), this.#wake, transport, invoke, flags, {
-      dials: (manager.maxParallelDials ?? 100) + 50,
+      dials: (manager.maxParallelDials ?? 50) + 50,
       dialTimeout: Math.min(2147483647, Math.max(manager.dialTimeout ?? 10000, manager.addressDialTimeout ?? 6000) + 5000),
       pending: manager.maxIncomingPendingConnections || 10,
       inboundUpgradeTimeout: manager.inboundUpgradeTimeout ?? 10000,
       gate: this.#gate,
       prove,
-      upgrade: this.#upgrade
+      upgrade: this.#upgrade,
+      ended: this.#gone
     })
     if (this.#host.peer !== String(peerId)) throw error('InvalidPrivateKeyError')
     this.running = true
-    configure(this, [...upgrader.getConnectionEncrypters().values(), ...upgrader.getStreamMuxers().values(), ...transportManager.getTransports()])
+    configure(this, [...encrypters, ...upgrader.getStreamMuxers().values(), ...transportManager.getTransports()])
     for (const p of registrar.getProtocols()) this.accept(p)
     this.#timer = setInterval(this.#wake, 25)
   }
@@ -179,6 +188,7 @@ export class Engine {
     this.#dials.clear()
     this.#relays.clear()
     this.#taken.clear()
+    for (const number of [...this.#coming.keys()]) this.#gone(number)
     try { host?.stop() } catch (e) { this.#log.error('error stopping engine - %e', e) }
   }
   accept (protocol) { if (this.running && this.send(4, 0, protocol) < 0) throw error('InvalidParametersError', `Invalid protocol ${protocol}`) }
@@ -191,11 +201,15 @@ export class Engine {
       const { connectionGater: gater } = this.#components
       if (peer && await gater.denyDialPeer?.(peerIdFromString(peer)) === true) return false
       return !await gater.denyDialMultiaddr?.(multiaddr(peer ? addr + '/p2p/' + peer : addr))
+    },
+    relayed: async (relay, peer) => {
+      await this.#components.upgrader.gate('denyInboundRelayedConnection', [peerIdFromString(relay), peerIdFromString(peer)])
+      return true
     }
   }
   // The swarm only learns that the gater refused. Whoever dialled gets to know more.
-  async #passes (dial, ...args) {
-    try { await this.#components.upgrader.gate(...args) } catch (err) {
+  async #passes (dial, method, ...args) {
+    try { await this.#components.upgrader.gate(method, args) } catch (err) {
       if (dial) dial.refusal = err
       throw err
     }
@@ -207,7 +221,7 @@ export class Engine {
     const peer = name ? peerIdFromString(name) : undefined
     const direction = inbound ? 'inbound' : 'outbound'
     const own = this.#attached.get(String(id))
-    const conn = own ?? { remoteAddr: whole(addr, name, direction), direction, timeline: { open: Date.now() } }
+    const conn = own ?? this.#link(id, { remoteAddr: whole(addr, name, direction), direction })
     const dial = [...this.#dials.values()].find(d => own ? d.maConn === own : d.addr === addr)
     const steps = own || /\/wss?$/.test(addr)
     if (stage < 2) {
@@ -216,16 +230,26 @@ export class Engine {
       if (inbound) {
         if (!connectionManager.acceptIncomingConnection(conn)) return false
         connectionManager.afterUpgradeInbound()
-        await upgrader.gate('denyInboundConnection', conn)
-      } else await this.#passes(dial, 'denyOutboundConnection', peer, conn)
-      return true
+        await upgrader.gate('denyInboundConnection', [conn])
+      } else if (peer) await this.#passes(dial, 'denyOutboundConnection', peer, conn)
+      return own || conn.status === 'open'
     }
-    const relay = addr.match(/\/p2p\/([^/]+)\/p2p-circuit/)
-    if (inbound && relay) await upgrader.gate('denyInboundRelayedConnection', peerIdFromString(relay[1]), peer)
     await this.#passes(dial, inbound ? 'denyInboundEncryptedConnection' : 'denyOutboundEncryptedConnection', peer, conn)
     if (steps && stage < 4) progress(dial, `upgrader:multiplex-${direction}-connection`)
     await this.#passes(dial, inbound ? 'denyInboundUpgradedConnection' : 'denyOutboundUpgradedConnection', peer, conn)
-    return true
+    return own || conn.status === 'open'
+  }
+  // The same object for a connection at every gate and afterwards. A gater may keep something with it, or end it by itself.
+  #link (number, init) {
+    const { logger } = this.#components
+    const link = this.#coming.get(String(number)) ?? Object.assign(new Link(this), { log: logger.forComponent(`libp2p:${init.direction}:${number}`) })
+    if (this.running) this.#coming.set(String(number), link)
+    return Object.assign(link, init)
+  }
+  // The swarm has ended a connection, and is still running when it says so.
+  #gone = number => {
+    const link = this.#coming.get(String(number))
+    if (this.#coming.delete(String(number))) queueMicrotask(() => link.end(error('ConnectionClosedError')))
   }
 
   #wake = () => {
@@ -376,7 +400,8 @@ export class Engine {
       }
       case 'open': this.#opened(id, arg, rest, parts); break
       case 'failed':
-        if (handshake.test(arg)) this.#components.upgrader.getConnectionEncrypters().get('/noise')?.secured?.(false)
+        // It doesn't say which one the peers had agreed on. With more than one the page's favourite counts it.
+        if (handshake.test(arg)) [...this.#components.upgrader.getConnectionEncrypters().values()].find(e => e?.secured)?.secured(false)
         for (const dial of rest) this.#settle('dial:' + dial, null, this.#dials.get(dial)?.refusal ?? reason(arg))
         break
       case 'closed': {
@@ -405,17 +430,18 @@ export class Engine {
       default: events.safeDispatchEvent(kind, { detail: line })
     }
   }
-  #opened (id, peer, [addr, security, multiplexer, fd, side, ...dials], parts) {
+  #opened (id, peer, [addr, security, multiplexer, fd, side, number, ...dials], parts) {
     const { upgrader, metrics, logger } = this.#components
     const direction = side.endsWith('Listener') ? 'inbound' : 'outbound'
     const dial = dials.map(n => this.#dials.get(n)).find(Boolean)
     const maConn = dial?.maConn
-    const link = new Link(this, id, {
-      direction, remoteAddr: maConn?.remoteAddr ?? whole(addr, peer, direction), log: maConn?.log ?? (dial?.log ? dial.log().newScope(`${direction}:${id}`) : logger.forComponent(`libp2p:${direction}:${id}`)), ...maConn && { timeline: maConn.timeline }
+    const link = this.#link(number, {
+      id, direction, remoteAddr: maConn?.remoteAddr ?? whole(addr, peer, direction), log: maConn?.log ?? (dial?.log ? dial.log().newScope(`${direction}:${id}`) : logger.forComponent(`libp2p:${direction}:${id}`)), ...maConn && { timeline: maConn.timeline }
     })
     const muxer = new Muxer(this, id, multiplexer, link)
     const row = { link, muxer, ended: dial?.ended, socket: this.#host.socket(Number(fd)) }
     this.#links.set(id, row)
+    this.#coming.delete(number)
     if (!maConn) metrics?.trackMultiaddrConnection(link)
     upgrader.getConnectionEncrypters().get(security)?.secured?.(true)
     row.connection = upgrader.open({
@@ -433,7 +459,6 @@ export class Engine {
     for (const st of [...row.muxer.streams]) err ? st.abort(err) : st.finish()
     row.link.end(err, local)
     row.ended?.(err, local)
-    this.#settle('close:' + id)
     for (const k of ['identify:', 'ping:']) this.#settle(k + id, null, error('ConnectionClosedError'))
   }
   async #heard (id, { connection }, line, parts) {

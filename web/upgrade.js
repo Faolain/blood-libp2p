@@ -1,15 +1,34 @@
-import { yamuxSettings, noiseOptions } from './init.js'
+import { yamuxSettings, noiseOptions, NOISE_HFS_PROTOCOL_ID } from './init.js'
 import { race } from './util.js'
 import { inside } from './options.js'
 import { invoke, bring, isRare, bytes, text, error, peerIdFromMultihash, publicKeyFromRaw } from './values.js'
 import { Stream, Events, deferred, moved } from './stream.js'
+import { Unread, prove } from './unread.js'
 
-export function noise (options) {
-  const own = noiseOptions(options)
+// The handshakes and muxers of all connections that the page carries itself. Blood has room for 1023, and what doesn't fit would stop
+// the whole page. A connection that has its keys gets its muxer, so handshakes end earlier.
+export const kept = { count: 0 }
+const full = () => error('ConnectionFailedError', 'This page carries too many connections')
+function keep (most, make) {
+  if (kept.count >= most) throw full()
+  const [handle, results] = make()
+  if (handle) kept.count++
+  return [handle, results]
+}
+const over = conn => ['closing', 'closed', 'aborted', 'reset'].includes(conn.status)
+
+export const noise = options => encrypter(noiseOptions(options), '/noise', 'noise')
+/**
+ * Noise that also agrees on a key with ML-KEM-768, so that nobody can read what he records today once he has a quantum computer. A draft, named as in
+ * js-libp2p's pull request 3761 and what follows it. `[noiseHFS(), noise()]` prefers it, and `[noiseHFS()]` refuses everybody without it.
+ */
+export const noiseHFS = options => encrypter(noiseOptions(options, true), NOISE_HFS_PROTOCOL_ID, 'noise-hfs')
+
+function encrypter (own, protocol, name) {
   return components => {
     const node = inside(components)
     const { privateKey, metrics } = node
-    const counter = (name, help) => metrics?.registerCounter(`libp2p_noise_${name}_total`, { help: 'Total count of noise ' + help })
+    const counter = (what, help) => metrics?.registerCounter(`libp2p_${name.replace('-', '_')}_${what}_total`, { help: 'Total count of noise ' + help })
     const counts = {
       done: counter('xxhandshake_successes', 'xxHandshakes successes_'),
       failed: counter('xxhandshake_error', 'xxHandshakes errors'),
@@ -17,7 +36,7 @@ export function noise (options) {
       opened: counter('decrypted_packets', 'decrypted packets'),
       broken: counter('decrypt_errors', 'decrypt errors')
     }
-    node.logger?.forComponent('libp2p:noise')
+    node.logger?.forComponent('libp2p:' + name)
     async function secured (conn, outbound, opts) {
       const muxers = opts?.skipStreamMuxerNegotiation ? undefined : node.upgrader?.getStreamMuxers()
       try {
@@ -31,11 +50,11 @@ export function noise (options) {
       }
     }
     return {
-      protocol: '/noise',
+      protocol,
       // The swarm has the key of the node, and tells only the node what happens.
       get standard () { return node.own && !own.brought },
-      [Symbol.toStringTag]: '@libp2p/noise',
-      [Symbol.for('@libp2p/service-capabilities')]: ['@libp2p/connection-encryption', '@libp2p/noise'],
+      [Symbol.toStringTag]: '@libp2p/' + name,
+      [Symbol.for('@libp2p/service-capabilities')]: ['@libp2p/connection-encryption', '@libp2p/' + name],
       noise: own,
       // The swarm has set up a connection, or could not.
       secured: ok => counts[ok ? 'done' : 'failed']?.increment(),
@@ -47,15 +66,18 @@ export function noise (options) {
 
 async function secure (conn, key, outbound, own, opts = {}, muxers = [], counts = {}) {
   opts.signal?.throwIfAborted()
-  await Promise.all(['tools', 'ed25519', ...isRare(key.type) ? ['keys'] : []].map(part => bring(part, !outbound)))
+  await Promise.all(['tools', 'ed25519', ...own.hybrid ? ['mlkem'] : [], ...isRare(key.type) ? ['keys'] : []].map(part => bring(part, !outbound)))
+  // Loading took a while, and nothing would tell us any more.
+  opts.signal?.throwIfAborted()
+  if (over(conn)) throw error('ConnectionClosedError')
   const type = ['RSA', 'Ed25519', 'secp256k1'].indexOf(key.type)
-  const [handle, [initial]] = invoke((e, ...args) => e.web_secure(+outbound, type, ...args), key.raw, opts.remotePeer?.toMultihash().bytes, own.key, own.prologue, muxers.join('\n'))
+  const [handle, [initial]] = keep(800, () => invoke((e, ...args) => e.web_secure(outbound | own.hybrid << 1, type, ...args), key.raw, opts.remotePeer?.toMultihash().bytes, own.key, own.prologue, muxers.join('\n')))
   if (!handle) throw error('InvalidPrivateKeyError')
   let live = true
   let established = false
   const ready = deferred(opts.signal, () => stream.abort(opts.signal.reason))
   const step = (op, data) => invoke((e, p, n) => e.web_noise(handle, op, p, n), data)
-  const stream = new Stream('', '/noise', conn.direction, {
+  const stream = new Stream('', own.hybrid ? NOISE_HFS_PROTOCOL_ID : '/noise', conn.direction, {
     write (data) {
       const [rc, [wire]] = step(1, data)
       if (rc < 0) throw error('InvalidCryptoExchangeError')
@@ -68,6 +90,7 @@ async function secure (conn, key, outbound, own, opts = {}, muxers = [], counts 
       if (!live) return
       live = false
       step(2)
+      kept.count--
       conn.removeEventListener('drain', drain)
       conn.removeEventListener('message', receive)
       conn.removeEventListener('close', closed)
@@ -113,7 +136,7 @@ async function secure (conn, key, outbound, own, opts = {}, muxers = [], counts 
   conn.addEventListener('message', receive)
   conn.addEventListener('remoteCloseWrite', end)
   conn.addEventListener('close', closed)
-  if (initial.length) conn.send(initial)
+  try { if (initial.length) conn.send(initial) } catch (err) { fail(err) }
   return ready.promise
 }
 
@@ -139,13 +162,23 @@ class Muxer extends Events {
   #handle
   #opts
   #early = []
+  // This muxer gives credit at once, as js-libp2p's does, so nothing else bounds what all its streams hold. Some of them may be closed.
+  #full = new Set()
+  #unread = new Unread(() => {
+    const fullest = [...this.#full].reduce((a, b) => b.readBufferLength > a.readBufferLength ? b : a)
+    fullest.abort(error('StreamBufferError', 'Too much unread data'))
+  });
+  [prove] (peer) { this.#unread.prove(peer) }
   constructor (conn, opts, settings) {
     super()
     this.#conn = conn
     this.#opts = opts
-    this.#handle = invoke((e, p, n) => e.web_mux(+(conn.direction === 'outbound'), p, n), settings)[0]
+    this.#handle = keep(1000, () => invoke((e, p, n) => e.web_mux(+(conn.direction === 'outbound'), p, n), settings))[0]
+    if (!this.#handle) throw full()
     conn.addEventListener('message', this.#receive)
     conn.addEventListener('close', this.#closed)
+    // The peer may have left while the gater was asked, and nothing would tell us any more.
+    if (over(conn)) this.#dispose()
   }
   get streams () { return [...this.#streams.values()] }
   addEventListener (...args) {
@@ -179,6 +212,13 @@ class Muxer extends Events {
   #create (id, direction, opts = {}) {
     const stream = new Stream(id, '', direction, {
       moved: () => moved(this),
+      unread: {
+        add: n => {
+          if (stream.readBufferLength) this.#full.add(stream)
+          else this.#full.delete(stream)
+          this.#unread.add(n)
+        }
+      },
       write: data => {
         let sent = 0
         for (const most = (this.#opts.maxMessageSize ?? Infinity) - 12; sent < data.length;) {
@@ -213,7 +253,10 @@ class Muxer extends Events {
     this.#conn.removeEventListener('close', this.#closed)
     for (const st of this.streams) st.finish(err)
     this.#early = []
+    this.#unread.end()
+    this.#full.clear()
     this.#call(6)
+    kept.count--
   }
   async close (opts) {
     opts?.signal?.throwIfAborted()

@@ -35,14 +35,15 @@ async function visit (kind = 'small') {
   const extra = {
     small: {}, sessions: { transports: [a.webTransport(), a.webRTCDirect()] }, pubsub: { services: { pubsub: a.gossipsub() } },
     relay: { transports: [a.circuitRelayTransport()] }, webRTC: { transports: [a.webRTC({ rtcConfiguration: { iceServers: [] } }), a.circuitRelayTransport()] },
-    dht: { services: { dht: a.kadDHT() } }, autoNAT: { services: { autoNAT: a.autoNAT() } }, own: kind === 'own' && { privateKey: await a.generateKeyPair('RSA') }
+    dht: { services: { dht: a.kadDHT() } }, autoNAT: { services: { autoNAT: a.autoNAT() } }, own: kind === 'own' && { privateKey: await a.generateKeyPair('RSA') },
+    hybrid: { connectionEncrypters: [a.noiseHFS(), a.noise()] }, 'only hybrid': { connectionEncrypters: [a.noiseHFS()] }
   }[kind]
   // A node that is stopping only logs what goes wrong.
   globalThis.stopping = []
   const log = name => Object.assign(() => {}, { enabled: false, trace () {}, error: text => { if (/stopping/.test(text)) stopping.push(text) }, newScope: log })
   globalThis.node = await a.createLibp2p({
     logger: { forComponent: log },
-    connectionGater: { denyDialMultiaddr: () => false }, connectionManager: { reconnectRetries: 0 }, connectionEncrypters: [a.noise()], streamMuxers: [a.yamux()],
+    connectionGater: { denyDialMultiaddr: () => false }, connectionManager: { reconnectRetries: 0 }, connectionEncrypters: extra.connectionEncrypters ?? [a.noise()], streamMuxers: [a.yamux()],
     transports: [a.webSockets(), ...extra.transports ?? []], ...extra.privateKey && { privateKey: extra.privateKey }, services: { identify: a.identify(), ping: a.ping(), inside: c => { components = c; return {} }, ...extra.services }
   })
   globalThis.engine = components.engine
@@ -88,7 +89,7 @@ await withPages(async (browser, open) => {
       await page.evaluate(([names, peers]) => {
         const files = names.map(name => new URL(name, location))
         document.head.append(Object.assign(document.createElement('meta'), { httpEquiv: 'content-security-policy', content: `connect-src ${files.join(' ')} ${peers.join(' ')}` }))
-      }, [['libp2p.wasm', ...['ed25519', 'keys', 'tools', 'transports', 'gossipsub', 'kad-dht', 'autonat'].filter(name => name !== part).map(file)], [good, rsa].map(node => at(node).replace(/.*tcp\/(\d+).*/, 'ws://127.0.0.1:$1'))])
+      }, [['libp2p.wasm', ...['ed25519', 'keys', 'tools', 'transports', 'gossipsub', 'kad-dht', 'autonat', 'mlkem'].filter(name => name !== part).map(file)], [good, rsa].map(node => at(node).replace(/.*tcp\/(\d+).*/, 'ws://127.0.0.1:$1'))])
     }
     page.on('request', r => { if (r.url().endsWith('.wasm')) asked.push(r.url().split('/').pop()) })
     if (kind) assert.equal(await page.evaluate(visit, kind), 'started')
@@ -329,7 +330,8 @@ await withPages(async (browser, open) => {
   }
 
   // What a node needs from the start: it says which file is wrong, and a small node starts all the same.
-  for (const [part, kind] of Object.entries({ transports: 'relay', gossipsub: 'pubsub', 'kad-dht': 'dht', autonat: 'autoNAT', keys: 'own' })) {
+  // One that would rather have ML-KEM doesn't make do without it because of a file.
+  for (const [part, kind] of [['transports', 'relay'], ['gossipsub', 'pubsub'], ['kad-dht', 'dht'], ['autonat', 'autoNAT'], ['keys', 'own'], ['mlkem', 'hybrid'], ['mlkem', 'only hybrid']]) {
     for (const [name, answer] of Object.entries(await faultsOf(part))) {
       if (part === 'kad-dht' && name === 'another part') continue
       const { page, state, meet, well } = await fresh({ part, answer })

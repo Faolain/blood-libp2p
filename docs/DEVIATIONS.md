@@ -104,6 +104,8 @@ Compared with go-libp2p-pubsub v0.20.0 and rust-libp2p 0.57.1, which both offer 
 - **All-zero X25519 results** are refused. The libp2p spec doesn't ask for it.
 - **Early muxer choice:** always the dialer's order, and no muxer in common ends the handshake.
 - **Message 1 payload:** ignored, as go and js do; rust is reported to refuse a non-empty one.
+- **The draft with ML-KEM-768** is `/noise-mlkem768-hfs/0.1.0`, as in [specs PR 727](https://github.com/libp2p/specs/pull/727) and rust's draft (6481). The branch that follows js's draft
+  (3761) says 0.2.0 for the same messages, so the two don't meet until one of the names is settled. With js's renamed to ours, both ways work.
 - **pnet:** we send our nonce at once and don't wait for the other side's. An over-long key is
   an error. Our own nonce sent back to us is refused.
 
@@ -113,7 +115,7 @@ Compared with go-libp2p-pubsub v0.20.0 and rust-libp2p 0.57.1, which both offer 
   A missing key is accepted, a mismatched key fails, and a bad signed record is ignored in favour of
   the unsigned addresses.
 - **relay v2:** a missing voucher is accepted; one that is present must verify. Its payload type is
-  the raw bytes `03 02`.
+  the raw bytes `03 02`. Whoever comes through a relay has to be the peer that the relay named, or the handshake fails, as in js.
 - **DCUtR:** roles never swap. Over TCP and QUIC, as the others.
 - **autonat v2:** dials the first allowed address only, and asks for data when the IP differs.
 - **autonat v1:** every requested IP is replaced with the requester's own.
@@ -352,8 +354,10 @@ Both are off unless the config asks for them.
 - **Only calls come in over a TURN server**, never `/webrtc-direct`.
 - **A TURN server that fails is left alone** for 1, 2 or 10 minutes, depending on why.
 - **A call whose path has died moves to another pair of the same ICE session.** RFC 8445 §8.1.1 lets the controlling side nominate only once, and leaves the rest to a restart, which no libp2p peer can take part in. We nominate again only when the path hasn't answered for about 2.5 seconds. Chrome follows such a nomination.
-- **ICE restarts between two nodes of ours go over a protocol of our own**, `/blood-libp2p/webrtc-restart/0.0.1`, on a relayed connection between the two, and only with `Config.webrtc_restart`. The spec has none: its signaling stream ends with the call, and js-libp2p takes every new one for a new call. Others refuse the protocol, and nothing else changes for them. Its first message is `OURS:THEIRS`, the ICE names of the call, framed by a varint. Then come the messages of `/webrtc-signaling/0.0.1`.
+- **ICE restarts between two nodes of ours go over a protocol of our own**, `/blood-libp2p/webrtc-restart/0.0.1`, on a relayed connection between the two, and only with `Config.webrtc_restart`, which is off in a native node and on in a page (`webRTC({ iceRestart: false })` turns it off). The spec has none: its signaling stream ends with the call, and js-libp2p takes every new one for a new call. A peer that doesn't name the protocol in Identify is never asked, so nothing changes for others. For those that do, a page waits up to 10 s for a new path once the browser has seen the old one die. So it notices 1 to 9 s later than before if such a peer is gone for good. Its first message is `OURS:THEIRS`, the ICE names of the call, framed by a varint. Then come the messages of `/webrtc-signaling/0.0.1`.
 - **When both sides restart at once**, the restart of the peer with the greater ID (byte order) goes on, instead of the 491 and random waits of SIP.
+- **A second call from a peer whose first still looks alive is taken**, as whoever calls has no direct connection any more and may know sooner than we do. Then we ask the old one for a sign of life, and it ends after three seconds without any. A third call has to wait. The old connection never goes just because a new one is there.
+- **A relay connection ends if it says nothing for three seconds after we asked**, when a call that came through it has lost its path: whoever has changed networks has usually lost both, and TCP would wait for minutes.
 - **The DTLS role in the answer to a restart isn't looked at.** RFC 8842 §5.3 wants the role that stands. Firefox 162 answers `active` to every `actpass` and goes on in the old role.
 
 ## Addresses, mDNS and closing
@@ -449,12 +453,16 @@ reasons: js-libp2p is at fault or ignores its own option (b), it only shows in p
 - **`connection.streams` leaves out the streams of GossipSub**, which the swarm reads and writes. js-libp2p lists them.
 - **Without a muxer a node still connects to a peer that names some in its Noise handshake.** Its streams then fail with `MuxerUnavailableError`. js-libp2p fails the handshake.
 - **`metricsRegister` of GossipSub gets some 26 of js-libp2p's metrics**: messages by topic and outcome, meshes, peers, scores and RPCs. The rest are about its own insides, such as the sizes of its caches. At most 1000 topics are counted one by one.
-- **The swarm counts its handshakes for Noise, but no packets.** On connections that the page carries itself, all is counted as in js-libp2p.
+- **The swarm counts its handshakes for Noise, but no packets.** On connections that the page carries itself, all is counted as in js-libp2p. With `noise()` and `noiseHFS()` in one node,
+  a handshake that fails counts for the first of them, as the swarm doesn't say on which one the peers had agreed.
+- **`noiseHFS()` is a draft in js-libp2p too**, and ours takes its name, the protocol ID aside. It refuses the option `kem`, for another ML-KEM: ours is the only one. `connection.encryption` tells which Noise a connection has.
+- **`noiseHFS()` alone refuses `/noise`, but not WebTransport and WebRTC**, whose encryption is the browser's: the page can't know what key exchange that used. js-libp2p does the same.
 - **A DHT peer leaves the table after two requests in a row that failed**, and the table takes only so many peers of one range of IP addresses. js-libp2p has neither rule.
 - **An answer of the DHT without a record has at most 16,384 bytes**, as rust-libp2p reads no more unless told to. Addresses are left out first, then peers.
 - **`maxEarlyStreams` of WebRTC has no effect**, as no channel comes before the muxer here.
 - **Without a FIN_ACK in `finAckTimeout` the data channel is closed.** js-libp2p's `close()` rejects then and leaves it open.
 - **The connection monitor ends no connection on which data still moves.** js-libp2p ends it as soon as one ping takes too long, which on a slow line is 5 s: the ping waits behind the data of a large transfer, and that breaks off. Ours looks again with the next ping, and takes packets that the browser counts on a WebRTC connection for a sign of life as well, if there are more than a ping brings. It has one ping at a time on each connection, where js-libp2p's can overlap and end the connection by their number.
+- **A page that has lost its place at the relay which it names in `listen` asks for another**, at once, then after pauses of up to 30 s and whenever the browser says that it is online, until its listener is closed. js-libp2p doesn't, so a page that has changed networks can't be called any more.
 - **`discoveryFilter` is only used if it is given.** js-libp2p always has one, and asks a relay that it has met only once while the connection lasts.
 
 ## Build for browsers
@@ -474,5 +482,12 @@ Compared with js-libp2p 3.6.2, by running the same page on both unless it says "
 - **`multiaddr()` refuses a value that its protocol can't have**, when it is made. js accepts some and fails later, for example an `ipcidr` above 255.
 - **A name in `/dnsaddr` leads to at most 256 addresses.**
 - **`maxMessageSize` of yamux, and the options given to `createStream`, count.** js's yamux accepts and ignores them. This only shows when a page uses the muxer itself.
-- **`denyInboundRelayedConnection` is asked after the handshake**, when the caller's peer ID is proven. js asks before, with the ID that the relay names, so its caller sees the dial fail. With ours the dial may work and the connection then closes at once.
+- **A gater that throws, rejects or doesn't answer refuses**, at each of its hooks. An outbound one has as long as the dial, an inbound one `inboundUpgradeTimeout`.
+- **The two hooks after the handshake are asked once the muxer is settled too.** js asks the first of them before it negotiates a muxer. No stream is opened or read before both have agreed.
+- **A gater gets one object for a connection at all of its hooks**, as with js, and may end it with `close()` or `abort()`. Where the swarm carries the connection, that object can't send or read.
+- **A connection that the page carries and that fails to upgrade is aborted** by the upgrader. With js that is up to the transport (read).
+- **Decisions that nobody has made yet have a limit**: 32 for each connection, and 256 beside the dials. What goes beyond is refused.
+- **A page carries at most 400 connections itself**, over all its nodes, when both Noise and yamux are ours. More are refused with an error. The swarm's connections don't count.
+- **What streams of a muxer in the page hold unread counts towards the page's limit of 64 MiB** for all, besides 4 MiB for each as in js.
+- **The peer store keeps 4096 peers.** Beyond that it forgets the one that was written longest ago, but none that is connected or has a tag. As in js, one also goes when it is six hours old.
 - **A stream that the other side had not finished ends with `StreamResetError` when its connection closes**, even if that closes cleanly. js reports a normal end, so half a message looks like a whole one (read).

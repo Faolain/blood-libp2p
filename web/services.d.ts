@@ -34,4 +34,10 @@ export function gossipsub(options?: Partial<GossipsubOpts>): (components: Compon
   reportMessageValidationResult(id: string, propagationSource: string, acceptance: 'accept' | 'ignore' | 'reject'): void
 }
 export function noise(options?: NoiseInit): (components: { privateKey: PrivateKey }) => ConnectionEncrypter
+/**
+ * The draft of Noise with ML-KEM-768, https://github.com/libp2p/specs/pull/727. `connectionEncrypters: [noiseHFS(), noise()]` prefers it, and
+ * `[noiseHFS()]` refuses every peer without it. `connection.encryption` is NOISE_HFS_PROTOCOL_ID where it was used.
+ */
+export function noiseHFS(options?: NoiseInit): (components: { privateKey: PrivateKey }) => ConnectionEncrypter
+export const NOISE_HFS_PROTOCOL_ID: string
 export function yamux(options?: YamuxOptions): (components?: Components) => StreamMuxerFactory

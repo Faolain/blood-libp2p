@@ -28,6 +28,8 @@ pub struct Args {
     pub stay: u64 = 1000
     /// Peers in all, or 0
     pub count: u64 = 0
+    /// After so many peers it waits until all are gone and writes down its heap, or 0
+    pub rest: u64 = 0
     /// What they do besides ping and identify: some of gossip, kad, reserve and push, or none
     pub acts: str = "gossip,kad"
     /// One in so many vanishes without a goodbye, or 0
@@ -66,6 +68,7 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
                     "--most" => a.most = n
                     "--stay" => a.stay = n
                     "--count" => a.count = n
+                    "--rest" => a.rest = n
                     "--vanish" => a.vanish = n
                     "--spread" => a.spread = n
                     _ => fail Usage { message: "unknown option $name" }

@@ -83,7 +83,7 @@ priv fn answers(h: Handshake, message: [u8]) -> Option<Error> {
         side.write_message("", mut tx)?
     })
     // A side that has failed holds no keys and says nothing more.
-    if r.is_some() { assert side.kem.is_empty() && side.kem_seed.is_empty() && (try side.write_message("", mut tx)).is_err() }
+    if r.is_some() { assert side.kem.is_empty() && (try side.write_message("", mut tx)).is_err() }
     r
 }
 
@@ -151,7 +151,7 @@ test "a listener that seals a wrong ciphertext properly gets no further" {
     two.push_bytes(b.e_pub)
     b.sym.mix_hash(b.e_pub)
     mix_dh(mut b.sym, b.e, b.re)?
-    let key = p2p.mlkem.Mlkem768EncapsKey.from_bytes(b.kem_remote) catch { _ => fail Error.BadKemKey }
+    let key = p2p.mlkem.Mlkem768EncapsKey.from_bytes(b.kem[0].remote) catch { _ => fail Error.BadKemKey }
     let (ct, shared) = p2p.mlkem.mlkem768_encaps_deterministic(key, [0x16; 32])
     ct[700] = ct[700] ^ 1
     b.sym.encrypt_and_hash(ct, mut two)?
@@ -187,15 +187,15 @@ test "two hybrid channels authenticate each other and talk; a plain one can't jo
 test "the keys of ML-KEM are gone once they have served" {
     let (a, b) = hybrid_pair(0x20)
     let _ = pass(mut a, mut b)?
-    assert a.kem.len() == 1 && !b.kem_remote.is_empty()
+    assert a.kem.len() == 1 && b.kem.len() == 1
     let _ = pass(mut b, mut a)?
-    assert a.kem.is_empty() && a.kem_seed.is_empty() && b.kem_seed.is_empty() && b.kem_remote.is_empty()
+    assert a.kem.is_empty() && b.kem.is_empty()
     // And so when the handshake ends early
     let (a, b) = hybrid_pair(0x20)
     let _ = pass(mut a, mut b)?
     a.wipe()
     b.wipe()
-    assert a.kem.is_empty() && a.kem_seed.is_empty() && b.kem_seed.is_empty() && b.kem_remote.is_empty()
+    assert a.kem.is_empty() && b.kem.is_empty()
 }
 
 test "random changes to hybrid traffic: no trap and no wrong peer" (seed: u64) {

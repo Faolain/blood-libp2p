@@ -215,6 +215,8 @@ names.forEach((name, k) => {
     [10, vector(mine.map(f => code(f, number)))],
     [11, data(name)]
   ]))
+  // Nobody needs the names of these at run time, but tests do.
+  writeFileSync(output + '-' + name + '.txt', number.size - mine.length + '\n' + mine.map(f => plain(symbols[f])).join('\n') + '\n')
   console.log(name, mine.length, 'functions, uses', outside.length, 'and is called at', crossing.filter(f => sets[k].has(f)).map(f => plain(symbols[f])).join(' '))
 })
 

@@ -15,6 +15,25 @@ priv struct State {
 /// The most that a page can hand over at once, which is a message of pubsub and what goes with it
 priv const MAX_COMMAND: u64 = 4_194_304 + 65_536
 
+/// The kinds of Noise that the page has, in its order. None at all if it only wants the one with ML-KEM and that isn't loaded.
+priv fn offered(flags: u32) -> Vec<str> {
+    let hybrid = p2p.noise.has_hybrid()
+    let all: Vec<str> = []
+    if flags & 64 != 0 && hybrid { all.push(p2p.noise.HYBRID_PROTOCOL_ID.clone()) }
+    if flags & 128 == 0 { all.push(p2p.noise.PROTOCOL_ID.clone()) }
+    if flags & 256 != 0 && hybrid { all.push(p2p.noise.HYBRID_PROTOCOL_ID.clone()) }
+    all
+}
+
+test "a page that only wants the hybrid Noise never offers the plain one" {
+    assert offered(0) == [p2p.noise.PROTOCOL_ID]
+    assert offered(64) == [p2p.noise.HYBRID_PROTOCOL_ID, p2p.noise.PROTOCOL_ID]
+    assert offered(256) == [p2p.noise.PROTOCOL_ID, p2p.noise.HYBRID_PROTOCOL_ID]
+    assert offered(64 | 128) == [p2p.noise.HYBRID_PROTOCOL_ID]
+    // What the page says if it carries the connections itself
+    assert offered(128).is_empty()
+}
+
 priv fn emit(s: str) needs { Host } { Host.result(std.bytes.of_str(s)) }
 
 // Only web_wait suspends. The node stays owned by this call across browser turns.
@@ -40,8 +59,9 @@ pub fn run() {
             key: pair
             agent_version: agent
             outside_keys: !p2p.peer.has_ed25519()
-            security: ["/noise"]
+            security: offered(flags)
             webrtc: flags & 4 != 0 && p2p.swarm.has_transports() && Sessions.rtc() == 1
+            webrtc_restart: flags & 32 != 0
             direct_over: [p2p.multi.Transport.Ws, .Wss, .WebTransport, .WebRtcDirect]
             dial_timeout_ns: Host.setting(2).to_u64() * 1_000_000
             inbound_upgrade_timeout_ns: Host.setting(7).to_u64() * 1_000_000
@@ -148,7 +168,7 @@ priv fn event(mut s: State, e: p2p.swarm.Event) needs { Host } {
             s.next += 1
             s.conns.insert(id, c.conn)
             if c.limit is .Some(l) { emit("${l.duration_s} ${l.data}") }
-            emit("open $id ${c.peer} ${c.addr.to_text()} ${c.security} ${c.muxer} ${s.node.descriptor(c.conn) ?? -1} ${c.side}${dials(s, c.dial)}")
+            emit("open $id ${c.peer} ${c.addr.to_text()} ${c.security} ${c.muxer} ${s.node.descriptor(c.conn) ?? -1} ${c.side} ${c.conn.number()}${dials(s, c.dial)}")
         }
         .Disconnected { conn, why, .. } => {
             let id = conn_id(s, conn)
