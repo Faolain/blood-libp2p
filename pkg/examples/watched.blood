@@ -1,0 +1,49 @@
+/// A node that Prometheus can watch, with a number of its own next to those of the node.
+///
+///     blood run p2p.examples.watched.main -- /ip4/0.0.0.0/tcp/4001 127.0.0.1:9100
+///     curl http://127.0.0.1:9100/metrics
+namespace p2p.examples.watched
+
+@derive(Show)
+pub struct Stop { why: str }
+
+/// What the program itself has to tell: events by kind, whose names it chooses
+priv fn own_metrics(connected: u64, gone: u64) -> Vec<p2p.metrics.Family> {
+    let f = p2p.metrics.counter("example_events_total", "What the program has heard from its node")
+    f.count([("kind", "connected")], connected)
+    f.count([("kind", "disconnected")], gone)
+    [f]
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env } fails { Stop, std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    let args = std.os.args()
+    if args.len() != 2 { fail Stop { why: "usage: watched ADDRESS IP:PORT" } }
+    let at = std.sys.SocketAddr.parse(args[1]) catch { _ => fail Stop { why: "${args[1]} isn't IP:PORT" } }
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?) }, p2p.swarm.random_seed()?)?
+    n.start_metrics(p2p.swarm.MetricsConfig { topics: ["news"] })?
+    // `false` takes only addresses of this machine. What is served tells much, and to whoever asks.
+    let bound = n.serve_metrics(at, false)?
+    n.listen(p2p.multi.Multiaddr.parse(args[0])?)?
+    for a in n.addresses() { std.sys.Stdio.write_out("${a.to_text()}/p2p/${n.peer_id().to_text()}\n")? }
+    std.sys.Stdio.write_out("metrics at http://${bound.text()}/metrics\n")?
+    let (connected, gone): (u64, u64) = (0, 0)
+    n.add_metrics(own_metrics(0, 0))?
+    while true {
+        match n.poll(.None)? {
+            .Some(.Connected(_)) => connected += 1
+            .Some(.Disconnected { .. }) => gone += 1
+            _ => continue
+        }
+        n.add_metrics(own_metrics(connected, gone))?
+    }
+}

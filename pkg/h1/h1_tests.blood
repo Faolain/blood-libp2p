@@ -1,0 +1,55 @@
+namespace p2p.h1
+
+priv fn whole(parts: Vec<str>, ended: bool) -> Option<(u16, str)> fails { Error } {
+    let r = Reader.new(Limits {})
+    for i in 0..parts.len() { if r.read(std.bytes.of_str(parts[i]), ended && i + 1 == parts.len())? { return .Some((r.status, std.text.from_utf8_lossy(r.body))) } }
+    .None
+}
+
+test "an answer over HTTP is read whole or byte by byte, by length, in chunks or up to the end" {
+    let all: Vec<(str, str, bool)> = [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nServer: x\r\n\r\nhello", "hello", false)
+        ("HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\nContent-Length: 1\r\n\r\n3\r\nhel\r\n2;a=b\r\nlo\r\n0\r\n", "hello", false)
+        ("HTTP/1.0 500 Internal Server Error\r\n\r\nhello", "hello", true)
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "", false)
+    ]
+    for a in all {
+        let status: u16 = if a.2 { 500 } else { 200 }
+        assert whole([a.0.clone()], a.2)? == .Some((status, a.1.clone()))
+        let parts: Vec<str> = []
+        for i in 0..a.0.len() { parts.push(a.0[i..i + 1].clone()) }
+        assert whole(parts, a.2)? == .Some((status, a.1.clone()))
+        // Everything short of the whole is not enough.
+        if a.2 { continue }
+        for n in 0..a.0.len() {
+            assert whole([a.0[..n].clone()], false)? is .None
+            assert (try whole([a.0[..n].clone()], true)).is_err()
+        }
+    }
+}
+
+test "an answer over HTTP that is broken or too large is refused before it takes memory" {
+    let long: str = ""
+    for _ in 0..1000 { long.push("0123456789") }
+    let bad: Vec<str> = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 131073\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20001\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffffffff\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nabc"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$long"
+        "SSH-2.0-dropbear\r\n\r\n", "HTTP/1.1 2x0 OK\r\n\r\n", "HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nA: $long"
+    ]
+    for b in bad { assert (try whole([b.clone()], false)).is_err() }
+    let r = Reader.new(Limits {})
+    let failed: bool = r.read(b"HTTP/1.1 200 OK\r\n\r\n", false)?
+    for _ in 0..14 { if (try r.read(std.bytes.of_str(long), false)).is_err() { failed = true } }
+    assert failed && r.body.len() <= 131_072
+}
+
+test "headers have their names in lower case, and an answer that never has a body ends with its head" {
+    let r = Reader.new(Limits {})
+    assert r.is_blank()
+    assert r.read(b"HTTP/1.1 204 No Content\r\nReplay-Nonce:  abc \r\nreplay-nonce: def\r\nContent-Length: 7\r\n\r\n", false)?
+    assert !r.is_blank() && r.status == 204 && r.header("replay-nonce") == .Some("abc") && r.header("Replay-Nonce") is .None && r.headers.len() == 3
+    let small = Reader.new(Limits { head: 64, body: 4 })
+    assert (try small.read(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", false)) == .Err(.TooLarge)
+}

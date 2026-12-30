@@ -1,0 +1,587 @@
+/// Peers that stall, lie, flood and send rubbish, next to one that behaves and must not notice.
+namespace p2p.swarm
+
+/// What a rogue does to the bytes it sends.
+@derive(Copy)
+pub enum Trick {
+    Honest
+    /// Nothing more after this many bytes
+    Stall(u64)
+    /// One byte every so many nanoseconds
+    Drip(u64)
+    /// XOR the byte at this position
+    Flip(u64, u8)
+}
+
+/// A peer driven by hand: a real upgrade over a real socket, with a trick on the way out.
+pub struct Rogue {
+    fd: i32
+    link: Link
+    trick: Trick
+    sent: u64 = 0
+    next_at: u64 = 0
+    closed: bool = false
+}
+
+/// In place of a security protocol's name: Noise over a WebSocket.
+priv const WEB: str = "ws"
+
+priv fn rogue_link(n: u8, side: Side, salt: u64, security: str) -> Link needs { std.sys.Clock } {
+    let key: p2p.peer.Keypair = p2p.peer.Keypair.ed25519(test_seed(n))
+    let identity: Option<p2p.tls.Identity> = if security == p2p.tls.PROTOCOL { (try p2p.tls.Identity.generate(key, test_seed(n), 0)).ok() } else { .None }
+    let web: bool = security == WEB
+    let name: str = if web { p2p.noise.PROTOCOL_ID } else { security.clone() }
+    let ws: Option<p2p.ws.Config> = if web { .Some(p2p.ws.Config { host: "127.0.0.1" }) } else { .None }
+    let cfg = LinkConfig { key, security: [name], identity, stage_timeout_ns: std.u64.MAX, ws }
+    let seed: [u8; 32] = test_seed(n)
+    std.bytes.store_u64_le_slice(mut seed, 0, salt)
+    Link.new(side, move cfg, seed, std.sys.Clock.now())
+}
+
+pub fn Rogue.dial(at: p2p.multi.Multiaddr, move trick: Trick, salt: u64) -> Rogue needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    Rogue.dial_with(at, move trick, salt, p2p.noise.PROTOCOL_ID)?
+}
+
+pub fn Rogue.dial_with(at: p2p.multi.Multiaddr, move trick: Trick, salt: u64, security: str) -> Rogue needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = at.socket_addr() ?? std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 1)
+    let fd: i32 = match move std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => std.os.into_raw(move fd)
+        .InProgress { fd } => std.os.into_raw(move fd)
+    }
+    Rogue { fd, link: rogue_link(200, .Dialer, salt, security), trick }
+}
+
+pub fn Rogue.run(mut r: Rogue) needs { std.sys.Net, std.sys.Clock } {
+    if r.closed { return }
+    let now: u64 = std.sys.Clock.now()
+    let web: bool = r.link.is_wrapped()
+    let flow: Flow = if web { sock_recv(r.fd, mut r.link.outer_rx, 65_536) } else { sock_recv(r.fd, mut r.link.rx, 65_536) }
+    match flow {
+        .Ended | .Failed => {
+            r.shut()
+            return
+        }
+        _ => {}
+    }
+    r.link.advance(now, 1_700_000_000)
+    r.link.flush()
+    let most: u64 = r.link.outgoing()
+    match r.trick {
+        .Honest | .Flip(_, _) => {}
+        .Stall(at) => most = std.num.min(most, at.saturating_sub(r.sent))
+        .Drip(every) => {
+            if now < r.next_at { return }
+            r.next_at = now + every
+            most = std.num.min(most, 1)
+        }
+    }
+    if most == 0 { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if web {
+        out.push_bytes(r.link.outer_tx.data.view_range(r.link.outer_tx.from, r.link.outer_tx.from + most))
+    } else {
+        out.push_bytes(r.link.tx.data.view_range(r.link.tx.from, r.link.tx.from + most))
+    }
+    if r.trick is .Flip(at, mask) && at >= r.sent && at < r.sent + most { out.set(at - r.sent, out.byte(at - r.sent) ^ mask) }
+    if sock_send(r.fd, out, 0) is .Moved(count) {
+        if web { r.link.outer_tx.sent(count) } else { r.link.tx.sent(count) }
+        r.sent += count
+    }
+}
+
+pub fn Rogue.shut(mut r: Rogue) needs { std.sys.Net } {
+    if r.closed { return }
+    r.closed = true
+    sock_close(r.fd)
+}
+
+/// A node under attack and an honest peer of it.
+pub struct Siege { node: Node, honest: Node, wn: Watch, wh: Watch, at: p2p.multi.Multiaddr }
+
+priv fn roomy() -> Limits {
+    Limits { connections: 5000, inbound: 4000, upgrading: 4000, per_peer: 4000, dials: 4000, attempts: 4000 }
+}
+
+pub fn Siege.new(limits: Limits) -> Siege needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let node: Node = sim_node(1, limits)?
+    let honest: Node = sim_node(2, limits)?
+    let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+    honest.dial_peer(node.peer_id(), [at.clone()])?
+    let g: Siege = Siege { node, honest, wn: new_watch(), wh: new_watch(), at }
+    for _ in 0..20 { g.turn(MS)? }
+    assert g.wh.conns.len() == 1
+    g
+}
+
+pub fn Siege.turn(mut g: Siege, ns: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    spin(mut g.node, mut g.wn)?
+    spin(mut g.honest, mut g.wh)?
+    std.sim.Env.advance_ns(ns)
+}
+
+/// The honest peer is still connected and gets its answers.
+pub fn Siege.alive(mut g: Siege) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error } {
+    let before: u64 = g.wh.pongs
+    g.honest.ping(g.wh.conns[0])?
+    for _ in 0..50 {
+        g.turn(MS)?
+        if g.wh.pongs > before { return true }
+    }
+    false
+}
+
+/// Opens one rogue per trick, a few at a time so that the listener's queue never overflows.
+pub fn Siege.crowd(mut g: Siege, move tricks: Vec<Trick>, security: str) -> Vec<Rogue> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    let out: Vec<Rogue> = []
+    for trick in move tricks {
+        out.push(Rogue.dial_with(g.at, move trick, out.len() + 1, security)?)
+        if out.len() % 50 == 0 { g.turn(MS)? }
+    }
+    out
+}
+
+/// How many bytes an honest dialer sends until its upgrade is done.
+priv fn upgrade_len(at: p2p.multi.Multiaddr, mut g: Siege, security: str) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    let r: Rogue = Rogue.dial_with(at, .Honest, 0, security)?
+    for _ in 0..50 {
+        r.run()
+        g.turn(MS)?
+        if r.link.is_open() { break }
+    }
+    assert r.link.is_open()
+    r.shut()
+    r.sent
+}
+
+/// One rogue for every `step`th byte of the upgrade, silent from there on.
+priv fn stalls(security: str, step: u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(1)
+    let g: Siege = Siege.new(roomy())?
+    if security == WEB { g.at = g.node.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/ws")?)? }
+    let len: u64 = upgrade_len(g.at, mut g, security)?
+    assert len > 100
+    let rogues: Vec<Rogue> = g.crowd([Trick.Stall(cut) for cut in 0..len if cut % step == 0], security)?
+    for _ in 0..30 {
+        for i in 0..rogues.len() { rogues[i].run() }
+        g.turn(MS)?
+    }
+    // The last few had sent all of the upgrade, and stalled inside the first yamux frame.
+    let open: u64 = g.node.connection_count() - 1 - g.node.upgrading
+    assert g.node.upgrading + open == rogues.len() && open <= 60
+    assert g.alive()?
+    for _ in 0..35 {
+        for i in 0..rogues.len() { rogues[i].run() }
+        g.turn(1000 * MS)?
+    }
+    assert g.node.upgrading == 0 && g.node.connection_count() == 1
+    for r in rogues { assert r.closed }
+    assert g.alive()?
+}
+
+test "a dialer that stalls after any byte of the upgrade costs nobody else" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        stalls(p2p.noise.PROTOCOL_ID, 1)?
+    }
+}
+
+test "the same over TLS, for some of its many bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        stalls(p2p.tls.PROTOCOL, 5)?
+    }
+}
+
+test "the same over a WebSocket, its HTTP request included" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        stalls(WEB, 3)?
+    }
+}
+
+test "a dialer that sends a byte a second doesn't get through an upgrade" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(2)
+        let g: Siege = Siege.new(roomy())?
+        let r: Rogue = Rogue.dial(g.at, .Drip(1000 * MS), 1)?
+        for _ in 0..400 {
+            r.run()
+            g.turn(100 * MS)?
+        }
+        assert r.closed && g.node.upgrading == 0
+        assert g.alive()?
+    }
+}
+
+/// One rogue for every `step`th byte of the upgrade, which arrives changed.
+priv fn damage(security: str, step: u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(3)
+    let g: Siege = Siege.new(roomy())?
+    if security == WEB { g.at = g.node.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/ws")?)? }
+    let len: u64 = upgrade_len(g.at, mut g, security)?
+    for mask in [1u8, 0x80, 0xff] {
+        let rogues: Vec<Rogue> = g.crowd([Trick.Flip(i, mask) for i in 0..len if i % step == 0], security)?
+        for _ in 0..45 {
+            for i in 0..rogues.len() { rogues[i].run() }
+            g.turn(1000 * MS)?
+        }
+        assert g.node.upgrading == 0
+        assert g.alive()?
+        // Whatever survived, a flip in a peer-chosen random value for one, is an ordinary connection.
+        for i in 0..rogues.len() { rogues[i].shut() }
+        for _ in 0..5 { g.turn(MS)? }
+        assert g.node.connection_count() == 1
+    }
+}
+
+test "a damaged byte anywhere in the upgrade ends that connection only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        damage(p2p.noise.PROTOCOL_ID, 1)?
+    }
+}
+
+test "a damaged byte in a TLS upgrade ends that connection only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        damage(p2p.tls.PROTOCOL, 7)?
+    }
+}
+
+test "a damaged byte in a WebSocket upgrade ends that connection only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        damage(WEB, 3)?
+    }
+}
+
+test "listeners that stall or lie end only their own dial" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        let g: Siege = Siege.new(roomy())?
+        let trap: i32 = sock_listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 7777), false)?
+        let where: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?
+        // More than a listener sends during an upgrade
+        let cases: u64 = 700
+        let rogues: Vec<Rogue> = []
+        for round in 0..75 {
+            if round < cases / 50 { for _ in 0..50 { g.node.dial(where)? } }
+            while sock_accept(trap) is .Got(fd) {
+                let i: u64 = rogues.len()
+                let trick: Trick = if i % 2 == 0 { .Stall(i / 2) } else { .Flip(i / 2, 0x41) }
+                rogues.push(Rogue { fd, link: rogue_link(201, .Listener, i, if i % 3 == 0 { p2p.tls.PROTOCOL } else { p2p.noise.PROTOCOL_ID }), trick })
+            }
+            for i in 0..rogues.len() { rogues[i].run() }
+            g.turn(if round < 20 { MS } else { 1000 * MS })?
+        }
+        assert rogues.len() == cases
+        assert g.node.dials.is_empty() && g.node.attempts.is_empty()
+        for c in 0..g.node.conns.len() { assert !(g.node.conns[c].state is .Upgrading) }
+        assert [l.clone() for l in g.wn.log if l.starts_with("dial failed")].len() > 300
+        assert g.alive()?
+        sock_close(trap)
+    }
+}
+
+/// A rogue whose upgrade is done, so that it can speak to the muxer.
+priv fn insider(mut g: Siege, salt: u64) -> Rogue needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    let r: Rogue = Rogue.dial(g.at, .Honest, salt)?
+    for _ in 0..10 {
+        if r.link.is_open() { break }
+        r.run()
+        g.turn(MS / 10)?
+    }
+    assert r.link.is_open()
+    r
+}
+
+priv fn yamux_frame(kind: u8, flags: u16, id: u32, len: u32, body: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0)
+    b.push_byte(kind)
+    b.push_u16_be(flags)
+    b.push_u32_be(id)
+    b.push_u32_be(len)
+    b.push_bytes(body)
+    let out: Vec<u8> = []
+    out.push_bytes(b)
+    out
+}
+
+/// What an honest dialer might say after the upgrade: identify, ping and perf on three streams.
+priv fn small_talk() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let id: u32 = 1
+    for name in [p2p.proto.identify.PROTOCOL, p2p.proto.ping.PROTOCOL, p2p.proto.perf.PROTOCOL] {
+        let d = p2p.mss.Dialer.new([name.clone()])
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        d.start(mut body)
+        if name == p2p.proto.ping.PROTOCOL { body.resize(body.len() + 32, 7) }
+        if name == p2p.proto.perf.PROTOCOL { body.push_u64_be(100) }
+        out.push_bytes(yamux_frame(0, 1, id, body.len().to_u32(), body))
+        out.push_bytes(yamux_frame(1, if id == 1 { 0 } else { 4 }, id, 0, []))
+        id += 2
+    }
+    out
+}
+
+/// Sends the small talk with one byte changed, on a new connection each time.
+priv fn wrong_values(seed: u64, from: u64, to: u64, step: u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(seed)
+    let g: Siege = Siege.new(roomy())?
+    let talk: Vec<u8> = small_talk()
+    let salt: u64 = 1
+    for i in from..std.num.min(to, talk.len()) {
+        // No change at all comes first, to show that the talk itself is fine.
+        let v: u64 = 0
+        while v < 256 {
+            let r: Rogue = insider(mut g, salt)?
+            let bad: Vec<u8> = talk.clone()
+            bad[i] = bad[i] ^ v.to_u8()
+            r.link.plain_tx.push_bytes(bad)
+            r.run()
+            g.turn(MS / 100)?
+            r.run()
+            if v == 0 { assert !r.closed }
+            r.shut()
+            g.turn(MS / 100)?
+            salt += 1
+            v += step
+        }
+        g.wn = new_watch()
+    }
+    for _ in 0..5 { g.turn(MS)? }
+    assert g.node.connection_count() == 1
+    assert g.alive()?
+}
+
+test "any value in the version and type of a frame harms only its own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(5, 0, 2, 1)?
+    }
+}
+
+test "any value in the flags of a frame harms only its own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(5, 2, 4, 1)?
+    }
+}
+
+test "any value in the first half of the stream ID of a frame harms only its own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(5, 4, 6, 1)?
+    }
+}
+
+test "any value in the second half of the stream ID of a frame harms only its own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(5, 6, 8, 1)?
+    }
+}
+
+test "any value in the first half of the length of a frame harms only its own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(5, 8, 10, 1)?
+    }
+}
+
+test "any value in the second half of the length of a frame harms only its own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(5, 10, 12, 1)?
+    }
+}
+
+test "changed bytes anywhere in small talk harm only their own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(6, 12, 130, 37)?
+    }
+}
+
+test "changed bytes later in small talk harm only their own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        wrong_values(7, 130, 1000, 37)?
+    }
+}
+
+test "random frames, floods and huge lengths harm only their own connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(6)
+        let g: Siege = Siege.new(roomy())?
+        let rng = p2p.multi.Prng.new(test_seed(99))
+        for salt in 0..600 {
+            let r: Rogue = insider(mut g, salt + 1)?
+            for _ in 0..3 {
+                for _ in 0..rng.below(40) {
+                    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if rng.below(2) == 0 {
+                        // Behind a real protocol name the noise reaches the protocol itself.
+                        let names: Vec<str> = [p2p.proto.identify.PUSH_PROTOCOL, p2p.proto.ping.PROTOCOL, p2p.proto.perf.PROTOCOL, p2p.proto.identify.PROTOCOL]
+                        let d = p2p.mss.Dialer.new([names[rng.below(4)].clone()])
+                        d.start(mut body)
+                    }
+                    for _ in 0..rng.below(80) { body.push_byte(rng.below(256).to_u8()) }
+                    let honest: bool = rng.below(20) != 0
+                    let len: u32 = if honest { body.len().to_u32() } else { (rng.next_u64() >> 32).to_u32() }
+                    let kind: u8 = if honest { rng.below(3).to_u8() } else { rng.below(256).to_u8() }
+                    let id: u32 = (rng.below(12) * 2 + if honest { 1 } else { rng.below(2) }).to_u32()
+                    if kind == 0 {
+                        r.link.plain_tx.push_bytes(yamux_frame(0, rng.below(16).to_u16(), id, len, body))
+                    } else {
+                        r.link.plain_tx.push_bytes(yamux_frame(kind, rng.below(16).to_u16(), id, len, []))
+                    }
+                }
+                r.run()
+                g.turn(MS)?
+            }
+            r.shut()
+            g.wn.log.clear()
+        }
+        for _ in 0..5 { g.turn(MS)? }
+        assert g.node.connection_count() == 1
+        assert g.alive()?
+    }
+}
+
+test "limits hold: connections, one peer's share, upgrades and streams" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(7)
+        let tight: Limits = Limits { connections: 12, inbound: 10, per_peer: 3, upgrading: 4, streams: 6 }
+        let g: Siege = Siege.new(tight)?
+        // Silent ones fill the places for upgrades, and no more.
+        let silent: Vec<Rogue> = []
+        for i in 0..30 { silent.push(Rogue.dial(g.at, .Stall(0), i + 1)?) }
+        for _ in 0..5 { g.turn(MS)? }
+        assert g.node.upgrading == 4 && g.node.connection_count() == 5
+        assert g.alive()?
+        for i in 0..silent.len() { silent[i].shut() }
+        for _ in 0..5 { g.turn(MS)? }
+        assert g.node.connection_count() == 1
+        // One identity gets three connections.
+        let same: Vec<Rogue> = []
+        for i in 0..4 {
+            same.push(Rogue.dial(g.at, .Honest, i + 1)?)
+            for _ in 0..10 {
+                for k in 0..same.len() { same[k].run() }
+                g.turn(MS)?
+            }
+        }
+        assert g.node.connection_count() == 4
+        // More streams than allowed on one of them: it ends or refuses, and holds no more than that.
+        for i in 0..50 { same[0].link.plain_tx.push_bytes(yamux_frame(1, 1, (101 + 2 * i).to_u32(), 0, [])) }
+        for _ in 0..10 {
+            same[0].run()
+            g.turn(MS)?
+        }
+        for c in 0..g.node.conns.len() { assert g.node.conns[c].live <= 13 }
+        assert g.alive()?
+        // Ours are limited as well, with an error instead of a trap.
+        let mine: ConnId = g.wh.conns[0]
+        let refused: u64 = 0
+        for _ in 0..20 {
+            if (try g.honest.open_stream_on(mine, ["/none/1"])) is .Err(Error.Limit) { refused += 1 }
+        }
+        // Six may be open and six wait, and the ping stream from before is one of them.
+        assert refused == 9
+        for _ in 0..20 { g.turn(MS)? }
+        assert g.alive()?
+    }
+}
+
+/// Real sockets, because simulated ones take any amount and never push back.
+test "a peer that never reads fills its own buffers and no more" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let node: Node = sim_node(1, Limits {})?
+        let honest: Node = sim_node(2, Limits {})?
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        honest.dial_peer(node.peer_id(), [at.clone()])?
+        let (wn, wh): (Watch, Watch) = (new_watch(), new_watch())
+        let r: Rogue = Rogue.dial(at, .Honest, 1)?
+        for _ in 0..2000 {
+            if r.link.is_open() && !wh.conns.is_empty() { break }
+            r.run()
+            spin(mut node, mut wn)?
+            spin(mut honest, mut wh)?
+            if node.poll(.Some(MS))? is .Some(e) { note(mut wn.log, e) }
+        }
+        assert r.link.is_open()
+        // Asks for a megabyte on each of 40 streams with the largest window, and reads none of it.
+        for i in 0..40 {
+            let d = p2p.mss.Dialer.new([p2p.proto.perf.PROTOCOL.clone()])
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            d.start(mut body)
+            body.push_u64_be(1_000_000)
+            let id: u32 = (101 + 2 * i).to_u32()
+            r.link.plain_tx.push_bytes(yamux_frame(0, 1, id, body.len().to_u32(), body))
+            r.link.plain_tx.push_bytes(yamux_frame(1, 4, id, 0x00ff_ffff, []))
+        }
+        r.run()
+        // `spin` checks every time that the backlog keeps to its limit.
+        let most: u64 = 0
+        for i in 0..400 {
+            spin(mut node, mut wn)?
+            if i % 50 == 0 { honest.ping(wh.conns[0])? }
+            spin(mut honest, mut wh)?
+            for c in 0..node.conns.len() { most = std.num.max(most, node.conns[c].link.backlog()) }
+            if node.poll(.Some(MS))? is .Some(e) { note(mut wn.log, e) }
+        }
+        assert most >= node.cfg.limits.backlog
+        assert wh.pongs >= 7
+        r.shut()
+        node.kill()
+        honest.kill()
+    }
+}
+
+test "one peer gets a few streams of each protocol" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(9)
+        let limits: Limits = roomy()
+        limits.per_protocol = 5
+        let g: Siege = Siege.new(limits)?
+        g.node.handle("/any/1")?
+        for _ in 0..12 { let _ = g.honest.open_stream(g.node.peer_id(), ["/any/1"])? }
+        for _ in 0..20 { g.turn(MS)? }
+        assert g.wn.streams.len() == 5
+        assert [l.clone() for l in g.wh.log if l == "stream failed"].len() == 7
+        assert g.alive()?
+        // A place is free again once a stream is over.
+        g.node.reset(g.wn.streams[0])?
+        for _ in 0..5 { g.turn(MS)? }
+        let _ = g.honest.open_stream(g.node.peer_id(), ["/any/1"])?
+        for _ in 0..20 { g.turn(MS)? }
+        assert g.wn.streams.len() == 6
+    }
+}
+
+test "partitions, resets and random calls leave nothing behind" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        for seed in 0..25 {
+            std.sim.Env.seed(1000 + seed)
+            let rng = p2p.multi.Prng.new(test_seed(seed.to_u8()))
+            let g: Siege = Siege.new(Limits { per_peer: 2, streams: 20 })?
+            std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 10, reset_one_in: 400, max_jitter_ns: 3 * MS })
+            g.node.handle("/any/1")?
+            for _ in 0..400 {
+                match rng.below(12) {
+                    0 => { let _ = (try g.honest.dial_peer(g.node.peer_id(), [g.at.clone()])).is_ok() }
+                    1 | 2 => { let _ = (try g.honest.open_stream(g.node.peer_id(), ["/any/1"])).is_ok() }
+                    3 => { for id in g.honest.connections(g.node.peer_id()) { g.honest.ping(id) ?? () } }
+                    4 => { for id in g.honest.connections(g.node.peer_id()) { let _ = (try g.honest.perf(id, 50_000, 50_000)).is_ok() } }
+                    5 => { if !g.wn.streams.is_empty() { g.node.reset(g.wn.streams[rng.below(g.wn.streams.len())]) ?? () } }
+                    6 => { if !g.wn.streams.is_empty() { g.node.close(g.wn.streams[rng.below(g.wn.streams.len())]) ?? () } }
+                    7 => { if !g.wh.conns.is_empty() && rng.below(6) == 0 { g.honest.disconnect(g.wh.conns[g.wh.conns.len() - 1]) ?? () } }
+                    8 => { if rng.below(8) == 0 { std.sim.Env.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.any()) } }
+                    9 => std.sim.Env.heal_all()
+                    _ => {}
+                }
+                g.turn(rng.below(200) * MS)?
+            }
+            std.sim.Env.heal_all()
+            g.node.shutdown()
+            g.honest.shutdown()
+            for _ in 0..200 { g.turn(100 * MS)? }
+            assert g.node.connection_count() == 0 && g.honest.connection_count() == 0
+            assert g.node.upgrading == 0 && g.node.inbound == 0 && g.node.peers.len() == 0 && g.honest.peers.len() == 0
+        }
+    }
+}

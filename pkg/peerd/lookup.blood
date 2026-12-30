@@ -1,0 +1,124 @@
+/// `--do rendezvous` and `--do fetch` for a listener that serves them; `rendezvous-register`, `rendezvous-discover` and `fetch-get`
+/// for a dialer. A listener that does one of the first two stays registered, or goes on searching, at the point in `--peer`.
+namespace p2p.peerd
+
+/// How often such a listener searches
+priv const SEARCH_EVERY_NS: u64 = 5_000_000_000
+
+priv fn meets(a: Args) -> bool { a.do == "rendezvous-register" || a.do == "rendezvous-discover" }
+
+priv fn looks_up(a: Args) -> bool { meets(a) || a.do == "fetch-get" }
+
+priv fn start_serving(mut n: p2p.swarm.Node, a: Args) fails { Stop } {
+    if a.do == "rendezvous" { n.serve_rendezvous(p2p.proto.rendezvous.Config { min_ttl_s: a.min_ttl }) }
+    if a.do != "fetch" { return }
+    n.serve_fetch(p2p.swarm.FetchConfig { prefixes: ["/interop/"] })
+    // go only fetches from peers in the topic of the key.
+    n.start_gossip(p2p.gossipsub.Config { key: p2p.peer.Keypair.ed25519([0; 32]) }) catch { _ => fail halt("start", "no pubsub") }
+    join(mut n, a.topic)?
+}
+
+/// Registers or searches at the point in `--peer`. On loopback there are only private addresses. Never copy this to a public node.
+priv fn start_errand(mut n: p2p.swarm.Node, a: Args, every_ns: u64) fails { Stop } {
+    let to: p2p.multi.Multiaddr = target(a)?
+    let .Some(point) = peer_in(to) else { fail halt("args", "the address must end in /p2p/ID") }
+    if a.do == "rendezvous-register" {
+        let ttl_s: Option<u64> = if a.ttl == 0 { .None } else { .Some(a.ttl) }
+        n.register_at(point, [to], p2p.swarm.RegisterConfig { ns: a.key.clone(), ttl_s, private_addrs: true }) catch { e => fail halt("rendezvous", "$e") }
+    } else {
+        let dial: u64 = if every_ns == 0 { 0 } else { a.count }
+        let _ = n.search_at(point, [to], p2p.swarm.SearchConfig { ns: a.key.clone(), every_ns, dial, private_addrs: true }) catch { e => fail halt("rendezvous", "$e") }
+    }
+}
+
+/// Takes the registration back, which takes a moment and has no answer.
+priv fn leave_point(mut n: p2p.swarm.Node, a: Args) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let .Some(point) = peer_in(target(a)?) else { return }
+    n.unregister_at(point, a.key)
+    let end: u64 = std.sys.Clock.now() + 500_000_000
+    while std.sys.Clock.now() < end { let _ = next(mut n, end)? }
+}
+
+/// Answers what peers ask, and prints what happens at a rendezvous point.
+priv fn hear_lookup(mut n: p2p.swarm.Node, a: Args, e: p2p.swarm.Event) needs { std.sys.Stdio } {
+    match e {
+        .FetchAsked { ask, key, .. } => {
+            let answer: p2p.proto.fetch.Answer = if key == std.bytes.of_str(a.key) { .Found(std.bytes.of_str(a.value)) } else { .NotFound }
+            // The peer may have left.
+            n.answer_fetch(ask, answer) ?? ()
+        }
+        .RendezvousRegistered { ttl_s, .. } => {
+            let l = Line.new("rendezvous")
+            l.str("op", "register")
+            l.str("key", a.key)
+            l.u64("ttl", ttl_s)
+            l.print()
+        }
+        .RendezvousFound { peers, .. } => {
+            let l = Line.new("rendezvous")
+            l.str("op", "discover")
+            l.str("key", a.key)
+            l.list("peers", [f.peer.to_text() for f in peers])
+            let addrs: Vec<str> = []
+            for f in peers { for x in f.addrs { addrs.push(x.to_text()) } }
+            l.list("addrs", addrs)
+            l.print()
+        }
+        .RendezvousFailed { why, .. } => print_no_point("$why")
+        .SearchFailed { why, .. } => print_no_point("$why")
+        _ => {}
+    }
+}
+
+priv fn print_no_point(why: str) needs { std.sys.Stdio } {
+    let l = Line.new("no_rendezvous")
+    l.str("why", why)
+    l.print()
+}
+
+/// Does one thing and ends.
+priv fn lookup_dial(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    if meets(a) {
+        // There must be an address to register.
+        listen_on(mut n, usual_address(a.transport))?
+        start_errand(mut n, a, 0)?
+    } else {
+        let to: p2p.multi.Multiaddr = target(a)?
+        n.dial(to) catch { e => fail halt("dial", "$e") }
+    }
+    let keys: Vec<str> = [a.key.clone(), "${a.key}-missing"]
+    let asked: u64 = 0
+    loop {
+        let e: p2p.swarm.Event = expect_event(mut n, end)?
+        report(e)
+        hear_lookup(mut n, a, e)
+        match e {
+            .Connected(c) => if a.do == "fetch-get" && asked == 0 { ask_next(mut n, c.peer, keys, mut asked)? }
+            .Fetched { answer, .. } => {
+                let l = Line.new("fetch")
+                l.str("key", keys[asked - 1])
+                match answer {
+                    .Found(v) => l.str("value", std.text.from_utf8_lossy(v))
+                    .NotFound => l.bool("found", false)
+                    .Error(why) => fail halt("fetch", std.text.from_utf8_lossy(why))
+                }
+                l.print()
+                if asked == keys.len() { break }
+                let .Some(peer) = peer_in(target(a)?) else { break }
+                ask_next(mut n, peer, keys, mut asked)?
+            }
+            .FetchFailed { why, .. } => fail halt("fetch", "$why")
+            .RendezvousRegistered { .. } | .RendezvousFound { .. } => break
+            .RendezvousFailed { why, .. } => fail halt("rendezvous", "$why")
+            .SearchFailed { why, .. } => fail halt("rendezvous", "$why")
+            _ => {}
+        }
+    }
+    close(mut n)?
+    Line.new("done").out()
+}
+
+priv fn ask_next(mut n: p2p.swarm.Node, peer: p2p.peer.PeerId, keys: Vec<str>, mut asked: u64) fails { Stop } {
+    let _ = n.fetch(peer, std.bytes.of_str(keys[asked]), p2p.proto.fetch.MAX_RESPONSE) catch { e => fail halt("fetch", "$e") }
+    asked += 1
+}

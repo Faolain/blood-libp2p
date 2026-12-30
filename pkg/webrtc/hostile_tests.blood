@@ -1,0 +1,241 @@
+/// What a stranger or a peer that means harm can do to an endpoint, with real DTLS.
+namespace p2p.webrtc
+
+/// Runs a third endpoint, seen by `w.b` at `at`, for `ms`. With `again`, a's client names that address whenever
+/// something has come from there.
+priv fn third_party(mut w: World, mut d: Endpoint, at: std.sys.SocketAddr, ms: u64, again: bool) needs { Native } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..ms / 10 {
+        while d.transmit(mut out) is .Some(_) {
+            w.b.receive(out, Path { local: addr_b(), remote: at }, w.now)
+            if again { spoof(mut w, at) }
+        }
+        while w.b.transmit(mut out) is .Some(p) { if p.remote == at { d.receive(out, to_b(), w.now) } }
+        w.now += 10 * MS
+        tick_soundly(mut d, w.now)
+        tick_soundly(mut w.b, w.now)
+    }
+}
+
+/// A check that names a's connection, as if it came from `from`. A source address is easily forged.
+priv fn spoof(mut w: World, from: std.sys.SocketAddr) needs { Native } {
+    let .Some(names) = w.a.links[0].names.clone() else { return }
+    w.b.receive(dial_check([9; 12], names.user, names.server, 1), Path { local: addr_b(), remote: from }, w.now)
+}
+
+/// How a client can name an address that isn't its own
+@derive(Copy, Eq)
+priv enum Forgery { Nothing, Check, Data, Again }
+
+/// Whether the owner of another address gets through to b, after a's client has named that address.
+priv fn owner_connects(forgery: Forgery) -> bool needs { Native, std.sys.Clock } fails { Error } {
+    let w = world(Config {}, 1, Weather {})?
+    defer world_end(move w)
+    let (x, y) = meet(mut w)?
+    let victim = addr(9, 9000)
+    if forgery != Forgery.Nothing { spoof(mut w, victim) }
+    let d = Endpoint.new(key_of(3), Certificate.generate(UNIX0)?, Config {}, seed_of(50), w.now)?
+    defer d.destroy()
+    let out = std.bytes.Bytes.new()
+    let _ = d.dial(to_b(), [w.hash.clone()], .Some(key_of(2).peer_id()), w.now)?
+    // The attacker's own connection stays in use meanwhile, as it would.
+    for _ in 0u64..10 {
+        let id = w.a.open(x, w.now)?
+        let _ = w.a.write(x, id, b"x", w.now)?
+        let from = if forgery == Forgery.Data { victim } else { addr_a() }
+        while w.a.transmit(mut out) is .Some(_) { w.b.receive(out, Path { local: addr_b(), remote: from }, w.now) }
+        third_party(mut w, mut d, victim, 1000, forgery == Forgery.Again)
+        assert w.b.path(y) == .Some(Path { local: addr_b(), remote: addr_a() })
+    }
+    d.poll() is .Some(.Connected { .. })
+}
+
+test "a client can't shut the owner of another address out" {
+    provide { Native, std.sys.Clock.Live } {
+        for f in [Forgery.Nothing, Forgery.Check, Forgery.Data, Forgery.Again] { assert owner_connects(f)? }
+    }
+}
+
+test "a client can't stop us from dialing an address by naming it" {
+    provide { Native, std.sys.Clock.Live } {
+        let w = world(Config {}, 1, Weather {})?
+        defer world_end(move w)
+        let _ = meet(mut w)?
+        let victim = addr(9, 9000)
+        spoof(mut w, victim)
+        assert (try w.b.dial(Path { local: addr_b(), remote: victim }, [w.hash.clone()], .None, w.now)) is .Ok(_)
+        // The address it really uses is another matter.
+        let taken = try w.b.dial(Path { local: addr_b(), remote: addr_a() }, [w.hash.clone()], .None, w.now)
+        assert taken is .Err(Error.AddressInUse)
+    }
+}
+
+test "a client can't have us send to somebody else" {
+    provide { Native, std.sys.Clock.Live } {
+        let w = world(Config {}, 1, Weather {})?
+        defer world_end(move w)
+        let (x, y) = meet(mut w)?
+        let victim = addr(9, 9000)
+        spoof(mut w, victim)
+        let out = std.bytes.Bytes.new()
+        while w.b.transmit(mut out) is .Some(_) {}
+        let other = addr(10, 9000)
+        spoof(mut w, other)
+        while w.b.transmit(mut out) is .Some(_) {}
+        let own = w.b.open(y, w.now)?
+        let id = w.a.open(x, w.now)?
+        let (there, here): (u64, u64) = (0, 0)
+        for i in 0u64..100 {
+            // Real data, from a false address, and a lot of ours that is on its way to this client.
+            let _ = w.a.write(x, id, b"more, please", w.now)?
+            while w.a.transmit(mut out) is .Some(_) { w.b.receive(out, Path { local: addr_b(), remote: if i % 2 == 0 { victim } else { other } }, w.now) }
+            let _ = w.b.write(y, own, Vec.zeroed_u8(10_000), w.now)?
+            while w.b.transmit(mut out) is .Some(p) {
+                if p.remote == victim || p.remote == other { there += out.len() } else {
+                    here += out.len()
+                    w.a.receive(out, to_b(), w.now)
+                }
+            }
+            w.now += 10 * MS
+            tick_soundly(mut w.a, w.now)
+            tick_soundly(mut w.b, w.now)
+        }
+        // Two questions in a second.
+        assert there > 0 && there < 300 && here > 100_000
+        assert w.b.path(y) == .Some(Path { local: addr_b(), remote: addr_a() })
+    }
+}
+
+/// A hello with its cookie in a [[cookie_world]], as it leaves the client, and b's end of the way there.
+priv fn hello_with_cookie(mut w: World) -> Vec<u8> needs { Native } fails { Error } {
+    let _ = dial(mut w, 2)?
+    let out = std.bytes.Bytes.new()
+    // Checks and answers, hello, cookie.
+    for _ in 0u64..2 {
+        while w.a.transmit(mut out) is .Some(_) { w.b.receive(out, Path { local: addr_b(), remote: addr_a() }, w.now) }
+        while w.b.transmit(mut out) is .Some(_) { w.a.receive(out, to_b(), w.now) }
+    }
+    assert w.a.transmit(mut out).is_some()
+    out.into_vec()
+}
+
+test "a cookie is good for a minute, and worthless after two" {
+    provide { Native, std.sys.Clock.Live } {
+        for (wait, good) in [(0u64, true), (59, true), (61, true), (121, false), (10_000, false)] {
+            // Alone, and with another stranger who comes between.
+            for other in [false, true] {
+                let w = cookie_world(Config {}, 1)?
+                defer world_end(move w)
+                let hello = hello_with_cookie(mut w)?
+                let first = w.now
+                if other {
+                    w.now = first + wait * 500 * MS
+                    w.b.receive(hello, Path { local: addr_b(), remote: addr(9, 9) }, w.now)
+                    assert w.b.connection_count() == 0
+                }
+                w.now = first + wait * 1000 * MS
+                w.b.receive(hello, Path { local: addr_b(), remote: addr_a() }, w.now)
+                // Its time runs from the last change of the secret, which may have been later than the cookie.
+                assert (w.b.connection_count() == 1) == good || (other && wait > 100 && wait < 200)
+            }
+        }
+    }
+}
+
+test "data that comes with the goodbye can be read" {
+    provide { Native, std.sys.Clock.Live } {
+        for late in [false, true] {
+            let w = world(Config {}, 1, Weather {})?
+            defer world_end(move w)
+            let (x, y) = meet(mut w)?
+            let id = w.a.open(x, w.now)?
+            let words = std.rand.stream_bytes(3, 4000)
+            let _ = w.a.write(x, id, words, w.now)?
+            w.a.close_write(x, id, w.now)?
+            // Everything goes out first; then the connection closes. One turn of a socket loop takes both.
+            let out = std.bytes.Bytes.new()
+            let sent: Vec<Vec<u8>> = []
+            while w.a.transmit(mut out) is .Some(_) { sent.push(out.view_of().to_vec()) }
+            w.a.close(x, w.now)?
+            while w.a.transmit(mut out) is .Some(_) { sent.push(out.view_of().to_vec()) }
+            for d in sent { w.b.receive(d, Path { local: addr_b(), remote: addr_a() }, w.now) }
+            assert w.b.connection_count() == 0
+            let got = std.bytes.Bytes.new()
+            let told: Vec<StreamEvent> = []
+            let over = false
+            while w.b.poll() is .Some(e) {
+                match e {
+                    .Stream { event, .. } => {
+                        told.push(event)
+                        // Some read at once and in small bites, others after they have heard everything.
+                        if event is .Readable(n) && !late { let _ = w.b.read(y, n, mut got, 1000, w.now)? }
+                    }
+                    .Closed { conn, reason } => {
+                        assert conn == y && reason == Reason.Remote && !over
+                        over = true
+                    }
+                    _ => { assert false }
+                }
+            }
+            assert over && told[0] is .Opened(_)
+            let .Opened(at) = told[0] else { fail Error.NoStream }
+            if late { while w.b.read(y, at, mut got, 1000, w.now)? > 0 {} }
+            assert got.view_of() == words && (try w.b.write(y, at, b"x", w.now)) is .Err(Error.NoConnection)
+            // The end of the stream was told, but nothing after `Closed` but that.
+            while w.b.poll() is .Some(e) { if e is .Stream { event, .. } { told.push(event) } else { assert false } }
+            assert told.contains(.RemoteClosed(at))
+            // A second later nothing is left.
+            w.now += PARTED_LIFE
+            tick_soundly(mut w.b, w.now)
+            assert (try w.b.read(y, at, mut got, 1, w.now)) is .Err(Error.NoConnection) && w.b.parted.is_empty()
+        }
+    }
+}
+
+test "few ended connections are kept" {
+    provide { Native, std.sys.Clock.Live } {
+        let w = world(Config {}, 1, Weather {})?
+        defer world_end(move w)
+        for _ in 0u64..(MAX_PARTED + 6) {
+            let (x, y) = meet(mut w)?
+            w.a.close(x, w.now)?
+            w.now += MS
+            let out = std.bytes.Bytes.new()
+            while w.a.transmit(mut out) is .Some(_) { w.b.receive(out, Path { local: addr_b(), remote: addr_a() }, w.now) }
+            // Each is told once, and the latest can always be read.
+            assert w.b.poll() == .Some(.Closed { conn: y, reason: Reason.Remote }) && w.b.poll() is .None
+            assert parted_at(w.b, y).is_some() && w.b.parted.len() <= MAX_PARTED
+            for i in 0..w.b.parted.len() { w.b.parted[i].until = NEVER - 1 }
+            while w.a.poll() is .Some(_) {}
+        }
+        assert w.b.parted.len() == MAX_PARTED
+    }
+}
+
+/// The shortest of several times that a thousand questions for the deadline take.
+priv fn asking(e: Endpoint) -> u64 needs { std.sys.Clock } {
+    let best = std.u64.MAX
+    for _ in 0u64..9 {
+        let t = std.sys.Clock.now()
+        let sum: u64 = 0
+        for _ in 0u64..1000 { sum += (e.deadline() ?? 0) & 1 }
+        best = std.num.min(best, std.sys.Clock.now() - t + sum / 1001)
+    }
+    best
+}
+
+test "idle streams don't make the deadline dear" {
+    provide { Native, std.sys.Clock.Live } {
+        let w = world(Config {}, 1, Weather {})?
+        defer world_end(move w)
+        let (x, y) = meet(mut w)?
+        let few = asking(w.b)
+        for _ in 0u64..256 {
+            let id = w.a.open(x, w.now)?
+            let _ = w.a.write(x, id, b"x", w.now)?
+        }
+        pass(mut w, 1000)
+        assert w.b.links[0].session.streams.len() == 256 && w.b.path(y).is_some()
+        assert asking(w.b) < 4 * few
+    }
+}

@@ -1,0 +1,186 @@
+/// What a node gives out before it stops, and has again when it starts anew.
+namespace p2p.swarm
+
+/// All entries of `n`, by one pass of a few bytes at a time
+priv fn state_of(n: Node) -> Map<Vec<u8>, Vec<u8>> {
+    let (p, out): (StatePass, Map<Vec<u8>, Vec<u8>>) = (StatePass {}, Map.new())
+    while !p.over() { for c in n.state_entries(mut p, 100) { out.insert(c.key.clone(), c.value.clone() ?? []) } }
+    out
+}
+
+priv fn note_state(mut n: Node, mut into: Map<Vec<u8>, Vec<u8>>) {
+    loop {
+        let c = n.state_changes(300)
+        assert !c.lost
+        for x in c.list { if x.value is .Some(v) { into.insert(x.key.clone(), v.clone()) } else { let _ = into.remove(x.key) } }
+        if !c.more { return }
+    }
+}
+
+priv fn restore_all(mut n: Node, m: Map<Vec<u8>, Vec<u8>>) -> u64 {
+    let taken: u64 = 0
+    for i in 0..m.len() { if n.restore_state(m.keys_view()[i], m.values_view()[i]) { taken += 1 } }
+    taken
+}
+
+priv fn start_kept(mut n: Node) fails { Error } {
+    let cfg = p2p.kad.Config { keep_changes: true, ..lan_config() }
+    n.start_kad(KAD_TEST, p2p.kad.Config { loopback: false, ..cfg.clone() }, true)?
+    n.start_lan_kad(LAN_TEST, move cfg)?
+    n.start_known(KnownLimits {}, true)
+}
+
+test "a node that starts again finds its peers without a seed, and has its records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w = town("WSSL")?
+        let mine = sim_node(9, Limits {})?
+        start_kept(mut mine)?
+        w.at.push(mine.listen(loopback()?)?)
+        w.nodes.push(move mine)
+        w.seen.push(new_watch())
+        w.join(4, 1)?
+        w.join(4, 0)?
+        w.run(1000)?
+        let kept: Map<Vec<u8>, Vec<u8>> = Map.new()
+        let key: Vec<u8> = p2p.multi.Multihash.sha256(b"content").to_bytes()
+        let id = w.nodes[1].ask_kad(.Put { key: b"/t/one", value: b"first" })?
+        let _ = w.kad_end(1, id)?
+        note_state(mut w.nodes[4], mut kept)
+        w.nodes[4].ask_kad(.Provide { key: key.clone() })?
+        w.run(1000)?
+        w.nodes[4].settle_state()
+        note_state(mut w.nodes[4], mut kept)
+        assert w.nodes[4].kad_peers() >= 2 && w.nodes[4].known(w.nodes[1].peer_id()) is .Some(k) && k.addrs[0] == KnownAddr { addr: w.at[1].clone(), reached: true } && k.key is .Some(_)
+        // The changes and a pass over all come to the same.
+        let all = state_of(w.nodes[4])
+        assert all.len() == kept.len() && all.keys_view().to_vec().all({ x => kept.get_view(x) is .Some(v) && all.get_view(x) is .Some(u) && v == u })
+        // It stops, and the same node comes back.
+        w.nodes[4].kill()
+        w.run(500)?
+        let again = sim_node(9, Limits {})?
+        start_kept(mut again)?
+        assert restore_all(mut again, all) == all.len()
+        assert again.kad_held(b"/t/one") == .Some(b"first")
+        assert again.known(w.nodes[1].peer_id()) is .Some(k) && k.protocols.contains(KAD_TEST)
+        w.nodes[4] = move again
+        assert w.nodes[4].connection_count() == 0
+        w.run(3000)?
+        // Nobody told it whom to dial.
+        assert w.nodes[4].kad_peers() >= 2
+        let find = w.nodes[4].ask_kad(.FindPeer(w.nodes[2].peer_id()))?
+        assert w.kad_end(4, find)? is .Some(.PeerFound { addrs, .. }) && addrs.contains(w.at[2])
+        assert (try w.nodes[4].dial_known(w.nodes[3].peer_id())) is .Err(_)
+    }
+}
+
+test "strangers don't push out the peers that we have dialed, and old ones are forgotten" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+        for i in 0u8..6 {
+            let n: Node = sim_node(i + 1, Limits {})?
+            w.at.push(n.listen(loopback()?)?)
+            w.nodes.push(move n)
+            w.seen.push(new_watch())
+        }
+        w.nodes[0].start_known(KnownLimits { peers: 2 }, true)
+        w.join(0, 1)?
+        w.run(500)?
+        let good = w.nodes[1].peer_id()
+        for i in 2..6 {
+            w.join(i, 0)?
+            w.run(500)?
+            for c in w.nodes[0].connections(w.nodes[i].peer_id()) { w.nodes[0].disconnect(c)? }
+            w.run(500)?
+        }
+        for c in w.nodes[0].connections(good) { w.nodes[0].disconnect(c)? }
+        w.run(500)?
+        assert w.nodes[0].known_peers().len() == 2 && w.nodes[0].known(good) is .Some(k) && k.addrs[0].reached
+        assert w.nodes[0].known(w.nodes[5].peer_id()) is .Some(k) && !k.addrs.any({ a => a.reached })
+        // Three came and went before anybody asked.
+        assert w.nodes[0].state_changes(std.u64.MAX).list.len() == 5
+        // Back to the one; the other named only an address on loopback, and those of strangers aren't dialed.
+        assert (try w.nodes[0].dial_known(good)).is_ok()
+        w.run(500)?
+        assert !w.nodes[0].connections(good).is_empty()
+        let _ = try w.nodes[0].dial_known(w.nodes[5].peer_id())
+        w.run(500)?
+        assert w.nodes[0].connections(w.nodes[5].peer_id()).is_empty()
+        w.nodes[0].unix_s += 604_800
+        assert w.nodes[0].state_changes(std.u64.MAX).list.len() == 2
+        assert w.nodes[0].known_peers() == [good.clone()]
+        w.nodes[0].forget_known(good)
+        assert w.nodes[0].known_peers().is_empty()
+    }
+}
+
+test "damaged entries of peers and DHTs never trap, and none passes for another" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(3)
+        let w = town("SS")?
+        w.nodes[0].start_known(KnownLimits {}, false)
+        w.run(1000)?
+        let all = state_of(w.nodes[0])
+        let fresh = sim_node(9, Limits {})?
+        assert restore_all(mut fresh, all) == 0
+        let (tried, taken): (u64, u64) = (0, 0)
+        for i in 0..all.len() {
+            let (key, value) = (all.keys_view()[i].clone(), all.values_view()[i].clone())
+            for in_key in [false, true] {
+                let from = if in_key { key.clone() } else { value.clone() }
+                for at in 0..from.len() + 1 {
+                    for x in [1u8, 0x80, 0xff] {
+                        let bent = from.clone()
+                        if at == bent.len() { bent.push(x) } else if x == 0xff { bent.truncate(at) } else { bent[at] ^= x }
+                        fresh.known = []
+                        fresh.start_known(KnownLimits {}, false)
+                        tried += 1
+                        if in_key { if fresh.restore_state(bent, value) { taken += 1 } } else { let _ = fresh.restore_state(key, bent) }
+                        let _ = state_of(fresh)
+                    }
+                }
+            }
+        }
+        // The key of a peer gives it away if its ID is another.
+        assert tried > 500 && taken == 0
+        assert !fresh.restore_state([], []) && !fresh.restore_state([PART_KNOWN], []) && !fresh.restore_state([PART_KAD, 1], []) && !fresh.restore_state([7, 7, 7], [1])
+        let limits = KnownLimits { bytes: 100, addrs: 2, protocols: 3 }
+        w.nodes[1].start_known(limits, true)
+        w.run(100)?
+        for c in w.nodes[1].state_changes(std.u64.MAX).list { assert c.len() < 260 }
+        assert w.nodes[1].known(w.nodes[0].peer_id()) is .Some(k) && k.protocols.len() <= 3 && k.addrs.len() <= 2
+    }
+}
+
+test "a blocked peer doesn't come back with the saved state, in neither DHT" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(6)
+        let w = town("SSS")?
+        let mine = sim_node(9, Limits {})?
+        start_kept(mut mine)?
+        w.at.push(mine.listen(loopback()?)?)
+        w.nodes.push(move mine)
+        w.seen.push(new_watch())
+        for i in 0..3u64 { w.join(3, i)? }
+        w.run(1000)?
+        w.nodes[3].settle_state()
+        let all = state_of(w.nodes[3])
+        w.nodes[3].kill()
+        w.run(500)?
+        let again = sim_node(9, Limits {})?
+        start_kept(mut again)?
+        let out = w.nodes[1].peer_id()
+        assert again.block(.Peer(out.clone()))
+        assert restore_all(mut again, all) == all.len() && again.known(out) is .Some(_)
+        w.nodes[3] = move again
+        w.run(3000)?
+        // The others name it to us.
+        for net in [KadNet.Wide, .Lan] {
+            let id = w.nodes[3].ask_kad_in(net, .Closest { key: out.to_bytes() })?
+            assert w.kad_end(3, id)? is .Some(.Closest { peers, .. }) && peers.len() == 2 && !peers.any({ p => p.peer == out })
+        }
+        assert w.nodes[3].connections(out).is_empty() && w.nodes[3].kad_peers() == 2 && w.nodes[3].lan_kad_peers() == 2
+        assert (try w.nodes[3].dial_known(out)) is .Err(.Blocked)
+    }
+}

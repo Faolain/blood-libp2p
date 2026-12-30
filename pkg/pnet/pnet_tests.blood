@@ -1,0 +1,220 @@
+namespace p2p.pnet
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn fill(mut out: [u8], src: [u8]) { let _ = std.slice.copy_bytes(mut out, src) }
+
+const ZEROS: [u8; 64] = [0; 64]
+
+test "hsalsa20 derives NaCl's second key" {
+    // D. J. Bernstein, "Cryptography in NaCl" (https://cr.yp.to/highspeed/naclcrypto-20090310.pdf), section 8.
+    let key: [u8; 32] = [0; 32]
+    fill(mut key, hex("1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389"))
+    let input: [u8; 16] = [0; 16]
+    fill(mut input, hex("69696ee955b62b73cd62bda875fc73d6"))
+    let out: [u8; 32] = [0; 32]
+    hsalsa20(key, input, mut out)
+    assert std.enc.hex_str(out) == "dc908dda0b9344a953629b733820778880f3ceb421bb61b91cbd4c3e66256ce4"
+}
+
+test "xsalsa20 produces NaCl's keystream" {
+    // Same document and NaCl's tests/stream3.c: the first 32 keystream bytes.
+    let key: [u8; 32] = [0; 32]
+    fill(mut key, hex("1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389"))
+    let nonce: [u8; 24] = [0; 24]
+    fill(mut nonce, hex("69696ee955b62b73cd62bda875fc73d68219e0036b7a0b37"))
+    let s = Stream.xsalsa20(key, nonce)
+    let out = std.bytes.Bytes.new()
+    s.apply(ZEROS[0..32], mut out)
+    assert std.enc.hex_str(out) == "eea6a7251c1e72916d11c2cb214d3c252539121d8e234e652d651fa4c8cff880"
+}
+
+test "xsalsa20 matches golang.org/x/crypto" {
+    // golang.org/x/crypto/salsa20/salsa20_test.go, testVectors for XSalsa20.
+    let key: [u8; 32] = b"this is 32-byte key for xsalsa20"
+    let nonce: [u8; 24] = b"24-byte nonce for xsalsa"
+    let out = std.bytes.Bytes.new()
+    let s = Stream.xsalsa20(key, nonce)
+    s.apply(b"Hello world!", mut out)
+    assert std.enc.hex_str(out) == "002d4513843fc240c401e541"
+    out.clear()
+    let t = Stream.xsalsa20(key, nonce)
+    t.apply(ZEROS, mut out)
+    assert std.enc.hex_str(out) == "4848297feb1fb52fb66d81609bd547fabcbe7026edc8b5e5e449d088bfa69c088f5d8da1d791267c2c195a7f8cae9c4b4050d08ce6d3a151ec265f3a58e47648"
+}
+
+test "a long stream carries its block counter" {
+    // NaCl's tests/stream.c: SHA-256 of the first 4194304 keystream bytes.
+    let key: [u8; 32] = [0; 32]
+    fill(mut key, hex("1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389"))
+    let nonce: [u8; 24] = [0; 24]
+    fill(mut nonce, hex("69696ee955b62b73cd62bda875fc73d68219e0036b7a0b37"))
+    let s = Stream.xsalsa20(key, nonce)
+    let zeros: Vec<u8> = Vec.filled(4096, 0)
+    let digest = std.crypto.Sha256.new()
+    let out = std.bytes.Bytes.new()
+    for _i in 0..1024 {
+        out.clear()
+        s.apply(zeros, mut out)
+        digest.update(out)
+    }
+    assert std.enc.hex_str(digest.finish()) == "662b9d0e3463029156069b12f918691a98f7dfb2ca0393c96bbfc6b1fbd630a2"
+}
+
+test "the low counter word carries into the high one" {
+    let key: [u8; 32] = [5; 32]
+    let nonce: [u8; 8] = [6; 8]
+    let a = Stream.salsa20(key, nonce)
+    a.state[8] = std.u32.MAX
+    let out = std.bytes.Bytes.new()
+    a.apply(ZEROS, mut out)
+    assert a.state[8] == 0 && a.state[9] == 1
+}
+
+test "splitting the input anywhere gives the same stream" {
+    let data: Vec<u8> = Vec.filled(200, 0x5a)
+    let whole = std.bytes.Bytes.new()
+    let s = Stream.xsalsa20([7; 32], [8; 24])
+    s.apply(data, mut whole)
+    for cut in 0..201 {
+        let t = Stream.xsalsa20([7; 32], [8; 24])
+        let out = std.bytes.Bytes.new()
+        t.apply(data.view_of()[0..cut], mut out)
+        t.apply(data.view_of()[cut..], mut out)
+        assert out.view_of().eq(whole)
+    }
+}
+
+test "fingerprint matches go-ipfs" {
+    // rust-libp2p transports/pnet/src/lib.rs, test `fingerprint` ("checked against go-ipfs output").
+    let psk = Psk.parse("/key/swarm/psk/1.0.0/\n/base16/\n6189c5cf0b87fb800c1a9feeda73c6ab5e998db48fb9e6a978575c770ceef683")?
+    assert psk.fingerprint() == "45fc986bbc9388a11d939df26f730f0c"
+}
+
+test "key files parse in every encoding with either line ending" {
+    // go-libp2p core/pnet/codec_test.go: TestDecodeHex, TestDecodeB64, TestDecodeBin.
+    let count: [u8; 32] = [0; 32]
+    for i in 0..32 { count[i] = i.to_u8() }
+    for eol in ["\n", "\r\n"] {
+        let digits = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        let hexed = Psk.parse("/key/swarm/psk/1.0.0/$eol/base16/$eol$digits")?
+        assert hexed.equals(Psk.new([255; 32]))
+        let text = std.enc.base64_str(count, .Standard)
+        assert Psk.parse("/key/swarm/psk/1.0.0/$eol/base64/$eol$text")?.equals(Psk.new(count))
+        assert Psk.parse("/key/swarm/psk/1.0.0/$eol/base64/$eol$text$eol")?.equals(Psk.new(count))
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("/key/swarm/psk/1.0.0/$eol/bin/$eol")
+        raw.push_bytes(count)
+        assert Psk.parse(raw)?.equals(Psk.new(count))
+        raw.push_str(eol)
+        assert Psk.parse(raw)?.equals(Psk.new(count))
+    }
+}
+
+test "a written key file parses back" {
+    let psk = Psk.new([0xa7; 32])
+    assert Psk.parse(psk.to_key_file())?.equals(psk)
+    assert !Psk.new([0xa6; 32]).equals(psk)
+}
+
+priv fn parse_error(file: [u8]) -> Option<KeyError> {
+    match try Psk.parse(file) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "malformed key files are refused" {
+    // The first four are rust-libp2p's `psk_parse_failure`, the fifth its non-ASCII case.
+    assert parse_error("") == .Some(KeyError.BadFile)
+    assert parse_error("a\nb\nc") == .Some(KeyError.BadType)
+    assert parse_error("/key/swarm/psk/1.0.0/\nx\ny") == .Some(KeyError.BadEncoding)
+    assert parse_error("/key/swarm/psk/1.0.0/\n/base16/\ny") == .Some(KeyError.BadKey)
+    let accents = std.bytes.Bytes.new()
+    accents.push_str("/key/swarm/psk/1.0.0/\n/base16/\na")
+    for _i in 0..31 { accents.push_str("\u{e9}") }
+    accents.push_str("a")
+    assert parse_error(accents) == .Some(KeyError.BadKey)
+    // go-libp2p's TestDecodeBad.
+    assert parse_error("/key/swarm/psk/1.0.0/\n/verybadbase/\nHave fun decoding that key") == .Some(KeyError.BadEncoding)
+    assert parse_error("/key/swarm/psk/1.0.0/\n/bin/\nshort") == .Some(KeyError.BadKey)
+    assert parse_error("/key/swarm/psk/1.0.0/\n/bin/\n0123456789012345678901234567890123") == .Some(KeyError.BadKey)
+    assert parse_error("/key/swarm/psk/1.0.0/\n/base64/\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!=") == .Some(KeyError.BadKey)
+    let good = Psk.new([1; 32]).to_key_file()
+    let file: [u8] = good
+    for n in 0..file.len() - 1 {
+        assert parse_error(file[0..n]).is_some()
+    }
+}
+
+priv fn error_of(r: Result<(), Error>) -> Option<Error> {
+    match r {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "two nodes with one key talk, byte by byte" {
+    let a = Channel.new(Psk.new([0; 32]), [1; 32])
+    let b = Channel.new(Psk.new([0; 32]), [2; 32])
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut ba)?
+    // `a` writes before it has heard anything, as it must for go-libp2p.
+    a.seal(b"hello ", mut ab)?
+    a.seal(b"world", mut ab)?
+    assert ab.len() == 24 + 11
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0..ab.len() {
+        rx.push_byte(ab.view_of()[i])
+        b.open(mut rx, mut out)?
+        assert rx.len() == (if i < 23 { i + 1 } else { 0 })
+    }
+    assert out.to_str()? == "hello world"
+    b.seal(b"back", mut ba)?
+    out.clear()
+    assert a.handshake(mut ba)?
+    a.open(mut ba, mut out)?
+    assert out.to_str()? == "back"
+}
+
+test "the wire is the nonce, then the text XORed with its keystream" {
+    let a = Channel.new(Psk.new([3; 32]), [1; 32])
+    let tx = std.bytes.Bytes.new()
+    a.start(mut tx)?
+    a.seal(b"payload", mut tx)?
+    let nonce: [u8; 24] = [0; 24]
+    fill(mut nonce, tx.view_range(0, 24))
+    let plain = std.bytes.Bytes.new()
+    let s = Stream.xsalsa20([3; 32], nonce)
+    s.apply(tx.view_range(24, tx.len()), mut plain)
+    assert plain.to_str()? == "payload"
+}
+
+test "different keys read noise" {
+    let a = Channel.new(Psk.new([1; 32]), [1; 32])
+    let b = Channel.new(Psk.new([2; 32]), [2; 32])
+    let ab = std.bytes.Bytes.new()
+    let sink = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut sink)?
+    a.seal(b"/multistream/1.0.0", mut ab)?
+    let out = std.bytes.Bytes.new()
+    b.open(mut ab, mut out)?
+    assert out.len() == 18 && !out.view_of().eq("/multistream/1.0.0")
+}
+
+test "misuse and a reflected nonce are errors" {
+    let a = Channel.new(Psk.new([1; 32]), [1; 32])
+    let tx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    assert error_of(try a.seal(b"x", mut tx)) == .Some(Error.BadState)
+    assert error_of(try a.open(mut tx, mut out)) == .Some(Error.BadState)
+    a.start(mut tx)?
+    assert error_of(try a.start(mut tx)) == .Some(Error.BadState)
+    assert error_of(try a.open(mut tx, mut out)) == .Some(Error.ReflectedNonce)
+    assert error_of(try a.seal(b"x", mut tx)) == .Some(Error.BadState)
+    assert out.is_empty()
+}

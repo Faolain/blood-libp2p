@@ -1,0 +1,7 @@
+/// `p2p.h3`: the part of HTTP/3 that a libp2p WebTransport session needs. Sans-I/O.
+Package {
+    name: "p2p.h3"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

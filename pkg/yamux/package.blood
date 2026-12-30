@@ -1,0 +1,6 @@
+/// `p2p.yamux`: the yamux stream multiplexer (`/yamux/1.0.0`) as a sans-I/O state machine.
+Package {
+    name: "p2p.yamux"
+    version: "0.1.0"
+    caps: []
+}

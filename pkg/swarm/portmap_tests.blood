@@ -1,0 +1,201 @@
+/// Port mapping from the node's side: whom it asks, what it does with the answers, and that it leaves nothing behind. The
+/// router is made up, on simulated sockets. No test here sends anything to a real one.
+namespace p2p.swarm
+
+priv const ROUTER_AT: str = "192.168.7.1"
+
+/// Our own address, on a network that ends when the simulated clock is at 100 s
+priv layer Behind: SockCalls needs { std.sys.Clock } {
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+    fn addresses() -> Option<Vec<HostAddr>> {
+        .Some([here_at("127.0.0.1", 8, 1), here_at(if std.sys.Clock.now() / 1_000_000_000 < 100 { "192.168.7.5" } else { "10.1.1.9" }, 24, 2)])
+    }
+    fn gateway() -> Option<Gateway> {
+        if std.sys.Clock.now() / 1_000_000_000 >= 100 { return .None }
+        .Some(way(ROUTER_AT, "192.168.7.5"))
+    }
+}
+
+priv fn way(router: str, own: str) -> Gateway {
+    let four: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
+    Gateway { router: std.sys.Ipv4Addr.parse(router) ?? four, own: std.sys.Ipv4Addr.parse(own) ?? four }
+}
+
+/// A router with NAT-PMP alone. It answers what waits, and counts it and the ports it has open.
+priv fn play_router(fd: i32, mut open: Vec<u16>) -> u64 needs { std.sys.Net } {
+    let count: u64 = 0
+    let raw = std.bytes.Bytes.new()
+    while sock_recv_from(fd, mut raw, 2048) is .Some(info) {
+        count += 1
+        let out = std.bytes.Bytes.new()
+        if raw.byte(0) == 0 && raw.byte(1) == 0 { out.push_bytes([0, 128, 0, 0, 0, 0, 1, 0, 8, 8, 4, 4]) } else if raw.byte(0) == 0 {
+            let inside: u16 = raw.byte(4).to_u16() << 8 | raw.byte(5).to_u16()
+            let given: bool = raw.byte(10) != 0 || raw.byte(11) != 0
+            open.retain { p => p != inside }
+            if given { open.push(inside) }
+            // The port outside is 1000 more.
+            out.push_bytes([0, raw.byte(1) | 128, 0, 0, 0, 0, 1, 0])
+            out.push_u16_be(inside)
+            out.push_u16_be(if given { inside + 1000 } else { 0 })
+            out.push_bytes(raw.view_of()[8..12])
+        }
+        if !out.is_empty() { let _ = sock_send_to(fd, info.addr, out) }
+        raw.clear()
+    }
+    count
+}
+
+priv fn mapping_node(n: u8) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(n)), port_mapping: .Some(p2p.portmap.Config {}) }, test_seed(n + 50))?
+}
+
+test "ports that others could reach are mapped, told to the peers, and closed again at the end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { Behind } {
+            std.sim.Env.seed(1)
+            let router: i32 = sock_udp(std.sys.SocketAddr.parse("$ROUTER_AT:5351")?)?
+            let open: Vec<u16> = []
+            let n: Node = mapping_node(1)?
+            for at in ["/ip4/0.0.0.0/tcp/4001", "/ip4/192.168.7.5/tcp/4002/ws", "/ip4/127.0.0.1/tcp/4003", "/ip4/192.168.9.9/tcp/4004", "/ip6/::/tcp/4005"] { let _ = n.listen(p2p.multi.Multiaddr.parse(at)?)? }
+            let w: Watch = new_watch()
+            for _ in 0..100 {
+                spin(mut n, mut w)?
+                play_router(router, mut open)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert open == [4001, 4002]
+            assert w.log.contains("mapped 4001 8.8.4.4:5001") && w.log.contains("mapped 4002 8.8.4.4:5002")
+            let told: str = texts(n.addresses())
+            assert told.contains(" /ip4/8.8.4.4/tcp/5001") && told.contains(" /ip4/8.8.4.4/tcp/5002/ws") && !told.contains("5003")
+            // AutoNAT and hole punching take them for places where we may be.
+            assert texts(own_places(n, .None, own_policy(n, false))).contains("/ip4/8.8.4.4/tcp/5001")
+            n.shutdown()
+            assert n.is_busy() && !texts(n.addresses()).contains("8.8.4.4")
+            for _ in 0..100 {
+                spin(mut n, mut w)?
+                play_router(router, mut open)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert open.is_empty() && !n.is_busy() && w.log.contains("unmapped 4001 8.8.4.4:5001")
+            n.kill()
+        }
+    }
+}
+
+test "without a router the node starts, works and ends without delay" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { Behind } {
+            std.sim.Env.seed(1)
+            let n: Node = mapping_node(1)?
+            let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/4001")?)?
+            let w: Watch = new_watch()
+            for _ in 0..900 {
+                spin(mut n, mut w)?
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert w.log == ["no port mapping"]
+            n.shutdown()
+            assert !n.is_busy()
+            n.kill()
+        }
+    }
+}
+
+test "on another network the old mapping is forgotten, and a node that doesn't ask sends nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { Behind } {
+            std.sim.Env.seed(1)
+            let router: i32 = sock_udp(std.sys.SocketAddr.parse("$ROUTER_AT:5351")?)?
+            let open: Vec<u16> = []
+            let plain: Node = sim_node(2, Limits {})?
+            let _ = plain.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/4009")?)?
+            let (w, quiet): (Watch, Watch) = (new_watch(), new_watch())
+            for _ in 0..100 {
+                spin(mut plain, mut quiet)?
+                assert play_router(router, mut open) == 0
+                std.sim.Env.advance_ns(100 * MS)
+            }
+            let n: Node = mapping_node(1)?
+            let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/4001")?)?
+            for _ in 0..1100 {
+                spin(mut n, mut w)?
+                play_router(router, mut open)
+                std.sim.Env.advance_ns(100 * MS)
+            }
+            assert w.log.contains("mapped 4001 8.8.4.4:5001") && w.log.contains("unmapped 4001 8.8.4.4:5001")
+            assert n.router.is_empty() && !texts(n.addresses()).contains("8.8.4.4")
+            // Listening, moving and closing leave no socket behind.
+            n.kill()
+            plain.kill()
+        }
+    }
+}
+
+test "only a router on our own private network is asked" {
+    let all: Vec<HostAddr> = [here_at("127.0.0.1", 8, 1), here_at("192.168.7.5", 24, 2), here_at("100.64.3.9", 10, 3), here_at("8.8.4.4", 24, 4)]
+    assert behind(way(ROUTER_AT, "192.168.7.5"), all) && behind(way("100.64.0.1", "100.64.3.9"), all)
+    for x in [("192.168.8.1", "192.168.7.5"), ("8.8.8.8", "192.168.7.5"), ("8.8.4.1", "8.8.4.4"), ("127.0.0.1", "127.0.0.1"), ("127.0.0.1", "192.168.7.5"), ("192.168.7.5", "192.168.7.5"), ("10.0.0.1", "10.0.0.2")] {
+        assert !behind(way(x.0, x.1), all)
+    }
+}
+
+/// An answer of the kernel's as Linux gives it: a header, a route, and attributes of a kind with their contents
+priv fn linux_says(kind: u16, attrs: Vec<(u16, Vec<u8>)>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for a in attrs {
+        body.push_u16_le((a.1.len() + 4).to_u16())
+        body.push_u16_le(a.0)
+        body.push_bytes(a.1)
+        while body.len() % 4 != 0 { body.push_byte(0) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((28 + body.len()).to_u32())
+    out.push_u16_le(kind)
+    out.push_u16_le(0)
+    out.push_u32_le(ROUTE_ASK)
+    out.push_bytes([0u8; 16])
+    out.push_bytes(body)
+    out
+}
+
+test "the kernel's answers are read, and pieces of them do no harm" {
+    let there: Vec<(u16, Vec<u8>)> = [(1, [198, 41, 0, 4]), (15, [254]), (5, [192, 168, 7, 1]), (4, [2, 0, 0, 0]), (7, [192, 168, 7, 5])]
+    let raw: std.bytes.Bytes = linux_says(24, there)
+    assert linux_answer(raw) == .Some(.Some(way(ROUTER_AT, "192.168.7.5")))
+    // An error, a network without a router, and somebody else's question
+    assert linux_answer(linux_says(2, [])) == .Some(.None) && linux_answer(linux_says(24, [there[0].clone(), there[4].clone()])) == .Some(.None)
+    let other: std.bytes.Bytes = raw.clone()
+    other.set(8, 1)
+    assert linux_answer(other) is .None
+    for k in 0..raw.len() { assert !(linux_answer(raw.view_of()[0..k]) is .Some(.Some(_))) }
+
+    // What macOS says has the question's form, with a gateway, a mask of no length and one of three bytes.
+    let mac = std.bytes.Bytes.new()
+    mac.push_bytes(mac_question())
+    mac.set(12, 0x37)
+    for x in [[16u8, 2, 0, 0, 192, 168, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0u8, 0, 0, 0, 20, 18, 4, 0, 6, 3, 0, 0, 0, 0, 0, 0], [0u8, 0, 0, 0, 0, 0, 0, 0, 16, 2, 0, 0, 192, 168, 7, 5], [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] { mac.push_bytes(x) }
+    mac.set(0, mac.len().to_u8())
+    assert mac_answer(mac) == .Some(.Some(way(ROUTER_AT, "192.168.7.5")))
+    for k in 0..mac.len() { let _ = mac_answer(mac.view_of()[0..k]) }
+    let rng = p2p.multi.Prng.new([1; 32])
+    for _ in 0..3000 {
+        let (a, b): (std.bytes.Bytes, std.bytes.Bytes) = (raw.clone(), mac.clone())
+        for _ in 0..3 {
+            a.set(rng.below(a.len()), rng.below(256).to_u8())
+            b.set(rng.below(b.len()), rng.below(256).to_u8())
+        }
+        let (_, _) = (linux_answer(a), mac_answer(b))
+    }
+}
+
+test "the system can be asked for the way, and says the same twice" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, HostSockets } {
+        // Nothing goes out. Some machines have no router.
+        let found: Option<Gateway> = SockCalls.gateway()
+        assert found == SockCalls.gateway()
+        if found is .Some(g) { assert SockCalls.addresses() is .Some(all) && all.any({ h => h.ip == .V4(g.own) }) }
+    }
+}

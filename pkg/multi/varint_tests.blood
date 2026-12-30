@@ -1,0 +1,76 @@
+namespace p2p.multi
+
+priv fn hex(s: str) -> Vec<u8> { (try std.enc.hex_decode_vec(s)).ok() ?? b"bad hex in a test"[..].to_vec() }
+
+priv fn varint_error(raw: str) -> Option<VarintError> { (try read_uvarint(hex(raw), 0)).err() }
+
+test "varint: the unsigned-varint specification's examples" {
+    // github.com/multiformats/unsigned-varint README, checked 2026-12-24. The zero row is ours.
+    let want: Vec<(u64, str)> = [
+        (0, "00"), (1, "01"), (127, "7f"), (128, "8001"), (255, "ff01"), (300, "ac02"), (16384, "808001"),
+    ]
+    for w in want {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        put_uvarint(mut out, w.0)
+        assert std.enc.hex_str(out) == w.1
+        assert read_uvarint(out, 0)? == Uvarint { value: w.0, next: out.len() }
+        assert uvarint_len(w.0) == out.len()
+    }
+}
+
+test "varint: round trips at every seven-bit boundary" {
+    for shift in 0..63 {
+        for v in [1u64 << shift, (1u64 << shift) - 1] {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_byte(0xff)
+            put_uvarint(mut out, v)
+            let got: Uvarint = read_uvarint(out, 1)?
+            assert got.value == v && got.next == out.len()
+            assert uvarint_len(v) == out.len() - 1
+        }
+    }
+}
+
+test "varint: refuses what the specification forbids" {
+    assert varint_error("") == .Some(.Truncated)
+    assert varint_error("80") == .Some(.Truncated)
+    assert varint_error("ffffffffffffffff") == .Some(.Truncated)
+    assert varint_error("8000") == .Some(.NotMinimal)
+    assert varint_error("818000") == .Some(.NotMinimal)
+    assert varint_error("ffffffffffffffffff01") == .Some(.Overflow)
+    assert varint_error("808080808080808080") == .Some(.Overflow)
+    assert read_uvarint(hex("ffffffffffffffff7f"), 0)?.value == 0x7fff_ffff_ffff_ffff
+    assert (try read_uvarint(hex("01"), 9)).err() == .Some(.Truncated)
+    assert (try read_uvarint(hex("01"), std.u64.MAX)).err() == .Some(.Truncated)
+}
+
+test "frame: arrives split at every byte" {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let body: Vec<u8> = []
+    for i in 0..200 { body.push((i & 255).to_u8()) }
+    put_frame(mut wire, body)
+    put_frame(mut wire, [])
+    put_frame(mut wire, b"end")
+    for cut in 0..wire.len() + 1 {
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: Vec<Vec<u8>> = []
+        rx.push_bytes(wire.view_range(0, cut))
+        while take_frame(mut rx, 200)? is .Some(f) { got.push(f.clone()) }
+        rx.push_bytes(wire.view_range(cut, wire.len()))
+        while take_frame(mut rx, 200)? is .Some(f) { got.push(f.clone()) }
+        assert rx.is_empty() && got.len() == 3
+        assert got[0] == body && got[1].is_empty() && std.bytes.eq(got[2], b"end")
+    }
+}
+
+test "frame: a bad or oversized length fails at once" {
+    let big: std.bytes.Bytes = std.bytes.Bytes.from_vec(hex("ac02"))
+    assert (try take_frame(mut big, 299)).err() == .Some(.TooLarge)
+    assert take_frame(mut big, 300)?.is_none() && big.len() == 2
+    let huge: std.bytes.Bytes = std.bytes.Bytes.from_vec(hex("ffffffffffffffff7f"))
+    assert take_frame(mut huge, std.u64.MAX)?.is_none()
+    for raw in ["8000", "80808080808080808001"] {
+        let rx: std.bytes.Bytes = std.bytes.Bytes.from_vec(hex(raw))
+        assert (try take_frame(mut rx, 10)).err() == .Some(.BadLength)
+    }
+}

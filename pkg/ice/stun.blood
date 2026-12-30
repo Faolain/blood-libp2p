@@ -1,0 +1,272 @@
+/// The part of STUN (RFC 8489) that ICE (RFC 8445 §7) uses: signed Binding requests and their answers.
+namespace p2p.ice
+
+pub const STUN_REQUEST: u16 = 0x0001
+pub const STUN_SUCCESS: u16 = 0x0101
+pub const STUN_FAILURE: u16 = 0x0111
+
+priv const STUN_COOKIE: u32 = 0x2112_a442
+priv const STUN_HEAD: u64 = 20
+/// Longer than any real one: two names of 256 bytes and the rest.
+priv const STUN_MAX: u64 = 1200
+
+priv const ATTR_MAPPED: u16 = 0x0001
+priv const ATTR_USERNAME: u16 = 0x0006
+priv const ATTR_INTEGRITY: u16 = 0x0008
+priv const ATTR_ERROR: u16 = 0x0009
+priv const ATTR_XOR_MAPPED: u16 = 0x0020
+priv const ATTR_PRIORITY: u16 = 0x0024
+priv const ATTR_USE_CANDIDATE: u16 = 0x0025
+priv const ATTR_FINGERPRINT: u16 = 0x8028
+priv const ATTR_CONTROLLED: u16 = 0x8029
+priv const ATTR_CONTROLLING: u16 = 0x802a
+
+priv const FINGERPRINT_MASK: u32 = 0x5354_554e
+
+/// The error of a request whose sender claims the role we have.
+priv const ROLE_CONFLICT: u64 = 487
+
+/// What a message says. [[stun_signed]] tells whether to believe it.
+@derive(Copy, Eq, Show)
+pub struct Stun {
+    pub kind: u16
+    /// Where the USERNAME lies. Empty if there is none.
+    pub user_from: u64 = 0
+    pub user_to: u64 = 0
+    /// Where the signature and the checksum begin, or 0.
+    pub integrity: u64 = 0
+    pub fingerprint: u64 = 0
+    pub priority: Option<u32> = .None
+    pub use_candidate: bool = false
+    /// The tie-breaker of a sender in that role
+    pub controlling: Option<u64> = .None
+    pub controlled: Option<u64> = .None
+    /// Where an answer says that its request came from
+    pub mapped: Option<std.sys.SocketAddr> = .None
+    /// 0 for none
+    pub error: u64 = 0
+}
+
+/// Reads a STUN message and checks its checksum. `.None` for anything else.
+pub fn stun_read(b: [u8]) -> Option<Stun> {
+    if b.len() < STUN_HEAD || b.len() > STUN_MAX || b.len() % 4 != 0 || b[0] > 63 { return .None }
+    if std.bytes.load_u32_be(b, 4) != STUN_COOKIE { return .None }
+    if std.bytes.load_u16_be(b, 2).to_u64() != b.len() - STUN_HEAD { return .None }
+    let m = Stun { kind: std.bytes.load_u16_be(b, 0) }
+    let at = STUN_HEAD
+    while at < b.len() {
+        // Lengths are multiples of 4, so there are at least 4 bytes.
+        let kind = std.bytes.load_u16_be(b, at)
+        let len = std.bytes.load_u16_be(b, at + 2).to_u64()
+        let next = at + 4 + (len + 3) / 4 * 4
+        if next > b.len() { return .None }
+        if kind == ATTR_FINGERPRINT {
+            if len != 4 || next != b.len() { return .None }
+            m.fingerprint = at
+        } else if m.integrity == 0 && !attribute(mut m, kind, b, at + 4, len) {
+            // What comes after the signature isn't signed and doesn't count.
+            return .None
+        }
+        at = next
+    }
+    if m.fingerprint != 0 && stun_checksum(b[..m.fingerprint]) != std.bytes.load_u32_be(b, m.fingerprint + 4) { return .None }
+    .Some(m)
+}
+
+/// Takes one attribute. False if its length is wrong.
+priv fn attribute(mut m: Stun, kind: u16, b: [u8], at: u64, len: u64) -> bool {
+    match kind {
+        ATTR_INTEGRITY => {
+            if len != 20 { return false }
+            m.integrity = at - 4
+        }
+        ATTR_USERNAME => {
+            m.user_from = at
+            m.user_to = at + len
+        }
+        ATTR_PRIORITY => {
+            if len != 4 { return false }
+            m.priority = .Some(std.bytes.load_u32_be(b, at))
+        }
+        ATTR_USE_CANDIDATE => m.use_candidate = true
+        ATTR_CONTROLLING | ATTR_CONTROLLED => {
+            if len != 8 { return false }
+            let tie = std.bytes.load_u64_be(b, at)
+            if kind == ATTR_CONTROLLING { m.controlling = .Some(tie) } else { m.controlled = .Some(tie) }
+        }
+        ATTR_ERROR => {
+            if len < 4 { return false }
+            m.error = (b[at + 2] & 7).to_u64() * 100 + b[at + 3].to_u64()
+        }
+        ATTR_XOR_MAPPED => {
+            m.mapped = address_read(b[at..at + len], address_mask(stun_id(b)))
+            if m.mapped is .None { return false }
+        }
+        // From servers older than the masked kind, which is the better one if both are there.
+        ATTR_MAPPED => if m.mapped is .None { m.mapped = address_read(b[at..at + len], [0; 16]) }
+        _ => ()
+    }
+    true
+}
+
+pub fn stun_checksum(b: [u8]) -> u32 { std.hash.crc32(b) ^ FINGERPRINT_MASK }
+
+/// Whether the message is signed with `key`. The signature covers a header whose length ends with it.
+pub fn stun_signed(b: [u8], m: Stun, key: [u8]) -> bool {
+    if m.integrity == 0 { return false }
+    let signed = std.bytes.Bytes.from_vec(b[..m.integrity].to_vec())
+    signed.put_u16_be(2, (m.integrity + 24 - STUN_HEAD).to_u16())
+    let mac: [u8; 20] = [0; 20]
+    for i in 0..20 { mac[i] = b[m.integrity + 4 + i] }
+    std.crypto.hmac_sha1_verify(key, signed, mac)
+}
+
+/// The transaction ID, which an answer repeats.
+pub fn stun_id(b: [u8]) -> [u8; 12] requires b.len() >= STUN_HEAD {
+    let id: [u8; 12] = [0; 12]
+    for i in 0..12 { id[i] = b[8 + i] }
+    id
+}
+
+priv fn stun_start(kind: u16, id: [u8; 12]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u16_be(kind)
+    out.push_u16_be(0)
+    out.push_u32_be(STUN_COOKIE)
+    out.push_bytes(id)
+    out
+}
+
+priv fn stun_attr(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
+    out.push_u16_be(kind)
+    out.push_u16_be(value.len().to_u16())
+    out.push_bytes(value)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// Signs with `key`, adds the checksum, and is done.
+priv fn stun_finish(move out: std.bytes.Bytes, key: [u8]) -> Vec<u8> {
+    out.put_u16_be(2, (out.len() + 24 - STUN_HEAD).to_u16())
+    let mac = std.crypto.hmac_sha1(key, out)
+    stun_attr(mut out, ATTR_INTEGRITY, mac)
+    out.put_u16_be(2, (out.len() + 8 - STUN_HEAD).to_u16())
+    let sum = stun_checksum(out)
+    out.push_u16_be(ATTR_FINGERPRINT)
+    out.push_u16_be(4)
+    out.push_u32_be(sum)
+    out.into_vec()
+}
+
+/// What a connectivity check says besides its names.
+@derive(Copy)
+pub struct Claim {
+    pub controlling: bool
+    pub tiebreak: u64
+    /// The priority of the peer-reflexive candidate that the other side may learn from this.
+    pub priority: u32
+    /// The controlling side settles for this path.
+    pub use_candidate: bool
+}
+
+/// A connectivity check, signed with the password of the one it goes to. `user` is that one's name, a
+/// colon and our own.
+pub fn stun_check(id: [u8; 12], user: [u8], key: [u8], claim: Claim) -> Vec<u8> {
+    let out = stun_start(STUN_REQUEST, id)
+    stun_attr(mut out, ATTR_USERNAME, user)
+    let raw: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut raw, 0, claim.priority)
+    stun_attr(mut out, ATTR_PRIORITY, raw)
+    let tie: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut tie, 0, claim.tiebreak)
+    stun_attr(mut out, if claim.controlling { ATTR_CONTROLLING } else { ATTR_CONTROLLED }, tie)
+    if claim.use_candidate { stun_attr(mut out, ATTR_USE_CANDIDATE, b"") }
+    stun_finish(move out, key)
+}
+
+/// The answer to a check, telling the sender its address. Never longer than a check with names of a
+/// usual length, so it amplifies nothing.
+pub fn stun_answer(id: [u8; 12], from: std.sys.SocketAddr, key: [u8]) -> Vec<u8> {
+    let out = stun_start(STUN_SUCCESS, id)
+    stun_attr(mut out, ATTR_XOR_MAPPED, address_masked(from, id))
+    stun_finish(move out, key)
+}
+
+/// A STUN server's answer to somebody without a password, who asks where a question came from. For IPv4 it has 32
+/// bytes and the question at least 20, so it is of little use for flooding others.
+pub fn stun_located(id: [u8; 12], from: std.sys.SocketAddr) -> Vec<u8> {
+    let out = stun_start(STUN_SUCCESS, id)
+    stun_attr(mut out, ATTR_XOR_MAPPED, address_masked(from, id))
+    out.put_u16_be(2, (out.len() - STUN_HEAD).to_u16())
+    out.into_vec()
+}
+
+/// Tells the sender of a check that we have the role it claims.
+priv fn stun_conflict(id: [u8; 12], key: [u8]) -> Vec<u8> {
+    let out = stun_start(STUN_FAILURE, id)
+    let value = std.bytes.Bytes.new()
+    value.push_u16_be(0)
+    value.push_byte((ROLE_CONFLICT / 100).to_u8())
+    value.push_byte((ROLE_CONFLICT % 100).to_u8())
+    value.push_str("Role Conflict")
+    stun_attr(mut out, ATTR_ERROR, value)
+    stun_finish(move out, key)
+}
+
+/// The question to a STUN server where we are. Unsigned, as nobody has a password.
+priv fn stun_question(id: [u8; 12]) -> Vec<u8> { stun_start(STUN_REQUEST, id).into_vec() }
+
+/// What addresses are masked with, so that no NAT on the way mistakes them for its own business.
+priv fn address_mask(id: [u8; 12]) -> [u8; 16] {
+    let mask: [u8; 16] = [0; 16]
+    std.bytes.store_u32_be_slice(mut mask, 0, STUN_COOKIE)
+    for i in 0..12 { mask[4 + i] = id[i] }
+    mask
+}
+
+/// An address as messages carry it.
+priv fn address_masked(from: std.sys.SocketAddr, id: [u8; 12]) -> std.bytes.Bytes {
+    let mask = address_mask(id)
+    let value = std.bytes.Bytes.new()
+    value.push_byte(0)
+    value.push_byte(if from.is_v4() { 1 } else { 2 })
+    value.push_u16_be(from.port() ^ std.bytes.load_u16_be(mask, 0))
+    match from {
+        .V4 { ip, .. } => {
+            let raw = ip.octets()
+            for i in 0u64..4 { value.push_byte(raw[i] ^ mask[i]) }
+        }
+        .V6 { ip, .. } => {
+            let raw = ip.octets()
+            for i in 0u64..16 { value.push_byte(raw[i] ^ mask[i]) }
+        }
+    }
+    value
+}
+
+priv fn address_read(v: [u8], mask: [u8; 16]) -> Option<std.sys.SocketAddr> {
+    if v.len() != 8 && v.len() != 20 { return .None }
+    let port = std.bytes.load_u16_be(v, 2) ^ std.bytes.load_u16_be(mask, 0)
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..v.len() - 4 { raw[i] = v[4 + i] ^ mask[i] }
+    if v[1] == 1 && v.len() == 8 { return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([raw[0], raw[1], raw[2], raw[3]]), port)) }
+    if v[1] == 2 && v.len() == 20 { return .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(raw), port)) }
+    .None
+}
+
+/// Whether these are at least `least` characters of an ICE name or password (RFC 8839 §5.4).
+pub fn is_ice(b: [u8], least: u64) -> bool {
+    if b.len() < least || b.len() > 256 { return false }
+    for c in b {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && !(c >= '0' && c <= '9') && c != '+' && c != '/' { return false }
+    }
+    true
+}
+
+/// Random ICE characters, at most 64. There are 64 kinds, so every byte gives one without bias.
+pub fn ice_random(mut rng: p2p.multi.Prng, n: u64) -> Vec<u8> {
+    let chars = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
+    let raw: [u8; 64] = [0; 64]
+    rng.fill(mut raw)
+    Vec.from_fn(std.num.min(n, 64)) { i => chars[(raw[i] & 63).to_u64()] }
+}

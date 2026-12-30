@@ -1,0 +1,47 @@
+/// A node that keeps its identity in a file, listens, and says where it can be reached and who comes and goes.
+///
+///     blood run p2p.examples.node.main -- node.key /ip4/0.0.0.0/tcp/4001 /ip4/0.0.0.0/udp/4001/quic-v1
+namespace p2p.examples.node
+
+@derive(Show)
+pub struct Stop { why: str }
+
+/// The key in the file at `path`. If there is none yet, makes one, in a file that only this user can read.
+pub fn identity(path: str) -> p2p.peer.Keypair needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, p2p.peer.KeyError } {
+    if std.sys.Fs.exists(path)? { return p2p.peer.Keypair.from_proto(std.sys.Fs.read(path)?)? }
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, key.to_proto())?
+    key
+}
+
+priv fn print_addresses(n: p2p.swarm.Node) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for a in n.addresses() { std.sys.Stdio.write_out("${a.to_text()}/p2p/${n.peer_id().to_text()}\n")? }
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Stop, std.sys.IoError, std.os.Errno, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error } {
+    let args = std.os.args()
+    if args.len() < 2 { fail Stop { why: "usage: node KEYFILE ADDRESS..." } }
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key: identity(args[0])? }, p2p.swarm.random_seed()?)?
+    for text in args.slice(1, args.len()) { n.listen(p2p.multi.Multiaddr.parse(text)?)? }
+    print_addresses(n)?
+    while true {
+        match n.poll(.None)? {
+            .Some(.Connected(c)) => std.sys.Stdio.write_out("connected ${c.peer.to_text()} at ${c.addr.to_text()}\n")?
+            .Some(.Disconnected { peer, why, .. }) => std.sys.Stdio.write_out("disconnected ${peer.to_text()}: $why\n")?
+            .Some(.AddressesChanged) => print_addresses(n)?
+            _ => {}
+        }
+    }
+}

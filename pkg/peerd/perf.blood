@@ -1,0 +1,151 @@
+/// `--do perf`: one job at a tenth of its size to warm up, then the job itself, timed.
+namespace p2p.peerd
+
+/// What a job did.
+priv struct Tally {
+    ops: u64 = 0
+    bytes: u64 = 0
+    latency_ns: Vec<u64> = []
+}
+
+priv fn check_bench(a: Args) fails { Stop } {
+    match a.bench {
+        "upload" | "download" | "streams" | "reqres" | "ping" | "connect" | "crowd" | "kad" => {}
+        // The listener acknowledges every 8th message, and the warm-up is a tenth.
+        "gossip" => if a.count % 80 != 0 { fail halt("args", "--count must be a multiple of 80") }
+        _ => fail halt("args", "unknown bench ${a.bench}")
+    }
+    if a.streams == 0 || a.count == 0 { fail halt("args", "--streams and --count must not be 0") }
+}
+
+priv fn measure(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let bulk: bool = a.bench == "upload" || a.bench == "download"
+    let small: Args = a.clone()
+    if bulk { small.bytes = std.num.max(a.bytes / 10, 1) } else { small.count = std.num.max(a.count / 10, 1) }
+    // A bench of connections makes its own.
+    let conn: Option<p2p.swarm.ConnId> = if a.bench == "connect" { .None } else { .Some(connect(mut n, a, end)?) }
+    let _ = job(mut n, conn, small, end, true)?
+    Line.new("perf-start").out()
+    let start: u64 = std.sys.Clock.now()
+    let t: Tally = job(mut n, conn, a, end, false)?
+    let took: u64 = std.sys.Clock.now() - start
+    let l = Line.new("perf")
+    l.str("bench", a.bench)
+    l.u64("ops", t.ops)
+    l.u64("bytes", t.bytes)
+    l.seconds("seconds", took)
+    if !bulk && a.bench != "gossip" && a.bench != "crowd" { l.latency(mut t.latency_ns) }
+    l.print()
+    close(mut n)?
+    Line.new("done").out()
+}
+
+priv fn job(mut n: p2p.swarm.Node, conn: Option<p2p.swarm.ConnId>, a: Args, end: u64, warm_up: bool) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let .Some(id) = conn else { return connects(mut n, a, end)? }
+    match a.bench {
+        "gossip" => gossip_job(mut n, a, end, warm_up)?
+        "crowd" => crowd_job(mut n, a, end, warm_up)?
+        "kad" => kad_job(mut n, a, end, warm_up)?
+        "ping" => pings(mut n, id, a, end)?
+        _ => transfers(mut n, id, a, end)?
+    }
+}
+
+priv fn target(a: Args) -> p2p.multi.Multiaddr fails { Stop } {
+    let .Ok(addr) = try p2p.multi.Multiaddr.parse(a.peer) else { fail halt("args", "bad address ${a.peer}") }
+    addr
+}
+
+/// The next event, or an error once time is up or something broke.
+priv fn expect_event(mut n: p2p.swarm.Node, end: u64) -> p2p.swarm.Event needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let .Some(e) = next(mut n, end)? else { fail halt("timeout", "the measurement did not finish") }
+    match e {
+        .DialFailed { failures, .. } => fail dial_stop(failures)
+        .PingFailed { why, .. } => fail halt("ping", "$why")
+        .PerfFailed { why, .. } => fail halt("perf", "$why")
+        _ => e
+    }
+}
+
+priv fn connect(mut n: p2p.swarm.Node, a: Args, end: u64) -> p2p.swarm.ConnId needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let addr: p2p.multi.Multiaddr = target(a)?
+    n.dial(addr) catch { e => fail halt("dial", "$e") }
+    loop {
+        let e: p2p.swarm.Event = expect_event(mut n, end)?
+        if e is .Connected(c) {
+            print_connected(c)
+            // A call begins on a relayed connection.
+            if !(c.relayed && a.transport == "webrtc") && peer_in(addr) is .Some(p) && p == c.peer { return c.conn }
+        }
+    }
+}
+
+priv fn connects(mut n: p2p.swarm.Node, a: Args, end: u64) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let t: Tally = Tally {}
+    let addr: p2p.multi.Multiaddr = target(a)?
+    while t.ops < a.count {
+        let start: u64 = std.sys.Clock.now()
+        n.dial(addr) catch { e => fail halt("dial", "$e") }
+        loop {
+            match expect_event(mut n, end)? {
+                .Connected(c) => {
+                    t.latency_ns.push(std.sys.Clock.now() - start)
+                    n.disconnect(c.conn) catch { e => fail halt("connection", "$e") }
+                }
+                .Disconnected { .. } => break
+                _ => {}
+            }
+        }
+        t.ops += 1
+    }
+    t
+}
+
+priv fn pings(mut n: p2p.swarm.Node, conn: p2p.swarm.ConnId, a: Args, end: u64) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let t: Tally = Tally {}
+    while t.ops < a.count {
+        n.ping(conn) catch { e => fail halt("ping", "$e") }
+        loop {
+            match expect_event(mut n, end)? {
+                .Pong { rtt_ns, .. } => {
+                    t.latency_ns.push(rtt_ns)
+                    break
+                }
+                .Disconnected { conn: gone, why, .. } => if gone == conn { fail halt("connection", "$why") }
+                _ => {}
+            }
+        }
+        t.ops += 1
+        t.bytes += 64
+    }
+    t
+}
+
+/// `--streams` perf streams at a time, until all have run.
+priv fn transfers(mut n: p2p.swarm.Node, conn: p2p.swarm.ConnId, a: Args, end: u64) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let (up, down): (u64, u64) = match a.bench {
+        "upload" => (a.bytes, 0)
+        "download" => (0, a.bytes)
+        "reqres" => (a.bytes, a.bytes)
+        _ => (0, 0)
+    }
+    let total: u64 = if a.bench == "upload" || a.bench == "download" { a.streams } else { a.count }
+    let t: Tally = Tally {}
+    let opened: u64 = 0
+    while t.ops < total {
+        while opened < total && opened - t.ops < a.streams {
+            let _ = n.perf(conn, up, down) catch { e => fail halt("perf", "$e") }
+            opened += 1
+        }
+        match expect_event(mut n, end)? {
+            .PerfDone { report, .. } => {
+                t.ops += 1
+                t.bytes += report.uploaded + report.downloaded
+                t.latency_ns.push(report.upload_ns + report.download_ns)
+            }
+            .Disconnected { conn: gone, why, .. } => if gone == conn { fail halt("connection", "$why") }
+            _ => {}
+        }
+    }
+    t
+}

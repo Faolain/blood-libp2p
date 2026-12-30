@@ -1,0 +1,184 @@
+/// Configuration, events and failures of the WebRTC transports. The shapes follow `p2p.quic`.
+namespace p2p.webrtc
+
+/// How a dialer names itself to the server (specs/webrtc/webrtc-direct.md, "Connection Establishment").
+/// A server takes both.
+@derive(Copy, Eq, Show)
+pub enum Version { V1, V2 }
+
+/// Limits and timers.
+@derive(Eq, Show)
+pub struct Config {
+    /// Inbound connections, those still in their handshake included. More go unanswered. 0 to only dial.
+    pub max_inbound: u64 = 1024
+    /// The most unfinished inbound handshakes, and those of one IPv4 address or IPv6 /64.
+    pub max_pending: u64 = 256
+    pub pending_per_host: u64 = 16
+    /// Whether that goes for this machine's own loopback addresses too.
+    pub limit_loopback: bool = false
+    /// Streams the peer may have open at once. It is not told: more are closed.
+    pub max_streams: u64 = 256
+    /// Bytes received and not read yet, for all streams of a connection together.
+    pub window: u64 = 1_048_576
+    /// When streams that nobody has read for this long hold half the window, the fullest is reset: SCTP
+    /// can't hold back one stream alone, and they would stop all the others.
+    pub stall_timeout_ns: u64 = 10_000_000_000
+    /// How much a peer may send at first on each stream that nobody reads, if it can hold back one stream alone. For that
+    /// both sides need this package. It grows up to `window` as the application reads, and is never more. 0 to do without.
+    pub credit: u64 = 262_144
+    /// `window` for a connection with such a peer. One stream takes only a part of it, so the others go on.
+    pub credit_window: u64 = 16_777_216
+    /// Bytes written and not confirmed yet: of one stream, and of a connection.
+    pub stream_buffer: u64 = 262_144
+    pub connection_buffer: u64 = 1_048_576
+    /// Silence that ends a connection.
+    pub idle_timeout_ns: u64 = 30_000_000_000
+    /// How often a dialer checks that the server is still there. A server only answers.
+    pub keepalive_ns: u64 = 5_000_000_000
+    pub handshake_timeout_ns: u64 = 15_000_000_000
+    /// The largest datagram to send. There is no path MTU discovery.
+    pub max_datagram: u64 = 1200
+    /// The version to dial with. The spec wants 2, and the way we dial it also reaches servers that only
+    /// know 1.
+    pub version: Version = .V2
+    /// For [[Endpoint.call]] and [[Endpoint.answer]]: STUN servers that tell us our address outside a NAT.
+    /// Nobody is asked unless named here. At most four.
+    pub stun_servers: Vec<std.sys.SocketAddr> = []
+    /// For calls too: TURN servers that lend us an address if there is no direct path to the peer. Whoever runs one
+    /// sees who talks to whom, but not what. Nobody is asked unless named here. At most four. Those over TCP or TLS are
+    /// asked only when none over UDP has answered within half a second, and need [[Endpoint.poll_line]].
+    pub turn_servers: Vec<p2p.ice.TurnServer> = []
+    /// Send checks to private addresses if the peer of a call names them. It could otherwise look for
+    /// hosts in our network. Set it in closed networks, or where peers on one network are to meet.
+    pub private_addrs: bool = false
+    /// How long a call may take, with all that goes over the relay.
+    pub call_timeout_ns: u64 = 30_000_000_000
+    /// Whether the program can restart a call whose path has died: see [[Endpoint.restart]]. Then it hears of that with
+    /// [[Event]]`.Quiet`, and a call lives until `idle_timeout_ns` even if there is no path left at all.
+    pub restarts: bool = false
+    /// How long before a DTLS flight is first repeated. The only timer that runs on the system clock.
+    pub dtls_resend_ns: u64 = 400_000_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A limit in [[Config]] that makes no sense.
+    BadConfig
+    /// OpenSSL refused the certificate, or has no memory.
+    Native
+    /// The address has no certificate hash of a kind we can check (SHA-256).
+    NoCerthash
+    /// There is a connection with this address already. WebRTC can't tell two apart on one socket.
+    AddressInUse
+    /// No such connection: it ended, or never was.
+    NoConnection
+    /// The handshake is not over.
+    NotReady
+    /// No live stream has this ID: it was never opened, was reset, or has finished.
+    NoStream
+    /// `write` after `close_write`, or after the peer said it reads no more.
+    WriteClosed
+    /// No number is free for another stream.
+    TooManyStreams
+    /// Too many calls that aren't through yet, of this peer or in all.
+    TooManyCalls
+    /// There is a call with this peer already that isn't through yet.
+    Calling
+    /// A call needs at least one address of ours.
+    NoAddress
+    /// Only calls can be restarted, and only by those who are in them.
+    NoCall
+}
+
+/// Why a connection ended.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    /// The peer closed it. WebRTC carries no code.
+    Remote
+    /// Nothing was heard for too long, or the handshake took too long.
+    Timeout
+    /// DTLS failed.
+    Dtls
+    /// The peer broke SCTP's rules, or those of data channels.
+    Protocol
+    /// The certificate isn't one that the address or the peer's description promises.
+    Certificate
+    /// What came over the signaling stream was no use, or it ended too soon.
+    Signaling
+    /// The only path of a call leads to where another connection of ours is, and WebRTC can't tell two apart
+    /// there. Or the peer called us at the same time, and that call goes on.
+    Busy
+    /// The Noise handshake failed. That includes a peer other than the one expected.
+    Noise { error: p2p.noise.Error }
+}
+
+/// How DTLS secures a connection.
+@derive(Eq, Show)
+pub struct Dtls {
+    /// DTLS 1.3 rather than 1.2.
+    pub v13: bool
+    /// The key exchange as OpenSSL names it, such as `X25519MLKEM768` or `x25519`. Empty before OpenSSL 3.2.
+    pub group: str
+}
+
+/// What happened on a stream: `p2p.quic.StreamEvent`, without codes, which WebRTC doesn't have.
+@derive(Copy, Eq, Show)
+pub enum StreamEvent {
+    /// The peer opened a stream.
+    Opened(u64)
+    /// Data is waiting. Comes again after a `read` that left some or made room for more.
+    Readable(u64)
+    /// The send buffer has room again after a short `write`.
+    Writable(u64)
+    /// The peer finished writing and every byte has been read: end of stream.
+    RemoteClosed(u64)
+    /// The peer gave the stream up, or it stood in the way of the others, unread, for too long. It is
+    /// gone, along with unread data.
+    Reset(u64)
+    /// The peer reads no more: `write` fails from now on, and our direction has ended without a
+    /// `close_write`. What the peer sent can still be read.
+    Stopped(u64)
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The handshake is over and `peer` is proven. `inbound`: it dialed us.
+    Connected { conn: u64, peer: p2p.peer.PeerId, inbound: bool }
+    Stream { conn: u64, event: StreamEvent }
+    /// There is something for [[Endpoint.signals]] to put on a call's signaling stream.
+    Signal { conn: u64 }
+    /// The path of a call has died, and no other has been found yet. If there is a way to talk to the peer besides this
+    /// connection, it is time for [[Endpoint.restart]]. Comes only with [[Config]]`.restarts`.
+    Quiet { conn: u64 }
+    /// A restart is through, and the signaling stream has done its work.
+    Restarted { conn: u64 }
+    /// A restart has come to nothing. The call goes on as if it hadn't been tried, if its path is still good.
+    RestartFailed { conn: u64 }
+    /// The connection is gone, with all its streams, or a dial or call failed. Not reported after
+    /// [[Endpoint.close]].
+    Closed { conn: u64, reason: Reason }
+    /// Somebody's handshake with us failed. Any host can cause these.
+    InboundFailed { path: Path, reason: Reason }
+}
+
+/// The two ends of a datagram: the local address it arrived on or must leave from, and the remote.
+@derive(Copy, Eq, Show)
+pub struct Path {
+    pub local: std.sys.SocketAddr
+    pub remote: std.sys.SocketAddr
+}
+
+priv const NEVER: u64 = std.u64.MAX
+/// Later than this, times would no longer add up.
+priv const CLOCK_MAX: u64 = 1 << 62
+
+priv fn config_ok(c: Config) -> bool {
+    let times = [c.idle_timeout_ns, c.keepalive_ns, c.stall_timeout_ns, c.handshake_timeout_ns, c.call_timeout_ns, c.dtls_resend_ns]
+    for t in times { if t < 1_000_000 || t > 3_600_000_000_000 { return false } }
+    if c.stun_servers.len() > 4 || c.turn_servers.len() > 4 { return false }
+    // The longest that a message can carry (RFC 8489 §14.3)
+    for t in c.turn_servers { if t.user.is_empty() || t.user.len() > 508 || t.password.len() > 508 || t.addr.port() == 0 { return false } }
+    for t in c.turn_servers { if t.via is .Tls(name) && (name.is_empty() || name.len() > 255) { return false } }
+    if c.credit != 0 && (c.credit < PAYLOAD_MAX || c.credit_window < c.window || c.credit_window > 1 << 30) { return false }
+    c.max_datagram >= 576 && c.max_datagram <= 16_000 && c.stream_buffer >= PAYLOAD_MAX && c.connection_buffer >= PAYLOAD_MAX && c.max_streams <= 8192
+}

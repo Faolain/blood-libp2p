@@ -1,0 +1,355 @@
+/// The libp2p secure channel `/noise`: framing, identity and early muxer negotiation.
+namespace p2p.noise
+
+pub const PROTOCOL_ID: str = "/noise"
+
+priv const SIGNATURE_PREFIX: str = "noise-libp2p-static-key:"
+
+pub struct Config {
+    pub key: p2p.peer.Keypair
+    /// Fail unless the remote proves to be this peer. A dialer should always know it.
+    pub expect: Option<p2p.peer.PeerId>
+    /// Stream muxers for early negotiation, best first. Empty leaves it to multistream-select.
+    pub muxers: Vec<str>
+}
+
+/// What WebTransport and WebRTC-direct need on top of `Config`.
+pub struct Options {
+    /// Our Noise key, instead of a fresh one for each connection
+    pub static_key: Option<[u8; 32]> = .None
+    /// Data both sides must agree on, or the handshake fails.
+    pub prologue: Vec<u8> = []
+    /// Certificate multihashes a listener reports.
+    pub certhashes: Vec<Vec<u8>> = []
+    /// Certificate multihashes a dialer needs to find among the listener's.
+    pub expect_certhashes: Vec<Vec<u8>> = []
+    /// For WebRTC with a peer of our own kind: how much it may send on a stream at first
+    pub credit: Option<u64> = .None
+    /// The owner signs with our Ed25519 key and checks the signatures of others, as [[Channel.question]] asks.
+    pub outside: bool = false
+}
+
+/// What a channel waits for: our signature over `text`, or whether `signature` is the one that the Ed25519 `key` made over it.
+@derive(Eq)
+pub enum Question {
+    Sign { text: Vec<u8> }
+    Check { key: Vec<u8>, text: Vec<u8>, signature: Vec<u8> }
+    /// The peer has an RSA or ECDSA key, and [[p2p.peer.has_rare_keys]] is false. Once that has changed, the answer is empty as well.
+    Keys
+}
+
+@derive(Copy, Eq)
+priv enum Phase { New, Shaking, Open, Closed }
+
+/// Any failure closes the channel and wipes its keys; every later call fails `Error.BadState`.
+pub struct Channel {
+    priv role: Role
+    priv cfg: Config
+    priv options: Options
+    priv shake: Handshake
+    priv send: CipherState
+    priv receive: CipherState
+    priv phase: Phase
+    priv remote: Option<p2p.peer.PublicKey>
+    priv muxer: Option<str>
+    priv certhashes: Vec<Vec<u8>>
+    priv credit: Option<u64>
+    priv question: Option<Question>
+    /// Our signature, once the owner has made it, and the payload whose signature it is checking
+    priv ours: Vec<u8>
+    priv held: Vec<u8>
+}
+
+/// `seed` must be fresh random bytes for every connection: both Noise keys come from it. The clock
+/// isn't used; it's there because every secure channel has the same shape.
+pub fn Channel.new(role: Role, move cfg: Config, seed: [u8; 32], _unix_s: u64) -> Channel {
+    Channel.with_options(role, move cfg, Options {}, seed)
+}
+
+pub fn Channel.with_options(role: Role, move cfg: Config, move options: Options, seed: [u8; 32]) -> Channel {
+    let s = options.static_key ?? std.crypto.hmac_sha256(seed, b"p2p.noise static")
+    let e = std.crypto.hmac_sha256(seed, b"p2p.noise ephemeral")
+    defer std.mem.volatile_zero(mut s)
+    defer std.mem.volatile_zero(mut e)
+    let shake = Handshake.new(role, options.prologue, s, e)
+    Channel {
+        role
+        cfg
+        options
+        shake
+        send: CipherState.empty()
+        receive: CipherState.empty()
+        phase: .New
+        remote: .None
+        muxer: .None
+        certhashes: []
+        credit: .None
+        question: .None
+        ours: []
+        held: []
+    }
+}
+
+/// Begins the handshake: a dialer sends message 1, a listener sends nothing.
+pub fn Channel.start(mut c: Channel, mut tx: std.bytes.Bytes) fails { Error } {
+    if c.phase != Phase.New { fail .BadState }
+    c.phase = .Shaking
+    if c.role == Role.Dialer { guarded_write(mut c, b"", mut tx)? }
+}
+
+/// Takes the handshake as far as `rx` allows. True once it's done; bytes after the last handshake
+/// message stay in `rx` for `open`.
+pub fn Channel.handshake(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { Error } {
+    if c.phase == Phase.Open { return true }
+    if c.phase != Phase.Shaking { fail .BadState }
+    advance(mut c, mut rx, mut tx) catch {
+        err => {
+            c.close()
+            fail err
+        }
+    }
+}
+
+/// What the handshake can't go on without. Only with `outside`, or without [[p2p.peer.has_rare_keys]].
+pub fn Channel.question(c: Channel) -> Option<Question> {
+    c.question.clone()
+}
+
+/// Our signature, or nothing if the peer's is good. Call [[Channel.handshake]] next.
+pub fn Channel.answer(mut c: Channel, signature: [u8]) fails { Error } {
+    let .Some(q) = std.mem.take(mut c.question) else { fail .BadState }
+    if q is .Sign { .. } {
+        c.ours = signature.to_vec()
+        return
+    }
+    accept_held(mut c, q is .Keys, signature) catch {
+        err => {
+            c.close()
+            fail err
+        }
+    }
+}
+
+priv fn accept_held(mut c: Channel, unchecked: bool, signature: [u8]) fails { Error } {
+    if !signature.is_empty() { fail .BadState }
+    let held = std.mem.take(mut c.held)
+    if unchecked { return check_payload(mut c, held)? }
+    accept_payload(mut c, Payload.from_bytes(held)?)?
+}
+
+priv fn guarded_write(mut c: Channel, payload: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    write_framed(mut c.shake, payload, mut tx) catch {
+        err => {
+            c.close()
+            fail err
+        }
+    }
+}
+
+/// Writes nothing unless the whole message is good.
+priv fn write_framed(mut shake: Handshake, payload: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    let message = std.bytes.Bytes.new()
+    shake.write_message(payload, mut message)?
+    tx.push_u16_be(message.len().to_u16())
+    tx.push_bytes(message)
+}
+
+priv fn advance(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { Error } {
+    while !c.shake.is_done() {
+        if c.question.is_some() { return false }
+        if c.shake.is_my_turn() {
+            if ask_to_sign(mut c) { return false }
+            let payload = our_payload(c)?
+            write_framed(mut c.shake, payload, mut tx)?
+        } else {
+            let end = whole_frame(rx, 0)
+            if end == 0 {
+                // A dialer's signature can be made while the answer is on its way.
+                if c.role == Role.Dialer { let _ = ask_to_sign(mut c) }
+                return false
+            }
+            let first = c.shake.step == 0
+            let payload = std.bytes.Bytes.new()
+            c.shake.read_message(rx.view_range(2, end), mut payload)?
+            rx.consume(end)
+            // Message 1 isn't encrypted or authenticated, so whatever it carries is dropped unread.
+            if !first && (c.options.outside || !p2p.peer.has_rare_keys()) {
+                let p = Payload.from_bytes(payload)?
+                let .Some(static_key) = c.shake.remote_static() else { fail .BadState }
+                let key = p2p.peer.PublicKey.from_proto(p.identity_key) catch { _ => fail Error.BadIdentity }
+                if key.key_type().is_rare() && !p2p.peer.has_rare_keys() {
+                    c.question = .Some(.Keys)
+                    c.held = payload.into_vec()
+                    return false
+                }
+                if key.key_type() is .Ed25519 && c.options.outside {
+                    if p.identity_sig.len() != 64 { fail .BadSignature }
+                    c.question = .Some(.Check { key: key.data().to_vec(), text: signed_text(static_key).into_vec(), signature: p.identity_sig.clone() })
+                    c.held = payload.into_vec()
+                    return false
+                }
+            }
+            if !first { check_payload(mut c, payload)? }
+        }
+    }
+    if c.question.is_some() { return false }
+    c.shake.split(mut c.send, mut c.receive)?
+    // The identity key has done its work.
+    c.cfg.key.zeroize()
+    c.phase = .Open
+    true
+}
+
+/// Whether the owner has yet to sign for us
+priv fn ask_to_sign(mut c: Channel) -> bool {
+    if !c.options.outside || !c.ours.is_empty() || !(c.cfg.key.key_type() is .Ed25519) { return false }
+    c.question = .Some(.Sign { text: signed_text(c.shake.local_static()).into_vec() })
+    true
+}
+
+/// The end of the frame at `at`, or 0 if it hasn't all arrived.
+priv fn whole_frame(rx: std.bytes.Bytes, at: u64) -> u64 {
+    if rx.len() - at < 2 { return 0 }
+    let b = rx.view_of()
+    let end = at + 2 + (b[at].to_u64() << 8) + b[at + 1].to_u64()
+    if end <= rx.len() { end } else { 0 }
+}
+
+priv fn signed_text(static_key: [u8; 32]) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.with_capacity(56)
+    text.push_str(SIGNATURE_PREFIX)
+    text.push_bytes(static_key)
+    text
+}
+
+priv fn our_payload(c: Channel) -> Vec<u8> fails { Error } {
+    let signature = if !c.ours.is_empty() { c.ours.clone() } else {
+        c.cfg.key.sign(signed_text(c.shake.local_static())) catch { _ => fail Error.SignFailed }
+    }
+    let p = Payload {
+        identity_key: c.cfg.key.public_key().to_proto()
+        identity_sig: signature
+        certhashes: if c.role == Role.Listener { c.options.certhashes.clone() } else { [] }
+        muxers: c.cfg.muxers.clone()
+        credit: c.options.credit
+    }
+    p.to_bytes()
+}
+
+/// The first of the dialer's muxers that the listener also has (specs/connections/inlined-muxer-negotiation.md).
+/// `.None` when either side sent none, which leaves the choice to multistream-select.
+priv fn choose_muxer(dialer: Vec<str>, listener: Vec<str>) -> Option<str> fails { Error } {
+    if dialer.is_empty() || listener.is_empty() { return .None }
+    for name in dialer {
+        if listener.contains(name) { return .Some(name.clone()) }
+    }
+    fail .NoCommonMuxer
+}
+
+/// Ties the remote's static key to its identity before anything else in the payload counts.
+priv fn check_payload(mut c: Channel, src: [u8]) fails { Error } {
+    let p = Payload.from_bytes(src)?
+    let key = p2p.peer.PublicKey.from_proto(p.identity_key) catch { _ => fail Error.BadIdentity }
+    let .Some(static_key) = c.shake.remote_static() else { fail .BadState }
+    if !key.verify(signed_text(static_key), p.identity_sig) { fail .BadSignature }
+    accept_payload(mut c, move p)?
+}
+
+/// Takes what a payload says once its signature has been checked.
+priv fn accept_payload(mut c: Channel, move p: Payload) fails { Error } {
+    let key = p2p.peer.PublicKey.from_proto(p.identity_key) catch { _ => fail Error.BadIdentity }
+    if c.cfg.expect is .Some(want) && want != key.peer_id() { fail .PeerMismatch }
+    if c.role == Role.Dialer {
+        for want in c.options.expect_certhashes {
+            if !p.certhashes.contains(want) { fail .MissingCerthash }
+        }
+        c.muxer = choose_muxer(c.cfg.muxers, p.muxers)?
+        c.certhashes = p.certhashes.clone()
+    } else {
+        c.muxer = choose_muxer(p.muxers, c.cfg.muxers)?
+    }
+    c.credit = p.credit
+    c.remote = .Some(key)
+}
+
+/// Known once the handshake is done.
+pub fn Channel.remote_peer(c: Channel) -> Option<p2p.peer.PeerId> {
+    match c.remote_key() {
+        .Some(key) => .Some(key.peer_id())
+        .None => .None
+    }
+}
+
+/// Known once the handshake is done.
+pub fn Channel.remote_key(c: Channel) -> Option<p2p.peer.PublicKey> {
+    if c.phase == Phase.Open { c.remote.clone() } else { .None }
+}
+
+/// The muxer both sides settled on, or `.None` to negotiate one with multistream-select.
+pub fn Channel.muxer(c: Channel) -> Option<str> {
+    if c.phase == Phase.Open { c.muxer.clone() } else { .None }
+}
+
+/// The certificate hashes the listener reported, for a dialer.
+pub fn Channel.remote_certhashes(c: Channel) -> Vec<Vec<u8>> {
+    if c.phase == Phase.Open { c.certhashes.clone() } else { [] }
+}
+
+/// The `credit` in the remote's [[Options]], if it gave any.
+pub fn Channel.remote_credit(c: Channel) -> Option<u64> {
+    if c.phase == Phase.Open { c.credit } else { .None }
+}
+
+/// The handshake hash, for channel binding. `.None` until the handshake is done.
+pub fn Channel.binding(c: Channel) -> Option<[u8; 32]> {
+    if c.phase == Phase.Open { .Some(c.shake.hash()) } else { .None }
+}
+
+/// Encrypts `plain` as one or more records. Nothing is written for empty `plain`.
+pub fn Channel.seal(mut c: Channel, plain: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    if c.phase != Phase.Open { fail .BadState }
+    let at: u64 = 0
+    while at < plain.len() {
+        let end = at + std.num.min(MAX_PLAINTEXT, plain.len() - at)
+        let start = tx.len()
+        tx.push_u16_be((end - at + TAG_LEN).to_u16())
+        c.send.encrypt(b"", plain[at..end], mut tx) catch {
+            err => {
+                tx.truncate(start)
+                c.close()
+                fail err
+            }
+        }
+        at = end
+    }
+}
+
+/// Decrypts every whole record in `rx` onto `out` and leaves a partial one. If a record is bad, the
+/// plaintext of those before it is already in `out`.
+pub fn Channel.open(mut c: Channel, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Error } {
+    if c.phase != Phase.Open { fail .BadState }
+    let at: u64 = 0
+    while at < rx.len() {
+        let end = whole_frame(rx, at)
+        if end == 0 { break }
+        c.receive.decrypt(b"", rx.view_range(at + 2, end), mut out) catch {
+            err => {
+                c.close()
+                fail err
+            }
+        }
+        at = end
+    }
+    rx.consume(at)
+}
+
+/// Wipes every key. Call it when the connection ends: dropping a channel doesn't.
+pub fn Channel.close(mut c: Channel) {
+    c.cfg.key.zeroize()
+    c.shake.wipe()
+    c.send.wipe()
+    c.receive.wipe()
+    c.question = .None
+    c.held = []
+    c.phase = .Closed
+}

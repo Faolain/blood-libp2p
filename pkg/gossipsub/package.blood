@@ -1,0 +1,12 @@
+/// `p2p.gossipsub`: floodsub and gossipsub 1.0 to 1.2 as a sans-I/O router.
+/// `.Fs` is only what `p2p.peer` passes on from `tls`; nothing here asks for a host service.
+Package {
+    name: "p2p.gossipsub"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "proto", source: .Blood, caps: [] }
+    ]
+    caps: [.Fs]
+}

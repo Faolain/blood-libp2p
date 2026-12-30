@@ -1,0 +1,511 @@
+/// A peer that means harm: it knows the tags and sums, and sends what it likes.
+namespace p2p.sctp
+
+/// A packet for `a` as its peer would make it.
+priv fn forge(a: Association, kind: u8, flags: u8, body: [u8]) -> Vec<u8> {
+    let p = start_packet(a.tag)
+    push_chunk(mut p, kind, flags, body)
+    finish_packet(move p)
+}
+
+priv fn data_body(tsn: u32, stream: u16, ssn: u16, ppid: u32, data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(tsn)
+    b.push_u16_be(stream)
+    b.push_u16_be(ssn)
+    b.push_u32_be(ppid)
+    b.push_bytes(data)
+    b
+}
+
+priv fn sack_body(cum: u32, room: u32, gaps: [(u16, u16)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(cum)
+    b.push_u32_be(room)
+    b.push_u16_be(gaps.len().to_u16())
+    b.push_u16_be(0)
+    for (x, y) in gaps {
+        b.push_u16_be(x)
+        b.push_u16_be(y)
+    }
+    b
+}
+
+priv const WHOLE: u8 = 3
+
+priv fn ended(mut a: Association) -> Option<End> {
+    while a.poll() is .Some(e) { if e is .Ended(why) { return .Some(why) } }
+    .None
+}
+
+test "tiny data far apart can't fill memory" {
+    let w = joined(Config { window: 65_536 })?
+    let next = serial_add(w.b.inbound.cum, 1)
+    for i in 1u32..40_000 {
+        w.b.receive(forge(w.b, DATA, WHOLE, data_body(serial_add(next, i), 2, 0, 53, b"x")), w.now)
+        while w.b.poll_transmit() is .Some(p) { assert p.len() <= 1164 }
+    }
+    assert w.b.inbound.ahead.len() <= 65_536 / 97 && w.b.inbound.held <= 65_536
+    assert_sound(w.b)
+    assert !w.b.is_over()
+}
+
+test "unread tiny messages can't fill memory" {
+    let w = joined(Config { window: 65_536 })?
+    let tsn = serial_add(w.b.inbound.cum, 1)
+    let open = [3u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    w.b.receive(forge(w.b, DATA, WHOLE, data_body(tsn, 2, 0, 50, open)), w.now)
+    for i in 1u32..5_000 {
+        w.b.receive(forge(w.b, DATA, WHOLE, data_body(serial_add(tsn, i), 2, i.to_u16(), 53, b"x")), w.now)
+    }
+    assert w.b.table.slots[0].inbox.len() <= 65_536 / 97 + 1
+    assert_sound(w.b)
+}
+
+test "channels opened in a flood stay bounded" {
+    let w = joined(Config { max_inbound: 10 })?
+    let tsn = serial_add(w.b.inbound.cum, 1)
+    let open = [3u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u32..30_000 {
+        w.b.receive(forge(w.b, DATA, WHOLE, data_body(serial_add(tsn, i), (2 * i).to_u16(), 0, 50, open)), w.now)
+        while w.b.poll_transmit() is .Some(_) {}
+    }
+    assert w.b.table.slots.len() == 20 && w.b.held() < 20_000 && w.b.inbound.held == 0
+    let events: u64 = 0
+    while w.b.poll() is .Some(_) { events += 1 }
+    assert events == 10
+    assert_sound(w.b)
+}
+
+test "senseless fragments end the association" {
+    // Flags and stream of a first and a second fragment.
+    for (f, s, g, t) in [(2u8, 2u16, 2u8, 2u16), (2, 2, 0, 4), (2, 2, 4, 2), (0, 2, 0, 2), (1, 2, 0, 2)] {
+        let w = joined(Config {})?
+        let tsn = serial_add(w.b.inbound.cum, 1)
+        w.b.receive(forge(w.b, DATA, f, data_body(tsn, s, 0, 53, b"abc")), w.now)
+        w.b.receive(forge(w.b, DATA, g, data_body(serial_add(tsn, 1), t, 0, 53, b"abc")), w.now)
+        assert ended(mut w.b) == .Some(.Violation)
+    }
+}
+
+test "empty data, a long message and a skipped message end the association" {
+    let w = joined(Config {})?
+    w.b.receive(forge(w.b, DATA, WHOLE, data_body(serial_add(w.b.inbound.cum, 1), 2, 0, 53, b"")), w.now)
+    assert ended(mut w.b) == .Some(.Violation)
+
+    let x = joined(Config { longest: 2000 })?
+    let tsn = serial_add(x.b.inbound.cum, 1)
+    x.b.receive(forge(x.b, DATA, 2, data_body(tsn, 2, 0, 53, Vec.zeroed_u8(1000))), x.now)
+    x.b.receive(forge(x.b, DATA, 0, data_body(serial_add(tsn, 1), 2, 0, 53, Vec.zeroed_u8(1001))), x.now)
+    assert ended(mut x.b) == .Some(.Violation)
+
+    let y = joined(Config {})?
+    let id = y.a.open(y.now)?
+    y.a.send(id, b"one", y.now)?
+    run(mut y, 1_000_000_000)
+    y.b.receive(forge(y.b, DATA, WHOLE, data_body(serial_add(y.b.inbound.cum, 1), 2, 9, 53, b"abc")), y.now)
+    assert ended(mut y.b) == .Some(.Violation)
+}
+
+test "senseless reports change nothing" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    for _ in 0u64..8 { w.a.send(id, patterned(1, 0, 1000), w.now)? }
+    let sent = w.a.out.sent.len()
+    let cum = w.a.out.cum
+    let held = w.a.held()
+    let bad: Vec<std.bytes.Bytes> = [
+        sack_body(serial_add(cum, sent.to_u32() + 1), 9, []), sack_body(serial_add(cum, 0x7fff_ffff), 9, [])
+        sack_body(cum, 9, [(0, 1)]), sack_body(cum, 9, [(3, 2)]), sack_body(cum, 9, [(2, 3), (3, 4)])
+        sack_body(cum, 9, [(2, 60_000)]), sack_body(serial_past(cum, 5), 9, [(1, 9)])
+    ]
+    for b in bad {
+        w.a.receive(forge(w.a, SACK, 0, b), w.now)
+        assert_sound(w.a)
+        assert w.a.out.sent.len() == sent && w.a.out.cum == cum && w.a.held() == held
+    }
+    // A count of gaps past the end of the chunk.
+    let short = sack_body(cum, 9, [])
+    short.put_u16_be(8, 5)
+    w.a.receive(forge(w.a, SACK, 0, short), w.now)
+    assert w.a.out.sent.len() == sent && !w.a.is_over()
+}
+
+test "a report taken back is survived" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    for _ in 0u64..3 { w.a.send(id, patterned(1, 0, 1000), w.now)? }
+    let cum = w.a.out.cum
+    let n = w.a.out.sent.len().to_u16()
+    assert n >= 3
+    w.a.receive(forge(w.a, SACK, 0, sack_body(cum, 100_000, [(2, n)])), w.now)
+    assert_sound(w.a)
+    // The peer has dropped all of it, although it reported it. The network never carried it either.
+    while w.a.poll_transmit() is .Some(_) {}
+    run(mut w, 60_000_000_000)
+    let got: u64 = 0
+    while w.b.recv(1) is .Some(_) { got += 1 }
+    assert got == 3
+}
+
+test "wrong tags and strays are dropped" {
+    let w = joined(Config {})?
+    for kind in 0u8..=255 {
+        let p = start_packet(serial_add(w.b.tag, 1))
+        push_chunk(mut p, kind, 0, Vec.zeroed_u8(20))
+        w.b.receive(finish_packet(move p), w.now)
+        assert !w.b.is_over()
+    }
+    // An abort may carry the peer's own tag, if it says so.
+    let p = start_packet(w.b.peer.tag)
+    push_chunk(mut p, ABORT, 1, b"")
+    w.b.receive(finish_packet(move p), w.now)
+    assert w.b.is_over()
+}
+
+test "a forged cookie is refused" {
+    let w = world(Config {}, 1, Weather {})?
+    w.b.receive(forge(w.b, COOKIE_ECHO, 0, Vec.zeroed_u8(COOKIE_LEN)), w.now)
+    w.b.receive(forge(w.b, COOKIE_ECHO, 0, b""), w.now)
+    assert !w.b.is_up() && w.b.poll() is .None && w.b.poll_transmit() is .None
+}
+
+/// The body of an INIT.
+priv fn init_body(room: u32, streams: u16, resets: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(5)
+    b.push_u32_be(room)
+    b.push_u16_be(streams)
+    b.push_u16_be(streams)
+    b.push_u32_be(1)
+    if resets { push_param(mut b, PARAM_EXTENSIONS, [192, 130]) }
+    b
+}
+
+test "a peer without stream resets, streams or room is turned down" {
+    for (room, streams, resets, cause) in [(100_000u32, 10u16, false, CAUSE_USER), (100_000, 0, true, CAUSE_PARAMETER), (1499, 10, true, CAUSE_PARAMETER)] {
+        let w = world(Config {}, 1, Weather {})?
+        let p = start_packet(0)
+        push_chunk(mut p, INIT, 0, init_body(room, streams, resets))
+        w.b.receive(finish_packet(move p), w.now)
+        let .Some(out) = w.b.poll_transmit() else { fail Error.NotOpen }
+        // Under the peer's own tag, and nothing has changed for us.
+        assert std.bytes.load_u32_be(out, 4) == 5 && out[HEAD] == ABORT && out[HEAD + 5] == cause
+        assert !w.b.is_over() && w.b.poll_transmit() is .None
+
+        // As an answer to our own INIT it ends the association.
+        w.a.connect(true, w.now)
+        while w.a.poll_transmit() is .Some(_) {}
+        w.a.receive(forge(w.a, INIT_ACK, 0, init_body(room, streams, resets)), w.now)
+        let .Some(no) = w.a.poll_transmit() else { fail Error.NotOpen }
+        assert no[HEAD] == ABORT && ended(mut w.a) == .Some(.Violation)
+    }
+    let w = world(Config {}, 1, Weather {})?
+    let p = start_packet(0)
+    push_chunk(mut p, INIT, 0, init_body(1500, 1, true))
+    w.b.receive(finish_packet(move p), w.now)
+    let .Some(out) = w.b.poll_transmit() else { fail Error.NotOpen }
+    assert out[HEAD] == INIT_ACK
+}
+
+test "data before the setup is over sets no timer" {
+    let w = world(Config {}, 1, Weather {})?
+    w.a.connect(true, w.now)
+    let .Some(init) = w.a.poll_transmit() else { fail Error.NotOpen }
+    // The peer reads our tag there, sends data at once, and only then its INIT ACK. It never confirms our cookie.
+    w.a.receive(forge(w.a, DATA, WHOLE, data_body(7, 0, 0, PPID_BINARY, b"x")), w.now)
+    w.b.receive(init, w.now)
+    let .Some(reply) = w.b.poll_transmit() else { fail Error.NotOpen }
+    w.a.receive(reply, w.now)
+    let turns: u64 = 0
+    while !w.a.is_over() {
+        while w.a.poll_transmit() is .Some(_) {}
+        w.now = std.num.max(w.now, w.a.deadline())
+        turn(mut w.a, w.now)
+        turns += 1
+    }
+    assert turns <= SETUP_TRIES.to_u64() + 1
+}
+
+/// The packet with as many copies of a chunk as fit 16 KiB.
+priv fn stuffed(a: Association, kind: u8, flags: u8, body: [u8]) -> Vec<u8> {
+    let p = start_packet(a.tag)
+    while p.len() + CHUNK_HEAD + padded(body.len()) <= 16_384 { push_chunk(mut p, kind, flags, body) }
+    finish_packet(move p)
+}
+
+/// The shortest of several times it takes to receive a packet.
+priv fn least_time(mut a: Association, packet: [u8], now: u64) -> u64 needs { std.sys.Clock } {
+    let best = std.u64.MAX
+    for _ in 0u64..9 {
+        let t = std.sys.Clock.now()
+        a.receive(packet, now)
+        best = std.num.min(best, std.sys.Clock.now() - t)
+        while a.poll_transmit() is .Some(_) {}
+    }
+    best
+}
+
+test "requests to reset that wait don't make data dear" {
+    provide { std.sys.Clock.Live } {
+        let w = joined(Config {})?
+        let id = w.a.open(w.now)?
+        w.a.send(id, b"x", w.now)?
+        run(mut w, 1_000_000_000)
+        let cum = w.b.inbound.cum
+        let packet = stuffed(w.b, DATA, WHOLE, data_body(cum, 2, 0, PPID_BINARY, b"x"))
+        let before = least_time(mut w.b, packet, w.now)
+        let seq = w.b.table.peer_seq
+        for i in 0u32..63 {
+            let n: u64 = if i < 7 { 500 } else { 1 }
+            w.b.receive(forge(w.b, RECONFIG, 0, reset_body([(serial_add(seq, i), serial_add(cum, 1000), n)])), w.now)
+        }
+        assert w.b.table.peer_asked.len() == 63
+        assert least_time(mut w.b, packet, w.now) < 3 * before
+    }
+}
+
+test "one report counts in a packet" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    run(mut w, 1_000_000_000)
+    for _ in 0u64..3 { w.a.send(id, patterned(1, 0, 1000), w.now)? }
+    let cum = w.a.out.cum
+    let p = start_packet(w.a.tag)
+    push_chunk(mut p, SACK, 0, sack_body(serial_add(cum, 1), 100_000, []))
+    push_chunk(mut p, SACK, 0, sack_body(serial_add(cum, 2), 100_000, []))
+    w.a.receive(finish_packet(move p), w.now)
+    assert w.a.out.cum == serial_add(cum, 1)
+}
+
+test "a peer that answers but never confirms anything is given up" {
+    // It says that it has room, or that it is waiting for data before it closes a stream.
+    for waits in [false, true] {
+        let w = joined(Config {})?
+        let id = w.a.open(w.now)?
+        let other = w.a.open(w.now)?
+        run(mut w, 1_000_000_000)
+        if waits { w.a.close(other, w.now) }
+        w.a.send(id, patterned(1, 0, 60_000), w.now)?
+        let end = w.now + 600_000_000_000
+        while !w.a.is_over() && w.now < end {
+            while w.a.poll_transmit() is .Some(_) {}
+            w.now = w.a.deadline()
+            turn(mut w.a, w.now)
+            w.a.receive(forge(w.a, SACK, 0, sack_body(w.a.out.cum, 100_000, [])), w.now)
+            if w.a.table.asked is .Some(r) { w.a.receive(forge(w.a, RECONFIG, 0, answer_body(r.seq, RESET_WAIT)), w.now) }
+        }
+        assert ended(mut w.a) == .Some(.Timeout)
+    }
+}
+
+priv fn answer_body(seq: u32, result: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(seq)
+    b.push_u32_be(result)
+    let whole = std.bytes.Bytes.new()
+    push_param(mut whole, PARAM_RESET_ANSWER, b)
+    whole
+}
+
+test "a peer that is busy with a reset for good, or refuses it, doesn't hold us up" {
+    for result in [RESET_WAIT, RESET_BUSY, RESET_DENIED] {
+        let w = joined(Config {})?
+        let id = w.a.open(w.now)?
+        run(mut w, 1_000_000_000)
+        w.a.close(id, w.now)
+        let end = w.now + 60_000_000_000
+        while !w.a.is_over() && w.now < end {
+            while w.a.poll_transmit() is .Some(_) {}
+            if w.a.table.asked is .Some(r) { w.a.receive(forge(w.a, RECONFIG, 0, answer_body(r.seq, result)), w.now) }
+            w.now = std.num.min(end, w.a.deadline())
+            turn(mut w.a, w.now)
+        }
+        // Nothing is on its way that it could wait for.
+        assert if result == RESET_DENIED { !w.a.is_over() && w.a.table.streams.is_empty() } else { ended(mut w.a) == .Some(.Timeout) }
+    }
+}
+
+test "channels that the peer never closes come back after a while" {
+    let w = joined(Config {})?
+    let most: u64 = 0
+    for _ in 0u64..400 {
+        let id = w.a.open(w.now)?
+        run(mut w, 10_000_000)
+        w.a.close(id, w.now)
+        run(mut w, 990_000_000)
+        while w.b.poll() is .Some(_) {}
+        most = std.num.max(most, w.a.table.streams.len())
+    }
+    // A second each, and half a minute of patience.
+    assert most <= 32 && w.a.table.slots.len() <= 33 && !w.a.is_over() && !w.b.is_over()
+    run(mut w, 60_000_000_000)
+    assert w.a.table.streams.is_empty() && w.a.table.stuck.is_empty() && w.a.deadline() == NEVER
+}
+
+test "many channels closed in good order leave no list of them" {
+    let w = joined(Config {})?
+    let first = w.a.open(w.now)?
+    run(mut w, 100_000_000)
+    // The peer never closes this one.
+    w.a.close(first, w.now)
+    run(mut w, 100_000_000)
+    while w.b.poll() is .Some(_) {}
+    for _ in 0u64..1000 {
+        let id = w.a.open(w.now)?
+        w.a.close(id, w.now)
+        run(mut w, 10_000_000)
+        while w.b.poll() is .Some(e) { if e is .Closed(k) { w.b.close(k, w.now) } }
+        run(mut w, 10_000_000)
+        assert w.a.table.stuck.len() <= 2 * w.a.table.slots.len() + 64
+    }
+}
+
+test "opening messages that break the rules close the stream, without an ACK" {
+    let good = [CHANNEL_OPEN, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let long = [CHANNEL_OPEN, 0, 1, 0, 0, 0, 0, 0, 0, 5, 0, 0, 'a']
+    let strange = [CHANNEL_OPEN, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // To the client, whose peer has the odd numbers: the wrong parity, too short, a label that isn't there, a type
+    // nobody knows, and data without any opening.
+    for (stream, ppid, data) in [
+        (40u16, PPID_CONTROL, good.to_vec()), (41, PPID_CONTROL, good[..11].to_vec()), (41, PPID_CONTROL, long.to_vec())
+        (41, PPID_CONTROL, strange.to_vec()), (41, PPID_BINARY, b"data".to_vec())
+    ] {
+        let w = joined(Config {})?
+        w.a.receive(forge(w.a, DATA, WHOLE, data_body(serial_add(w.a.inbound.cum, 1), stream, 0, ppid, data)), w.now)
+        assert w.a.poll() is .None && !w.a.is_over() && w.a.out.sent.is_empty() && w.a.out.queue.is_empty()
+        let .Some(r) = w.a.table.asked else { fail Error.NoChannel }
+        assert r.streams == [stream]
+        assert_sound(w.a)
+        assert w.a.inbound.held == 0
+    }
+}
+
+test "a channel opened twice is to be closed" {
+    let w = joined(Config {})?
+    let good = [CHANNEL_OPEN, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let tsn = serial_add(w.a.inbound.cum, 1)
+    w.a.receive(forge(w.a, DATA, WHOLE, data_body(tsn, 1, 0, PPID_CONTROL, good)), w.now)
+    assert w.a.poll() == .Some(.Opened(1)) && w.a.poll() is .None
+    w.a.receive(forge(w.a, DATA, WHOLE, data_body(serial_add(tsn, 1), 1, 1, PPID_CONTROL, good)), w.now)
+    assert w.a.poll() == .Some(.Closed(1)) && w.a.poll() is .None
+    w.a.close(1, w.now)
+    w.a.receive(forge(w.a, DATA, WHOLE, data_body(serial_add(tsn, 2), 1, 2, PPID_CONTROL, good)), w.now)
+    assert w.a.poll() is .None && !w.a.is_over()
+}
+
+/// The body of requests to reset, each `(number, last data, streams)`.
+priv fn reset_body(asked: [(u32, u32, u64)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for (seq, last, n) in asked {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(seq)
+        b.push_u32_be(0)
+        b.push_u32_be(last)
+        for i in 0..n { b.push_u16_be((2 * i + 2).to_u16()) }
+        push_param(mut out, PARAM_RESET_OUT, b)
+    }
+    out
+}
+
+test "requests to reset may overtake each other and stay bounded" {
+    let w = joined(Config {})?
+    let ids = [w.a.open(w.now)?, w.a.open(w.now)?]
+    run(mut w, 1_000_000_000)
+    assert ids.len() == 2
+    while w.b.poll() is .Some(_) {}
+    let seq = w.b.table.peer_seq
+    let cum = w.b.inbound.cum
+    // The second one first: nothing happens until the first comes.
+    w.b.receive(forge(w.b, RECONFIG, 0, reset_body([(serial_add(seq, 1), cum, 1)])), w.now)
+    assert w.b.poll() is .None
+    w.b.receive(forge(w.b, RECONFIG, 0, reset_body([(seq, cum, 0)])), w.now)
+    assert w.b.poll() == .Some(.Closed(1)) && w.b.poll() == .Some(.Closed(2)) && w.b.poll() is .None
+    // One for data that never comes is kept, but not a thousand of them, nor huge ones.
+    for i in 2u32..2_000 {
+        let r = [(serial_add(seq, i), serial_add(cum, 1000), 500u64)]
+        w.b.receive(forge(w.b, RECONFIG, 0, reset_body(r)), w.now)
+        while w.b.poll_transmit() is .Some(_) {}
+    }
+    assert w.b.table.peer_asked.len() + w.b.table.peer_ahead.len() <= RESETS_MAX
+    assert !w.b.is_over()
+    assert_sound(w.b)
+}
+
+/// Random chunks with random bodies, half of them near something sensible.
+priv fn noise(mut rng: std.rand.Rng, a: Association) -> Vec<u8> {
+    let kinds = [DATA, INIT, INIT_ACK, SACK, HEARTBEAT, ERROR, COOKIE_ECHO, COOKIE_ACK, RECONFIG, RECONFIG, DATA, SACK, SHUTDOWN, 127, 191, 255]
+    let p = start_packet(if rng.below(20) == 0 { 0 } else { a.tag })
+    for _ in 0u64..1 + rng.below(4) {
+        let kind = kinds[rng.below(16)]
+        let small = rng.below(6).to_u32()
+        let body = match kind {
+            DATA => data_body(serial_add(a.inbound.cum, small), (rng.below(4)).to_u16(), rng.below(3).to_u16(), [50u32, 51, 53, 7][rng.below(4)], std.rand.stream_bytes(rng.next(), rng.below(40)))
+            SACK => sack_body(serial_add(a.out.cum, small), rng.below(100_000).to_u32(), [(rng.below(5).to_u16(), rng.below(9).to_u16())])
+            RECONFIG => reset_body([(serial_add(a.table.peer_seq, small), serial_add(a.inbound.cum, rng.below(3).to_u32()), rng.below(4))])
+            _ => std.bytes.Bytes.from_vec(std.rand.stream_bytes(rng.next(), rng.below(60)))
+        }
+        let from = p.len()
+        push_chunk(mut p, kind, rng.below(16).to_u8(), body)
+        // Sometimes a byte is wrong, also in lengths.
+        if rng.below(4) == 0 {
+            let at = from + rng.below(p.len() - from)
+            p.set(at, rng.below(256).to_u8())
+        }
+    }
+    let bytes = finish_packet(move p)
+    if rng.below(10) == 0 { bytes.truncate(rng.below(bytes.len())) }
+    bytes
+}
+
+test "nothing a peer sends makes a trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..60 {
+        let w = joined(Config { window: 20_000, longest: 3000, max_inbound: 4 })?
+        for _ in 0u64..3 {
+            let id = w.a.open(w.now)?
+            w.a.send(id, patterned(1, 0, 3000), w.now)?
+        }
+        for _ in 0u64..80 {
+            w.now += rng.below(500_000_000)
+            w.a.receive(noise(mut rng, w.a), w.now)
+            if rng.below(4) == 0 { w.a.tick(w.now) }
+            turn(mut w.a, w.now)
+            assert_sound(w.a)
+            while w.a.poll_transmit() is .Some(p) { assert p.len() <= 1164 && is_intact(p) }
+            while w.a.poll() is .Some(e) {
+                if e is .Readable(id) { while w.a.recv(id) is .Some(m) { w.a.release(m.len(), w.now) } }
+                if e is .Closed(id) { drop_channel(mut w.a, id, rng.below(2) == 0, w.now) }
+                if e is .Opened(id) { if rng.below(2) == 0 { let _ = try w.a.send(id, b"hello", w.now) } }
+            }
+            if w.a.is_over() { break }
+        }
+    }
+}
+
+test "raw noise before and during the setup makes no trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..100 {
+        let w = world(Config {}, rng.below(1_000_000), Weather {})?
+        if rng.below(2) == 0 { w.a.connect(true, w.now) }
+        for _ in 0u64..40 {
+            if rng.below(8) == 0 { step(mut w) }
+            w.a.receive(noise(mut rng, w.a), w.now)
+            w.a.receive(std.rand.stream_bytes(rng.next(), rng.below(80)), w.now)
+            turn(mut w.a, w.now)
+            assert_sound(w.a)
+        }
+    }
+}
+
+test "a clock that jumps or runs backwards does no harm" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    w.a.send(id, patterned(1, 0, 5000), w.now)?
+    w.a.tick(0)
+    w.a.receive(forge(w.a, SACK, 0, sack_body(serial_add(w.a.out.cum, 1), 50_000, [])), 0)
+    w.a.tick(std.u64.MAX)
+    w.a.receive(forge(w.a, HEARTBEAT, 0, b"\0\x01\0\x08abcd"), std.u64.MAX)
+    for _ in 0u64..30 { w.a.tick(std.u64.MAX) }
+    assert_sound(w.a)
+}

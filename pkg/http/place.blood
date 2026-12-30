@@ -1,0 +1,113 @@
+/// Where a request goes: `multiaddr:` and `https:` URIs, and the paths in them.
+namespace p2p.http
+
+/// A server and a path on it
+pub struct Place {
+    /// With `/http` at the end it is a web server behind TLS, and any other address is that of a peer, whose streams carry HTTP. Without a
+    /// path, but maybe with a peer ID.
+    pub addr: p2p.multi.Multiaddr
+    /// As it is sent, with what follows the `?`
+    pub target: str
+}
+
+/// Reads a URI like `multiaddr:/ip4/1.2.3.4/tcp/1/p2p/12D3.../http-path/a%2Fb`, or `https://name:port/a/b?c`. The `multiaddr:` may be
+/// missing. There is no `http:`, since the spec forbids HTTP without encryption.
+pub fn Place.parse(uri: str) -> Option<Place> {
+    if uri.len() > 4096 || !std.text.is_ascii(uri) { return .None }
+    if uri.starts_with("https://") { return web_place(uri[8..]) }
+    let text: str = if uri.starts_with("multiaddr:") { uri[10..].clone() } else { uri.clone() }
+    let whole = (try p2p.multi.Multiaddr.parse(text)).ok()?
+    let target: str = "/"
+    if whole.value_of(p2p.multi.P_HTTP_PATH) is .Some(raw) { std.enc.push_percent_bytes(mut target, raw, .Path) }
+    .Some(Place { addr: whole.decapsulate_code(p2p.multi.P_HTTP_PATH), target })
+}
+
+/// `name:port/path?query#fragment` as an address
+priv fn web_place(rest: str) -> Option<Place> {
+    let end: u64 = first_of(rest, "/?#")
+    let target: str = rest[end..first_of(rest, "#")].clone()
+    if !target.starts_with("/") { target = "/$target" }
+    if !is_target(target) { return .None }
+    let (host, port): (str, u16) = split_host(rest[..end])?
+    let base: p2p.multi.Multiaddr = if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { p2p.multi.Multiaddr.from_ip(ip) } else { (try p2p.multi.Multiaddr.parse("/dns/$host")).ok()? }
+    let secure: p2p.multi.Multiaddr = base.with_tcp(port).with(p2p.multi.P_TLS, []) ?? base
+    .Some(Place { addr: secure.with(p2p.multi.P_HTTP, []) ?? base, target })
+}
+
+/// Where the first of these characters is, or the length
+priv fn first_of(text: str, any: str) -> u64 {
+    let d: Vec<u8> = std.bytes.of_str(text)
+    let want: Vec<u8> = std.bytes.of_str(any)
+    for i in 0..d.len() { if want.contains(d[i]) { return i } }
+    d.len()
+}
+
+/// The two parts of `name:port` or `[ip]:port`. Without a port it is that of `https`.
+priv fn split_host(text: str) -> Option<(str, u16)> {
+    let (host, rest): (str, str) = ("", "")
+    if text.starts_with("[") {
+        let close: u64 = (try text.find("]")).ok()?
+        host = text[1..close].clone()
+        rest = text[close + 1..].clone()
+    } else {
+        let colon: u64 = first_of(text, ":")
+        host = text[..colon].clone()
+        rest = text[colon..].clone()
+    }
+    if host.is_empty() { return .None }
+    if rest.is_empty() { return .Some((host, 443)) }
+    if rest.len() < 2 || rest.len() > 6 || !rest.starts_with(":") { return .None }
+    for b in std.bytes.of_str(rest[1..]) { if !std.text.is_ascii_digit(b) { return .None } }
+    let port: u64 = (try std.num.parse_u64(rest[1..])).ok()?
+    if port == 0 || port > 65_535 { return .None }
+    .Some((host, port.to_u16()))
+}
+
+pub fn Place.of_peer(peer: p2p.peer.PeerId, target: str) -> Place { Place { addr: p2p.multi.Multiaddr.empty().with_peer(peer.to_bytes()) ?? p2p.multi.Multiaddr.empty(), target: target.clone() } }
+
+/// The peer that the address leads to
+pub fn Place.peer(p: Place) -> Option<p2p.peer.PeerId> { (try p2p.peer.PeerId.from_bytes(p.addr.peer_id_bytes()?)).ok() }
+
+/// Whether this is a web server
+pub fn Place.is_web(p: Place) -> bool { p.addr.transport() is .Http }
+
+/// Where an answer with a `Location` sends us. Whether to go there is for the caller to say: a request for another server should not take
+/// along what was meant for this one.
+pub fn Place.follow(p: Place, location: str) -> Option<Place> {
+    if location.starts_with("//") || location.is_empty() { return .None }
+    let colon: u64 = first_of(location, ":")
+    if colon < first_of(location, "/?#") { return if location.starts_with("https:") || location.starts_with("multiaddr:") { Place.parse(location) } else { .None } }
+    let to: str = location[..first_of(location, "#")].clone()
+    let old: str = p.target[..first_of(p.target, "?")].clone()
+    let target: str = if to.starts_with("/") { to } else if to.starts_with("?") { "$old$to" } else { "${old[..old.len() - last_part(old).len()]}$to" }
+    target = without_dots(target)
+    if !is_target(target) { return .None }
+    .Some(Place { addr: p.addr.clone(), target })
+}
+
+/// What follows the last `/`
+priv fn last_part(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Resolves `.` and `..` (RFC 3986, 5.2.4).
+priv fn without_dots(target: str) -> str {
+    let end: u64 = first_of(target, "?")
+    let path: str = target[1..end].clone()
+    let out: Vec<str> = []
+    let parts: Vec<str> = path.split("/")
+    for i in 0..parts.len() {
+        let last: bool = i + 1 == parts.len()
+        if parts[i] == ".." { let _ = try out.pop() } else if parts[i] != "." { out.push(parts[i].clone()) }
+        if last && (parts[i] == "." || parts[i] == "..") { out.push("") }
+    }
+    "/${std.text.join(out, "/")}${target[end..]}"
+}
+
+/// Whether a request can ask for this: a path, maybe with a query, of nothing but visible ASCII.
+priv fn is_target(target: str) -> bool {
+    if !target.starts_with("/") { return false }
+    for b in std.bytes.of_str(target) { if b <= ' ' || b >= 0x7f || b == '#' { return false } }
+    true
+}

@@ -1,0 +1,81 @@
+/// `--do echo`: the dialer sends random bytes on a stream, `--count` times, and the listener sends them back.
+namespace p2p.peerd
+
+priv const ECHO: str = "/interop/echo/1.0.0"
+/// Bytes that a listener holds for one stream before it stops reading
+priv const ECHO_HOLD: u64 = 262_144
+
+/// The streams that a listener answers
+pub struct Echoes { list: Vec<EchoStream> }
+
+pub struct EchoStream { stream: p2p.swarm.StreamId, back: std.bytes.Bytes, ended: bool }
+
+pub fn Echoes.hear(mut all: Echoes, mut n: p2p.swarm.Node, e: p2p.swarm.Event) {
+    let id: p2p.swarm.StreamId = match e {
+        .StreamOpened { stream, protocol, side, .. } => {
+            if protocol != ECHO || side is .Dialer { return }
+            all.list.push(EchoStream { stream, back: std.bytes.Bytes.new(), ended: false })
+            stream
+        }
+        .Readable(stream) | .Writable(stream) | .RemoteClosed(stream) => stream
+        .StreamReset(stream) => {
+            all.list.retain { x => x.stream != stream }
+            return
+        }
+        _ => return
+    }
+    let .Some(i) = all.list.find_index({ x => x.stream == id }) else { return }
+    if e is .RemoteClosed(_) { all.list[i].ended = true }
+    if (try all.list[i].pump(mut n)) is .Err(_) { let _ = try all.list.swap_remove(i) }
+}
+
+pub fn EchoStream.pump(mut s: EchoStream, mut n: p2p.swarm.Node) fails { p2p.swarm.Error } {
+    loop {
+        let took: u64 = n.read(s.stream, mut s.back, ECHO_HOLD.saturating_sub(s.back.len()))?
+        let sent: u64 = if s.back.is_empty() { 0 } else { n.write(s.stream, s.back)? }
+        s.back.consume(sent)
+        if took == 0 && sent == 0 { break }
+    }
+    if s.ended && s.back.is_empty() { n.close_write(s.stream)? }
+}
+
+priv fn echo_dial(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let conn: p2p.swarm.ConnId = connect(mut n, a, end)?
+    for _ in 0..a.count {
+        let data: Vec<u8> = std.sys.Random.bytes(a.bytes) catch { _ => fail halt("start", "no randomness") }
+        let got: std.bytes.Bytes = echo_round(mut n, conn, data, end)?
+        if got.view_of() != data[..] { fail halt("echo", "${got.len()} of ${data.len()} bytes came back, or others") }
+        let l = Line.new("echo")
+        l.u64("bytes", got.len())
+        l.print()
+    }
+    close(mut n)?
+    Line.new("done").out()
+}
+
+/// Sends `data` on a new stream and answers what comes back.
+priv fn echo_round(mut n: p2p.swarm.Node, conn: p2p.swarm.ConnId, data: Vec<u8>, end: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let id: p2p.swarm.StreamId = n.open_stream_on(conn, [ECHO]) catch { why => fail halt("echo", "$why") }
+    let got = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let open: bool = false
+    loop {
+        match expect_event(mut n, end)? {
+            .StreamOpened { stream, .. } => open = open || stream == id
+            .RemoteClosed(stream) => if stream == id { return got }
+            .StreamFailed(stream) | .StreamReset(stream) => if stream == id { fail halt("echo", "the stream ended") }
+            .Disconnected { conn: gone, why, .. } => if gone == conn { fail halt("connection", "$why") }
+            _ => {}
+        }
+        if !open { continue }
+        // Without a stream it is over, and the event that says how is under way.
+        if (try trade(mut n, id, data, mut sent, mut got)) is .Err(why) && why != .NoStream { fail halt("echo", "$why") }
+    }
+}
+
+priv fn trade(mut n: p2p.swarm.Node, id: p2p.swarm.StreamId, data: Vec<u8>, mut sent: u64, mut got: std.bytes.Bytes) fails { p2p.swarm.Error } {
+    let _ = n.read(id, mut got, std.u64.MAX)?
+    if sent == data.len() { return }
+    sent += n.write(id, data[sent..])?
+    if sent == data.len() { n.close_write(id)? }
+}

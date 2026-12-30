@@ -1,0 +1,144 @@
+/// The conversation of the two programs, over a connection through the relay: one line of plain words at a time.
+namespace p2p.homepunch
+
+priv const PROTOCOL: str = "/homepunch/1.0.0"
+/// The longest line, and how many may wait
+priv const MAX_LINE: u64 = 200
+priv const MAX_LINES: u64 = 64
+/// How long the other side may stay silent.
+priv const SILENCE_NS: u64 = 90_000_000_000
+
+pub struct Talk {
+    priv node: p2p.swarm.Node
+    priv relay: p2p.peer.PeerId
+    priv stream: Option<p2p.swarm.StreamId> = .None
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lines: std.VecDeque<str> = std.VecDeque.new()
+    /// Over, and why
+    priv ended: Option<str> = .None
+}
+
+/// Connects to the relay, and as the first person takes a place there.
+priv fn meet(a: Args, r: RelayAt) -> Talk needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let n = plain_node(random_seed()?, p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(random_seed()?), agent_version: AGENT.clone() })?
+    // With ports given, all has to come from these, and only UDP dials from the port it listens on here.
+    let ways: Vec<Way> = if a.first_port == 0 { [Way.Quic, Way.Tcp] } else { [Way.Quic] }
+    if a.first_port != 0 { listen_at(mut n, .Quic, a.first_port)? }
+    n.handle(PROTOCOL) catch { e => fail Stop { message: "can't start: $e" } }
+    let t = Talk { node: n, relay: r.peer.clone() }
+    for _ in 0..3 {
+        t.node.dial_peer(r.peer, [r.addr(w, 0) for w in ways]) catch { e => fail Stop { message: "can't dial the relay: $e" } }
+        loop {
+            let .Some(e) = turn(mut t.node, SECOND * 60)? else { break }
+            match e {
+                .Connected(_) => return t
+                .DialFailed { .. } => break
+                _ => {}
+            }
+        }
+    }
+    fail Stop { message: "The relay can't be reached. Is it running, and are its ports open?" }
+}
+
+/// Asks for a place at a connected relay, and waits until it is ours.
+priv fn reserve(mut n: p2p.swarm.Node, relay: p2p.peer.PeerId) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    n.reserve(relay) catch { e => fail Stop { message: "the relay gives no place: $e" } }
+    let end: u64 = std.sys.Clock.now() + 10 * SECOND
+    while std.sys.Clock.now() < end {
+        match turn(mut n, end.saturating_sub(std.sys.Clock.now()))? {
+            .Some(.RelayReserved { .. }) => return
+            .Some(.RelayLost { why, .. }) => fail Stop { message: "the relay gives no place: $why" }
+            _ => {}
+        }
+    }
+    fail Stop { message: "the relay gives no place in time" }
+}
+
+/// Calls the first person's program.
+pub fn Talk.call(mut t: Talk, r: RelayAt, peer: p2p.peer.PeerId) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    t.node.dial(through(r, .Quic, peer, false)) catch { e => fail Stop { message: "can't call: $e" } }
+    let end: u64 = std.sys.Clock.now() + 20 * SECOND
+    while t.stream is .None {
+        let .Some(e) = turn(mut t.node, end.saturating_sub(std.sys.Clock.now()))? else {
+            if std.sys.Clock.now() < end { continue }
+            fail Stop { message: "The other person's program doesn't answer." }
+        }
+        match e {
+            .Connected(c) if c.peer == peer => {
+                let _ = t.node.open_stream_on(c.conn, [PROTOCOL.clone()]) catch { e => fail Stop { message: "can't talk: $e" } }
+            }
+            .DialFailed { .. } => fail Stop { message: "The other person's program isn't there. Is it still running, and is the code whole?" }
+            .StreamFailed(_) => fail Stop { message: "The other side is no homepunch." }
+            _ => t.hear(e)
+        }
+    }
+}
+
+/// `/webrtc` or a plain relayed address of a peer
+priv fn through(r: RelayAt, way: Way, peer: p2p.peer.PeerId, call: bool) -> p2p.multi.Multiaddr {
+    let at = r.addr(way, 0)
+    at = at.with(p2p.multi.P_CIRCUIT, []) ?? at
+    if call { at = at.with(p2p.multi.P_WEBRTC, []) ?? at }
+    at.with(p2p.multi.P_P2P, peer.to_bytes()) ?? at
+}
+
+pub fn Talk.hear(mut t: Talk, e: p2p.swarm.Event) {
+    match e {
+        // The first to come is the one; there are only two of us.
+        .StreamOpened { stream, .. } => if t.stream is .None { t.stream = .Some(stream) } else { t.node.reset(stream) ?? () }
+        .Readable(s) if t.stream == .Some(s) => t.take_lines(s)
+        .RemoteClosed(s) if t.stream == .Some(s) => t.ended = .Some("the other program has ended")
+        .StreamReset(s) if t.stream == .Some(s) => t.ended = .Some("the connection to the other program broke")
+        .Disconnected { peer, .. } if peer == t.relay => t.ended = .Some("the connection to the relay broke")
+        _ => {}
+    }
+}
+
+pub fn Talk.take_lines(mut t: Talk, s: p2p.swarm.StreamId) {
+    while (t.node.read(s, mut t.rx, 4096) ?? 0) > 0 {}
+    t.split_lines()
+}
+
+/// Takes whole lines out of what has come.
+pub fn Talk.split_lines(mut t: Talk) {
+    loop {
+        let raw: [u8] = t.rx.view_of()
+        let at: u64 = 0
+        while at < raw.len() && raw[at] != '\n' { at += 1 }
+        if at > MAX_LINE || t.lines.len() >= MAX_LINES {
+            t.ended = .Some("the other side is no homepunch")
+            return
+        }
+        if at == raw.len() { return }
+        t.lines.push_back(std.text.from_utf8_slice(raw[..at]) ?? "")
+        t.rx.consume(at + 1)
+    }
+}
+
+pub fn Talk.send(mut t: Talk, line: str) fails { Stop } {
+    let .Some(s) = t.stream else { fail Stop { message: "nobody to talk to" } }
+    let all: Vec<u8> = std.bytes.of_str("$line\n")
+    let sent: u64 = t.node.write(s, all) catch { _ => fail Stop { message: "The connection to the other program broke." } }
+    if sent != all.len() { fail Stop { message: "The other program has stopped listening." } }
+}
+
+/// Lets the node work for a moment, and answers the next line if there is one.
+pub fn Talk.listen(mut t: Talk, wait_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let wait: u64 = if t.lines.is_empty() { wait_ns } else { 0 }
+    while turn(mut t.node, wait)? is .Some(e) {
+        t.hear(e)
+        wait = 0
+    }
+    if !t.lines.is_empty() { return t.lines.pop_front() }
+    if t.ended is .Some(why) { fail Stop { message: "It is over: $why." } }
+    .None
+}
+
+/// The next line, however long it takes within reason.
+pub fn Talk.next_line(mut t: Talk, within_ns: u64) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let end: u64 = std.sys.Clock.now().saturating_add(within_ns)
+    loop {
+        if t.listen(200_000_000)? is .Some(line) { return line }
+        if std.sys.Clock.now() >= end { fail Stop { message: "The other program has gone silent." } }
+    }
+}

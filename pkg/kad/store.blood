@@ -1,0 +1,389 @@
+/// Records and provider entries this node holds, both bounded and expiring.
+///
+/// Our own entries always have room. Of what others send, one peer may hold only so much; and when
+/// everything is full, what is farthest from our ID makes way, as others are nearer to it.
+namespace p2p.kad
+
+@derive(Copy)
+pub struct StoreLimits {
+    /// Others' records.
+    pub max_records: u64 = 1024
+    /// rust-libp2p's limit.
+    pub max_value: u64 = 66_560
+    pub record_ttl_ns: u64 = 172_800_000_000_000
+    /// How often expired entries are dropped. They aren't given out meanwhile.
+    pub sweep_ns: u64 = 600_000_000_000
+    /// Keys that others provide.
+    pub max_provider_keys: u64 = 16_384
+    /// More providers than this for one key are ignored, not swapped in, so that a flood of fake
+    /// ones can't push out the real ones.
+    pub max_providers: u64 = 20
+    pub provider_ttl_ns: u64 = 172_800_000_000_000
+    /// After this only a provider's ID is given out, as its addresses may have changed.
+    pub provider_addrs_ns: u64 = 1_800_000_000_000
+    /// The records and the keys that one peer can have us hold.
+    pub max_peer_records: u64 = 128
+    pub max_peer_provider_keys: u64 = 2048
+    /// Bytes of others' records, and as much again of their provider entries. An entry counts for what it takes in
+    /// memory, about 256 more than it has.
+    pub max_bytes: u64 = 67_108_864
+    pub max_peer_bytes: u64 = 4_194_304
+}
+
+priv struct Held {
+    /// Only if changes are noted, for they go out with it.
+    key: Vec<u8>
+    value: Vec<u8>
+    received_unix_s: u64
+    until_ns: u64
+    owner: p2p.peer.PeerId
+}
+
+/// There can be very many of these, so its parts don't have memory of their own.
+priv struct Provider {
+    /// The ID and then the addresses, each behind its length
+    packed: Vec<u8>
+    /// Its addresses are given out until then
+    fresh_ns: u64
+    until_ns: u64
+}
+
+/// How far the hash of a key is from our ID. That stands for the key itself, which needn't be kept.
+@derive(Copy, Eq, Ord)
+priv struct Spot { a: u64, b: u64, c: u64, d: u64 }
+
+@derive(Copy)
+priv struct Share {
+    entries: u64 = 0
+    bytes: u64 = 0
+}
+
+/// What others have in one of the two maps, and what they may have.
+priv struct Shelf {
+    max_keys: u64
+    max_bytes: u64
+    share: Share
+    bytes: u64 = 0
+    peers: std.SecureMap<Vec<u8>, Share>
+    /// The keys with something of others', and how many bytes that is.
+    far: std.BTreeMap<Spot, u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    TooLarge
+    Full
+}
+
+pub struct Store {
+    priv me: p2p.peer.PeerId
+    priv centre: Key
+    priv limits: StoreLimits
+    priv records: std.BTreeMap<Spot, Held>
+    priv providers: std.BTreeMap<Spot, Vec<Provider>>
+    priv record_shelf: Shelf
+    priv provider_shelf: Shelf
+    priv notes: Notes
+}
+
+pub fn Store.new(move limits: StoreLimits, key: std.crypto.SipKey, me: p2p.peer.PeerId) -> Store {
+    Store {
+        me: me.clone(),
+        centre: Key.of(me.to_bytes()),
+        limits,
+        records: std.BTreeMap.new(),
+        providers: std.BTreeMap.new(),
+        record_shelf: Shelf {
+            max_keys: limits.max_records,
+            max_bytes: limits.max_bytes,
+            share: Share { entries: limits.max_peer_records, bytes: limits.max_peer_bytes },
+            peers: std.SecureMap.with_key(key),
+            far: std.BTreeMap.new(),
+        },
+        provider_shelf: Shelf {
+            max_keys: limits.max_provider_keys,
+            max_bytes: limits.max_bytes,
+            share: Share { entries: limits.max_peer_provider_keys, bytes: limits.max_peer_bytes },
+            peers: std.SecureMap.with_key(key),
+            far: std.BTreeMap.new(),
+        },
+        notes: Notes { marks: std.SecureMap.with_key(key) },
+    }
+}
+
+priv fn spot_of(s: Store, key: [u8]) -> Spot { spot_at(s, Key.of(key).hash) }
+
+/// `hash` has 32 bytes.
+priv fn spot_at(s: Store, hash: [u8]) -> Spot {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..32 { out[i / 8] = out[i / 8] << 8 | (hash[i] ^ s.centre.hash[i]).to_u64() }
+    Spot { a: out[0], b: out[1], c: out[2], d: out[3] }
+}
+
+/// Charges a peer for one more entry.
+priv fn charge(mut s: Shelf, peer: [u8], cost: u64) {
+    let id = peer.to_vec()
+    let had = s.peers.get_cloned(id) ?? Share {}
+    s.peers.insert(id, Share { entries: had.entries + 1, bytes: had.bytes + cost })
+    s.bytes += cost
+}
+
+priv fn discharge(mut s: Shelf, peer: [u8], cost: u64) {
+    let id = peer.to_vec()
+    s.bytes -= cost
+    let had = s.peers.get_cloned(id) ?? Share {}
+    if had.entries <= 1 {
+        let _ = s.peers.remove(id)
+    } else {
+        s.peers.insert(id, Share { entries: had.entries - 1, bytes: had.bytes - cost })
+    }
+}
+
+priv fn within_share(s: Shelf, peer: p2p.peer.PeerId, cost: u64) -> bool {
+    let had = s.peers.get_cloned(peer.to_bytes()) ?? Share {}
+    had.entries < s.share.entries && had.bytes + cost <= s.share.bytes
+}
+
+/// The keys that must go so that `cost` more bytes fit under a key at `at`: the farthest first, and
+/// all farther than that. `.None` if that isn't enough.
+priv fn victims(mut s: Shelf, at: Spot, cost: u64) -> Option<Vec<Spot>> {
+    let out: Vec<Spot> = []
+    let popped: Vec<(Spot, u64)> = []
+    let bytes = s.bytes
+    let enough = true
+    while s.far.len() >= s.max_keys || bytes + cost > s.max_bytes {
+        let .Some(last) = s.far.pop_last() else {
+            enough = false
+            break
+        }
+        popped.push(last)
+        if last.0 <= at {
+            enough = false
+            break
+        }
+        bytes -= last.1
+        out.push(last.0)
+    }
+    for p in popped { s.far.insert(p.0, p.1) }
+    if enough { .Some(out) } else { .None }
+}
+
+/// What an entry of `n` bytes takes besides them: its places in the maps, which are never full, and what the
+/// allocator adds.
+priv const OVERHEAD: u64 = 256
+
+priv fn record_cost(h: Held) -> u64 { h.key.len() + h.value.len() + OVERHEAD }
+
+priv fn provider_cost(p: Provider) -> u64 { p.packed.len() + OVERHEAD }
+
+priv fn pack(c: Contact) -> Vec<u8> {
+    let n = c.peer.view_bytes().len() + 2
+    for a in c.addrs { n += a.view_bytes().len() + 2 }
+    let out = std.bytes.Bytes.with_capacity(n)
+    p2p.multi.put_frame(mut out, c.peer.view_bytes())
+    for a in c.addrs { p2p.multi.put_frame(mut out, a.view_bytes()) }
+    out.into_vec()
+}
+
+priv fn unpack(packed: [u8], with_addrs: bool) -> Option<Contact> {
+    let first = (p2p.multi.peek_frame(packed, 0, packed.len()) ?? .None)?
+    let peer = (try p2p.peer.PeerId.from_bytes(packed[first.from..first.to])).ok()?
+    let out = Contact { peer }
+    let at = first.to
+    while with_addrs && at < packed.len() {
+        let f = (p2p.multi.peek_frame(packed, at, packed.len()) ?? .None)?
+        out.addrs.push((try p2p.multi.Multiaddr.from_bytes(packed[f.from..f.to])).ok()?)
+        at = f.to
+    }
+    .Some(out)
+}
+
+/// The ID in it. That is shorter than 128 bytes, so its length is one byte.
+priv fn holder(p: Provider) -> [u8] from { p } { p.packed[1..p.packed[0].to_u64() + 1] }
+
+priv fn is_from(p: Provider, peer: p2p.peer.PeerId) -> bool { std.bytes.eq(holder(p), peer.view_bytes()) }
+
+priv fn take_held(mut s: Store, at: Spot) -> Option<Held> {
+    let h = move s.records.remove(at)?
+    if h.owner != s.me {
+        discharge(mut s.record_shelf, h.owner.view_bytes(), record_cost(h))
+        let _ = s.record_shelf.far.remove(at)
+    }
+    note_record(mut s, at)
+    .Some(h)
+}
+
+priv fn place_held(mut s: Store, at: Spot, move h: Held) {
+    if h.owner != s.me {
+        let cost = record_cost(h)
+        charge(mut s.record_shelf, h.owner.view_bytes(), cost)
+        s.record_shelf.far.insert(at, cost)
+    }
+    note_record(mut s, at)
+    s.records.insert(at, h)
+}
+
+/// Stores a record that has already been judged, replacing any other for the key. `from` sent it;
+/// what we store ourselves stays ours, whoever replaces it.
+pub fn Store.put(mut s: Store, from: p2p.peer.PeerId, key: [u8], value: [u8], now_ns: u64, unix_s: u64) fails { StoreError } {
+    let until_ns = now_ns.saturating_add(s.limits.record_ttl_ns)
+    put_until(mut s, from, key, value, until_ns, unix_s)?
+}
+
+priv fn put_until(mut s: Store, from: p2p.peer.PeerId, key: [u8], value: [u8], until_ns: u64, received_unix_s: u64) fails { StoreError } {
+    if value.len() > s.limits.max_value || key.len() > s.limits.max_value { fail .TooLarge }
+    let at = spot_of(s, key)
+    let old = take_held(mut s, at)
+    let owner = from.clone()
+    if old is .Some(h) && h.owner == s.me { owner = s.me.clone() }
+    let fresh = Held { key: if notes_on(s) { key.to_vec() } else { [] }, value: value.to_vec(), received_unix_s, until_ns, owner: owner.clone() }
+    if owner != s.me {
+        let cost = record_cost(fresh)
+        let gone: Option<Vec<Spot>> = if within_share(s.record_shelf, owner, cost) { victims(mut s.record_shelf, at, cost) } else { .None }
+        let .Some(spots) = gone else {
+            if move old is .Some(h) { place_held(mut s, at, move h) }
+            fail .Full
+        }
+        for x in spots { let _ = take_held(mut s, x) }
+    }
+    place_held(mut s, at, move fresh)
+}
+
+/// Who sent the record held for `key`.
+priv fn owner_of(s: Store, key: [u8]) -> Option<p2p.peer.PeerId> {
+    let h = s.records.get_view(spot_of(s, key))?
+    .Some(h.owner.clone())
+}
+
+/// The unexpired value for `key`, and when it arrived.
+pub fn Store.get(s: Store, key: [u8], now_ns: u64) -> Option<(Vec<u8>, u64)> {
+    let h = s.records.get_view(spot_of(s, key))?
+    if now_ns >= h.until_ns { return .None }
+    .Some((h.value.clone(), h.received_unix_s))
+}
+
+priv fn take_list(mut s: Store, at: Spot) -> Vec<Provider> {
+    let list: Vec<Provider> = s.providers.remove(at) ?? []
+    let others = false
+    for p in list {
+        if is_from(p, s.me) { continue }
+        others = true
+        discharge(mut s.provider_shelf, holder(p), provider_cost(p))
+    }
+    if others { let _ = s.provider_shelf.far.remove(at) }
+    list
+}
+
+priv fn place_list(mut s: Store, at: Spot, move list: Vec<Provider>) {
+    if list.is_empty() { return }
+    let total: u64 = 0
+    for p in list {
+        if is_from(p, s.me) { continue }
+        let cost = provider_cost(p)
+        charge(mut s.provider_shelf, holder(p), cost)
+        total += cost
+    }
+    if total > 0 { s.provider_shelf.far.insert(at, total) }
+    s.providers.insert(at, list)
+}
+
+/// Notes that `c` provides `key`, or that it still does.
+pub fn Store.add_provider(mut s: Store, key: [u8], c: Contact, now_ns: u64) fails { StoreError } {
+    let at = spot_of(s, key)
+    let fresh = Provider {
+        packed: pack(c),
+        fresh_ns: now_ns.saturating_add(s.limits.provider_addrs_ns),
+        until_ns: now_ns.saturating_add(s.limits.provider_ttl_ns),
+    }
+    place_provider(mut s, at, c.peer, move fresh, now_ns)?
+}
+
+priv fn place_provider(mut s: Store, at: Spot, peer: p2p.peer.PeerId, move fresh: Provider, now_ns: u64) fails { StoreError } {
+    let list: Vec<Provider> = take_list(mut s, at)
+    // It loses the entry it had only if it gets the new one.
+    let old: Option<Provider> = .None
+    if list.find_index({ p => is_from(p, peer) }) is .Some(i) { old = list.try_remove(i) }
+    drop_dead(mut s, at, mut list, now_ns)
+    if peer != s.me {
+        let others: u64 = 0
+        let held: u64 = 0
+        for p in list {
+            if is_from(p, s.me) { continue }
+            others += 1
+            held += provider_cost(p)
+        }
+        let cost = provider_cost(fresh)
+        let fits = others < s.limits.max_providers && within_share(s.provider_shelf, peer, cost)
+        // The others' entries for this key are off the shelf for now, and need their room back.
+        let gone: Option<Vec<Spot>> = if fits { victims(mut s.provider_shelf, at, cost + held) } else { .None }
+        let .Some(spots) = gone else {
+            if move old is .Some(p) { list.push(p) }
+            place_list(mut s, at, move list)
+            fail .Full
+        }
+        for x in spots {
+            let rest = take_list(mut s, x)
+            for p in rest { note_provider(mut s, x, holder(p)) }
+            rest.retain { p => is_from(p, s.me) }
+            place_list(mut s, x, move rest)
+        }
+    }
+    note_provider(mut s, at, peer.view_bytes())
+    // Most keys have one provider, so there is no place left empty for others.
+    let all: Vec<Provider> = Vec.with_capacity(list.len() + 1)
+    all.append_move(move list)
+    all.push(fresh)
+    place_list(mut s, at, move all)
+}
+
+/// Takes those out that have expired.
+priv fn drop_dead(mut s: Store, at: Spot, mut list: Vec<Provider>, now_ns: u64) {
+    for p in list { if now_ns >= p.until_ns { note_provider(mut s, at, holder(p)) } }
+    list.retain { p => now_ns < p.until_ns }
+}
+
+pub fn Store.remove_provider(mut s: Store, key: [u8], peer: p2p.peer.PeerId) {
+    let at = spot_of(s, key)
+    let list = take_list(mut s, at)
+    note_provider(mut s, at, peer.view_bytes())
+    list.retain { p => !is_from(p, peer) }
+    place_list(mut s, at, move list)
+}
+
+/// The current providers of `key`.
+pub fn Store.providers_of(s: Store, key: [u8], now_ns: u64) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    let .Some(list) = s.providers.get_view(spot_of(s, key)) else { return out }
+    for p in list.view_of() {
+        if now_ns >= p.until_ns { continue }
+        if unpack(p.packed, now_ns < p.fresh_ns) is .Some(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Drops everything that has expired.
+pub fn Store.expire(mut s: Store, now_ns: u64) {
+    let dead: Vec<Spot> = []
+    s.records.for_each { at, h =>
+        if now_ns >= h.until_ns { dead.push(at) }
+    }
+    for at in dead { let _ = take_held(mut s, at) }
+    let stale: Vec<Spot> = []
+    s.providers.for_each { at, list =>
+        for p in list.view_of() {
+            if now_ns >= p.until_ns {
+                stale.push(at)
+                break
+            }
+        }
+    }
+    for at in stale {
+        let list = take_list(mut s, at)
+        drop_dead(mut s, at, mut list, now_ns)
+        place_list(mut s, at, move list)
+    }
+}
+
+pub fn Store.record_count(s: Store) -> u64 { s.records.len() }
+
+pub fn Store.provider_key_count(s: Store) -> u64 { s.providers.len() }

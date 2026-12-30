@@ -1,0 +1,129 @@
+/// Peers that come, do a few things and go, each with a fresh identity and, if asked, an address of its own.
+namespace p2p.soak
+
+priv struct Guest {
+    node: p2p.swarm.Node
+    /// What it still has to do, and when it goes
+    acts: Vec<str>
+    until: u64
+    met: bool
+    vanishes: bool
+    leaving: bool
+}
+
+@derive(Copy)
+priv struct Score { made: u64 = 0, met: u64 = 0, failed: u64 = 0, acted: u64 = 0 }
+
+/// The address of guest `i`, spread over many networks as real peers are
+priv fn guest_ip(i: u64) -> str { "${45 + i % 8}.${i / 8 % 251}.${i / 2008 % 251}.${1 + i / 504_008 % 250}" }
+
+priv fn churn(a: Args) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let to: Vec<p2p.multi.Multiaddr> = [address(x)? for x in parts(a.to)]
+    if to.is_empty() || a.rate == 0 { fail stop("--to and --rate are needed") }
+    let stopping = std.sys.Signals.open([.Term, .Int]) catch { _ => fail stop("no signals") }
+    defer { stopping.close() ?? () }
+    let start: u64 = std.sys.Clock.now()
+    let end: u64 = start.saturating_add(a.run.saturating_mul(1000 * MS))
+    let gap: u64 = 1_000_000 * MS / a.rate
+    let (next_at, say_at): (u64, u64) = (start, start + a.every * 1000 * MS)
+    let s: Score = Score {}
+    let guests: Vec<Guest> = []
+    // Another run gets other addresses.
+    let base: u64 = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 * 64
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        let over: bool = now >= end || (a.count > 0 && s.made >= a.count) || (std.sys.Signals.try_recv(stopping) ?? .None) is .Some(_)
+        if over && guests.is_empty() { break }
+        if over { end = std.num.min(end, now) }
+        if !over && now >= next_at && guests.len() < a.most {
+            next_at = std.num.max(next_at + gap, now.saturating_sub(1000 * MS))
+            if (try guest(a, to[s.made % to.len()], base + s.made, s.made, now)) is .Ok(g) { guests.push(g) } else { s.failed += 1 }
+            s.made += 1
+        }
+        let i: u64 = 0
+        while i < guests.len() {
+            if attend(a, mut guests[i], mut s, now) {
+                i += 1
+            } else {
+                guests[i].node.kill()
+                let _ = try guests.swap_remove(i)
+            }
+        }
+        if now >= say_at {
+            say_at = now + a.every * 1000 * MS
+            say("{\"t\":${(now - start) / (1000 * MS)},\"made\":${s.made},\"met\":${s.met},\"failed\":${s.failed},\"acted\":${s.acted},\"here\":${guests.len()}}")
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    say("{\"end\":true,\"made\":${s.made},\"met\":${s.met},\"failed\":${s.failed},\"acted\":${s.acted}}")
+}
+
+priv fn guest(a: Args, to: p2p.multi.Multiaddr, i: u64, turn: u64, now: u64) -> Guest needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    // With `hole_punching` a dial comes from the address that we listen on.
+    let security: Vec<str> = [if turn % 5 == 4 { "/tls/1.0.0" } else { "/noise" }]
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(random_seed()?), agent_version: "soak-guest", security, hole_punching: a.spread > 0 }
+    let n: p2p.swarm.Node = p2p.swarm.Node.new(move cfg, random_seed()?) catch { _ => fail stop("no node") }
+    errdefer n.kill()
+    let ip: str = if a.spread > 0 { guest_ip(i) } else { "127.0.0.1" }
+    let quic: bool = to.transport() is .QuicV1 | .WebTransport
+    let own: str = if quic { "/ip4/$ip/udp/0/quic-v1" } else if to.transport() is .Ws { "/ip4/$ip/tcp/0/ws" } else { "/ip4/$ip/tcp/0" }
+    let _ = n.listen(address(own)?) catch { _ => fail stop("a guest can't listen on $own") }
+    start_services(mut n, a.acts, true)?
+    n.dial(to) catch { _ => fail stop("a guest can't dial") }
+    let acts: Vec<str> = [x.clone() for x in parts(a.acts) if x != "none"]
+    Guest { node: n, acts, until: now + 20_000 * MS, met: false, vanishes: a.vanish > 0 && turn % a.vanish == a.vanish - 1, leaving: false }
+}
+
+/// Gives a guest a turn. False once it is over.
+priv fn attend(a: Args, mut g: Guest, mut s: Score, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic } {
+    for _ in 0..64 {
+        let .Ok(.Some(e)) = try g.node.poll(.Some(0)) else { break }
+        match e {
+            .Connected(c) => if !g.met {
+                g.met = true
+                s.met += 1
+                g.until = now + a.stay * MS
+                let _ = try g.node.ping(c.conn)
+            }
+            .Identified { info, .. } => act(mut g, mut s, info.peer)
+            .GossipSubscribed { .. } => if g.acts.contains("gossip") {
+                g.acts.retain { x => x != "gossip" }
+                let done: Option<p2p.gossipsub.Published> = try g.node.publish(TOPIC, std.bytes.of_str("$now-${"y".repeat(now % 1500)}"))
+                if done.is_some() { s.acted += 1 }
+            }
+            .DialFailed { .. } => if !g.met {
+                s.failed += 1
+                return false
+            }
+            _ => {}
+        }
+    }
+    if g.leaving { return g.node.is_busy() && now < g.until }
+    if now < g.until { return true }
+    if !g.met { s.failed += 1 }
+    if g.vanishes || !g.met { return false }
+    g.leaving = true
+    g.until = now + 1000 * MS
+    g.node.shutdown()
+    true
+}
+
+priv fn act(mut g: Guest, mut s: Score, peer: p2p.peer.PeerId) {
+    if g.acts.contains("kad") {
+        g.acts.retain { x => x != "kad" }
+        let me: str = g.node.peer_id().to_text()
+        let key: Vec<u8> = p2p.multi.Multihash.sha256(std.bytes.of_str(me)).to_bytes()
+        let asked: Option<u64> = try g.node.ask_kad(.Provide { key })
+        if asked.is_some() { s.acted += 1 }
+        let _: Option<u64> = try g.node.ask_kad(.Put { key: std.bytes.of_str("/interop/$me"), value: std.bytes.of_str(me) })
+    }
+    if g.acts.contains("push") {
+        g.acts.retain { x => x != "push" }
+        // One protocol more, which the node has to hear of
+        if (try g.node.handle("/soak/1")).is_ok() { s.acted += 1 }
+    }
+    if g.acts.contains("reserve") {
+        g.acts.retain { x => x != "reserve" }
+        if (try g.node.reserve(peer)).is_ok() { s.acted += 1 }
+    }
+}

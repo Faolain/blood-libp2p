@@ -1,0 +1,435 @@
+/// WebTransport on a QUIC endpoint that also serves `/quic-v1`: turns the events of a WebTransport
+/// connection into those of any other, so that whoever drives the endpoint sees no difference.
+namespace p2p.engines
+
+priv const HANDSHAKE_NS: u64 = 10_000_000_000
+/// H3_NO_ERROR: what a connection of ours closes with
+priv const CLOSE_CODE: u64 = 0x100
+/// How long a session's close message may take to be acknowledged
+priv const CLOSE_NS: u64 = 500_000_000
+/// Streams of a connection that may be stopped before they are announced. HTTP/3 and Noise each let 16 wait.
+priv const MAX_STOPPED: u64 = 64
+
+@derive(Eq, Show)
+pub enum HubEvent {
+    /// A WebTransport connection stands, and its peer is known.
+    Connected { conn: u64, peer: p2p.peer.PeerId, inbound: bool }
+    /// A stream of a WebTransport connection that stands
+    Stream { conn: u64, event: p2p.quic.StreamEvent }
+    /// A datagram on any connection, and the loss of one of ours, by its number: see [[Hub.send_datagram]]
+    Datagram { conn: u64, bytes: Vec<u8> }
+    DatagramLost { conn: u64, id: u64 }
+    /// The end of a WebTransport connection, or of the attempt to dial one
+    Closed { conn: u64, inbound: bool, reason: HubReason }
+    /// Nothing to do with WebTransport
+    Other { event: p2p.quic.Event }
+}
+
+/// Why a WebTransport connection ended, or never stood
+@derive(Eq, Show)
+pub enum HubReason {
+    /// QUIC below it has ended.
+    Quic { reason: p2p.quic.Reason }
+    /// The session has ended.
+    Session { reason: p2p.webtransport.Reason }
+    /// The server's certificate isn't one that browsers would take.
+    Certificate { error: p2p.webtransport.Error }
+    /// HTTP/3 and Noise took too long.
+    Late
+    /// The server never answered the request.
+    NoAnswer
+    /// QUIC wouldn't open the streams that a session begins with, or take what goes there.
+    NoRoom
+}
+
+/// A dial that has no session yet
+priv struct Dialing { target: p2p.webtransport.Target, expect: Option<p2p.peer.PeerId> }
+
+priv struct Web {
+    conn: u64
+    session: p2p.webtransport.Session
+    inbound: bool
+    /// The session must be settled by then.
+    until: u64
+    /// The application's streams. What happens on any other one is not for it: the session may have turned
+    /// the stream away, or the peer isn't known yet.
+    streams: Set<u64> = Set.new()
+    /// How many of them were left when the finished ones were last taken out
+    kept: u64 = 0
+    /// The code with which the peer stopped a stream that waits to be announced
+    stopped: Map<u64, u64> = Map.new()
+}
+
+/// A session that is over for whoever drives the hub, while the peer has yet to hear of it
+@derive(Copy)
+priv struct Closing { conn: u64, request: u64, until: u64 }
+
+pub struct Hub {
+    priv key: p2p.peer.Keypair
+    priv certs: Option<p2p.webtransport.Certificates>
+    priv rng: p2p.multi.Prng
+    priv dialing: Map<u64, Dialing>
+    priv webs: Vec<Web>
+    priv closing: Vec<Closing>
+    /// Connections we closed that the endpoint may still have events of
+    priv gone: Set<u64>
+    priv events: std.VecDeque<HubEvent>
+}
+
+pub fn Hub.new(key: p2p.peer.Keypair, seed: [u8; 32]) -> Hub {
+    Hub { key: key.clone(), certs: .None, rng: p2p.multi.Prng.new(seed), dialing: Map.new(), webs: [], closing: [], gone: Set.new(), events: std.VecDeque.new() }
+}
+
+/// Takes WebTransport connections from now on. `secret` is for the certificates.
+pub fn Hub.listen(mut h: Hub, mut e: p2p.quic.Endpoint, secret: [u8; 32], unix_s: u64) needs { p2p.quic.Native } fails { p2p.quic.Error, p2p.webtransport.Error } {
+    let certs = p2p.webtransport.Certificates.new(secret, unix_s)
+    e.web_listen(certs.current().der(), certs.current().key_pkcs8()?)?
+    h.certs = .Some(move certs)
+}
+
+/// The hashes for our addresses, which change every two weeks. None unless we listen.
+pub fn Hub.certhashes(h: Hub) -> Vec<Vec<u8>> { if h.certs is .Some(c) { c.advertised() } else { [] } }
+
+pub fn Hub.dial(mut h: Hub, mut e: p2p.quic.Endpoint, local: std.sys.SocketAddr, target: p2p.webtransport.Target, expect: Option<p2p.peer.PeerId>, now: u64) -> u64 needs { p2p.quic.Native } fails { p2p.quic.Error } {
+    let conn = e.web_dial(p2p.quic.Path { local, remote: target.remote }, target.name, target.hashes, now)?
+    h.dialing.insert(conn, Dialing { target: target.clone(), expect: expect.clone() })
+    conn
+}
+
+priv fn Hub.place(h: Hub, conn: u64) -> Option<u64> { h.webs.find_index({ w => w.conn == conn }) }
+
+/// Forgets a connection, and says whether it was an inbound one.
+priv fn Hub.forget(mut h: Hub, conn: u64) -> bool {
+    let _ = h.dialing.remove(conn)
+    let .Some(i) = h.place(conn) else { return false }
+    let inbound = h.webs[i].inbound
+    let _ = h.webs.remove(i) catch { std.NotFound { .. } => return inbound }
+    inbound
+}
+
+/// The next event. Use this in place of the endpoint's own `poll`.
+pub fn Hub.poll(mut h: Hub, mut e: p2p.quic.Endpoint, now: u64, unix_s: u64) -> Option<HubEvent> needs { p2p.quic.Native } {
+    while h.events.is_empty() {
+        let .Some(event) = e.poll() else {
+            h.gone.clear()
+            h.finish_closing(mut e, now)
+            h.sweep(mut e)
+            return .None
+        }
+        h.handle(mut e, event, now, unix_s)
+    }
+    h.events.pop_front()
+}
+
+/// Forgets the streams that are over, once a connection has twice as many as were left the last time. Only for
+/// when the endpoint has no events of them left.
+priv fn Hub.sweep(mut h: Hub, mut e: p2p.quic.Endpoint) needs { p2p.quic.Native } {
+    for i in 0..h.webs.len() {
+        if h.webs[i].streams.len() < 2 * h.webs[i].kept + 64 { continue }
+        let conn = h.webs[i].conn
+        let left: Set<u64> = Set.new()
+        for id in h.webs[i].streams.items() {
+            // Writing nothing changes nothing, and tells whether the stream is known.
+            let known: Result<u64, p2p.quic.Error> = try e.write(conn, id, b"")
+            if !(known is .Err(.NoStream)) { let _ = left.insert(id) }
+        }
+        h.webs[i].kept = left.len()
+        h.webs[i].streams = left
+    }
+}
+
+/// Lets go of the connections whose peer has the close message, or has had its time.
+priv fn Hub.finish_closing(mut h: Hub, mut e: p2p.quic.Endpoint, now: u64) needs { p2p.quic.Native } {
+    for c in std.mem.take(mut h.closing) {
+        if now < c.until && e.stream_held(c.conn, c.request) > 0 { h.closing.push(c); continue }
+        let _ = h.gone.insert(c.conn)
+        e.close(c.conn, CLOSE_CODE, now) ?? ()
+    }
+}
+
+/// Whether this connection is one of WebTransport that stands or is being set up.
+pub fn Hub.has(h: Hub, conn: u64) -> bool { h.place(conn) is .Some(_) || h.dialing.contains(conn) }
+
+/// Whether connections that were closed are still saying so. Before a node stops, it should go on for as
+/// long as this is true, which is half a second at most.
+pub fn Hub.is_closing(h: Hub) -> bool { !h.closing.is_empty() }
+
+/// When to call `tick`, for the handshakes and closes under way
+pub fn Hub.deadline(h: Hub) -> Option<u64> {
+    let first: Option<u64> = .None
+    for w in h.webs { if !w.session.is_settled() { first = .Some(std.num.min(first ?? w.until, w.until)) } }
+    for c in h.closing { first = .Some(std.num.min(first ?? c.until, c.until)) }
+    first
+}
+
+/// Ends handshakes and closes that take too long, and changes the certificate if it's time. True if so.
+pub fn Hub.tick(mut h: Hub, mut e: p2p.quic.Endpoint, now: u64, unix_s: u64) -> bool needs { p2p.quic.Native } fails { p2p.quic.Error, p2p.webtransport.Error } {
+    let late: Vec<(u64, bool)> = []
+    for w in h.webs { if !w.session.is_settled() && w.until <= now { late.push((w.conn, w.session.is_open())) } }
+    for (id, known) in late {
+        h.drop_web(mut e, id, CLOSE_CODE, if known { .NoAnswer } else { .Late }, now)
+    }
+    h.finish_closing(mut e, now)
+    if !(h.certs is .Some(c) && c.until() <= unix_s) { return false }
+    let .Some(certs) = h.certs.clone() else { return false }
+    if !certs.tick(unix_s) { return false }
+    e.web_listen(certs.current().der(), certs.current().key_pkcs8()?)?
+    h.certs = .Some(move certs)
+    true
+}
+
+priv fn Hub.drop_web(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, code: u64, reason: HubReason, now: u64) needs { p2p.quic.Native } {
+    let inbound = h.forget(conn)
+    let _ = h.gone.insert(conn)
+    e.close(conn, code, now) ?? ()
+    h.events.push_back(.Closed { conn, inbound, reason: reason.clone() })
+}
+
+priv fn Hub.is_ending(h: Hub, conn: u64) -> bool { h.closing.find_index({ c => c.conn == conn }) is .Some(_) }
+
+priv fn Hub.handle(mut h: Hub, mut e: p2p.quic.Endpoint, event: p2p.quic.Event, now: u64, unix_s: u64) needs { p2p.quic.Native } {
+    match event {
+        .Stream { conn, .. } | .Closed { conn, .. } | .WebConnected { conn, .. } | .Datagrams { conn } | .DatagramLost { conn, .. } if h.gone.contains(conn) => ()
+        .Datagrams { conn } => h.take_datagrams(mut e, conn, now)
+        .DatagramLost { conn, id } => if !h.is_ending(conn) { h.events.push_back(.DatagramLost { conn, id }) }
+        .Stream { conn, event: on } if h.is_ending(conn) => {
+            // Whatever still comes on the request's stream would only keep it from ending.
+            if on is .Readable(id) && h.closing.find_index({ c => c.conn == conn && c.request == id }) is .Some(_) {
+                let _ = e.read(conn, id, mut std.bytes.Bytes.new(), 65_536) ?? 0
+            }
+        }
+        .Closed { conn, .. } if h.is_ending(conn) => h.closing.retain { c => c.conn != conn }
+        .WebConnected { conn, inbound, cert } => h.begin(mut e, conn, inbound, cert, now, unix_s)
+        .Stream { conn, event: on } if h.place(conn) is .Some(_) => {
+            on_stream(mut h, mut e, conn, on)
+            h.obey(mut e, conn, now)
+        }
+        .Closed { conn, reason } if h.place(conn) is .Some(_) || h.dialing.contains(conn) => {
+            let inbound = h.forget(conn)
+            h.events.push_back(.Closed { conn, inbound, reason: .Quic { reason: reason.clone() } })
+        }
+        _ => h.events.push_back(.Other { event: event.clone() })
+    }
+}
+
+/// Hands over the datagrams that have come. The endpoint bounds how many there can be at once.
+priv fn Hub.take_datagrams(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, now: u64) needs { p2p.quic.Native } {
+    while e.take_datagram(conn) is .Some(bytes) {
+        if h.is_ending(conn) || h.dialing.contains(conn) { continue }
+        let .Some(i) = h.place(conn) else {
+            h.events.push_back(.Datagram { conn, bytes })
+            continue
+        }
+        h.webs[i].session.receive_datagram(bytes)
+        // This may end the connection, and then there are no more.
+        h.obey(mut e, conn, now)
+    }
+}
+
+/// Sends a datagram on a connection of either kind, and answers its number. Nothing makes up for one that gets
+/// lost. `Config.datagrams` of the endpoint says whether there are any.
+pub fn Hub.send_datagram(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, data: [u8]) -> u64 needs { p2p.quic.Native } fails { p2p.quic.Error } {
+    let .Some(i) = h.place(conn) else {
+        if h.is_ending(conn) { fail .NoConnection }
+        return e.send_datagram(conn, data)?
+    }
+    let whole = std.bytes.Bytes.from_vec(h.datagram_head(i)?)
+    whole.push_bytes(data)
+    e.send_datagram(conn, whole)?
+}
+
+priv fn Hub.datagram_head(h: Hub, i: u64) -> Vec<u8> fails { p2p.quic.Error } {
+    h.webs[i].session.datagram_head() catch {
+        p2p.webtransport.Error.NoDatagrams => fail p2p.quic.Error.NoDatagrams
+        _ => fail p2p.quic.Error.NotReady
+    }
+}
+
+/// The longest datagram that [[Hub.send_datagram]] takes now, 0 if there can be none
+pub fn Hub.datagram_room(h: Hub, e: p2p.quic.Endpoint, conn: u64) -> u64 needs { p2p.quic.Native } {
+    if h.is_ending(conn) { return 0 }
+    let .Some(i) = h.place(conn) else { return e.datagram_room(conn) }
+    let .Ok(head) = try h.datagram_head(i) else { return 0 }
+    e.datagram_room(conn).saturating_sub(head.len())
+}
+
+/// The QUIC handshake is over: now HTTP/3 and Noise.
+priv fn Hub.begin(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, inbound: bool, cert: Vec<u8>, now: u64, unix_s: u64) needs { p2p.quic.Native } {
+    let seed = h.rng.next_seed()
+    let begun: Result<p2p.webtransport.Session, HubReason> = if inbound {
+        let certhashes = if h.certs is .Some(c) { c.valid() } else { [] }
+        match (try e.open_uni(conn)) {
+            .Ok(control) => .Ok(p2p.webtransport.Session.listen(move p2p.webtransport.Config { key: h.key.clone(), expect: .None, certhashes }, control, seed))
+            .Err(_) => .Err(.NoRoom)
+        }
+    } else {
+        h.begin_dial(mut e, conn, cert, seed, unix_s)
+    }
+    match move begun {
+        .Ok(session) => {
+            h.webs.push(Web { conn, session, inbound, until: now + HANDSHAKE_NS })
+            h.obey(mut e, conn, now)
+        }
+        .Err(why) => h.drop_web(mut e, conn, CLOSE_CODE, why, now)
+    }
+}
+
+priv fn Hub.begin_dial(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, cert: Vec<u8>, seed: [u8; 32], unix_s: u64) -> Result<p2p.webtransport.Session, HubReason> needs { p2p.quic.Native } {
+    let .Some(d) = h.dialing.remove(conn) else { return .Err(.NoRoom) }
+    let checked: Result<(), p2p.webtransport.Error> = try p2p.webtransport.check_certificate(cert, unix_s)
+    if checked is .Err(error) { return .Err(.Certificate { error }) }
+    let opened: Result<p2p.webtransport.Streams, p2p.quic.Error> = try {
+        p2p.webtransport.Streams { control: e.open_uni(conn)?, request: e.open(conn)?, handshake: e.open(conn)? }
+    }
+    match opened {
+        .Ok(streams) => {
+            let config = p2p.webtransport.Config { key: h.key.clone(), expect: d.expect.clone(), certhashes: d.target.certhashes.clone() }
+            .Ok(p2p.webtransport.Session.dial(move config, streams, d.target.authority, seed))
+        }
+        .Err(_) => .Err(.NoRoom)
+    }
+}
+
+priv fn on_stream(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, on: p2p.quic.StreamEvent) needs { p2p.quic.Native } {
+    let .Some(i) = h.place(conn) else { return }
+    let id = match on {
+        .Opened(id) => { h.webs[i].session.opened(id); return }
+        .Readable(id) | .Writable(id) | .RemoteClosed(id) => id
+        .Reset { id, .. } | .Stopped { id, .. } => id
+    }
+    if !h.webs[i].session.owns(id) {
+        if !h.webs[i].streams.contains(id) { return }
+        let plain = match on {
+            .Reset { code, .. } => p2p.quic.StreamEvent.Reset { id, code: p2p.webtransport.app_code(code) }
+            .Stopped { code, .. } => p2p.quic.StreamEvent.Stopped { id, code: p2p.webtransport.app_code(code) }
+            other => other
+        }
+        h.events.push_back(.Stream { conn, event: plain })
+        return
+    }
+    match on {
+        .Readable(_) => pull(mut h.webs[i].session, mut e, conn, id)
+        .RemoteClosed(_) => h.webs[i].session.receive_end(id)
+        .Reset { .. } => {
+            let _ = h.webs[i].stopped.remove(id)
+            h.webs[i].session.receive_reset(id)
+        }
+        .Stopped { code, .. } => {
+            h.webs[i].session.receive_stopped(id)
+            // The application is told when it hears of the stream. Only streams that the peer opened count here.
+            if id % 4 == (if h.webs[i].inbound { 0 } else { 1 }) && h.webs[i].session.owns(id) && h.webs[i].stopped.len() < MAX_STOPPED {
+                let _ = h.webs[i].stopped.insert(id, p2p.webtransport.app_code(code))
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Reads what the session wants of a stream, and leaves the rest in QUIC.
+priv fn pull(mut s: p2p.webtransport.Session, mut e: p2p.quic.Endpoint, conn: u64, id: u64) needs { p2p.quic.Native } {
+    let buf = std.bytes.Bytes.new()
+    while s.owns(id) {
+        let want = s.want(id)
+        if want == 0 { return }
+        buf.clear()
+        // The stream may have ended meanwhile.
+        if (e.read(conn, id, mut buf, want) ?? 0) == 0 { return }
+        s.receive(id, buf)
+    }
+}
+
+/// Does what the session says.
+priv fn Hub.obey(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, now: u64) needs { p2p.quic.Native } {
+    loop {
+        let .Some(i) = h.place(conn) else { return }
+        let .Some(event) = h.webs[i].session.poll() else { return }
+        match event {
+            .Write { stream, bytes, fin } => {
+                // Little is ever written here, so QUIC has room for it unless the peer grants none.
+                if (e.write(conn, stream, bytes) ?? 0) < bytes.len() && !bytes.is_empty() {
+                    h.drop_web(mut e, conn, CLOSE_CODE, .NoRoom, now)
+                    return
+                }
+                if fin { e.close_write(conn, stream) ?? () }
+            }
+            .Reset { stream, code } => e.reset(conn, stream, code) ?? ()
+            .Read { stream } => pull(mut h.webs[i].session, mut e, conn, stream)
+            .Connected { peer, .. } => {
+                e.web_ready(conn) ?? ()
+                h.events.push_back(.Connected { conn, peer, inbound: h.webs[i].inbound })
+            }
+            .Opened { stream, ended } => {
+                let _ = h.webs[i].streams.insert(stream)
+                h.events.push_back(.Stream { conn, event: .Opened(stream) })
+                // What came with the head was announced already.
+                h.events.push_back(.Stream { conn, event: if ended { .RemoteClosed(stream) } else { .Readable(stream) } })
+                if h.webs[i].stopped.remove(stream) is .Some(code) { h.events.push_back(.Stream { conn, event: .Stopped { id: stream, code } }) }
+            }
+            .Datagram { bytes } => h.events.push_back(.Datagram { conn, bytes })
+            .Closed { code, reason } => { h.drop_web(mut e, conn, code, .Session { reason }, now); return }
+        }
+    }
+}
+
+/// [[p2p.quic.Endpoint.open]] for a WebTransport connection
+pub fn Hub.open(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64) -> u64 needs { p2p.quic.Native } fails { p2p.quic.Error } {
+    let .Some(i) = h.place(conn) else { fail .NoConnection }
+    if !h.webs[i].session.is_open() { fail .NotReady }
+    let id = e.open(conn)?
+    let head = h.webs[i].session.stream_head() catch { _ => fail p2p.quic.Error.NotReady }
+    if e.write(conn, id, head)? < head.len() {
+        e.reset(conn, id, p2p.webtransport.wire_code(0))?
+        fail .TooManyStreams
+    }
+    let _ = h.webs[i].streams.insert(id)
+    id
+}
+
+/// [[p2p.quic.Endpoint.reset]] with an application's code
+pub fn Hub.reset(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, id: u64, code: u64) needs { p2p.quic.Native } fails { p2p.quic.Error } {
+    e.reset(conn, id, if h.place(conn) is .Some(_) { p2p.webtransport.wire_code(code) } else { code })?
+}
+
+/// Ends a WebTransport connection. No event follows. The peer is told in the session, and the connection
+/// goes when it has acknowledged that, or after half a second. Until then keep serving the endpoint.
+/// What is still queued on other streams is lost, unless it happens to get through before that. To be sure of
+/// it, end the streams and wait until the endpoint holds nothing of them (`stream_held`) before you call this.
+pub fn Hub.close(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, now: u64) needs { p2p.quic.Native } {
+    if h.is_ending(conn) { return }
+    let said: Option<u64> = .None
+    if h.place(conn) is .Some(i) && h.webs[i].session.request_stream() is .Some(request) {
+        h.webs[i].session.close(0, "")
+        while h.webs[i].session.poll() is .Some(event) {
+            let .Write { stream, bytes, fin } = event else { continue }
+            if (e.write(conn, stream, bytes) ?? 0) < bytes.len() { continue }
+            if fin { e.close_write(conn, stream) ?? () }
+            said = .Some(request)
+        }
+    }
+    let _ = h.forget(conn)
+    // Events that wait to be polled are of no use any more.
+    for _ in 0..h.events.len() {
+        let .Some(event) = h.events.pop_front() else { break }
+        if !event.is_of(conn) { h.events.push_back(event) }
+    }
+    if said is .Some(request) {
+        h.closing.push(Closing { conn, request, until: now + CLOSE_NS })
+        return
+    }
+    let _ = h.gone.insert(conn)
+    e.close(conn, CLOSE_CODE, now) ?? ()
+}
+
+priv fn HubEvent.is_of(event: HubEvent, conn: u64) -> bool {
+    match event {
+        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Stream { conn: c, .. } | .Datagram { conn: c, .. } | .DatagramLost { conn: c, .. } => c == conn
+        .Other { .. } => false
+    }
+}
+
+/// How many entries each of its lists has, by name.
+pub fn Hub.counts(h: Hub) -> Vec<(str, u64)> {
+    let streams: u64 = 0
+    for w in h.webs { streams += w.streams.len() + w.stopped.len() }
+    [("webtransport.conns", h.webs.len() + h.dialing.len() + h.closing.len()), ("webtransport.streams", streams), ("webtransport.gone", h.gone.len() + h.events.len())]
+}

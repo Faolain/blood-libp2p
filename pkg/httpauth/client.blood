@@ -1,0 +1,71 @@
+/// The client's side. Whoever answers proves who it is, too.
+///
+/// We go first, so that the server has proven itself before it gets a signature or a body. A server may insist on going first,
+/// and then its proof comes last.
+namespace p2p.httpauth
+
+/// One exchange with the server that TLS knows as `host`
+pub struct Client {
+    priv host: str
+    priv challenge: str
+    /// Its key, and whether it has shown that it has the private half
+    priv server: Option<p2p.peer.PublicKey>
+    priv proven: bool
+    /// What it gave us for the next requests
+    priv bearer: str
+}
+
+/// `dice` has to be fresh random bytes.
+pub fn Client.new(host: str, dice: [u8; 32]) -> Client {
+    Client { host: host.clone(), challenge: b64(dice), server: .None, proven: false, bearer: "" }
+}
+
+/// The server's peer ID, once that is proven
+pub fn Client.server(a: Client) -> Option<p2p.peer.PeerId> {
+    if !a.proven { return .None }
+    if a.server is .Some(k) { .Some(k.peer_id()) } else { .None }
+}
+
+/// Who the server says it is, proven or not
+pub fn Client.claimed(a: Client) -> Option<p2p.peer.PeerId> { if a.server is .Some(k) { .Some(k.peer_id()) } else { .None } }
+
+/// `Authorization` for further requests under the same host name to the same server, for as long as that takes it. It is as good as
+/// our signature to whoever has it, and says nothing of who the server is. Empty if there is none.
+pub fn Client.token(a: Client) -> str { if a.bearer.is_empty() { "" } else { "$SCHEME bearer=\"${a.bearer}\"" } }
+
+/// `Authorization` for the first request, which should have no body.
+pub fn Client.hello(a: Client, key: p2p.peer.Keypair) -> str {
+    "$SCHEME challenge-server=\"${a.challenge}\", public-key=\"${b64(key.public_key().to_proto())}\""
+}
+
+/// `Authorization` for the second request, by the `WWW-Authenticate` that came with status 401.
+pub fn Client.answer(mut a: Client, key: p2p.peer.Keypair, header: str) -> str fails { Error } {
+    let .Some(params) = read_params(header) else { fail .Malformed }
+    let (.Some(challenge), .Some(opaque), .Some(server)) = (param(params, "challenge-client"), param(params, "opaque"), param(params, "public-key")) else { fail .Malformed }
+    let .Some(theirs) = read_key(server) else { fail .Malformed }
+    a.server = .Some(theirs)
+    a.proven = false
+    let first: bool = param(params, "sig") is .None
+    if !first { check_server(mut a, key, params)? }
+    let message: Vec<u8> = to_sign([("challenge-client", std.bytes.of_str(challenge)), ("hostname", std.bytes.of_str(a.host)), ("server-public-key", unb64(server) ?? [])])
+    let sig: Vec<u8> = key.sign(message) catch { _ => fail .SignFailed }
+    let proof: str = "opaque=\"$opaque\", sig=\"${b64(sig)}\""
+    // It has forgotten our challenge, or never looked at it.
+    if first { "${a.hello(key)}, $proof" } else { "$SCHEME $proof" }
+}
+
+/// Reads the `Authentication-Info` of the last answer. It fails if the server still owes us its proof.
+pub fn Client.finish(mut a: Client, key: p2p.peer.Keypair, header: str) fails { Error } {
+    let params: Vec<(str, str)> = read_params(header) ?? []
+    if !a.proven { check_server(mut a, key, params)? }
+    a.bearer = param(params, "bearer") ?? ""
+}
+
+priv fn check_server(mut a: Client, key: p2p.peer.Keypair, params: Vec<(str, str)>) fails { Error } {
+    let message: Vec<u8> = to_sign([("challenge-server", std.bytes.of_str(a.challenge)), ("client-public-key", key.public_key().to_proto()), ("hostname", std.bytes.of_str(a.host))])
+    let .Some(sig) = unb64(param(params, "sig") ?? "") else { fail .Malformed }
+    let .Some(server) = a.server.clone() else { fail .Malformed }
+    if !server.verify(message, sig) { fail .Unproven }
+    a.proven = true
+}
+

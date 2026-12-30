@@ -1,0 +1,291 @@
+/// Several nodes in one simulated network, and peers that break the rules.
+namespace p2p.swarm
+
+/// Recounts what the node keeps count of. Anything wrong here is a leak or a use after free.
+priv fn sound(n: Node) -> str {
+    let (inbound, upgrading, used, bytes): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Free { continue }
+        used += 1
+        bytes += n.conns[c].used
+        if n.conns[c].used > n.cfg.limits.conn_memory { return "connection memory" }
+        let accepted: bool = n.conns[c].side is .Listener
+        if accepted { inbound += 1 }
+        if accepted && n.conns[c].state is .Upgrading { upgrading += 1 }
+        let (live, waiting): (u64, u64) = (0, 0)
+        for st in n.conns[c].streams {
+            if st.live { live += 1 }
+            if st.live && st.id == 0 { waiting += 1 }
+            let most: u64 = match st.handler {
+                .GossipIn => n.gossip[0].max_rpc + 10
+                .KadAsk { .. } | .KadServe { .. } => p2p.kad.MAX_MESSAGE + 10
+                .FetchAsk { most, .. } => std.num.max(most + 10, n.cfg.limits.stream_buffer)
+                .MeetAsk { .. } => p2p.proto.rendezvous.MAX_MESSAGE + 10
+                _ => n.cfg.limits.stream_buffer
+            }
+            if st.io.rx.len() > most { return "stream buffer" }
+        }
+        if live != n.conns[c].live { return "live streams" }
+        if live - waiting != n.conns[c].by_id.len() { return "stream table" }
+        if live + n.conns[c].free_streams.len() != n.conns[c].streams.len() { return "free streams" }
+        if n.conns[c].via is .Some(v) {
+            let .Some((oc, os)) = stream_at(n, v.stream) else { continue }
+            if !(n.conns[oc].streams[os].handler is .Tunnel(id) && id == conn_id(n, c)) { return "tunnel" }
+        }
+        if n.conns[c].link.backlog() > n.cfg.limits.backlog + 200_000 { return "backlog" }
+    }
+    for j in n.joints {
+        if stream_at(n, j.hop) is .None || stream_at(n, j.stop) is .None { return "joint" }
+    }
+    if !n.relay.is_empty() && n.relay[0].circuits() < n.joints.len() { return "circuits" }
+    if used != n.connection_count() { return "connection count" }
+    if bytes != n.used { return "memory count" }
+    if bytes > n.cfg.limits.memory { return "memory" }
+    if inbound != n.inbound { return "inbound count" }
+    if upgrading != n.upgrading { return "upgrading count" }
+    if used > n.cfg.limits.connections { return "too many connections" }
+    "ok"
+}
+
+/// What ran through a node.
+pub struct Watch { log: Vec<str>, streams: Vec<StreamId>, conns: Vec<ConnId>, pongs: u64 }
+
+priv fn new_watch() -> Watch { Watch { log: [], streams: [], conns: [], pongs: 0 } }
+
+/// Runs a node until it has nothing left to do right now.
+priv fn spin(mut n: Node, mut w: Watch) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        let .Some(e) = n.poll(.Some(0))? else { break }
+        if e is .StreamOpened { stream, .. } { w.streams.push(stream) }
+        if e is .Connected(c) { w.conns.push(c.conn) }
+        if e is .Pong { .. } { w.pongs += 1 }
+        note(mut w.log, e)
+    }
+    assert sound(n) == "ok"
+}
+
+priv fn sim_node(n: u8, limits: Limits) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(n)), limits: limits.clone(), serve_perf: 1_000_000 }, test_seed(n + 50))?
+}
+
+priv fn pattern(i: u64) -> u8 { ((i * 31 + i / 251) & 255).to_u8() }
+
+/// Writes a pattern to a stream, and checks that the same comes back.
+@derive(Copy)
+pub struct Source { stream: StreamId, total: u64, sent: u64 = 0, got: u64 = 0, good: bool = true, short: u64 = 0 }
+
+pub fn Source.run(mut s: Source, mut n: Node) fails { Error } {
+    if s.sent < s.total {
+        let part: Vec<u8> = [pattern(i) for i in s.sent..std.num.min(s.total, s.sent + 5000)]
+        let took: u64 = n.write(s.stream, part)?
+        if took < part.len() { s.short += 1 }
+        s.sent += took
+        if s.sent == s.total { n.close_write(s.stream)? }
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Once everything is back the node has forgotten the stream.
+    if s.got < s.total { n.read(s.stream, mut raw, 100_000)? }
+    for i in 0..raw.len() {
+        if raw.byte(i) != pattern(s.got + i) { s.good = false }
+    }
+    s.got += raw.len()
+}
+
+/// Sends back what arrives, at most `rate` bytes a turn.
+pub struct Echo { stream: StreamId, held: std.bytes.Bytes, done: bool = false }
+
+pub fn Echo.run(mut e: Echo, mut n: Node, rate: u64, ended: bool) fails { Error } {
+    if e.done { return }
+    n.read(e.stream, mut e.held, rate.saturating_sub(e.held.len()))?
+    let took: u64 = n.write(e.stream, e.held)?
+    e.held.consume(took)
+    if ended && e.held.is_empty() {
+        n.close_write(e.stream)?
+        e.done = true
+    }
+}
+
+priv fn echo_run(seed: u64, faults: std.sim.NetFaults, streams: u64, total: u64, rate: u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } { echo_run_over(p2p.yamux.PROTOCOL, seed, faults, streams, total, rate)? }
+
+priv fn echo_run_over(muxer: str, seed: u64, faults: std.sim.NetFaults, streams: u64, total: u64, rate: u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(seed)
+    std.sim.Env.set_net_faults(faults)
+    let small: Limits = Limits { stream_buffer: 4096, backlog: 16_384 }
+    let a: Node = sim_node(1, small)?
+    let b: Node = sim_node(2, small)?
+    a.cfg.muxers = [muxer.clone()]
+    b.cfg.muxers = [muxer.clone()]
+    b.handle("/echo/1")?
+    let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+    a.dial_peer(b.peer_id(), [at])?
+    let (wa, wb): (Watch, Watch) = (new_watch(), new_watch())
+    let sources: Vec<Source> = []
+    let echoes: Vec<Echo> = []
+    for round in 0..60_000 {
+        spin(mut a, mut wa)?
+        spin(mut b, mut wb)?
+        if sources.is_empty() && !wa.conns.is_empty() {
+            for _ in 0..streams { sources.push(Source { stream: a.open_stream(b.peer_id(), ["/echo/1"])?, total }) }
+        }
+        for i in 0..sources.len() { sources[i].run(mut a)? }
+        for i in echoes.len()..wb.streams.len() { echoes.push(Echo { stream: wb.streams[i], held: std.bytes.Bytes.new() }) }
+        let ended: Vec<StreamId> = [st for st in wb.streams if remote_done(b, st)]
+        for i in 0..echoes.len() { echoes[i].run(mut b, rate, ended.contains(echoes[i].stream))? }
+        let over: u64 = [s.got for s in sources if s.got == total].len()
+        if streams > 0 && over == streams { break }
+        std.sim.Env.advance_ns(MS / 10)
+        assert round < 59_999
+    }
+    for s in sources { assert s.good && s.got == total && s.short > 0 }
+    // Both nodes let go of the streams, and then of each other.
+    for _ in 0..200 {
+        spin(mut a, mut wa)?
+        spin(mut b, mut wb)?
+        std.sim.Env.advance_ns(MS)
+    }
+    assert a.conns[0].live == 0 && b.conns[0].live == 0 && a.conns[0].link.muxer() == muxer
+    a.shutdown()
+    for _ in 0..200 {
+        spin(mut a, mut wa)?
+        spin(mut b, mut wb)?
+        std.sim.Env.advance_ns(MS)
+    }
+    assert a.connection_count() == 0 && b.connection_count() == 0
+    a.kill()
+    b.kill()
+}
+
+priv fn remote_done(n: Node, id: StreamId) -> bool {
+    let .Ok(at) = try app_stream(n, id) else { return false }
+    n.conns[at.0].streams[at.1].io.ended && n.conns[at.0].streams[at.1].io.rx.is_empty()
+}
+
+test "application streams carry every byte past a slow reader" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        echo_run(1, std.sim.NetFaults.none(), 1, 200_000, 700)?
+        echo_run(2, std.sim.NetFaults.none(), 40, 20_000, 3000)?
+    }
+}
+
+test "application streams survive short, refused and delayed socket calls" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        for seed in 0..12 {
+            let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 5, base_delay_ns: MS / 5, max_jitter_ns: MS }
+            echo_run(100 + seed, faults, 5, 15_000, 2000)?
+        }
+    }
+}
+
+test "a second connection to a peer stands next to the first, and each names its dial" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let (a, b): (Node, Node) = (sim_node(1, Limits {})?, sim_node(2, Limits {})?)
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        let whole: p2p.multi.Multiaddr = at.with_peer(b.peer_id().to_bytes())?
+        let made: Vec<Option<DialId>> = []
+        let first: DialId = a.dial(whole)?
+        meet_all(mut a, mut b, mut made)?
+        assert (try a.dial(whole)) is .Err(.AlreadyConnected)
+        let second: DialId = a.dial_anew(whole)?
+        meet_all(mut a, mut b, mut made)?
+        assert made == [.Some(first), .Some(second)] && first != second && a.connections(b.peer_id()).len() == 2
+        assert (try b.dial_anew(whole)) is .Err(.BadAddress)
+    }
+}
+
+test "a socket that the application has connected becomes a connection like any other" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let (a, b): (Node, Node) = (sim_node(1, Limits { dials: 1 })?, sim_node(2, Limits {})?)
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        for (expect, good) in [(b.peer_id(), true), (a.peer_id(), false)] {
+            let start = std.sys.Net.connect_start(at.socket_addr() ?? std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 1))?
+            let fd: i32 = match move start { .Connected { fd } | .InProgress { fd } => std.os.into_raw(move fd) }
+            let (dial, conn): (DialId, ConnId) = a.attach(fd, .Dialer, at, .Some(expect.clone()))?
+            assert (try a.attach(fd, .Dialer, at, .None)) is .Err(.Limit)
+            let made: Vec<Option<DialId>> = []
+            let failed: Vec<DialId> = []
+            for _ in 0..50 {
+                while a.poll(.Some(0))? is .Some(e) {
+                    if e is .Connected(c) { made.push(c.dial); assert c.conn == conn && a.descriptor(conn) is .Some(at) && at == fd }
+                    if e is .DialFailed { dial, .. } { failed.push(dial) }
+                }
+                while b.poll(.Some(0))? is .Some(_) {}
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            if good { assert made == [.Some(dial)] && failed.is_empty() } else { assert made.is_empty() && failed == [dial] }
+        }
+    }
+}
+
+/// Does Ed25519 for node 1, as a browser would.
+priv layer Outside: SockCalls {
+    fn sign(_id: u64, text: [u8], mut out: [u8]) -> i32 {
+        let .Ok(made) = try p2p.peer.Keypair.ed25519(test_seed(1)).sign(text) else { return -1 }
+        for i in 0..made.len() { out[i] = made[i] }
+        1
+    }
+    fn check(_id: u64, key: [u8], text: [u8], signature: [u8]) -> i32 {
+        let .Ok(theirs) = try p2p.peer.PublicKey.from_data(.Ed25519, key) else { return -1 }
+        if theirs.verify(text, signature) { 1 } else { -1 }
+    }
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+}
+
+test "a node whose host signs and checks for it connects, and believes a good record" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Outside, NoQuic } {
+        for dialer in [true, false] {
+            std.sim.Env.seed(1)
+            let (a, b): (Node, Node) = (sim_node(1, Limits {})?, sim_node(2, Limits {})?)
+            a.cfg.outside_keys = true
+            let made: Vec<Option<DialId>> = []
+            // One without an address sends no record.
+            let (here, there) = (a.listen(loopback()?)?, b.listen(loopback()?)?)
+            if dialer { a.dial_peer(b.peer_id(), [there])? } else { b.dial_peer(a.peer_id(), [here])? }
+            meet_all(mut a, mut b, mut made)?
+            assert a.conns[0].info is .Some(theirs) && theirs.certified && b.conns[0].info is .Some(ours) && ours.certified
+        }
+    }
+}
+
+/// Never knows whether to let a connection go on.
+priv layer Undecided: SockCalls {
+    fn upgrade_gate(_id: u64, _stage: u32, _addr: p2p.multi.Multiaddr, _peer: Option<p2p.peer.PeerId>) -> i32 { 0 }
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+}
+
+test "a node waits a millisecond before it asks an undecided host again, unless the host polls only when it knows" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Undecided, NoQuic } {
+        for outside in [false, true] {
+            std.sim.Env.seed(1)
+            let (a, b): (Node, Node) = (sim_node(1, Limits {})?, sim_node(2, Limits {})?)
+            b.cfg.outside_keys = outside
+            a.dial_peer(b.peer_id(), [b.listen(loopback()?)?])?
+            for _ in 0..20 {
+                while a.poll(.Some(0))? is .Some(_) {}
+                while b.poll(.Some(0))? is .Some(_) {}
+                std.sim.Env.advance_ns(2 * MS)
+            }
+            assert b.poll(.Some(0))? is .None && b.conns[0].state is .Upgrading
+            assert b.timers.next() == .Some(if outside { b.now } else { b.now + MS })
+        }
+    }
+}
+
+priv fn meet_all(mut a: Node, mut b: Node, mut made: Vec<Option<DialId>>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    for _ in 0..50 {
+        while a.poll(.Some(0))? is .Some(e) { if e is .Connected(c) { made.push(c.dial) } }
+        while b.poll(.Some(0))? is .Some(_) {}
+        std.sim.Env.advance_ns(10 * MS)
+    }
+}

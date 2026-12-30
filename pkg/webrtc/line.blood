@@ -1,0 +1,81 @@
+/// Streams to TURN servers over TCP and TLS, for calls from networks that let no UDP out. The endpoint opens none itself:
+/// it asks for them with [[Endpoint.poll_line]], and the program connects them, does the TLS and moves the bytes.
+///
+/// After anything that touched the endpoint: [[Endpoint.poll_line]] until `.None`. While a stream is open and takes
+/// bytes, [[Endpoint.line_transmit]] has them. One that has no room needs no call: what waits is bounded in here.
+namespace p2p.webrtc
+
+/// What to do with a stream. Numbers are never used twice.
+@derive(Eq, Show)
+pub enum LineAsk {
+    /// Connect to `addr`, and do TLS with a server of this name if there is one. If that fails, say so with
+    /// [[Endpoint.line_lost]]. There is a time limit in here.
+    Open { line: u64, addr: std.sys.SocketAddr, name: Option<str> }
+    /// Close it. What [[Endpoint.line_transmit]] gave before may still go out. It may never have been open.
+    Close { line: u64 }
+}
+
+pub fn Endpoint.poll_line(mut e: Endpoint) -> Option<LineAsk> { e.line_asks.pop_front() }
+
+/// Takes what came out of a stream, all of it but the start of a message that isn't whole.
+pub fn Endpoint.line_receive(mut e: Endpoint, line: u64, mut rx: std.bytes.Bytes, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    let at: u64 = 0
+    while at < rx.len() {
+        // Each message can be the end of it.
+        let .Some(i) = line_at(e, line) else {
+            at = rx.len()
+            break
+        }
+        let n = e.leases[i].relay.take(rx.view_range(at, rx.len()), now_ns)
+        lease_news(mut e, i, now_ns)
+        lease_over(mut e, i, now_ns)
+        if n == 0 { break }
+        at += n
+    }
+    rx.consume(at)
+}
+
+/// Appends messages for the server until `tx` has at least `enough` bytes or there are no more.
+pub fn Endpoint.line_transmit(mut e: Endpoint, line: u64, mut tx: std.bytes.Bytes, enough: u64) {
+    let .Some(i) = line_at(e, line) else { return }
+    while tx.len() < enough {
+        let .Some(b) = e.leases[i].relay.transmit() else { return }
+        tx.push_bytes(b)
+    }
+}
+
+/// A stream broke, or never came about. Calls over it end, and those that look for a path go on without it.
+pub fn Endpoint.line_lost(mut e: Endpoint, line: u64, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    let .Some(i) = line_at(e, line) else { return }
+    // Nobody has to be told to close it.
+    e.leases[i].line = 0
+    e.leases[i].relay.lose()
+    lease_news(mut e, i, now_ns)
+    lease_over(mut e, i, now_ns)
+}
+
+priv fn line_at(e: Endpoint, line: u64) -> Option<u64> {
+    if line == 0 { return .None }
+    for i in 0..e.leases.len() { if e.leases[i].line == line { return .Some(i) } }
+    .None
+}
+
+/// Asks for a stream to a server if it is to be reached over one. Answers its number, or 0.
+priv fn line_new(mut e: Endpoint, t: p2p.ice.TurnServer) -> u64 {
+    let name: Option<str> = match t.via {
+        .Udp => return 0
+        .Tcp => .None
+        .Tls(who) => .Some(who.clone())
+    }
+    e.last_line += 1
+    e.line_asks.push_back(.Open { line: e.last_line, addr: t.addr, name })
+    e.last_line
+}
+
+priv fn line_end(mut e: Endpoint, i: u64) {
+    if e.leases[i].line == 0 { return }
+    e.line_asks.push_back(.Close { line: e.leases[i].line })
+    e.leases[i].line = 0
+}

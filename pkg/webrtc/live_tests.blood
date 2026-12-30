@@ -1,0 +1,80 @@
+/// Two endpoints over real UDP sockets on the loopback interface, in one thread.
+namespace p2p.webrtc
+
+priv fn live_step(mut e: Endpoint, sock: std.os.Fd, local: std.sys.SocketAddr) needs { Native, std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..64 {
+        buf.clear()
+        let .Ok(info) = (try std.sys.Net.recv_from(sock, mut buf, 2048)) else { break }
+        e.receive(buf.view_of()[0..info.len], Path { local, remote: info.addr }, std.sys.Clock.now())
+    }
+    let now = std.sys.Clock.now()
+    if (e.deadline() ?? NEVER) <= now { e.tick(now) }
+    // A full socket buffer is a lost datagram.
+    while e.transmit(mut buf) is .Some(path) { let _ = try std.sys.Net.send_to(sock, path.remote, buf) }
+}
+
+/// Sends what is left of `data`, and reads what came.
+priv fn live_pump(mut e: Endpoint, conn: u64, id: u64, data: [u8], mut sent: u64, mut got: std.bytes.Bytes) needs { Native, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if sent < data.len() {
+        sent += e.write(conn, id, data[sent..data.len()], now)?
+        if sent == data.len() { e.close_write(conn, id, now)? }
+    }
+    // The stream is gone after its last byte.
+    while (e.read(conn, id, mut got, 65536, now) ?? 0) > 0 {}
+}
+
+test "a megabyte each way over real sockets" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live } {
+        let sock_a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock_a)
+        let sock_b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock_b)
+        std.sys.Net.set_nonblocking(sock_a, true)?
+        std.sys.Net.set_nonblocking(sock_b, true)?
+        let at_a = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sock_a)?)
+        let at_b = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sock_b)?)
+        let start = std.sys.Clock.now()
+        let mine = Certificate.generate(UNIX0)?
+        let hash = mine.certhash()
+        let a = Endpoint.new(key_of(1), Certificate.generate(UNIX0)?, Config {}, seed_of(1), start)?
+        defer a.destroy()
+        let b = Endpoint.new(key_of(2), mine, Config {}, seed_of(2), start)?
+        defer b.destroy()
+        let x = a.dial(Path { local: at_a, remote: at_b }, [hash], .Some(key_of(2).peer_id()), start)?
+
+        let data = std.rand.stream_bytes(1, 1_000_000)
+        let there = std.bytes.Bytes.new()
+        let back = std.bytes.Bytes.new()
+        let sent_a: u64 = 0
+        let sent_b: u64 = 0
+        let out_a: Option<u64> = .None
+        let out_b: Option<(u64, u64)> = .None
+        let ended: u64 = 0
+        while ended < 2 && std.sys.Clock.now() < start + 60_000 * MS {
+            live_step(mut a, sock_a, at_a)
+            live_step(mut b, sock_b, at_b)
+            while a.poll() is .Some(ev) {
+                match ev {
+                    .Connected { conn, .. } => out_a = .Some(a.open(conn, std.sys.Clock.now())?)
+                    .Stream { event: .RemoteClosed(_), .. } => ended += 1
+                    .Stream { .. } => ()
+                    _ => fail Error.NoConnection
+                }
+            }
+            while b.poll() is .Some(ev) {
+                match ev {
+                    .Stream { conn, event: .Opened(id) } => out_b = .Some((conn, id))
+                    .Stream { event: .RemoteClosed(_), .. } => ended += 1
+                    .Stream { .. } => ()
+                    .Connected { .. } => ()
+                    _ => fail Error.NoConnection
+                }
+            }
+            if out_a is .Some(id) && (sent_a < data.len() || back.len() < data.len()) { live_pump(mut a, x, id, data, mut sent_a, mut back)? }
+            if out_b is .Some(at) && (sent_b < data.len() || there.len() < data.len()) { live_pump(mut b, at.0, at.1, data, mut sent_b, mut there)? }
+        }
+        assert ended == 2 && there.view_of() == data.view_of() && back.view_of() == data.view_of()
+    }
+}

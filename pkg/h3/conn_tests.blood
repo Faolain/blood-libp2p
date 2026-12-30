@@ -1,0 +1,633 @@
+namespace p2p.h3
+
+struct Unread { stream: u64, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), fin: bool = false }
+
+/// One end of a pretend QUIC connection
+struct End {
+    conn: Conn
+    /// What came and is still unread
+    inbox: Vec<Unread> = []
+    /// The events that aren't for the other side
+    log: Vec<Event> = []
+    resets: Vec<(u64, u64)> = []
+}
+
+fn End.new(server: bool) -> End { End { conn: Conn.new(server, if server { 3 } else { 2 }) } }
+
+fn End.place(mut e: End, stream: u64) -> u64 {
+    for i in 0..e.inbox.len() { if e.inbox[i].stream == stream { return i } }
+    e.inbox.push(Unread { stream })
+    let ours = stream % 2 == (if e.conn.server { 1 } else { 0 })
+    if !ours { e.conn.opened(stream) }
+    e.inbox.len() - 1
+}
+
+/// The other side sent `bytes` on `stream`.
+fn End.arrive(mut e: End, stream: u64, bytes: [u8], fin: bool) {
+    let i = e.place(stream)
+    e.inbox[i].bytes.push_bytes(bytes)
+    if fin { e.inbox[i].fin = true }
+    e.read(stream)
+}
+
+fn End.read(mut e: End, stream: u64) {
+    let i = e.place(stream)
+    loop {
+        let n = std.num.min(e.conn.want(stream), e.inbox[i].bytes.len())
+        if n == 0 { break }
+        let part = std.slice.to_vec(e.inbox[i].bytes.view_of()[0..n])
+        e.inbox[i].bytes.consume(n)
+        // All of it, unless the stream met its end on the way
+        assert e.conn.receive(stream, part) == n || !e.conn.owns(stream)
+    }
+    if e.inbox[i].bytes.is_empty() && e.inbox[i].fin {
+        e.inbox[i].fin = false
+        e.conn.receive_end(stream)
+    }
+}
+
+fn error_of(move r: Result<(), Error>) -> Option<Error> { r.err() }
+
+fn no_head(mut c: Conn) -> bool {
+    let r: Result<Vec<u8>, Error> = try c.stream_head()
+    r.err() is .Some(.BadState)
+}
+
+/// Takes all events. What goes to the other side is returned, and the rest is logged.
+fn End.drain(mut e: End) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while e.conn.poll() is .Some(ev) {
+        match ev {
+            .Read { stream } => e.read(stream)
+            .Write { .. } => out.push(ev)
+            .Reset { stream, code } => { e.resets.push((stream, code)); out.push(ev) }
+            _ => e.log.push(ev)
+        }
+    }
+    out
+}
+
+/// Carries everything both ways until nothing moves.
+fn settle(mut a: End, mut b: End) {
+    loop {
+        let x = a.drain()
+        let y = b.drain()
+        if x.is_empty() && y.is_empty() { break }
+        carry(x, mut b)
+        carry(y, mut a)
+    }
+}
+
+fn carry(events: Vec<Event>, mut to: End) {
+    for ev in events {
+        match ev {
+            .Write { stream, bytes, fin } => to.arrive(stream, bytes, fin)
+            .Reset { stream, .. } => to.conn.receive_reset(stream)
+            _ => ()
+        }
+    }
+}
+
+const PATH: str = "/.well-known/libp2p-webtransport?type=noise"
+
+/// A client and a server with an open session on stream 0
+fn pair() -> (End, End) fails { Error } {
+    let c = End.new(false)
+    let s = End.new(true)
+    settle(mut c, mut s)
+    c.conn.connect(0, "a:1", PATH)?
+    settle(mut c, mut s)
+    s.conn.accept(0)?
+    settle(mut c, mut s)
+    c.log.clear()
+    s.log.clear()
+    (c, s)
+}
+
+test "a session opens, carries streams both ways, and closes with its code and reason" {
+    let c = End.new(false)
+    let s = End.new(true)
+    settle(mut c, mut s)
+    assert c.log == [Event.Settings { webtransport: true }]
+    assert s.log == [Event.Settings { webtransport: true }]
+    c.conn.connect(0, "a:1", PATH)?
+    settle(mut c, mut s)
+    assert s.log[1] == Event.Request { stream: 0, authority: "a:1", path: PATH }
+    assert !c.conn.is_open()
+    s.conn.accept(0)?
+    settle(mut c, mut s)
+    assert c.log[1] == Event.Opened && s.log[2] == Event.Opened
+    assert c.conn.is_open() && s.conn.is_open()
+
+    let head = c.conn.stream_head()?
+    assert head == [0x40, 0x41, 0]
+    s.arrive(4, head, false)
+    settle(mut c, mut s)
+    assert s.log[3] == Event.Stream { stream: 4, ended: false }
+    // From here on the stream is none of our business.
+    assert s.conn.want(4) == 0
+    assert s.conn.receive(4, [1, 2, 3]) == 0
+    c.arrive(1, s.conn.stream_head()?, true)
+    settle(mut c, mut s)
+    assert c.log[2] == Event.Stream { stream: 1, ended: false }
+
+    s.conn.close(77, "bye")
+    assert !s.conn.is_open()
+    settle(mut c, mut s)
+    assert c.log[3] == Event.SessionClosed { code: 77, reason: "bye" }
+    assert !c.conn.is_open()
+    assert c.conn.streams.len() == 1 && s.conn.streams.len() == 1
+    assert no_head(mut c.conn)
+}
+
+test "bytes may come one at a time" {
+    let c = End.new(false)
+    let s = End.new(true)
+    let settings = c.drain()
+    let answer = s.drain()
+    for (events, to_server) in [(settings, true), (answer, false)] {
+        for ev in events {
+            if ev is .Write { stream, bytes, .. } {
+                for b in bytes { if to_server { s.arrive(stream, [b], false) } else { c.arrive(stream, [b], false) } }
+            }
+        }
+    }
+    c.conn.connect(0, "a:1", PATH)?
+    for ev in c.drain() { if ev is .Write { stream, bytes, .. } { for b in bytes { s.arrive(stream, [b], false) } } }
+    let _ = s.drain()
+    assert s.log[1] == Event.Request { stream: 0, authority: "a:1", path: PATH }
+}
+
+test "streams may overtake the request, the settings and the answer" {
+    let c = End.new(false)
+    let s = End.new(true)
+    let settings = c.drain()
+    carry(s.drain(), mut c)
+    c.conn.connect(0, "a:1", PATH)?
+    let request = c.drain()
+    s.arrive(4, c.conn.stream_head()?, true)
+    s.arrive(8, c.conn.stream_head()?, false)
+    carry(request, mut s)
+    // Nothing is read before the settings are here.
+    assert s.conn.want(4) == 0 && s.conn.want(0) == 0
+    assert s.drain().is_empty() && s.log.is_empty()
+    carry(settings, mut s)
+    let _ = s.drain()
+    assert s.log.len() == 2
+    s.conn.accept(0)?
+    settle(mut c, mut s)
+    assert s.log[2] == Event.Opened
+    assert s.log.contains(Event.Stream { stream: 4, ended: true })
+    assert s.log.contains(Event.Stream { stream: 8, ended: false })
+}
+
+fn status_of(events: Vec<Event>) -> u16 fails { QpackError, Malformed } {
+    for ev in events {
+        if ev is .Write { bytes, fin, .. } {
+            assert fin
+            return read_response(decode_fields(bytes[2..bytes.len()], MAX_FIELDS)?)?
+        }
+    }
+    0
+}
+
+fn ask(method: str, protocol: str) -> Vec<u8> {
+    let f = [field(":method", method), field(":scheme", "https"), field(":authority", "a"), field(":path", "/x")]
+    let all: Vec<Field> = []
+    for x in f { all.push(x.clone()) }
+    if !protocol.is_empty() { all.push(field(":protocol", protocol)) }
+    headers(all)
+}
+
+/// A server that has the client's settings
+fn server() -> End {
+    let c = End.new(false)
+    let s = End.new(true)
+    settle(mut c, mut s)
+    s.log.clear()
+    s
+}
+
+test "a server answers other requests with an error, and goes on" {
+    let s = server()
+    s.arrive(0, ask("GET", ""), true)
+    assert status_of(s.drain())? == 405
+    s.arrive(4, ask("CONNECT", "websocket"), false)
+    assert status_of(s.drain())? == 501
+    // What follows is thrown away.
+    s.arrive(4, [0u8; 100], true)
+    s.arrive(8, ask("CONNECT", "webtransport"), false)
+    s.arrive(12, [0x40, 0x41, 8], false)
+    let _ = s.drain()
+    assert s.log == [Event.Request { stream: 8, authority: "a", path: "/x" }]
+    s.conn.refuse(8, 404)?
+    assert status_of(s.drain())? == 404
+    assert s.resets == [(12, WT_STREAM_REJECTED)]
+    s.arrive(16, ask("CONNECT", "webtransport-h3"), false)
+    s.arrive(20, ask("CONNECT", "webtransport"), false)
+    let _ = s.drain()
+    assert s.resets[1] == (20, REQUEST_REJECTED)
+    s.conn.accept(16)?
+    assert s.conn.is_open()
+    assert error_of(try s.conn.accept(16)) is .Some(.BadState)
+}
+
+test "a client hears of a refusal" {
+    let c = End.new(false)
+    let s = End.new(true)
+    settle(mut c, mut s)
+    c.conn.connect(0, "a", "/")?
+    settle(mut c, mut s)
+    s.conn.refuse(0, 404)?
+    settle(mut c, mut s)
+    assert c.log[1] == Event.Refused { status: 404 }
+    assert no_head(mut c.conn)
+}
+
+test "a client passes over interim responses, and takes a reset for a refusal" {
+    let c = End.new(false)
+    let s = End.new(true)
+    settle(mut c, mut s)
+    c.conn.connect(0, "a", "/")?
+    c.arrive(0, headers([field(":status", "103")]), false)
+    let _ = c.drain()
+    assert c.log.len() == 1
+    c.conn.receive_reset(0)
+    let _ = c.drain()
+    assert c.log[1] == Event.Refused { status: 0 }
+}
+
+test "connect needs a server that offers WebTransport, and a fitting target" {
+    let c = End.new(false)
+    assert error_of(try c.conn.connect(0, "a", "/")) is .Some(.BadState)
+    c.arrive(3, [0, 4, 2, 8, 1], false)
+    let _ = c.drain()
+    assert c.log == [Event.Settings { webtransport: false }]
+    assert error_of(try c.conn.connect(0, "a", "/")) is .Some(.Unsupported)
+    let (d, _) = pair()?
+    assert error_of(try d.conn.connect(4, "a", "/")) is .Some(.BadState)
+    let e = End.new(false)
+    settle(mut e, mut End.new(true))
+    assert error_of(try e.conn.connect(0, "a", "/\r\n")) is .Some(.BadTarget)
+}
+
+/// The code a server fails with after `bytes` on `stream`, or 0
+fn code_for(stream: u64, bytes: str, fin: bool) -> u64 {
+    let s = if stream % 4 == 2 && bytes.starts_with("00") { End.new(true) } else { server() }
+    // A client's critical streams are 2, 6 and 10. `server` has seen 2.
+    s.arrive(stream, hex(bytes), fin)
+    let _ = s.drain()
+    for ev in s.log { if ev is .Failed { code, .. } { return code } }
+    0
+}
+
+test "broken control streams end the connection with the right code" {
+    assert code_for(2, "00 0400", false) == 0
+    assert code_for(2, "00 0701 00", false) == MISSING_SETTINGS
+    assert code_for(2, "00 21 00", false) == MISSING_SETTINGS
+    assert code_for(2, "00 0400 0400", false) == FRAME_UNEXPECTED
+    assert code_for(2, "00 0400 00", false) == FRAME_UNEXPECTED
+    assert code_for(2, "00 0400 01", false) == FRAME_UNEXPECTED
+    assert code_for(2, "00 0400 02", false) == FRAME_UNEXPECTED
+    assert code_for(2, "00 0400 05", false) == FRAME_UNEXPECTED
+    assert code_for(2, "00 0401 08", false) == FRAME_ERROR
+    assert code_for(2, "00 0402 0802", false) == SETTINGS_ERROR
+    assert code_for(2, "00 0402 0201", false) == SETTINGS_ERROR
+    assert code_for(2, "00 0404 0601 0601", false) == SETTINGS_ERROR
+    assert code_for(2, "00 04 7fff", false) == EXCESSIVE_LOAD
+    assert code_for(2, "00 0400 0700", false) == FRAME_ERROR
+    assert code_for(2, "00 0400 0702 0000", false) == FRAME_ERROR
+    assert code_for(2, "00 0400 0701 04 0701 08", false) == ID_ERROR
+    assert code_for(2, "00 0400 0d01 04 0d01 03", false) == ID_ERROR
+    assert code_for(2, "00 0400 0301 00", false) == ID_ERROR
+    assert code_for(2, "00 0400", true) == CLOSED_CRITICAL_STREAM
+    // Unknown frames of any size are passed over.
+    assert code_for(2, "00 0400 21 02 ffff 0701 04", false) == 0
+    assert code_for(2, "00 0400 21 ffff ffff ffff ffff 00", false) == 0
+    // GOAWAY from a server names a request.
+    let c = End.new(false)
+    c.arrive(3, hex("00 0400 0701 01"), false)
+    let _ = c.drain()
+    assert c.log[1] is .Failed { code: 0x108, .. }
+}
+
+test "broken streams end the connection with the right code" {
+    assert code_for(6, "01", false) == STREAM_CREATION_ERROR
+    // A second control stream, for `server` has seen one
+    let s = server()
+    s.arrive(6, [0], false)
+    let _ = s.drain()
+    assert s.log[0] is .Failed { code: 0x103, .. }
+    // The encoder may only set its table to 0, and the decoder only cancel.
+    assert code_for(6, "02 2020", false) == 0
+    assert code_for(6, "02 3f", false) == ENCODER_STREAM_ERROR
+    assert code_for(6, "02 c0", false) == ENCODER_STREAM_ERROR
+    assert code_for(6, "02", true) == CLOSED_CRITICAL_STREAM
+    assert code_for(6, "03 44 7f 8080 00 44", false) == 0
+    assert code_for(6, "03 01", false) == DECODER_STREAM_ERROR
+    assert code_for(6, "03 80", false) == DECODER_STREAM_ERROR
+    assert code_for(0, "00 00", false) == FRAME_UNEXPECTED
+    assert code_for(0, "04 00", false) == FRAME_UNEXPECTED
+    assert code_for(0, "05 00", false) == FRAME_UNEXPECTED
+    assert code_for(0, "09 00", false) == FRAME_UNEXPECTED
+    assert code_for(0, "21 00 4041", false) == FRAME_ERROR
+    assert code_for(0, "01 02 00", true) == FRAME_ERROR
+    assert code_for(0, "01 02 0080", false) == DECOMPRESSION_FAILED
+    assert code_for(0, "4041 01", false) == ID_ERROR
+    assert code_for(0, "4041", true) == FRAME_ERROR
+    // A server may only open streams of a session.
+    let c = End.new(false)
+    c.arrive(1, [1], false)
+    let _ = c.drain()
+    assert c.log[0] is .Failed { code: 0x103, .. }
+}
+
+test "stream errors reset the stream alone" {
+    let s = server()
+    s.arrive(6, [0x40, 0x54, 0], false)
+    s.arrive(10, [0x21], false)
+    s.arrive(14, [], true)
+    s.arrive(0, [], true)
+    s.arrive(4, headers([field(":method", "GET")]), false)
+    // A stream cannot be its own session.
+    s.arrive(8, [0x40, 0x41, 8], false)
+    let _ = s.drain()
+    assert s.log.is_empty()
+    assert s.resets == [(6, STREAM_CREATION_ERROR), (10, STREAM_CREATION_ERROR), (0, REQUEST_INCOMPLETE), (4, MESSAGE_ERROR), (8, WT_STREAM_REJECTED)]
+    assert s.conn.streams.len() == 1
+}
+
+test "headers over the limit are refused without being held" {
+    let s = server()
+    s.arrive(0, [1, 0x80, 0x00, 0x20, 0x01, 0, 0, 0], false)
+    assert status_of(s.drain())? == 431
+    assert s.conn.streams.len() == 2 && s.conn.streams[1].buf.is_empty()
+}
+
+test "a stranger can make us hold only a few requests and waiting streams" {
+    let s = server()
+    for k in 0..100u64 { s.arrive(4 * k, [1, 0x5f, 0xff, 0], false) }
+    for k in 100..200u64 { s.arrive(4 * k, [0x40, 0x41, 0], false) }
+    let _ = s.drain()
+    let held: u64 = 0
+    for x in s.conn.streams { held += x.buf.len() }
+    assert held == MAX_REQUESTS
+    assert s.conn.streams.len() == 1 + MAX_REQUESTS + MAX_WAITING
+    assert s.resets.len() == 200 - MAX_REQUESTS - MAX_WAITING
+}
+
+/// What happens to a client's session when the server sends these capsules
+fn after(capsules: str) -> (End, End) fails { Error } {
+    let (c, s) = pair()?
+    let b = std.bytes.Bytes.new()
+    put_frame(mut b, FRAME_DATA, hex(capsules))
+    c.arrive(0, b.view_of(), false)
+    let _ = c.drain()
+    (c, s)
+}
+
+test "capsules close the session, and may be split over DATA frames" {
+    let (c, _) = after("6843 05 00000102 41")?
+    assert c.log == [Event.SessionClosed { code: 258, reason: "A" }]
+    let (d, _) = pair()?
+    for b in hex("4021 02 ffff 6843 04 00000007") { d.arrive(0, [0, 1, b], false) }
+    let _ = d.drain()
+    assert d.log == [Event.SessionClosed { code: 7, reason: "" }]
+    // The end of the stream means the same as code 0.
+    let (e, _) = pair()?
+    e.arrive(0, [], true)
+    let _ = e.drain()
+    assert e.log == [Event.SessionClosed { code: 0, reason: "" }]
+    // Too short, too long, and capsules that HTTP/3 has no use for
+    for bad in ["6843 03 000000", "6843 4405", "990b4d3e 02 0000", "990b4d42 02 0000"] {
+        let (f, _) = after(bad)?
+        assert f.log.len() == 1 && f.log[0] is .SessionClosed { code: 0, .. }
+        assert f.resets == [(0, MESSAGE_ERROR)]
+        assert !f.conn.is_open()
+    }
+}
+
+test "headers may not follow in an open session" {
+    let (c, _) = pair()?
+    c.arrive(0, headers([field("a", "b")]), false)
+    let _ = c.drain()
+    assert c.log[0] is .Failed { code: 0x105, .. }
+}
+
+test "a peer's limits on the session are ignored, as we set none" {
+    let c = End.new(false)
+    // What goes out first is the type of the stream, the frame and the settings.
+    let first = c.drain()
+    let .Write { bytes: ours, .. } = first[0].clone() else { assert false }
+    let at: u64 = 3
+    while at < ours.len() {
+        let id = take_varint(ours, mut at) ?? 0
+        let _ = take_varint(ours, mut at)
+        assert id != 0 && id != SET_WT_DATA && id != SET_WT_BIDI && id != 0x2b64
+    }
+    // Extended CONNECT, draft 15, one stream and 10 bytes
+    let body = std.bytes.Bytes.new()
+    for (id, v) in [(SET_CONNECT, 1u64), (SET_WT_DRAFT15, 1), (SET_WT_BIDI, 1), (SET_WT_DATA, 10)] {
+        put_varint(mut body, id)
+        put_varint(mut body, v)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    put_frame(mut b, FRAME_SETTINGS, body.view_of())
+    c.arrive(3, b.view_of(), false)
+    c.conn.connect(0, "a", "/")?
+    for _ in 0..3 { let _ = c.conn.stream_head()? }
+    c.arrive(0, headers([field(":status", "200")]), false)
+    // Limits that rise, fall and make no sense
+    let more = std.bytes.Bytes.new()
+    put_frame(mut more, FRAME_DATA, hex("990b4d3d 01 14 990b4d3d 01 0a 990b4d3f 00 990b4d41 01 05"))
+    c.arrive(0, more.view_of(), false)
+    let _ = c.drain()
+    assert c.log == [Event.Settings { webtransport: true }, .Opened]
+    assert c.resets.is_empty() && c.conn.is_open()
+}
+
+test "a reason is cut between characters" {
+    let (c, s) = pair()?
+    s.conn.close(1, "é".repeat(600).replace("éé", "ééx"))
+    settle(mut c, mut s)
+    let .SessionClosed { reason, .. } = c.log[0] else { assert false; return }
+    assert reason.len() >= 1022 && reason.len() <= 1024
+}
+
+test "stream codes: both ways, and what the draft leaves out" {
+    assert wire_code(0) == 0x52e4a40fa8db
+    assert wire_code(0xffffffff) == 0x52e5ac983162
+    for n in [0u32, 1, 29, 30, 31, 59, 60, 1000, 4294967294, 4294967295] {
+        assert app_code(wire_code(n)) is .Some(back) && back == n
+        assert (wire_code(n) - 0x21) % 31 != 0
+    }
+    assert app_code(0) is .None && app_code(0x170d7b68) is .None && app_code(0x52e4a40fa8da) is .None && app_code(VARINT_MAX) is .None
+    let reserved: u64 = 0
+    for k in 0..62u64 { if app_code(0x52e4a40fa8db + k) is .None { reserved += 1 } }
+    assert reserved == 2
+}
+
+test "damaged input never traps, and never makes us hold much" {
+    let r = Rand { x: 99 }
+    // A recording of all that a client says in a session's life
+    let c = End.new(false)
+    let s = End.new(true)
+    let said: Vec<Event> = []
+    let own = c.drain()
+    for ev in own { said.push(ev.clone()) }
+    carry(own, mut s)
+    carry(s.drain(), mut c)
+    c.conn.connect(0, "a:1", PATH)?
+    for ev in c.drain() { said.push(ev.clone()) }
+    c.arrive(0, headers([field(":status", "200")]), false)
+    said.push(.Write { stream: 4, bytes: c.conn.stream_head()?, fin: false })
+    said.push(.Write { stream: 6, bytes: [2, 0x20], fin: false })
+    said.push(.Write { stream: 10, bytes: [3, 0x44], fin: false })
+    let _ = c.drain()
+    c.conn.close(5, "done")
+    for ev in c.drain() { said.push(ev.clone()) }
+    let failures: u64 = 0
+    for _ in 0..4000u64 {
+        let t = End.new(true)
+        let _ = t.drain()
+        for ev in said {
+            let .Write { stream, bytes, fin } = ev else { continue }
+            let b = bytes.clone()
+            for _ in 0..r.below(3) {
+                let at = r.below(b.len() + 1)
+                match r.below(4) {
+                    0 => if at < b.len() { b[at] = (r.next() & 0xff).to_u8() }
+                    1 => if at < b.len() { let _ = b.remove(at) catch { std.NotFound { .. } => 0 } }
+                    2 => b.push((r.next() & 0xff).to_u8())
+                    _ => while b.len() > at { let _ = b.pop() ?? break }
+                }
+            }
+            let to: u64 = if r.below(20) == 0 { r.below(12) } else { stream }
+            t.arrive(to, b, fin && r.below(4) != 0)
+            for back in t.drain() { if back is .Reset { stream: gone, .. } { t.inbox[t.place(gone)].bytes.clear() } }
+            for seen in t.log {
+                if seen is .Request { stream: asked, .. } && !t.conn.is_open() { let _: Result<(), Error> = try t.conn.accept(asked) }
+            }
+            if r.below(30) == 0 { t.conn.receive_reset(r.below(12)) }
+            let held: u64 = 0
+            for x in t.conn.streams { held += x.buf.len() }
+            assert held <= 2 * MAX_FIELDS && t.conn.streams.len() <= 16
+        }
+        for ev in t.log { if ev is .Failed { .. } { failures += 1 } }
+    }
+    assert failures > 500 && failures < 3900
+}
+
+test "a peer that keeps sending what has no use is cut off, whatever it is" {
+    let unknown = std.bytes.Bytes.new()
+    for _ in 0..MAX_STRAYS { put_frame(mut unknown, 0x21, b"abc") }
+    let one = std.bytes.Bytes.new()
+    put_frame(mut one, 0x21, b"")
+    let a = server()
+    // The control stream is read in large pieces.
+    assert a.conn.want(2) == CHUNK
+    a.arrive(2, unknown.view_of(), false)
+    let _ = a.drain()
+    assert a.log.is_empty()
+    a.arrive(2, one.view_of(), false)
+    let _ = a.drain()
+    assert a.log[0] is .Failed { code: EXCESSIVE_LOAD, .. }
+
+    // Streams that are reset before they say what they are: before there is a session
+    let early = server()
+    for k in 0..MAX_STRAYS + 1 { early.conn.opened(4 * k); early.conn.receive_reset(4 * k) }
+    let _ = early.drain()
+    assert early.log[0] is .Failed { code: EXCESSIVE_LOAD, .. }
+    // In a session that is nothing unusual.
+    let (_, busy) = pair()?
+    for k in 1..2 * MAX_STRAYS { busy.conn.opened(4 * k); busy.conn.receive_reset(4 * k) }
+    assert busy.conn.is_open() && busy.drain().is_empty()
+
+    // An ordinary request, a stream of a session that isn't there, and a stream of an unknown type
+    for (bytes, first) in [(ask("GET", ""), 0u64), (hex("4041 4fa0 00"), 0), (hex("21 00"), 2)] {
+        let (_, b) = pair()?
+        for k in 1..MAX_STRAYS + 1 { b.arrive(first + 4 * k, bytes, false); let _ = b.drain() }
+        assert b.log.is_empty() && b.conn.is_open()
+        b.arrive(first + 4 * (MAX_STRAYS + 1), bytes, false)
+        let _ = b.drain()
+        assert b.log[0] is .Failed { code: EXCESSIVE_LOAD, .. }
+    }
+}
+
+test "the settings of HTTP/2 are refused" {
+    // RFC 9114 §7.2.4.1 and §11.2.2
+    for id in [0u8, 2, 3, 4, 5] {
+        let s = End.new(true)
+        s.arrive(2, [0u8, 4, 2, id, 1], false)
+        let _ = s.drain()
+        assert s.log.len() == 1 && s.log[0] is .Failed { code: SETTINGS_ERROR, .. }
+    }
+}
+
+test "interim answers are skipped, but not status 101, nor any number of them" {
+    let interim = headers([field(":status", "103")])
+    for (status, times) in [("200", 3u64), ("101", 0), ("200", MAX_STRAYS + 1)] {
+        let c = End.new(false)
+        let s = End.new(true)
+        settle(mut c, mut s)
+        c.conn.connect(0, "a:1", PATH)?
+        let _ = c.drain()
+        c.log.clear()
+        for _ in 0..times { c.arrive(0, interim, false) }
+        c.arrive(0, headers([field(":status", status)]), false)
+        let _ = c.drain()
+        assert c.log.len() == 1
+        if times > MAX_STRAYS {
+            assert c.log[0] is .Failed { code: EXCESSIVE_LOAD, .. }
+        } else if status == "101" {
+            assert c.log[0] == Event.Refused { status: 0 }
+        } else {
+            assert c.log[0] == Event.Opened
+        }
+    }
+}
+
+/// DATA of `n` capsules of an unknown type without content
+fn capsules(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_varint(mut b, FRAME_DATA)
+    put_varint(mut b, 2 * n)
+    for _ in 0..n { b.push_bytes([0x21u8, 0]) }
+    b.into_vec()
+}
+
+test "DATA and capsules without use end the session, but not if they come with streams" {
+    let empty: Vec<u8> = [0, 0]
+    // An endless capsule in small frames
+    let endless: Vec<u8> = [0, 5, 0x21, 0xbf, 0xff, 0xff, 0xff]
+    for (first, again) in [(empty.clone(), empty.clone()), (capsules(1), capsules(1)), (capsules(4000), empty.clone()), (endless, [0u8, 1, 7])] {
+        let (_, s) = pair()?
+        s.arrive(0, first, false)
+        for _ in 0..MAX_IDLE { s.arrive(0, again, false) }
+        let _ = s.drain()
+        assert !s.conn.is_open() && s.log[s.log.len() - 1] is .Failed { code: EXCESSIVE_LOAD, .. }
+    }
+    // A long session with one capsule in a frame of its own for each stream, and more of them in between
+    let (_, s) = pair()?
+    for n in 1u64..500 {
+        s.arrive(4 * n, [0x40u8, 0x41, 0], false)
+        s.arrive(0, capsules(500), false)
+        s.arrive(0, empty, false)
+        let _ = s.drain()
+        assert s.conn.is_open()
+    }
+}
+
+test "a client that closes before the server answers takes its request back" {
+    let c = End.new(false)
+    let s = End.new(true)
+    settle(mut c, mut s)
+    c.conn.connect(0, "a:1", PATH)?
+    let _ = c.drain()
+    c.arrive(1, [0x40u8, 0x41, 0], false)
+    c.conn.close(1, "never mind")
+    assert c.conn.poll() == .Some(.Reset { stream: 0, code: REQUEST_CANCELLED })
+    assert c.conn.poll() == .Some(.Reset { stream: 1, code: WT_STREAM_REJECTED })
+    assert c.conn.poll() is .None && !c.conn.is_open()
+}

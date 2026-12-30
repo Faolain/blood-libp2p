@@ -1,0 +1,140 @@
+/// Cleaning of addresses that came from other peers.
+namespace p2p.kad
+
+/// The longest address kept, in bytes.
+priv const MAX_ADDR: u64 = 512
+
+/// Which addresses belong in a DHT.
+priv enum Scope {
+    All
+    /// Those on the public internet, and names
+    Public
+    /// Those of the local network: see [[Config.lan_only]].
+    Lan { nets: Vec<Subnet>, loopback: bool }
+}
+
+/// The network that one of this machine's interfaces is on: `prefix` bits of `ip` are the same for all in it.
+@derive(Copy, Eq, Show)
+pub struct Subnet {
+    pub ip: std.sys.IpAddr
+    pub prefix: u8
+}
+
+/// The bytes of an address, with IPv4 inside IPv6 taken out
+priv fn plain(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(x) => x.octets().to_vec()
+        .V6(x) => {
+            let raw: [u8; 16] = x.octets()
+            if std.bytes.load_u64_be(raw, 0) == 0 && std.bytes.load_u32_be(raw, 8) == 0xffff { raw[12..16].to_vec() } else { raw.to_vec() }
+        }
+    }
+}
+
+priv fn in_subnet(net: Subnet, ip: [u8]) -> bool {
+    let own = plain(net.ip)
+    let bits = net.prefix.to_u64()
+    // Nothing smaller than this is a network that one house or office has.
+    if own.len() != ip.len() || bits < 8 || bits > own.len() * 8 { return false }
+    for i in 0..bits { if (own[i / 8] ^ ip[i / 8]) & 128u8 >> (i % 8).to_u8() != 0 { return false } }
+    true
+}
+
+/// Private blocks, those that machines give themselves, and what carriers use inside. Link-local IPv6 isn't among them, for
+/// such an address means nothing without the name of an interface.
+priv fn is_private(b: [u8]) -> bool {
+    if b.len() == 16 { return b[0] & 0xfe == 0xfc }
+    match b[0] {
+        10 => true
+        100 => b[1] & 0xc0 == 64
+        169 => b[1] == 254
+        172 => b[1] & 0xf0 == 16
+        192 => b[1] == 168
+        _ => false
+    }
+}
+
+priv fn is_loopback(b: [u8]) -> bool {
+    if b.len() == 4 { return b[0] == 127 }
+    for i in 0..15 { if b[i] != 0 { return false } }
+    b[15] == 1
+}
+
+/// Whether whoever has this address is on the local network.
+priv fn is_near(ip: std.sys.IpAddr, nets: [Subnet], loopback: bool) -> bool {
+    if std.os.target() is .Wasm { return false }  // a page has one DHT
+    let b = plain(ip)
+    if is_loopback(b) { return loopback }
+    is_private(b) || nets.any({ net => in_subnet(net, b) })
+}
+
+/// Reads an address some peer gave for the peer with ID bytes `peer`. `.None` if it is malformed,
+/// too long, names another peer or is out of `scope`.
+priv fn clean_addr(raw: [u8], peer: [u8], scope: Scope) -> Option<p2p.multi.Multiaddr> {
+    if raw.len() > MAX_ADDR { return .None }
+    let addr = (try p2p.multi.Multiaddr.from_bytes(raw)).ok()?
+    let (bare, named) = addr.split_peer()
+    if named is .Some(id) && !std.bytes.eq(id, peer) { return .None }
+    if bare.is_empty() { return .None }
+    if bare.ip() is .Some(ip) {
+        let nowhere = match ip {
+            .V4(x) => x.octets() == [0u8; 4],
+            .V6(x) => x.octets() == [0u8; 16],
+        }
+        if nowhere { return .None }
+        if scope is .Public && !p2p.proto.addr.is_public_ip(ip) { return .None }
+        if scope is .Lan { nets, loopback } && !is_near(ip, nets, loopback) { return .None }
+    } else if scope is .Lan { .. } {
+        // A name can lead anywhere.
+        return .None
+    }
+    // The relay may be near, but the peer needn't be.
+    if scope is .Lan { .. } && p2p.proto.addr.is_relayed(bare) { return .None }
+    .Some(bare)
+}
+
+/// Reads up to `most` distinct usable addresses.
+priv fn clean_addrs(raw: [Vec<u8>], peer: [u8], scope: Scope, most: u64) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for r in raw {
+        if out.len() == most { break }
+        if clean_addr(r, peer, scope) is .Some(a) && !out.contains(a) { out.push(a) }
+    }
+    out
+}
+
+/// Adds the addresses `into` doesn't have yet, up to `most` in all.
+priv fn merge_addrs(mut into: Vec<p2p.multi.Multiaddr>, more: [p2p.multi.Multiaddr], most: u64) {
+    for a in more {
+        if into.len() >= most { return }
+        if !into.contains(a) { into.push(a.clone()) }
+    }
+}
+
+/// An address that others gave for a peer. Those who lie can name as many as they like, so ones
+/// that a source put first go before its others, and then ones with more sources.
+priv struct Named {
+    addr: p2p.multi.Multiaddr
+    place: u64
+    votes: u64
+}
+
+/// Notes one source's addresses for a peer. Keeps twice as many as are ever used.
+priv fn name_addrs(mut into: Vec<Named>, more: [p2p.multi.Multiaddr], most: u64) {
+    for i in 0..more.len() {
+        if into.find_index({ n => n.addr == more[i] }) is .Some(at) {
+            into[at].place = std.num.min(into[at].place, i)
+            into[at].votes += 1
+        } else {
+            into.push(Named { addr: more[i].clone(), place: i, votes: 1 })
+        }
+    }
+    into.sort_by { a, b =>
+        if a.place != b.place { a.place.cmp(b.place) } else { b.votes.cmp(a.votes) }
+    }
+    into.truncate(most.saturating_mul(2))
+}
+
+priv fn best_addrs(from: [Named], most: u64) -> Vec<p2p.multi.Multiaddr> {
+    [from[i].addr.clone() for i in 0..std.num.min(most, from.len())]
+}

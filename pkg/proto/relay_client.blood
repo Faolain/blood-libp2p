@@ -1,0 +1,266 @@
+/// The peers around a relay: one that reserves a slot and accepts connections through it, and one
+/// that connects to it.
+namespace p2p.proto.relay
+
+/// How long a relay may take to answer. go-libp2p allows a minute, because the relay in turn waits
+/// for the other peer.
+pub const CLIENT_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// A slot at a relay.
+pub struct Reservation {
+    /// The relay's word, in Unix seconds. It can be as large as a u64.
+    pub expire_s: u64
+    /// When to reserve again: after three quarters of the time that was left, or of a day.
+    pub renew_s: u64
+    /// Our addresses through this relay, to advertise: `RELAY/p2p-circuit/p2p/US`.
+    pub addrs: Vec<p2p.multi.Multiaddr>
+    pub limit: Option<Limit>
+    /// The sealed voucher, already checked. rust-libp2p's relay sends none.
+    pub voucher: Option<Vec<u8>>
+}
+
+pub enum ReserveEvent {
+    Reserved(Reservation)
+    Refused(Status)
+    Failed(p2p.proto.Error)
+}
+
+/// Reserves a slot, on a `HOP_PROTOCOL` stream that we opened to a relay we are connected to
+/// directly. The slot lasts until it expires or the connection to the relay ends.
+pub struct Reserve {
+    priv me: p2p.peer.PeerId
+    priv relay: p2p.peer.PeerId
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<ReserveEvent> = std.VecDeque.new()
+}
+
+pub fn Reserve.start(
+    me: p2p.peer.PeerId,
+    relay: p2p.peer.PeerId,
+    mut tx: std.bytes.Bytes,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> Reserve {
+    p2p.multi.put_frame(mut tx, Message { kind: HOP_RESERVE }.encode_hop())
+    Reserve { me: me.clone(), relay: relay.clone(), link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+pub fn Reserve.receive(
+    mut s: Reserve,
+    mut rx: std.bytes.Bytes,
+    mut _tx: std.bytes.Bytes,
+    _now_ns: u64,
+    unix_s: u64,
+) {
+    if !s.link.live() { return }
+    let event: Option<ReserveEvent> = read_reserved(s, mut rx, unix_s) catch { e => return Reserve.fail_with(mut s, e) }
+    if event is .None { return }
+    s.link.next = .Done
+    if move event is .Some(e) { s.events.push_back(e) }
+}
+
+priv fn read_reserved(s: Reserve, mut rx: std.bytes.Bytes, unix_s: u64) -> Option<ReserveEvent> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, MAX_MESSAGE)? else { return .None }
+    let m: Message = Message.decode_hop(body)?
+    if m.kind != HOP_STATUS { fail .Unexpected }
+    let status: Status = Status.from_code(m.status ?? 0)
+    if !(status is .Ok) { return .Some(.Refused(status)) }
+    let .Some(info) = m.reservation else { fail .BadMessage }
+    if info.expire_s <= unix_s { fail .BadMessage }
+    if info.voucher is .Some(sealed) {
+        let v: Voucher = Voucher.open(sealed)?
+        if v.relay != s.relay || v.peer != s.me { fail .BadMessage }
+    }
+    // A relay may name any time at all, so nothing here is planned more than a day ahead.
+    let left: u64 = std.num.min(info.expire_s - unix_s, 86_400)
+    .Some(.Reserved(Reservation {
+        expire_s: info.expire_s
+        renew_s: unix_s + (left - left / 4)
+        addrs: circuit_addrs(info.addrs, s.relay, s.me)
+        limit: m.limit
+        voucher: info.voucher.clone()
+    }))
+}
+
+/// Turns a relay's own addresses into ours through it. An address of another peer, or one that is
+/// itself relayed, is dropped; one without a peer ID gets the relay's.
+priv fn circuit_addrs(raw: Vec<Vec<u8>>, relay: p2p.peer.PeerId, me: p2p.peer.PeerId) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for a in p2p.proto.read_addrs(raw, MAX_ADDRS) {
+        if p2p.proto.addr.is_relayed(a) || !p2p.proto.addr.leads_to(a, relay) { continue }
+        let base: p2p.multi.Multiaddr = a.split_peer().0
+        if circuit_addr(base, relay, me) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+/// `base/p2p/RELAY/p2p-circuit/p2p/TARGET`
+pub fn circuit_addr(
+    base: p2p.multi.Multiaddr,
+    relay: p2p.peer.PeerId,
+    target: p2p.peer.PeerId,
+) -> Option<p2p.multi.Multiaddr> {
+    (try { base.with_peer(relay.view_bytes())?.with(p2p.multi.P_CIRCUIT, [])?.with_peer(target.view_bytes())? }).ok()
+}
+
+pub fn Reserve.remote_closed(mut s: Reserve) {
+    if s.link.live() { Reserve.fail_with(mut s, .Closed) }
+}
+
+pub fn Reserve.expired(mut s: Reserve, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    Reserve.fail_with(mut s, .TimedOut)
+    true
+}
+
+pub fn Reserve.deadline(s: Reserve) -> u64 { s.link.deadline }
+
+pub fn Reserve.next(s: Reserve) -> p2p.proto.Next { s.link.next }
+
+pub fn Reserve.poll(mut s: Reserve) -> Option<ReserveEvent> { s.events.pop_front() }
+
+priv fn Reserve.fail_with(mut s: Reserve, e: p2p.proto.Error) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectEvent {
+    /// The stream now leads to the target. Run a security handshake over it as the dialer, and
+    /// expect the target's peer ID. With a limit, treat the connection as temporary.
+    Connected(Option<Limit>)
+    Refused(Status)
+    Failed(p2p.proto.Error)
+}
+
+/// Connects to `target` on a `HOP_PROTOCOL` stream that we opened to a relay.
+pub struct Connect {
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<ConnectEvent> = std.VecDeque.new()
+}
+
+pub fn Connect.start(target: p2p.peer.PeerId, mut tx: std.bytes.Bytes, now_ns: u64, timeout_ns: u64) -> Connect {
+    p2p.multi.put_frame(mut tx, Message { kind: HOP_CONNECT, peer: .Some(target.to_bytes()) }.encode_hop())
+    Connect { link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+/// Reads the relay's answer and not one byte more: what follows belongs to the connection.
+pub fn Connect.receive(mut s: Connect, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, _now_ns: u64) {
+    if !s.link.live() { return }
+    let answer: Option<Message> = next_hop(mut rx) catch { e => return Connect.fail_with(mut s, e) }
+    let .Some(m) = answer else { return }
+    if m.kind != HOP_STATUS { return Connect.fail_with(mut s, .Unexpected) }
+    match Status.from_code(m.status ?? 0) {
+        .Ok => {
+            s.link.next = .Raw
+            s.events.push_back(.Connected(m.limit))
+        }
+        status => {
+            s.link.next = .Done
+            s.events.push_back(.Refused(status))
+        }
+    }
+}
+
+priv fn next_hop(mut rx: std.bytes.Bytes) -> Option<Message> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, MAX_MESSAGE)? else { return .None }
+    .Some(Message.decode_hop(body)?)
+}
+
+priv fn next_stop(mut rx: std.bytes.Bytes) -> Option<Message> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, MAX_MESSAGE)? else { return .None }
+    .Some(Message.decode_stop(body)?)
+}
+
+pub fn Connect.remote_closed(mut s: Connect) {
+    if s.link.live() { Connect.fail_with(mut s, .Closed) }
+}
+
+pub fn Connect.expired(mut s: Connect, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    Connect.fail_with(mut s, .TimedOut)
+    true
+}
+
+pub fn Connect.deadline(s: Connect) -> u64 { s.link.deadline }
+
+pub fn Connect.next(s: Connect) -> p2p.proto.Next { s.link.next }
+
+pub fn Connect.poll(mut s: Connect) -> Option<ConnectEvent> { s.events.pop_front() }
+
+priv fn Connect.fail_with(mut s: Connect, e: p2p.proto.Error) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}
+
+pub enum AcceptEvent {
+    /// `from` wants to connect, or so the relay says: only the handshake proves it. Answer with
+    /// `accept` or `refuse`.
+    Incoming { from: p2p.peer.PeerId, limit: Option<Limit> }
+    Failed(p2p.proto.Error)
+}
+
+/// The target's end: a `STOP_PROTOCOL` stream that a relay opened to us.
+pub struct Accept {
+    /// CONNECT was read, and the answer hasn't been given.
+    priv asked: bool = false
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<AcceptEvent> = std.VecDeque.new()
+}
+
+pub fn Accept.new(now_ns: u64, timeout_ns: u64) -> Accept {
+    Accept { link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+pub fn Accept.receive(mut s: Accept, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, _now_ns: u64) {
+    if !s.link.live() || s.asked { return }
+    let got: Option<Message> = next_stop(mut rx) catch { e => return Accept.answer_error(mut s, e, mut tx) }
+    let .Some(m) = got else { return }
+    if m.kind != STOP_CONNECT { return Accept.answer_error(mut s, .Unexpected, mut tx) }
+    let from: p2p.peer.PeerId = peer_of(m) catch { e => return Accept.answer_error(mut s, e, mut tx) }
+    s.asked = true
+    s.events.push_back(.Incoming { from, limit: m.limit })
+}
+
+/// Takes the connection. The stream is `Raw` from here: run a security handshake as the listener.
+/// False when there is nothing to accept any more.
+pub fn Accept.accept(mut s: Accept, mut tx: std.bytes.Bytes) -> bool {
+    if !s.asked || !s.link.live() { return false }
+    p2p.multi.put_frame(mut tx, stop_status(.Ok))
+    s.link.next = .Raw
+    true
+}
+
+pub fn Accept.refuse(mut s: Accept, status: Status, mut tx: std.bytes.Bytes) {
+    if !s.link.live() { return }
+    p2p.multi.put_frame(mut tx, stop_status(status))
+    s.link.next = .Done
+}
+
+priv fn Accept.answer_error(mut s: Accept, e: p2p.proto.Error, mut tx: std.bytes.Bytes) {
+    s.refuse(if e is .Unexpected { .UnexpectedMessage } else { .MalformedMessage }, mut tx)
+    s.events.push_back(.Failed(e))
+}
+
+priv fn stop_status(status: Status) -> Vec<u8> {
+    Message { kind: STOP_STATUS, status: .Some(status.code()) }.encode_stop()
+}
+
+pub fn Accept.remote_closed(mut s: Accept) {
+    if !s.link.live() { return }
+    s.link.next = .Reset
+    s.events.push_back(.Failed(.Closed))
+}
+
+pub fn Accept.expired(mut s: Accept, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    s.link.next = .Reset
+    s.events.push_back(.Failed(.TimedOut))
+    true
+}
+
+pub fn Accept.deadline(s: Accept) -> u64 { s.link.deadline }
+
+pub fn Accept.next(s: Accept) -> p2p.proto.Next { s.link.next }
+
+pub fn Accept.poll(mut s: Accept) -> Option<AcceptEvent> { s.events.pop_front() }

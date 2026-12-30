@@ -1,0 +1,504 @@
+/// libp2p certificates (specs/tls/tls.md): making a self-signed P-256 one that carries the
+/// libp2p Public Key Extension, and judging the peer's.
+///
+/// The DER reader, curve arithmetic and signature checks are Anomaly's `tls`. Its `Cert.parse` is
+/// not used: that is the web profile, which refuses the critical extension rust-libp2p and
+/// js-libp2p send and the empty names they use, and does not show unknown extensions.
+namespace p2p.tls
+
+/// What the host key signs, followed by the certificate's SubjectPublicKeyInfo.
+priv const SIGN_PREFIX: str = "libp2p-tls-handshake:"
+/// 1.3.6.1.4.1.53594.1.1
+priv const OID_LIBP2P: [u8; 10] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xa2, 0x5a, 0x01, 0x01]
+priv const OID_EC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const OID_P384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22]
+/// ecdsa-with-SHA256; SHA-384 and SHA-512 differ in the last byte.
+priv const OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+priv const OID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
+/// The arc of rsaEncryption (1), id-mgf1 (8), id-RSASSA-PSS (10) and shaNNNWithRSA (11..13).
+priv const OID_PKCS1: [u8; 8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]
+/// The arc of id-sha256 (1), id-sha384 (2) and id-sha512 (3).
+priv const OID_SHA2: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02]
+/// serialNumber (2.5.4.5): the one name attribute go-libp2p sets.
+priv const OID_NAME_SERIAL: [u8; 3] = [0x55, 0x04, 0x05]
+
+priv const DER_INT: u8 = 0x02
+priv const DER_BITS: u8 = 0x03
+priv const DER_OCTETS: u8 = 0x04
+priv const DER_OID_TAG: u8 = 0x06
+priv const DER_PRINTABLE: u8 = 0x13
+priv const DER_SEQ: u8 = 0x30
+priv const DER_SET_TAG: u8 = 0x31
+
+/// Both as go-libp2p: valid from an hour ago, for clock skew, for a hundred years.
+priv const VALID_BEFORE_S: u64 = 3600
+priv const VALID_FOR_S: u64 = 3_153_600_000
+/// 2050-01-01T00:00:00Z: UTCTime ends here (RFC 5280 §4.1.2.5).
+priv const UTC_TIME_END_S: u64 = 2_524_608_000
+/// 9000-01-01T00:00:00Z: a later clock is a broken one; four-digit years still hold.
+priv const CLOCK_MAX_S: u64 = 221_845_392_000
+/// More extensions than any libp2p certificate has.
+priv const MAX_EXTENSIONS: u64 = 32
+
+// ---- making one ----
+
+/// A certificate with its private key. One can serve many connections (the spec allows it), which
+/// saves three signatures and a key generation each time.
+pub struct Identity {
+    priv der: Vec<u8>
+    priv scalar: [u8; 32]
+}
+
+/// Makes a certificate for `key` whose own P-256 key and serial number come from `seed`, 32
+/// fresh random bytes. Fails `Local` when the host key cannot sign.
+pub fn Identity.generate(key: p2p.peer.Keypair, seed: [u8; 32], unix_s: u64) -> Identity fails { Error } {
+    let scalar: [u8; 32] = [0; 32]
+    expand_scalar(seed, "p2p cert key", mut scalar)
+    let der = certificate_new(key, scalar, seed, unix_s)?
+    Identity { der, scalar }
+}
+
+/// The certificate, DER.
+pub fn Identity.cert_der(id: Identity) -> [u8] { id.der }
+
+/// The certificate's private key as unencrypted PKCS#8 DER, for a TLS library that signs for
+/// itself. The copy is the caller's to zero.
+pub fn Identity.key_pkcs8(id: Identity) -> Vec<u8> fails { Error } {
+    tls.p256_pkcs8(id.scalar) catch { _ => fail Error.Local }
+}
+
+/// Another owner of the same certificate and key, for the next connection.
+pub fn Identity.duplicate(id: Identity) -> Identity { Identity { der: id.der.clone(), scalar: id.scalar } }
+
+/// Zeroes the certificate's private key. The identity cannot sign afterwards.
+pub fn Identity.wipe(mut id: Identity) { std.mem.volatile_zero(mut id.scalar) }
+
+/// Signs `message` with the certificate's key: ecdsa_secp256r1_sha256, deterministic (RFC 6979).
+priv fn identity_sign(id: Identity, message: [u8]) -> Vec<u8> fails { Error } {
+    if !tls.p256_scalar_valid(id.scalar) { fail Error.Closed }
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(tls.HashAlg.Sha256, message, mut digest)
+    tls.ecdsa_p256_sign(id.scalar, digest)
+}
+
+/// Appends one DER value.
+priv fn der_put(mut out: Vec<u8>, tag: u8, body: [u8]) {
+    out.push(tag)
+    let n = body.len()
+    if n < 0x80 {
+        out.push(n.to_u8())
+    } else if n < 0x100 {
+        out.push(0x81)
+        out.push(n.to_u8())
+    } else if n < 0x10000 {
+        out.push(0x82)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push(0x84)
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_bytes(body)
+}
+
+priv fn der_wrap(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 6)
+    der_put(mut out, tag, body)
+    out
+}
+
+priv fn push_two(mut out: Vec<u8>, v: u64) {
+    out.push('0' + (v / 10 % 10).to_u8())
+    out.push('0' + (v % 10).to_u8())
+}
+
+priv fn der_put_time(mut out: Vec<u8>, unix_s: u64) {
+    let date = std.time.civil_from_days((unix_s / 86400).to_i64())
+    let year = date.year.to_u64()
+    let text: Vec<u8> = []
+    let utc = unix_s < UTC_TIME_END_S
+    if !utc { push_two(mut text, year / 100) }
+    push_two(mut text, year % 100)
+    push_two(mut text, date.month.to_u64())
+    push_two(mut text, date.day.to_u64())
+    let s = unix_s % 86400
+    push_two(mut text, s / 3600)
+    push_two(mut text, s / 60 % 60)
+    push_two(mut text, s % 60)
+    text.push('Z')
+    der_put(mut out, if utc { 0x17 } else { 0x18 }, text)
+}
+
+/// The SubjectPublicKeyInfo of a P-256 key.
+priv fn p256_spki(scalar: [u8; 32]) -> Vec<u8> {
+    let alg: Vec<u8> = []
+    der_put(mut alg, DER_OID_TAG, OID_EC_KEY)
+    der_put(mut alg, DER_OID_TAG, OID_P256)
+    let bits: [u8; 66] = [0; 66]
+    tls.p256_public_into(scalar, mut bits[1..66])
+    let body = der_wrap(DER_SEQ, alg)
+    der_put(mut body, DER_BITS, bits)
+    der_wrap(DER_SEQ, body)
+}
+
+/// The extension's SignedKey: the host's public key and its signature over the certificate's.
+priv fn signed_key(key: p2p.peer.Keypair, spki: [u8]) -> Vec<u8> fails { Error } {
+    let signature = key.sign(host_message(spki)) catch { _ => fail Error.Local }
+    let body: Vec<u8> = []
+    der_put(mut body, DER_OCTETS, key.public_key().to_proto())
+    der_put(mut body, DER_OCTETS, signature)
+    der_wrap(DER_SEQ, body)
+}
+
+priv fn host_message(spki: [u8]) -> Vec<u8> {
+    let message: Vec<u8> = std.bytes.of_str(SIGN_PREFIX)
+    message.push_bytes(spki)
+    message
+}
+
+priv fn certificate_new(key: p2p.peer.Keypair, scalar: [u8; 32], seed: [u8; 32], unix_s: u64) -> Vec<u8> fails { Error } {
+    let spki = p256_spki(scalar)
+    let extension: Vec<u8> = []
+    der_put(mut extension, DER_OID_TAG, OID_LIBP2P)
+    der_put(mut extension, DER_OCTETS, signed_key(key, spki)?)
+    certificate_with(scalar, seed, unix_s, spki, der_wrap(DER_SEQ, extension))
+}
+
+/// The certificate itself, given the encoded Extensions. A positive 8-byte serial, and one
+/// serialNumber attribute as issuer and subject, since an issuer may not be empty (RFC 5280
+/// §4.1.2.4); our extension comes first.
+priv fn certificate_with(scalar: [u8; 32], seed: [u8; 32], unix_s: u64, spki: [u8], extensions: [u8]) -> Vec<u8> {
+    let now = std.num.min(unix_s, CLOCK_MAX_S)
+    let random: [u8; 16] = [0; 16]
+    tls.hkdf_expand_label(tls.HashAlg.Sha256, seed, "p2p cert serial", "", mut random)
+    random[0] = random[0] & 0x3f | 0x40
+    random[8] = random[8] & 0x3f
+
+    let sig_alg = der_wrap(DER_SEQ, der_wrap(DER_OID_TAG, OID_ECDSA_SHA256))
+    let attribute: Vec<u8> = []
+    der_put(mut attribute, DER_OID_TAG, OID_NAME_SERIAL)
+    let digits: Vec<u8> = []
+    digits.push_u64(std.bytes.load_u64_be(random, 8))
+    der_put(mut attribute, DER_PRINTABLE, digits)
+    let name = der_wrap(DER_SEQ, der_wrap(DER_SET_TAG, der_wrap(DER_SEQ, attribute)))
+    let validity: Vec<u8> = []
+    der_put_time(mut validity, if now > VALID_BEFORE_S { now - VALID_BEFORE_S } else { 0 })
+    der_put_time(mut validity, now + VALID_FOR_S)
+
+    let tbs: Vec<u8> = []
+    der_put(mut tbs, tls.der_context(0, true), der_wrap(DER_INT, [2]))
+    der_put(mut tbs, DER_INT, random[0..8])
+    tbs.push_bytes(sig_alg)
+    tbs.push_bytes(name)
+    der_put(mut tbs, DER_SEQ, validity)
+    tbs.push_bytes(name)
+    tbs.push_bytes(spki)
+    der_put(mut tbs, tls.der_context(3, true), der_wrap(DER_SEQ, extensions))
+
+    let body = der_wrap(DER_SEQ, tbs)
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(tls.HashAlg.Sha256, body, mut digest)
+    let signature: Vec<u8> = [0]
+    signature.push_bytes(tls.ecdsa_p256_sign(scalar, digest))
+    body.push_bytes(sig_alg)
+    der_put(mut body, DER_BITS, signature)
+    der_wrap(DER_SEQ, body)
+}
+
+// ---- judging the peer's ----
+
+/// Who a certificate proves the peer to be.
+@derive(Eq, Show)
+pub struct Peer { pub key: p2p.peer.PublicKey, pub id: p2p.peer.PeerId }
+
+/// Applies every libp2p check to the peer's one certificate and answers who it proves. For a
+/// transport whose TLS library does the handshake. That library must still check that the peer
+/// sent exactly one certificate and signed the handshake with its key, and the caller must
+/// compare `id` with the peer it meant to reach.
+pub fn verify_peer_certificate(der: [u8], unix_s: u64) -> Peer fails { CertFault } {
+    let c = PeerCertificate.verify(der, unix_s)?
+    let id = c.peer_id()
+    Peer { key: c.host, id }
+}
+
+/// A peer certificate that passed every check.
+pub struct PeerCertificate {
+    /// The host key it authenticates.
+    pub host: p2p.peer.PublicKey
+    priv der: Vec<u8>
+    /// The certificate's own key, as ranges of `der`.
+    priv leaf: tls.PublicKey
+}
+
+/// The peer ID the certificate proves.
+pub fn PeerCertificate.peer_id(c: PeerCertificate) -> p2p.peer.PeerId { c.host.peer_id() }
+
+/// Applies every check of specs/tls/tls.md to one certificate: strict DER, v3, no unique IDs, valid
+/// at `unix_s`, no unknown critical extension, exactly one libp2p extension, signed by its own
+/// key, that key signed by the host key. Signatures are checked last, cheapest refusal first.
+pub fn PeerCertificate.verify(der: [u8], unix_s: u64) -> PeerCertificate fails { CertFault } {
+    let c = try { certificate_read(der)? } catch {
+        tls.BadDer { .. } => fail CertFault.BadEncoding
+        e => fail e
+    }
+    let now = std.num.min(unix_s, CLOCK_MAX_S).to_i64()
+    if now < c.not_before { fail .NotYetValid }
+    if now > c.not_after { fail .Expired }
+    tls.verify_signature(c.sig_alg, c.leaf, der, span_of(der, c.tbs), span_of(der, c.signature)) catch {
+        tls.BadSignature { .. } => fail CertFault.BadSelfSignature
+    }
+    PeerCertificate { host: host_of(der, c)?, der: std.slice.to_vec(der), leaf: c.leaf }
+}
+
+/// The host key in the extension, once its signature over the certificate's key is checked.
+priv fn host_of(der: [u8], c: CertParts) -> p2p.peer.PublicKey fails { CertFault } {
+    let host = p2p.peer.PublicKey.from_proto(span_of(der, c.host_key)) catch { _ => fail CertFault.BadHostKey }
+    if !host.verify(host_message(span_of(der, c.spki)), span_of(der, c.host_signature)) { fail .BadHostSignature }
+    host
+}
+
+/// Checks a CertificateVerify signature by the certificate's key. `scheme` must be one this side
+/// offered, fit the key, and be allowed in a handshake (RFC 8446 §4.4.3).
+priv fn peer_check_signature(c: PeerCertificate, scheme: u16, message: [u8], signature: [u8]) fails { Error } {
+    let s = tls.SigScheme.from_code(scheme) ?? fail broken(.BadSignatureScheme)
+    // `from_code` also knows rsa_pss_pss_*, never offered, but no key `read_leaf_key` takes fits one.
+    if !s.takes(c.leaf) { fail broken(.BadSignatureScheme) }
+    tls.verify_signature(s.alg(), c.leaf, c.der, message, signature) catch {
+        tls.BadSignature { .. } => fail broken(.BadCertificateVerify)
+    }
+}
+
+/// The parts of a certificate the checks read, as ranges of its DER.
+priv struct CertParts {
+    tbs: std.bytes.Span
+    sig_alg: tls.SigAlg
+    signature: std.bytes.Span
+    not_before: i64
+    not_after: i64
+    spki: std.bytes.Span
+    leaf: tls.PublicKey
+    host_key: std.bytes.Span
+    host_signature: std.bytes.Span
+}
+
+priv fn span_of(src: [u8], s: std.bytes.Span) -> [u8] {
+    src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}
+
+priv fn next_is(r: tls.DerReader, der: [u8], tag: u8) -> bool {
+    if r.peek(der) is .Some(next) { next == tag } else { false }
+}
+
+priv fn certificate_read(der: [u8]) -> CertParts fails { CertFault, tls.BadDer } {
+    if der.len() > MAX_MESSAGE { fail CertFault.BadEncoding }
+    let top = tls.DerReader.new(der)
+    let whole = top.expect(der, DER_SEQ)?
+    top.finish()?
+    let outer = top.enter(whole)?
+    let tbs = outer.expect(der, DER_SEQ)?
+    let outer_alg = outer.expect(der, DER_SEQ)?
+    let signature = tls.der_bits(der, outer.expect(der, DER_BITS)?)?
+    outer.finish()?
+    if signature.unused != 0 || signature.bytes.len == 0 { fail CertFault.BadEncoding }
+
+    let r = outer.enter(tbs)?
+    if !next_is(r, der, tls.der_context(0, true)) { fail CertFault.NotVersion3 }
+    let wrap = r.next(der)?
+    let version = r.enter(wrap)?
+    if tls.der_u64(der, version.expect(der, DER_INT)?)? != 2 { fail CertFault.NotVersion3 }
+    version.finish()?
+    // Nothing reads the serial number: any canonical INTEGER of RFC 5280's size will do.
+    let serial = tls.der_int(der, r.expect(der, DER_INT)?)?
+    if serial.len > 21 { fail CertFault.BadEncoding }
+    let inner_alg = r.expect(der, DER_SEQ)?
+    // The two copies must agree, or the signed one says something else (§4.1.1.2).
+    if !span_of(der, inner_alg.whole).eq(span_of(der, outer_alg.whole)) { fail CertFault.UnsupportedSignature }
+    let sig_alg = read_sig_alg(r, der, inner_alg)?
+    // The names carry no meaning and may be empty, as rust-libp2p's and js-libp2p's are.
+    let _issuer = r.expect(der, DER_SEQ)?
+    let validity = r.expect(der, DER_SEQ)?
+    let times = r.enter(validity)?
+    let not_before = tls.der_time(der, times.next(der)?)?
+    let not_after = tls.der_time(der, times.next(der)?)?
+    times.finish()?
+    let _subject = r.expect(der, DER_SEQ)?
+    let spki = r.expect(der, DER_SEQ)?
+    let leaf = read_leaf_key(r, der, spki)?
+    if next_is(r, der, tls.der_context(1, false)) || next_is(r, der, tls.der_context(2, false)) { fail CertFault.UniqueId }
+    if !next_is(r, der, tls.der_context(3, true)) { fail CertFault.MissingHostKey }
+    let extensions = r.next(der)?
+    let list_wrap = r.enter(extensions)?
+    r.finish()?
+    let list_item = list_wrap.expect(der, DER_SEQ)?
+    list_wrap.finish()?
+    let signed = read_extensions(list_wrap.enter(list_item)?, der)?
+    CertParts {
+        tbs: tbs.whole, sig_alg, signature: signature.bytes, not_before, not_after,
+        spki: spki.whole, leaf, host_key: signed.0, host_signature: signed.1,
+    }
+}
+
+/// Finds the libp2p extension and answers its SignedKey. Every extension is checked for grammar,
+/// none may appear twice (§4.2), and only ours may be critical.
+priv fn read_extensions(move list: tls.DerReader, der: [u8]) -> (std.bytes.Span, std.bytes.Span) fails { CertFault, tls.BadDer } {
+    let found: Option<(std.bytes.Span, std.bytes.Span)> = .None
+    let seen: Vec<std.bytes.Span> = []
+    while !list.done() {
+        if seen.len() == MAX_EXTENSIONS { fail CertFault.BadEncoding }
+        let item = list.expect(der, DER_SEQ)?
+        let fields = list.enter(item)?
+        let oid = tls.der_oid(der, fields.expect(der, DER_OID_TAG)?)?
+        let critical = false
+        if next_is(fields, der, 0x01) {
+            // DER leaves the default, FALSE, out (X.690 §11.5).
+            critical = tls.der_bool(der, fields.next(der)?)?
+            if !critical { fail CertFault.BadEncoding }
+        }
+        let value = fields.expect(der, DER_OCTETS)?
+        fields.finish()?
+        let name = span_of(der, oid)
+        for s in seen { if span_of(der, s).eq(name) { fail CertFault.BadEncoding } }
+        seen.push(oid)
+        if name.eq(OID_LIBP2P) {
+            found = .Some(try { read_signed_key(fields.over(value.body)?, der)? } catch {
+                tls.BadDer { .. } => fail CertFault.BadHostKey
+            })
+        } else if critical {
+            fail CertFault.UnknownCriticalExtension
+        }
+    }
+    found ?? fail CertFault.MissingHostKey
+}
+
+/// SignedKey ::= SEQUENCE { publicKey OCTET STRING, signature OCTET STRING }
+priv fn read_signed_key(move r: tls.DerReader, der: [u8]) -> (std.bytes.Span, std.bytes.Span) fails { tls.BadDer } {
+    let item = r.expect(der, DER_SEQ)?
+    r.finish()?
+    let fields = r.enter(item)?
+    let key = fields.expect(der, DER_OCTETS)?
+    let signature = fields.expect(der, DER_OCTETS)?
+    fields.finish()?
+    (key.body, signature.body)
+}
+
+/// Reads an AlgorithmIdentifier that names a signature this package verifies.
+priv fn read_sig_alg(r: tls.DerReader, der: [u8], item: tls.DerItem) -> tls.SigAlg fails { CertFault, tls.BadDer } {
+    let fields = r.enter(item)?
+    let oid = span_of(der, tls.der_oid(der, fields.expect(der, DER_OID_TAG)?)?)
+    if oid.eq(OID_ED25519) {
+        fields.finish()?
+        return tls.SigAlg.Ed25519
+    }
+    if oid.len() == 8 && oid[0..7].eq(OID_ECDSA_SHA256[0..7]) {
+        fields.finish()?
+        // Matched as they are, without arithmetic: the peer chose this byte.
+        let hash: tls.HashAlg = match oid[7] {
+            2 => .Sha256
+            3 => .Sha384
+            4 => .Sha512
+            _ => fail CertFault.UnsupportedSignature
+        }
+        return tls.SigAlg.Ecdsa { hash }
+    }
+    if oid.len() == 9 && oid[0..8].eq(OID_PKCS1) {
+        if oid[8] == 10 { return tls.SigAlg.RsaPss { hash: read_pss_params(fields, der)? } }
+        let hash: tls.HashAlg = match oid[8] {
+            11 => .Sha256
+            12 => .Sha384
+            13 => .Sha512
+            _ => fail CertFault.UnsupportedSignature
+        }
+        // NULL parameters (RFC 4055 §5).
+        tls.der_null(der, fields.expect(der, 0x05)?)?
+        fields.finish()?
+        return tls.SigAlg.RsaPkcs1 { hash }
+    }
+    fail CertFault.UnsupportedSignature
+}
+
+/// AlgorithmIdentifier of a SHA-2 hash, its parameters absent or NULL (RFC 4055 §2.1).
+priv fn read_sha2(mut r: tls.DerReader, der: [u8]) -> tls.HashAlg fails { CertFault, tls.BadDer } {
+    let item = r.expect(der, DER_SEQ)?
+    let fields = r.enter(item)?
+    let oid = span_of(der, tls.der_oid(der, fields.expect(der, DER_OID_TAG)?)?)
+    if !fields.done() { tls.der_null(der, fields.expect(der, 0x05)?)? }
+    fields.finish()?
+    if oid.len() != 9 || !oid[0..8].eq(OID_SHA2) { fail CertFault.UnsupportedSignature }
+    match oid[8] {
+        1 => .Sha256
+        2 => .Sha384
+        3 => .Sha512
+        _ => fail CertFault.UnsupportedSignature
+    }
+}
+
+/// RSASSA-PSS-params (RFC 4055 §3.1): one SHA-2 hash for the digest and MGF1, and a salt as long.
+/// Left-out fields would mean SHA-1.
+priv fn read_pss_params(move r: tls.DerReader, der: [u8]) -> tls.HashAlg fails { CertFault, tls.BadDer } {
+    let item = r.expect(der, DER_SEQ)?
+    r.finish()?
+    let fields = r.enter(item)?
+    if !next_is(fields, der, tls.der_context(0, true)) { fail CertFault.UnsupportedSignature }
+    let hash_item = fields.next(der)?
+    let hash_field = fields.enter(hash_item)?
+    let hash = read_sha2(mut hash_field, der)?
+    hash_field.finish()?
+    if !next_is(fields, der, tls.der_context(1, true)) { fail CertFault.UnsupportedSignature }
+    let mgf_item = fields.next(der)?
+    let mgf_field = fields.enter(mgf_item)?
+    let mgf_seq = mgf_field.expect(der, DER_SEQ)?
+    mgf_field.finish()?
+    let mgf = mgf_field.enter(mgf_seq)?
+    let oid = span_of(der, tls.der_oid(der, mgf.expect(der, DER_OID_TAG)?)?)
+    if oid.len() != 9 || !oid[0..8].eq(OID_PKCS1) || oid[8] != 8 { fail CertFault.UnsupportedSignature }
+    if read_sha2(mut mgf, der)? != hash { fail CertFault.UnsupportedSignature }
+    mgf.finish()?
+    if !next_is(fields, der, tls.der_context(2, true)) { fail CertFault.UnsupportedSignature }
+    let salt_item = fields.next(der)?
+    let salt = fields.enter(salt_item)?
+    if tls.der_u64(der, salt.expect(der, DER_INT)?)? != hash.len() { fail CertFault.UnsupportedSignature }
+    salt.finish()?
+    // trailerField has one value, its default, which DER leaves out.
+    fields.finish()?
+    hash
+}
+
+/// Reads the certificate's own key: P-256, P-384, Ed25519, or RSA of 2048 to 8192 bits.
+priv fn read_leaf_key(r: tls.DerReader, der: [u8], spki: tls.DerItem) -> tls.PublicKey fails { CertFault, tls.BadDer } {
+    let fields = r.enter(spki)?
+    let alg_item = fields.expect(der, DER_SEQ)?
+    let bits = tls.der_bits(der, fields.expect(der, DER_BITS)?)?
+    fields.finish()?
+    if bits.unused != 0 { fail CertFault.BadEncoding }
+    let key = span_of(der, bits.bytes)
+    let alg = fields.enter(alg_item)?
+    let oid = span_of(der, tls.der_oid(der, alg.expect(der, DER_OID_TAG)?)?)
+    if oid.eq(OID_EC_KEY) {
+        // Only a named curve: explicit parameters are a different, forgeable thing.
+        if !next_is(alg, der, DER_OID_TAG) { fail CertFault.UnsupportedKey }
+        let curve = span_of(der, tls.der_oid(der, alg.next(der)?)?)
+        alg.finish()?
+        if curve.eq(OID_P256) && tls.ec_point_valid(tls.Curve.P256, key) { return tls.PublicKey.P256 { point: bits.bytes } }
+        if curve.eq(OID_P384) && tls.ec_point_valid(tls.Curve.P384, key) { return tls.PublicKey.P384 { point: bits.bytes } }
+        fail CertFault.UnsupportedKey
+    }
+    if oid.eq(OID_ED25519) {
+        alg.finish()?
+        if key.len() != 32 { fail CertFault.UnsupportedKey }
+        return tls.PublicKey.Ed25519 { key: bits.bytes }
+    }
+    if oid.len() == 9 && oid[0..8].eq(OID_PKCS1) && oid[8] == 1 {
+        tls.der_null(der, alg.expect(der, 0x05)?)?
+        alg.finish()?
+        let body = fields.over(bits.bytes)?
+        let seq = body.expect(der, DER_SEQ)?
+        body.finish()?
+        let parts = body.enter(seq)?
+        let n = tls.der_uint(der, parts.expect(der, DER_INT)?)?
+        let e = tls.der_uint(der, parts.expect(der, DER_INT)?)?
+        parts.finish()?
+        if !tls.rsa_key_ok(span_of(der, n), span_of(der, e)) { fail CertFault.UnsupportedKey }
+        return tls.PublicKey.Rsa { n, e, form: tls.RsaForm.Rsae }
+    }
+    fail CertFault.UnsupportedKey
+}

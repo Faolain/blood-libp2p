@@ -1,0 +1,339 @@
+/// NIST P-521 (FIPS 186-5, SEC 2 §2.6.1) ECDSA, which neither `std.crypto` nor `tls` has.
+///
+/// It is built like secp256k1.blood: homogeneous projective points and the complete formulas of Renes, Costello and Batina (2015,
+/// algorithms 4 and 6 for a = -3), so no input needs a special case. Signing walks a fixed number of 4-bit windows and reads the whole
+/// table for each.
+///
+/// The prime is 2^521 - 1, so what overflows 521 bits is added at the bottom again. A field number is nine limbs with a value from 0 to p,
+/// where p stands for zero too; `p521_least` settles that before a number is compared or leaves. Scalars are in Montgomery form, as there.
+namespace p2p.peer
+
+priv const P521_P: [u64; 9] = [
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x1ff,
+]
+priv const P521_N: [u64; 9] = [
+    0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x1ff,
+]
+priv const P521_N_RR: [u64; 9] = [
+    0x137cd04dcf15dd04, 0xf707badce5547ea3, 0x12a78d38794573ff, 0xd3721ef557f75e06, 0xdd6e23d82e49c7db,
+    0xcff3d142b7756e3e, 0x5bcc6d61a8e567bc, 0x2d8e03d1492d0d45, 0x3d,
+]
+/// The curve's `b`, and the generator.
+priv const P521_B: [u64; 9] = [
+    0xef451fd46b503f00, 0x3573df883d2c34f1, 0x1652c0bd3bb1bf07, 0x56193951ec7e937b, 0xb8b489918ef109e1,
+    0xa2da725b99b315f3, 0x929a21a0b68540ee, 0x953eb9618e1c9a1f, 0x51,
+]
+priv const P521_GX: [u64; 9] = [
+    0xf97e7e31c2e5bd66, 0x3348b3c1856a429b, 0xfe1dc127a2ffa8de, 0xa14b5e77efe75928, 0xf828af606b4d3dba,
+    0x9c648139053fb521, 0x9e3ecb662395b442, 0x858e06b70404e9cd, 0xc6,
+]
+priv const P521_GY: [u64; 9] = [
+    0x88be94769fd16650, 0x353c7086a272c240, 0xc550b9013fad0761, 0x97ee72995ef42640, 0x17afbd17273e662c,
+    0x98f54449579b4468, 0x5c8a5fb42c7d1bd9, 0x39296a789a3bc004, 0x118,
+]
+priv const P521_ONE: [u64; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const P521_N_INV: u64 = limb_n0inv(0xbb6fb71e91386409)
+/// The nine bits of the highest limb
+priv const P521_TOP: u64 = 0x1ff
+
+/// Bytes of a coordinate and of a scalar.
+priv const P521_SIZE: u64 = 66
+/// 4-bit windows in 521 bits
+priv const P521_WINDOWS: u64 = 131
+
+@derive(Copy)
+priv struct P521Point { x: [u64; 9], y: [u64; 9], z: [u64; 9] }
+
+/// `x + y`, for sums below 2^522 - 1.
+@inline
+priv fn p521_fold(x: [u64; 9], y: [u64; 9]) -> [u64; 9] {
+    let out: [u64; 9] = [0; 9]
+    let carry: u64 = 0
+    for i in 0u64..9 {
+        let (lo, over) = std.crypto.ct_add_carry_u64(x[i], y[i], carry)
+        out[i] = lo
+        carry = over
+    }
+    carry = out[8] >> 9
+    out[8] = out[8] & P521_TOP
+    for i in 0u64..9 {
+        let (lo, over) = std.crypto.ct_add_carry_u64(out[i], 0, carry)
+        out[i] = lo
+        carry = over
+    }
+    out
+}
+
+priv fn p521_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let t: [u64; 18] = [0; 18]
+    for i in 0u64..9 {
+        let carry: u64 = 0
+        for j in 0u64..9 {
+            let (lo, hi) = limb_mac(t[i + j], a[i], b[j], carry)
+            t[i + j] = lo
+            carry = hi
+        }
+        t[i + 9] = carry
+    }
+    let low: [u64; 9] = [0; 9]
+    let high: [u64; 9] = [0; 9]
+    for i in 0u64..9 {
+        low[i] = t[i]
+        high[i] = (t[i + 8] >> 9) | (t[i + 9] << 55)
+    }
+    low[8] = low[8] & P521_TOP
+    p521_fold(low, high)
+}
+
+priv fn p521_add(a: [u64; 9], b: [u64; 9]) -> [u64; 9] { p521_fold(a, b) }
+
+/// `a - b` is `a` and the complement of `b`, which is p - b.
+priv fn p521_sub(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let not: [u64; 9] = b
+    for i in 0u64..9 { not[i] = b[i] ^ P521_P[i] }
+    p521_fold(a, not)
+}
+
+/// The one form below p.
+priv fn p521_least(a: [u64; 9]) -> [u64; 9] {
+    let out: [u64; 9] = a
+    limbs_trim(mut out, 0, P521_P)
+    out
+}
+
+priv fn p521_triple(a: [u64; 9]) -> [u64; 9] { p521_add(p521_add(a, a), a) }
+
+/// `a * b / 2^576 mod n`.
+priv fn p521_scalar_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let out: [u64; 9] = [0; 9]
+    let t: [u64; 11] = [0; 11]
+    mont_mul(mut out, a, b, P521_N, P521_N_INV, mut t)
+    out
+}
+
+/// `1 / a`, as the power a^(p - 2). All bits of p - 2 but the second are set.
+priv fn p521_invert(a: [u64; 9]) -> [u64; 9] {
+    let acc: [u64; 9] = a
+    for i in 1u64..521 {
+        acc = p521_mul(acc, acc)
+        if i != 519 { acc = p521_mul(acc, a) }
+    }
+    acc
+}
+
+/// The same mod n, in Montgomery form.
+priv fn p521_scalar_invert(a: [u64; 9]) -> [u64; 9] {
+    let exp: [u64; 9] = P521_N
+    exp[0] -= 2
+    let acc: [u64; 9] = a
+    for i in 1u64..521 {
+        let bit = 520 - i
+        acc = p521_scalar_mul(acc, acc)
+        if (exp[bit / 64] >> (bit % 64)) & 1 == 1 { acc = p521_scalar_mul(acc, a) }
+    }
+    acc
+}
+
+priv fn p521_identity() -> P521Point { P521Point { x: [0; 9], y: P521_ONE, z: [0; 9] } }
+
+priv fn p521_generator() -> P521Point { P521Point { x: P521_GX, y: P521_GY, z: P521_ONE } }
+
+/// The end of both formulas, from X1 X2, Y1 Y2 and Z1 Z2 and the sums X1 Y2 + X2 Y1, Y1 Z2 + Y2 Z1 and X1 Z2 + X2 Z1.
+priv fn p521_join(xx: [u64; 9], yy: [u64; 9], zz: [u64; 9], xy: [u64; 9], yz: [u64; 9], xz: [u64; 9]) -> P521Point {
+    let w = p521_triple(p521_sub(xz, p521_mul(P521_B, zz)))
+    let dif = p521_sub(yy, w)
+    let sum = p521_add(yy, w)
+    let zz3 = p521_triple(zz)
+    let u = p521_triple(p521_sub(p521_sub(p521_mul(P521_B, xz), zz3), xx))
+    let v = p521_sub(p521_triple(xx), zz3)
+    P521Point {
+        x: p521_sub(p521_mul(xy, sum), p521_mul(yz, u))
+        y: p521_add(p521_mul(sum, dif), p521_mul(v, u))
+        z: p521_add(p521_mul(yz, dif), p521_mul(xy, v))
+    }
+}
+
+priv fn p521_point_add(p: P521Point, q: P521Point) -> P521Point {
+    let xx = p521_mul(p.x, q.x)
+    let yy = p521_mul(p.y, q.y)
+    let zz = p521_mul(p.z, q.z)
+    let xy = p521_sub(p521_mul(p521_add(p.x, p.y), p521_add(q.x, q.y)), p521_add(xx, yy))
+    let yz = p521_sub(p521_mul(p521_add(p.y, p.z), p521_add(q.y, q.z)), p521_add(yy, zz))
+    let xz = p521_sub(p521_mul(p521_add(p.x, p.z), p521_add(q.x, q.z)), p521_add(xx, zz))
+    p521_join(xx, yy, zz, xy, yz, xz)
+}
+
+priv fn p521_point_double(p: P521Point) -> P521Point {
+    let xy = p521_mul(p.x, p.y)
+    let yz = p521_mul(p.y, p.z)
+    let xz = p521_mul(p.x, p.z)
+    p521_join(p521_mul(p.x, p.x), p521_mul(p.y, p.y), p521_mul(p.z, p.z), p521_add(xy, xy), p521_add(yz, yz), p521_add(xz, xz))
+}
+
+/// The multiples 0..16 of `p`.
+priv fn p521_table(p: P521Point) -> [P521Point; 16] {
+    let tab: [P521Point; 16] = [p521_identity(); 16]
+    for i in 1u64..16 { tab[i] = p521_point_add(tab[i - 1], p) }
+    tab
+}
+
+/// `tab[digit]`, reading every entry.
+priv fn p521_select(tab: [P521Point; 16], digit: u64) -> P521Point {
+    let out = P521Point { x: [0; 9], y: [0; 9], z: [0; 9] }
+    for i in 0u64..16 {
+        let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(i ^ digit))
+        for j in 0u64..9 {
+            out.x[j] = out.x[j] | (tab[i].x[j] & mask)
+            out.y[j] = out.y[j] | (tab[i].y[j] & mask)
+            out.z[j] = out.z[j] | (tab[i].z[j] & mask)
+        }
+    }
+    out
+}
+
+priv fn p521_point_wipe(mut p: P521Point) {
+    limbs_wipe(mut p.x)
+    limbs_wipe(mut p.y)
+    limbs_wipe(mut p.z)
+}
+
+priv fn p521_digit(k: [u64; 9], bit: u64) -> u64 { (k[bit / 64] >> (bit % 64)) & 15 }
+
+/// `k * p` for a secret `k` below 2^524: four doublings, one table scan and one complete addition for each window, whatever `k` is.
+priv fn p521_point_mul(k: [u64; 9], p: P521Point) -> P521Point {
+    let tab = p521_table(p)
+    let acc = p521_identity()
+    for i in 1..=P521_WINDOWS {
+        for _ in 0u64..4 { acc = p521_point_double(acc) }
+        let pick = p521_select(tab, p521_digit(k, 4 * (P521_WINDOWS - i)))
+        acc = p521_point_add(acc, pick)
+        p521_point_wipe(mut pick)
+    }
+    acc
+}
+
+/// `a * G + b * q` for public `a` and `b`.
+priv fn p521_point_mul2(a: [u64; 9], b: [u64; 9], q: P521Point) -> P521Point {
+    let g_tab = p521_table(p521_generator())
+    let q_tab = p521_table(q)
+    let acc = p521_identity()
+    for i in 1..=P521_WINDOWS {
+        for _ in 0u64..4 { acc = p521_point_double(acc) }
+        let bit = 4 * (P521_WINDOWS - i)
+        acc = p521_point_add(acc, g_tab[p521_digit(a, bit)])
+        acc = p521_point_add(acc, q_tab[p521_digit(b, bit)])
+    }
+    acc
+}
+
+/// The affine x and y, below p. `p` is not the identity.
+priv fn p521_affine(p: P521Point) -> P521Point {
+    let zi = p521_invert(p.z)
+    P521Point { x: p521_least(p521_mul(p.x, zi)), y: p521_least(p521_mul(p.y, zi)), z: P521_ONE }
+}
+
+/// Whether `d` is a private scalar, 1 <= d < n.
+priv fn p521_scalar_valid(d: [u8]) -> bool requires d.len == 66 {
+    let k: [u64; 9] = [0; 9]
+    limbs_load(mut k, d)
+    let ok = limbs_less(k, P521_N) & (limbs_zero(k) ^ 1)
+    limbs_wipe(mut k)
+    ok == 1
+}
+
+/// The 133-byte point 0x04 || X || Y of the public key for `d`, which `p521_scalar_valid` accepts.
+priv fn p521_public(d: [u8]) -> [u8; 133] requires d.len == 66 {
+    let k: [u64; 9] = [0; 9]
+    limbs_load(mut k, d)
+    let p = p521_point_mul(k, p521_generator())
+    limbs_wipe(mut k)
+    let at = p521_affine(p)
+    p521_point_wipe(mut p)
+    let out: [u8; 133] = [0; 133]
+    out[0] = 0x04
+    limbs_store(at.x, mut out[1..67])
+    limbs_store(at.y, mut out[67..133])
+    out
+}
+
+/// Reads 0x04 || X || Y. `.None` for any other form, a coordinate not below p, or a point off the curve.
+priv fn p521_point_read(src: [u8]) -> Option<P521Point> {
+    if src.len != 133 || src[0] != 0x04 { return .None }
+    let x: [u64; 9] = [0; 9]
+    let y: [u64; 9] = [0; 9]
+    limbs_load(mut x, src[1..67])
+    limbs_load(mut y, src[67..133])
+    if limbs_less(x, P521_P) == 0 || limbs_less(y, P521_P) == 0 { return .None }
+    let rhs = p521_add(p521_sub(p521_mul(p521_mul(x, x), x), p521_triple(x)), P521_B)
+    if p521_least(p521_mul(y, y)) != p521_least(rhs) { return .None }
+    .Some(P521Point { x, y, z: P521_ONE })
+}
+
+/// Verifies strict DER `sig` over a `digest` of at most 64 bytes, which is a number below n as it is. Public inputs only.
+priv fn p521_verify(point: [u8], digest: [u8], sig: [u8]) -> bool requires digest.len <= 64 {
+    let .Some(q) = p521_point_read(point) else { return false }
+    let r: [u64; 9] = [0; 9]
+    let s: [u64; 9] = [0; 9]
+    let parsed = try { ecdsa_sig_read(sig, P521_SIZE, mut r, mut s)?; true } catch { tls.BadDer { .. } => false }
+    if !parsed { return false }
+    if limbs_zero(r) == 1 || limbs_zero(s) == 1 || limbs_less(r, P521_N) == 0 || limbs_less(s, P521_N) == 0 { return false }
+    let e: [u64; 9] = [0; 9]
+    limbs_load(mut e, digest)
+    let w = p521_scalar_invert(p521_scalar_mul(s, P521_N_RR))
+    // `w` is in Montgomery form, so each product with a plain number is plain.
+    let p = p521_point_mul2(p521_scalar_mul(e, w), p521_scalar_mul(r, w), q)
+    if limbs_zero(p521_least(p.z)) == 1 { return false }
+    let x = p521_affine(p).x
+    limbs_trim(mut x, 0, P521_N)
+    x == r
+}
+
+/// Draws the next RFC 6979 candidate: 521 bits from three blocks of HMAC-SHA256.
+priv fn p521_nonce(mut gen: NonceGen, mut k: [u64; 9]) {
+    let raw: [u8; 96] = [0; 96]
+    for i in 0u64..3 {
+        nonce_next(mut gen)
+        for j in 0u64..32 { raw[32 * i + j] = gen.v[j] }
+    }
+    limbs_load(mut k, raw[0..66])
+    std.mem.volatile_zero(mut raw)
+    for i in 0u64..8 { k[i] = (k[i] >> 7) | (k[i + 1] << 57) }
+    k[8] = k[8] >> 7
+}
+
+/// Signs a SHA-256 `digest` with the private scalar `d`: RFC 6979 nonce, strict DER.
+priv fn p521_sign(d: [u8], digest: [u8; 32]) -> Vec<u8> requires d.len == 66 {
+    let key: [u64; 9] = [0; 9]
+    let k: [u64; 9] = [0; 9]
+    let e: [u64; 9] = [0; 9]
+    limbs_load(mut key, d)
+    limbs_load(mut e, digest)
+    defer limbs_wipe(mut key)
+    defer limbs_wipe(mut k)
+    let h1: [u8; 66] = [0; 66]
+    limbs_store(e, mut h1)
+    let gen = nonce_new(d, h1)
+    defer std.mem.volatile_zero(mut gen.k)
+    defer std.mem.volatile_zero(mut gen.v)
+    loop {
+        p521_nonce(mut gen, mut k)
+        // A refused candidate is thrown away, so this branch tells nothing about the one used.
+        if limbs_zero(k) == 0 && limbs_less(k, P521_N) == 1 {
+            let p = p521_point_mul(k, p521_generator())
+            let r = p521_affine(p).x
+            p521_point_wipe(mut p)
+            limbs_trim(mut r, 0, P521_N)
+            // s = (e + r d) / k: the numerator is plain, 1/k is in Montgomery form.
+            let num = p521_scalar_mul(r, p521_scalar_mul(key, P521_N_RR))
+            limbs_add_mod(mut num, e, P521_N)
+            let ki = p521_scalar_invert(p521_scalar_mul(k, P521_N_RR))
+            let s = p521_scalar_mul(num, ki)
+            limbs_wipe(mut num)
+            limbs_wipe(mut ki)
+            if limbs_zero(r) == 0 && limbs_zero(s) == 0 { return ecdsa_sig_write(r, s) }
+        }
+        nonce_step(mut gen, 0, [], [])
+    }
+}

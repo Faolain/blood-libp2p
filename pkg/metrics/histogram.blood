@@ -1,0 +1,62 @@
+/// Counts of values by size, with bounds that are fixed at the start: its memory never grows.
+namespace p2p.metrics
+
+@derive(Eq, Show)
+pub struct Histogram {
+    /// The upper end of each bucket, rising. Whatever is above the last one counts only towards the total.
+    priv bounds: Vec<f64>
+    /// One more than there are bounds
+    priv counts: Vec<u64>
+    priv sum: f64 = 0.0
+}
+
+/// Bounds that don't rise, or aren't numbers, are left out.
+pub fn Histogram.new(bounds: [f64]) -> Histogram {
+    let kept: Vec<f64> = []
+    for b in bounds {
+        if b - b == 0.0 && (kept.is_empty() || b > kept[kept.len() - 1]) { kept.push(b) }
+    }
+    let counts: Vec<u64> = [0 for _ in 0..kept.len() + 1]
+    Histogram { bounds: kept, counts }
+}
+
+/// `n` bounds, each `factor` times the one before
+pub fn exponential(start: f64, factor: f64, n: u64) -> Vec<f64> {
+    let (out, at): (Vec<f64>, f64) = ([], start)
+    for _ in 0..n {
+        out.push(at)
+        at = at * factor
+    }
+    out
+}
+
+/// Counts a value. What isn't a number is left out.
+pub fn Histogram.observe(mut h: Histogram, x: f64) {
+    if x != x { return }
+    let (lo, hi): (u64, u64) = (0, h.bounds.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if x <= h.bounds[mid] { hi = mid } else { lo = mid + 1 }
+    }
+    h.counts[lo] += 1
+    h.sum = h.sum + x
+}
+
+pub fn Histogram.total(h: Histogram) -> u64 {
+    let n: u64 = 0
+    for c in h.counts { n += c }
+    n
+}
+
+pub fn Histogram.sum(h: Histogram) -> f64 { h.sum }
+
+/// Each upper bound with the number of values up to it, the way Prometheus wants them. The last, for infinity, is
+/// [[Histogram.total]].
+pub fn Histogram.cumulative(h: Histogram) -> Vec<(f64, u64)> {
+    let (out, n): (Vec<(f64, u64)>, u64) = ([], 0)
+    for i in 0..h.bounds.len() {
+        n += h.counts[i]
+        out.push((h.bounds[i], n))
+    }
+    out
+}

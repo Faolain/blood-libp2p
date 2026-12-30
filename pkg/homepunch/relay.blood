@@ -1,0 +1,68 @@
+/// The machine in the middle, which both homes can reach: a relay on PORT, a second node on PORT+1 for a second
+/// opinion on where a peer is and for knocking at its door, and a STUN server on PORT+2.
+namespace p2p.homepunch
+
+priv const MAX_DATAGRAM: u64 = 2048
+/// How long one node waits before the others get their turn.
+priv const TURN_NS: u64 = 5_000_000
+
+/// Runs until SIGTERM or SIGINT.
+priv fn serve(at: std.sys.SocketAddr, seed: [u8; 32]) needs { std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let near: bool = is_near(at)
+    let relay = node_on(at, 0, seed)?
+    // A relayed connection gets the usual 128 KiB, so what the trials send can't have come through here.
+    let limit = p2p.proto.relay.Limit { duration_s: 7_200, data: 131_072 }
+    relay.serve_relay(p2p.proto.relay.Config { limit, allow_private: near, max_reservations: 256, max_reservations_per_ip: 128, max_circuits_per_peer: 32 }) catch { e => fail Stop { message: "the relay doesn't start: $e" } }
+    let second = node_on(at, 1, random_seed()?)?
+    let policy = p2p.proto.addr.DialPolicy { allow_private: near, transports: [p2p.multi.Transport.Tcp, p2p.multi.Transport.QuicV1] }
+    second.serve_autonat(p2p.proto.autonat2.Config { policy, max_wait_ns: 0 })
+    let stun = std.sys.bind_udp(anywhere(at).with_port(at.port() + 2)) catch { _ => fail Stop { message: "UDP port ${at.port() + 2} is taken" } }
+    defer std.sys.Net.close_quiet(move stun)
+    std.sys.Net.set_nonblocking(stun, true) catch { _ => fail Stop { message: "the STUN server doesn't start" } }
+    let stopping = std.sys.Signals.open([.Term, .Int]) catch { _ => fail Stop { message: "can't listen for signals" } }
+    defer { stopping.close() ?? () }
+    say("The relay is running. TCP and UDP ports ${at.port()} to ${at.port() + 2} must be open. The first person runs:\n")
+    say("    homepunch wait ${at.text()}/${relay.peer_id().to_text()}\n\nStop the relay with Ctrl-C.\n")
+    while (std.sys.Signals.try_recv(stopping) ?? .None) is .None {
+        // Nobody else sees what these two hear.
+        let _ = turn(mut relay, TURN_NS)?
+        let _ = turn(mut second, 0)?
+        answer_stun(stun)
+    }
+    leave(mut relay)?
+    leave(mut second)?
+}
+
+/// A node on all of this machine's addresses, `ahead` ports after `at`, that names `at` as its place.
+priv fn node_on(at: std.sys.SocketAddr, ahead: u16, seed: [u8; 32]) -> p2p.swarm.Node needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(seed), agent_version: AGENT.clone() }, random_seed()?) catch { _ => fail Stop { message: "can't start a node" } }
+    for way in [Way.Quic, Way.Tcp] {
+        n.listen(address(anywhere(at).with_port(at.port()), way, ahead)) catch { _ => fail Stop { message: "port ${at.port() + ahead} is taken" } }
+        n.add_external(address(at, way, ahead))
+    }
+    n
+}
+
+/// `0.0.0.0` or `::`
+priv fn anywhere(like: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if like.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+}
+
+/// Whether this is a trial within one network, where private addresses count.
+priv fn is_near(at: std.sys.SocketAddr) -> bool { !p2p.proto.addr.is_public(p2p.multi.Multiaddr.from_ip(at.ip())) }
+
+priv fn answer_stun(sock: std.os.Fd) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..64 {
+        buf.clear()
+        let .Ok(info) = (try std.sys.Net.recv_from(sock, mut buf, MAX_DATAGRAM)) else { return }
+        if stun_reply(buf.view_of()[0..info.len], info.addr) is .Some(out) { let _ = try std.sys.Net.send_to(sock, info.addr, out) }
+    }
+}
+
+/// The answer to whoever asks for its own address.
+priv fn stun_reply(b: [u8], from: std.sys.SocketAddr) -> Option<Vec<u8>> {
+    let m = p2p.ice.stun_read(b)?
+    if m.kind != p2p.ice.STUN_REQUEST { return .None }
+    .Some(p2p.ice.stun_located(p2p.ice.stun_id(b), from))
+}

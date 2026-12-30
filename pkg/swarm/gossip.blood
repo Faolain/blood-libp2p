@@ -1,0 +1,477 @@
+/// Pubsub on the node: one stream of ours to each peer for what we send, the peer's own streams for
+/// what it sends, and [[p2p.gossipsub.Router]] between them.
+namespace p2p.swarm
+
+/// Unsent bytes for one peer beyond which RPCs to it are dropped. Small ones, which carry
+/// subscriptions and mesh changes, still go until twice that much waits.
+priv const GOSSIP_QUEUE: u64 = 4_194_304
+priv const GOSSIP_SMALL: u64 = 1024
+/// Streams for pubsub one peer may have open to us: one, and more for a moment when it reconnects.
+priv const MAX_GOSSIP: u64 = 4
+/// How far the pause between tries doubles, from one heartbeat, while a peer keeps refusing our stream.
+priv const GOSSIP_DOUBLINGS: u8 = 6
+
+/// How pubsub uses connections: see [[Node.set_gossip_links]].
+@derive(Copy)
+pub struct GossipLinks {
+    /// Unsent bytes for one peer beyond which RPCs to it are dropped
+    pub queue: u64 = GOSSIP_QUEUE
+    /// Streams one peer may have open to us
+    pub inbound: u64 = MAX_GOSSIP
+    /// Also use connections whose relay limits them.
+    pub limited: bool = false
+    /// Without, pubsub uses no connection of the node, and only the guests of [[Node.host_gossip]] take part.
+    pub own: bool = true
+}
+
+/// How we stand with a peer that does pubsub, or might.
+@derive(Copy)
+priv struct GossipOut {
+    /// The stream we send on, unless it was lost and not opened again yet
+    stream: Option<StreamId>
+    /// Its protocol is agreed.
+    ready: bool
+    /// The router knows the peer. It goes on knowing it from stream to stream, because the peer won't
+    /// repeat its subscriptions when only our side changes.
+    known: bool
+    /// It has opened a stream to us.
+    heard: bool
+    /// The application carries its streams: [[Node.host_gossip]].
+    guest: bool = false
+    /// What a guest has yet to be sent of what the application was given for it
+    waiting: u64 = 0
+}
+
+priv struct Gossip {
+    router: p2p.gossipsub.Router
+    every_ns: u64
+    next_tick: u64
+    max_rpc: u64
+    /// The protocols of pubsub that we speak, best first.
+    names: Vec<str>
+    links: GossipLinks
+    out: std.SecureMap<Vec<u8>, GossipOut>
+    /// Streams that go on once [[p2p.peer.has_rare_keys]] is true
+    keyless: Vec<StreamId> = []
+}
+
+/// Turns on pubsub with the node's own key, whatever `config.key` is. `config.limits.rpc_bytes` also
+/// bounds what is kept of an RPC that is still arriving. Connected peers are
+/// told.
+pub fn Node.start_gossip(mut n: Node, move config: p2p.gossipsub.Config) fails { Error, p2p.gossipsub.ConfigError } {
+    if !n.gossip.is_empty() { fail Error.NoGossip }
+    config.key = n.cfg.key.clone()
+    let (every_ns, max_rpc): (u64, u64) = (config.heartbeat_interval, config.limits.rpc_bytes)
+    let router = p2p.gossipsub.Router.new(move config, n.rng.next_seed(), n.now, n.unix_s)?
+    let out: std.SecureMap<Vec<u8>, GossipOut> = std.SecureMap.with_key(sip_key(mut n.rng))
+    let names: Vec<str> = router.protocols()
+    n.gossip.push(Gossip { router, names, links: GossipLinks {}, every_ns, next_tick: n.now.saturating_add(every_ns), max_rpc, out })
+    count_our_topics(mut n)
+    changed(mut n)
+}
+
+/// Changes how pubsub uses connections. Best called right after [[Node.start_gossip]].
+pub fn Node.set_gossip_links(mut n: Node, links: GossipLinks) fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    n.gossip[0].links = links
+    if !links.own { n.gossip[0].names = [] }
+}
+
+/// Whether pubsub is on.
+priv fn is_gossiping(n: Node) -> bool { !n.gossip.is_empty() && has_gossipsub() }
+
+/// Whether the settings leave connection `c` to pubsub. One with limits is too small for it, and doesn't last.
+priv fn gossip_may(n: Node, c: u64) -> bool { !n.gossip.is_empty() && n.gossip[0].links.own && (n.gossip[0].links.limited || !is_limited(n, c)) }
+
+/// Receives messages of `topic` from now on. False if it did already.
+pub fn Node.subscribe(mut n: Node, topic: str) -> bool fails { Error } {
+    if !is_gossiping(n) { fail .NoGossip }
+    may_join(n, topic)?
+    let fresh: bool = n.gossip[0].router.subscribe(topic, n.now)
+    pump(mut n)
+    fresh
+}
+
+/// False if there was no subscription.
+pub fn Node.unsubscribe(mut n: Node, topic: str) -> bool fails { Error } {
+    if !is_gossiping(n) { fail .NoGossip }
+    let had: bool = n.gossip[0].router.unsubscribe(topic, n.now)
+    pump(mut n)
+    had
+}
+
+/// Sends a message to the peers of a topic, subscribed or not. It doesn't come back as an event.
+pub fn Node.publish(mut n: Node, topic: str, data: [u8]) -> p2p.gossipsub.Published fails { Error, p2p.gossipsub.PublishError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    let done: p2p.gossipsub.Published = n.gossip[0].router.publish(topic, data, n.now)?
+    pump(mut n)
+    done
+}
+
+/// Answers a `GossipValidate`. False if the message is no longer waiting.
+pub fn Node.validated(mut n: Node, id: [u8], verdict: p2p.gossipsub.Verdict) -> bool fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    let known: bool = n.gossip[0].router.validated(id, verdict, n.now)
+    pump(mut n)
+    known
+}
+
+/// How we take part in the partial messages of a topic: [[p2p.gossipsub.Router.set_partial]]. The setting
+/// `partial` of [[Node.start_gossip]] allows it. This and the next four are the router's own functions.
+pub fn Node.set_partial(mut n: Node, topic: str, mode: p2p.gossipsub.PartialMode) fails { Error, p2p.gossipsub.PartialError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    n.gossip[0].router.set_partial(topic, mode, n.now)?
+    pump(mut n)
+}
+
+/// Tells peers what we have and want of a group. How many were told at once.
+pub fn Node.offer_partial(mut n: Node, topic: str, group: [u8], metadata: [u8]) -> u64 fails { Error, p2p.gossipsub.PartialError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    let told: u64 = n.gossip[0].router.offer_partial(topic, group, metadata, n.now)?
+    pump(mut n)
+    told
+}
+
+pub fn Node.partial_peers(mut n: Node, topic: str, group: [u8]) -> Vec<p2p.gossipsub.PartialPeer> fails { Error, p2p.gossipsub.PartialError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    n.gossip[0].router.partial_peers(topic, group, n.now)?
+}
+
+pub fn Node.send_partial(mut n: Node, peer: p2p.peer.PeerId, topic: str, group: [u8], what: p2p.gossipsub.PartialSend) fails { Error, p2p.gossipsub.PartialError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    n.gossip[0].router.send_partial(peer, topic, group, what)?
+    pump(mut n)
+}
+
+/// Says what the parts of a `GossipPartial` were worth.
+pub fn Node.judge_partial(mut n: Node, peer: p2p.peer.PeerId, topic: str, verdict: p2p.gossipsub.Verdict) fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    n.gossip[0].router.judge_partial(peer, topic, verdict)
+}
+
+/// Connected peers that are subscribed to `topic`.
+pub fn Node.topic_peers(n: Node, topic: str) -> Vec<p2p.peer.PeerId> {
+    if n.gossip.is_empty() { [] } else { n.gossip[0].router.topic_peers(topic) }
+}
+
+/// What our pubsub stream to a connected peer speaks.
+pub fn Node.gossip_protocol(n: Node, peer: p2p.peer.PeerId) -> Option<p2p.gossipsub.Protocol> {
+    if n.gossip.is_empty() { .None } else { n.gossip[0].router.protocol(peer) }
+}
+
+priv fn gossip_out(n: Node, peer: p2p.peer.PeerId) -> Option<GossipOut> {
+    if n.gossip.is_empty() { return .None }
+    n.gossip[0].out.get_cloned(peer.to_bytes())
+}
+
+/// Opens our stream to a peer unless there is one. A peer that doesn't do pubsub refuses it, but so
+/// does one that is about to: go-libp2p applications often turn pubsub on just after connecting. So a
+/// refusal only means a pause, and no more tries until something says that the peer does it after all.
+priv fn gossip_meet(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    if !gossip_may(n, c) || n.now < n.conns[c].gossip_at { return }
+    let old: Option<GossipOut> = gossip_out(n, peer)
+    if old is .Some(o) && (o.stream.is_some() || o.guest) { return }
+    let inbound: bool = gossip_inbound(n, peer)
+    if n.conns[c].gossip_fails > 0 && !inbound && !gossip_listed(n, c) { return }
+    let known: bool = old is .Some(o) && o.known
+    let .Some(s) = start_stream(mut n, c, n.gossip[0].names.clone(), .GossipOut) else { return }
+    n.conns[c].gossip_last = n.now
+    let stream: Option<StreamId> = .Some(stream_id(n, c, s))
+    n.gossip[0].out.insert(peer.to_bytes(), GossipOut { stream, ready: false, known, heard: inbound || old is .Some(h) && h.heard })
+}
+
+/// Whether the peer has a pubsub stream open to us.
+priv fn gossip_inbound(n: Node, peer: p2p.peer.PeerId) -> bool {
+    for id in n.connections(peer) {
+        for st in n.conns[id.raw & SLOT_MASK].streams { if st.live && st.handler is .GossipIn { return true } }
+    }
+    false
+}
+
+/// Whether the peer does pubsub as far as we have heard: from identify, or by taking a stream.
+priv fn gossip_listed(n: Node, c: u64) -> bool {
+    if n.conns[c].gossip_spoke { return true }
+    let .Some(info) = n.conns[c].info else { return false }
+    for p in info.protocols { if n.gossip[0].names.contains(p) { return true } }
+    false
+}
+
+/// The peer has shown that it does pubsub, so the next try needn't wait out its pause. There is still
+/// at most one for each heartbeat, whatever the peer does.
+priv fn gossip_invited(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    n.conns[c].gossip_at = std.num.min(n.conns[c].gossip_at, n.conns[c].gossip_last.saturating_add(n.gossip[0].every_ns))
+    gossip_meet(mut n, c, peer)
+}
+
+/// The peer has said what it speaks, at first or anew.
+priv fn gossip_identified(mut n: Node, c: u64, info: p2p.proto.identify.Info) {
+    if !gossip_may(n, c) { return }
+    // Taking our stream once is no evidence against a newer list.
+    n.conns[c].gossip_spoke = false
+    if gossip_listed(n, c) { return gossip_invited(mut n, c, info.peer) }
+    // Its streams may have ended just before it says why.
+    if gossip_out(n, info.peer) is .Some(out) && out.stream is .None && !out.guest && !gossip_inbound(n, info.peer) { gossip_forget(mut n, info.peer, out) }
+}
+
+/// The IP address by which the router counts who comes from one place. Empty for a name, and
+/// for 0.0.0.0, which stands for the address of a connection that the application has made in its own way.
+priv fn octets(addr: p2p.multi.Multiaddr) -> Vec<u8> {
+    let .Some(ip) = addr.ip() else { return [] }
+    let out: Vec<u8> = ip_bytes(ip)
+    if out == [0u8, 0, 0, 0] { [] } else { out }
+}
+
+/// The peer took our stream.
+priv fn gossip_ready(mut n: Node, c: u64, s: u64, name: str, peer: p2p.peer.PeerId) {
+    let .Some(protocol) = n.gossip[0].router.version_of(name) else { return }
+    let .Some(old) = gossip_out(n, peer) else { return }
+    n.conns[c].gossip_spoke = true
+    n.gossip[0].out.insert(peer.to_bytes(), GossipOut { stream: .Some(stream_id(n, c, s)), ready: true, known: true, heard: old.heard })
+    if old.known {
+        n.gossip[0].router.stream_reopened(peer, protocol)
+        pump(mut n)
+        return
+    }
+    let way: p2p.gossipsub.Direction = if n.conns[c].side is .Dialer { .Outbound } else { .Inbound }
+    n.gossip[0].router.peer_connected(peer, protocol, way, octets(n.conns[c].addr), n.now)
+    let _ = n.gossip[0].router.set_peer_record(peer, n.conns[c].record)
+    // What the peer sent before we knew it has been waiting.
+    for id in n.connections(peer) {
+        let k: u64 = id.raw & SLOT_MASK
+        for i in 0..n.conns[k].streams.len() {
+            if n.conns[k].streams[i].live && n.conns[k].streams[i].handler is .GossipIn { wake_stream(mut n, k, i) }
+        }
+    }
+    pump(mut n)
+}
+
+/// The peer opened a stream to us. If it isn't the first, the peer lost that one, and go-libp2p-pubsub
+/// then forgets what we subscribed to, even when our own stream to it still stands.
+priv fn gossip_met(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    let .Some(out) = gossip_out(n, peer) else { return gossip_invited(mut n, c, peer) }
+    if out.heard {
+        n.gossip[0].router.repeat_topics(peer)
+        pump(mut n)
+    } else {
+        out.heard = true
+        n.gossip[0].out.insert(peer.to_bytes(), out)
+    }
+    if out.stream is .None { gossip_invited(mut n, c, peer) }
+}
+
+/// The router's name for a stream, which is never used again.
+priv fn stream_name(n: Node, c: u64, s: u64) -> (u64, u64) {
+    let id: StreamId = stream_id(n, c, s)
+    (id.conn.raw, id.slot.to_u64() << 32 | id.gen.to_u64())
+}
+
+/// Stream `s` is going. If it was the one we send on, a later heartbeat opens another.
+priv fn gossip_lost(mut n: Node, c: u64, s: u64) {
+    if !n.gossip[0].keyless.is_empty() { gossip_unwait(mut n, stream_id(n, c, s)) }
+    let .Some(peer) = n.conns[c].peer.clone() else { return }
+    if n.conns[c].streams[s].side is .Listener {
+        // Its handler may be out of its place just now. Only 1.3 keeps anything for a stream.
+        if n.gossip[0].router.version_of(n.conns[c].streams[s].protocol) is .Some(.V13) { n.gossip[0].router.stream_closed(peer, stream_name(n, c, s)) }
+        return
+    }
+    let .Some(out) = gossip_out(n, peer) else { return }
+    if out.stream != .Some(stream_id(n, c, s)) { return }
+    let every: u64 = n.gossip[0].every_ns
+    // One that stood for long starts over.
+    let stood: bool = out.ready && n.now.saturating_sub(n.conns[c].gossip_last) > every.saturating_mul(1 << GOSSIP_DOUBLINGS.to_u64())
+    let before: u8 = if stood { 0 } else { n.conns[c].gossip_fails }
+    n.conns[c].gossip_fails = std.num.min(before + 1, GOSSIP_DOUBLINGS + 1)
+    n.conns[c].gossip_at = n.now.saturating_add(every.saturating_mul(1 << std.num.min(before, GOSSIP_DOUBLINGS).to_u64()))
+    // After a refusal, only its own stream says that it still counts us in.
+    let stays: bool = if out.ready { gossip_listed(n, c) || gossip_inbound(n, peer) } else { gossip_inbound(n, peer) }
+    if out.known && stays {
+        n.gossip[0].out.insert(peer.to_bytes(), GossipOut { stream: .None, ready: false, known: true, heard: out.heard })
+    } else {
+        gossip_forget(mut n, peer, out)
+    }
+}
+
+priv fn gossip_unwait(mut n: Node, id: StreamId) { n.gossip[0].keyless = [x for x in n.gossip[0].keyless if x != id] }
+
+priv fn gossip_forget(mut n: Node, peer: p2p.peer.PeerId, out: GossipOut) {
+    let _ = n.gossip[0].out.remove(peer.to_bytes())
+    if out.known { n.gossip[0].router.peer_disconnected(peer, n.now) }
+}
+
+/// Connection `id` takes no more work. `left` are the peer's others, one of which can stand in.
+priv fn gossip_move(mut n: Node, id: ConnId, peer: p2p.peer.PeerId, left: Vec<ConnId>) {
+    let .Some(out) = gossip_out(n, peer) else { return }
+    if out.guest { return }
+    if left.is_empty() { return gossip_forget(mut n, peer, out) }
+    if out.stream is .Some(s) && s.conn != id { return }
+    n.gossip[0].out.insert(peer.to_bytes(), GossipOut { stream: .None, ready: false, known: out.known, heard: out.heard })
+    for other in left { gossip_meet(mut n, other.raw & SLOT_MASK, peer) }
+}
+
+/// Keeps the signed addresses from identify, which the router offers to others.
+priv fn gossip_record(mut n: Node, c: u64, info: p2p.proto.identify.Info) {
+    if !info.certified { return }
+    n.conns[c].record = info.signed_peer_record.clone() ?? []
+    if gossip_out(n, info.peer) is .Some(out) && out.known {
+        let _ = n.gossip[0].router.set_peer_record(info.peer, n.conns[c].record)
+    }
+}
+
+/// Gives the router every whole RPC that has arrived on an inbound stream.
+priv fn gossip_read(mut n: Node, c: u64, s: u64) {
+    let .Some(peer) = n.conns[c].peer.clone() else { return }
+    let out: Option<GossipOut> = gossip_out(n, peer)
+    if out is .None || out is .Some(o) && !o.known {
+        // It has to take our stream first. Until then its RPCs wait, as many as the limit for one lets in.
+        if n.conns[c].streams[s].io.ended { abandon(mut n, c, s) }
+        return
+    }
+    let .Some(protocol) = n.gossip[0].router.version_of(n.conns[c].streams[s].protocol) else { return }
+    // What it has is only looked through once, however often more arrives.
+    if !p2p.peer.has_rare_keys() && n.gossip[0].keyless.contains(stream_id(n, c, s)) { return }
+    let name: (u64, u64) = stream_name(n, c, s)
+    let at: u64 = 0
+    loop {
+        let found: Result<Option<p2p.multi.Frame>, p2p.multi.FrameError> = try p2p.multi.peek_frame(n.conns[c].streams[s].io.rx, at, n.gossip[0].max_rpc)
+        let .Ok(next) = found else {
+            reset_stream(mut n, c, s)
+            return
+        }
+        let .Some(f) = next else { break }
+        if !p2p.peer.has_rare_keys() && p2p.gossipsub.names_rare_key(n.conns[c].streams[s].io.rx.view_range(f.from, f.to)) {
+            // As above. What came before is done with.
+            n.conns[c].streams[s].io.rx.consume(at)
+            n.gossip[0].keyless.push(stream_id(n, c, s))
+            return
+        }
+        at = f.to
+        let r = try n.gossip[0].router.receive_on(peer, name, protocol, n.conns[c].streams[s].io.rx.view_range(f.from, f.to), n.now)
+        pump(mut n)
+        // `pump` empties the router's queue, so it is never too busy. Only a broken RPC ends the stream.
+        if r is .Err(.Bad(_)) {
+            reset_stream(mut n, c, s)
+            return
+        }
+    }
+    n.conns[c].streams[s].io.rx.consume(at)
+    if n.conns[c].streams[s].io.ended { abandon(mut n, c, s) }
+}
+
+/// Has the host get the code for RSA and ECDSA, for the streams that wait for it. Without it their connections end, as they do in the
+/// handshake: we can't tell good messages from forged ones.
+priv fn gossip_keys(mut n: Node) needs { SockCalls } {
+    let there: i32 = SockCalls.bring_rare_keys()
+    if there == 0 { return }
+    for id in std.mem.take(mut n.gossip[0].keyless) {
+        let .Some((c, s)) = stream_at(n, id) else { continue }
+        if there < 0 && n.conns[c].ending is .None { n.conns[c].ending = .Some(.Link(.Noise(.BadSignature))) }
+        wake_stream(mut n, c, s)
+    }
+}
+
+/// Carries out what the router wants done.
+priv fn pump(mut n: Node) {
+    while n.gossip[0].router.poll() is .Some(e) {
+        match e {
+            .Send { peer, rpc } => gossip_send(mut n, peer, rpc)
+            .Validate { peer, id, message } => n.events.push_back(.GossipValidate { peer, id, message })
+            .Message { peer, id, message } => n.events.push_back(.GossipMessage { peer, id, message })
+            .Subscribed { peer, topic } => n.events.push_back(.GossipSubscribed { peer, topic })
+            .Unsubscribed { peer, topic } => n.events.push_back(.GossipUnsubscribed { peer, topic })
+            .Partial { peer, partial } => n.events.push_back(.GossipPartial { peer, partial })
+            .TestExtension { peer } => n.events.push_back(.GossipTest { peer })
+            .Connect { peer, addrs, .. } => if kept_at(n, peer) is .None { n.events.push_back(.GossipPeer { peer, addrs }) }
+            .Met(peer) => n.events.push_back(.GossipMet(peer))
+            .Grafted { peer, topic, ours } => n.events.push_back(.GossipGrafted { peer, topic, ours })
+            .Pruned { peer, topic, ours } => n.events.push_back(.GossipPruned { peer, topic, ours })
+            .Heartbeat => n.events.push_back(.GossipHeartbeat)
+        }
+    }
+}
+
+/// Whether an RPC of `size` bytes is still sent when so many wait
+priv fn gossip_fits(n: Node, waiting: u64, size: u64) -> bool {
+    let queue: u64 = n.gossip[0].links.queue
+    waiting == 0 || waiting + size <= if size <= GOSSIP_SMALL { queue.saturating_mul(2) } else { queue }
+}
+
+/// Whether an RPC of `size` bytes would reach the peer's stream now
+priv fn gossip_room(n: Node, peer: p2p.peer.PeerId, size: u64) -> bool {
+    let .Some(out) = gossip_out(n, peer) else { return false }
+    if out.guest { return out.ready && gossip_fits(n, out.waiting, size) }
+    let .Some(stream) = out.stream else { return false }
+    let .Some(c) = conn_slot(n, stream.conn) else { return false }
+    out.ready && gossip_fits(n, n.conns[c].streams[stream.slot.to_u64()].io.tx.len(), size)
+}
+
+priv fn gossip_send(mut n: Node, peer: p2p.peer.PeerId, rpc: [u8]) {
+    let .Some(out) = gossip_out(n, peer) else { return }
+    if !out.ready { return }
+    if out.guest { return guest_send(mut n, peer, move out, rpc) }
+    let .Some(stream) = out.stream else { return }
+    let .Some(c) = conn_slot(n, stream.conn) else { return }
+    let s: u64 = stream.slot.to_u64()
+    let waiting: u64 = n.conns[c].streams[s].io.tx.len()
+    if !gossip_fits(n, waiting, rpc.len()) {
+        n.gossip[0].router.dropped(peer, rpc)
+        saw_slow_peer(mut n)
+        return
+    }
+    p2p.multi.put_frame(mut n.conns[c].streams[s].io.tx, rpc)
+    n.conns[c].grown += n.conns[c].streams[s].io.tx.len() - waiting
+    wake_stream(mut n, c, s)
+}
+
+/// The router's heartbeat, and streams for peers that have none.
+priv fn gossip_tick(mut n: Node) {
+    if n.now < n.gossip[0].next_tick { return }
+    n.gossip[0].next_tick = n.now.saturating_add(n.gossip[0].every_ns)
+    n.gossip[0].router.heartbeat(n.now)
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Open && n.conns[c].peer.clone() is .Some(peer) { gossip_meet(mut n, c, peer) }
+    }
+    pump(mut n)
+}
+
+/// Optional two-stage message IDs for an asynchronous host.
+pub fn Node.defer_gossip_ids(mut n: Node) {
+    if !n.gossip.is_empty() { n.gossip[0].router.defer_ids() }
+}
+pub fn Node.gossip_id(mut n: Node, ticket: [u8], id: p2p.gossipsub.Named) {
+    if n.gossip.is_empty() { return }
+    n.gossip[0].router.resolve_id(ticket, id, n.now)
+    pump(mut n)
+}
+pub fn Node.gossip_draft(mut n: Node, topic: str, data: [u8]) -> p2p.gossipsub.Draft fails { Error, p2p.gossipsub.PublishError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    n.gossip[0].router.draft(topic, data)?
+}
+pub fn Node.send_gossip(mut n: Node, draft: p2p.gossipsub.Draft, id: [u8], allow_empty: bool, flood: Option<bool>) -> (p2p.gossipsub.Published, Vec<p2p.peer.PeerId>) fails { Error, p2p.gossipsub.PublishError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    let (done, peers) = n.gossip[0].router.send_draft(draft, id, n.now, allow_empty, flood)?
+    let size = draft.len()
+    peers.retain { p => gossip_room(n, p, size) }
+    pump(mut n)
+    (done, peers)
+}
+pub fn Node.gossip_peers(n: Node) -> Vec<p2p.peer.PeerId> {
+    if n.gossip.is_empty() { [] } else { n.gossip[0].router.connected_peers() }
+}
+pub fn Node.gossip_mesh(n: Node, topic: str) -> Vec<p2p.peer.PeerId> {
+    if n.gossip.is_empty() { [] } else { n.gossip[0].router.mesh_peers(topic) }
+}
+pub fn Node.gossip_score(n: Node, peer: p2p.peer.PeerId) -> f64 {
+    if n.gossip.is_empty() { 0.0 } else { n.gossip[0].router.peer_score(peer) }
+}
+/// The application's own part of a peer's score. False if there is no such peer.
+pub fn Node.set_gossip_score(mut n: Node, peer: p2p.peer.PeerId, value: f64) -> bool {
+    !n.gossip.is_empty() && n.gossip[0].router.set_app_score(peer, value)
+}
+pub fn Node.gossip_stats(n: Node) -> Vec<p2p.gossipsub.PeerScoreStats> {
+    if n.gossip.is_empty() { [] } else { n.gossip[0].router.score_stats(n.now) }
+}
+pub fn Node.add_gossip_peer(mut n: Node, peer: p2p.peer.PeerId) {
+    if n.gossip.is_empty() { return }
+    n.gossip[0].router.add_explicit_peer(peer, n.now)
+    pump(mut n)
+}

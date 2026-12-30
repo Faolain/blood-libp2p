@@ -1,0 +1,24 @@
+{
+  "name": "blood-libp2p-apps",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@chainsafe/libp2p-noise": "17.0.0",
+    "@chainsafe/libp2p-yamux": "8.0.1",
+    "@helia/unixfs": "8.0.10",
+    "@libp2p/circuit-relay-v2": "4.2.22",
+    "@libp2p/floodsub": "11.1.6",
+    "@libp2p/identify": "4.1.23",
+    "@libp2p/ping": "3.1.22",
+    "@libp2p/utils": "7.4.9",
+    "@libp2p/webrtc": "8.0.5",
+    "@libp2p/websockets": "10.1.31",
+    "@multiformats/multiaddr": "13.0.3",
+    "@multiformats/multiaddr-matcher": "3.0.2",
+    "helia": "7.2.2",
+    "libp2p": "3.6.2",
+    "multiformats": "14.0.8",
+    "uint8arrays": "6.1.1",
+    "vite": "6.4.6"
+  }
+}

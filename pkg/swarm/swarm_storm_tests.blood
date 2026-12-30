@@ -1,0 +1,325 @@
+/// One node with every service turned on, among honest peers and hostile ones that speak all its protocols
+/// badly, on the virtual clock. What is checked: no trap, the books, the order of events, that the loop never
+/// spins, and that nothing is left once everybody has gone.
+namespace p2p.swarm
+
+priv const TALK: [str; 12] = [
+    "/libp2p/circuit/relay/0.2.0/hop", "/libp2p/circuit/relay/0.2.0/stop", "/libp2p/dcutr", "/libp2p/autonat/2/dial-request", "/libp2p/autonat/2/dial-back",
+    "/libp2p/autonat/1.0.0", "/test/kad/1.0.0", "/meshsub/1.1.0", "/ipfs/id/push/1.0.0", "/any/1", "/ipfs/ping/1.0.0",
+    "/meshsub/1.3.0",
+]
+
+/// What the application of the node has heard, and what it may still hear.
+pub struct Ledger { conns: Vec<ConnId>, streams: Vec<StreamId>, over: Vec<StreamId>, half: Vec<StreamId>, ended: Vec<StreamId>, wrong: str = "", count: u64 = 0, relayed: u64 = 0, slots: u64 = 0, punched: u64 = 0, messages: u64 = 0, found: u64 = 0, reach: u64 = 0 }
+
+priv fn Ledger.blame(mut l: Ledger, why: str) { if l.wrong.is_empty() { l.wrong = why.clone() } }
+
+priv fn Ledger.about(mut l: Ledger, what: str, id: StreamId) {
+    // What the application has just ended itself may still have events on their way.
+    if !l.streams.contains(id) && !l.over.contains(id) { Ledger.blame(mut l, "$what of a stream that never was") }
+}
+
+/// Both sides have finished, which makes no event. Until the last bytes are out it can still break.
+priv fn Ledger.finish(mut l: Ledger, id: StreamId) {
+    if !l.half.contains(id) || !l.ended.contains(id) || !l.streams.contains(id) { return }
+    l.streams.retain { s => s != id }
+    l.over.push(id)
+}
+
+pub fn Ledger.take(mut l: Ledger, e: Event) {
+    l.count += 1
+    match e {
+        .Connected(c) => {
+            if l.conns.contains(c.conn) { l.blame("connected twice") }
+            l.conns.push(c.conn)
+            if c.relayed { l.relayed += 1 }
+        }
+        .Disconnected { conn, .. } => {
+            if !l.conns.contains(conn) { l.blame("disconnected what wasn't connected") }
+            if l.streams.any({ s => s.conn == conn }) { l.blame("a stream outlives its connection") }
+            l.conns.retain { c => c != conn }
+            l.over.retain { s => s.conn != conn }
+        }
+        .StreamOpened { stream, side, .. } => {
+            if side is .Listener {
+                if l.streams.contains(stream) || l.over.contains(stream) { l.blame("opened twice") }
+                if !l.conns.contains(stream.conn) { l.blame("a stream without a connection") }
+                l.streams.push(stream)
+            } else { l.about("opened", stream) }
+        }
+        .Readable(id) => l.about("readable", id)
+        .Writable(id) => l.about("writable", id)
+        .RemoteClosed(id) => {
+            l.about("closed", id)
+            l.ended.push(id)
+            Ledger.finish(mut l, id)
+        }
+        .StreamFailed(id) | .StreamReset(id) => {
+            l.about("reset", id)
+            l.streams.retain { s => s != id }
+            l.over.retain { s => s != id }
+        }
+        .Identified { conn, .. } | .IdentifyFailed { conn, .. } | .Pong { conn, .. } | .PingFailed { conn, .. } => {
+            if !l.conns.contains(conn) { l.blame("news of a connection that is gone") }
+        }
+        .RelayReserved { .. } => l.slots += 1
+        .Punched { .. } => l.punched += 1
+        .GossipMessage { .. } => l.messages += 1
+        .Kad(_) => l.found += 1
+        .Reach { .. } => l.reach += 1
+        _ => {}
+    }
+}
+
+priv fn storm_node(n: u8, target: bool) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error, p2p.gossipsub.ConfigError } {
+    let limits: Limits = Limits { connections: 40, inbound: 30, per_peer: 4, streams: 40, upgrading: 12, dials: 40, attempts: 16, conn_memory: 2_000_000, memory: 5_000_000, stream_buffer: 8192, backlog: 32_768 }
+    let node: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(n)), limits, serve_perf: 100_000, hole_punching: true, punch_private: true, idle_timeout_ns: 60_000 * MS }, test_seed(n + 50))?
+    node.serve_relay(p2p.proto.relay.Config { allow_private: true, limit: p2p.proto.relay.Limit { duration_s: 20, data: 50_000 } })?
+    let cfg = p2p.kad.Config { bootstrap_interval_ns: 5_000 * MS, validators: [p2p.kad.Validator { name: "t", check: any_record, better: longer }] }
+    node.start_kad(KAD_TEST, move cfg, true)?
+    node.start_gossip(extended())?
+    let _: Option<()> = try node.set_partial("a", .Requests)
+    node.serve_autonat(near_policy())
+    if target { node.check_reach(true) }
+    node.handle("/any/1")?
+    node
+}
+
+/// Somebody's ID, an address, and bytes that may pass for a message of `name`.
+priv fn say(name: str, mut rng: p2p.multi.Prng, ids: Vec<p2p.peer.PeerId>, at: Vec<p2p.multi.Multiaddr>) -> std.bytes.Bytes {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let who: p2p.peer.PeerId = ids[rng.below(ids.len())].clone()
+    let places: Vec<p2p.multi.Multiaddr> = [at[rng.below(at.len())].clone() for _ in 0..1 + rng.below(4)]
+    let raw: Vec<Vec<u8>> = [a.to_bytes() for a in places]
+    let some: i32 = [0i32, 100, 101, 200, 201, 203, 204, 400, 401][rng.below(9)]
+    if name.contains("/relay/") {
+        let status: i32 = if rng.below(2) == 0 { 100 } else { some }
+        let info = p2p.proto.relay.ReservationInfo { expire_s: rng.below(3) * 1000 + rng.below(5), addrs: raw }
+        let m = p2p.proto.relay.Message { kind: rng.below(3).to_i32(), peer: .Some(who.to_bytes()), reservation: if rng.below(2) == 0 { .Some(info) } else { .None }, limit: .Some(p2p.proto.relay.Limit { duration_s: rng.below(30).to_u32(), data: rng.below(100_000) }), status: .Some(status) }
+        if rng.below(3) == 0 { m.kind = 2 }
+        if !name.ends_with("hop") && rng.below(2) == 0 { m.kind = 1 }
+        p2p.multi.put_frame(mut tx, if name.ends_with("hop") { m.encode_hop() } else { m.encode_stop() })
+    } else if name.ends_with("dcutr") {
+        let policy = p2p.proto.addr.DialPolicy { allow_private: true }
+        let _ = p2p.proto.dcutr.Initiator.start(p2p.proto.dcutr.Setup { peer: who, own_addrs: places, policy, relayed: true, outbound: false }, mut tx, 0)
+        if rng.below(2) == 0 { p2p.multi.put_frame(mut tx, [8, 172, 2]) }
+    } else if name.ends_with("dial-request") {
+        let m: p2p.proto.autonat2.Message = match rng.below(4) {
+            0 => .Request { addrs: raw, nonce: rng.next_u64() }
+            1 => .Response { status: some, index: rng.below(3).to_u32(), dial: some }
+            2 => .DataRequest { index: rng.below(3).to_u32(), bytes: rng.below(120_000) }
+            _ => .Data(rng.below(4096))
+        }
+        p2p.multi.put_frame(mut tx, m.encode())
+    } else if name.ends_with("dial-back") {
+        let _ = p2p.proto.autonat2.BackOut.start(rng.next_u64(), mut tx, 0)
+    } else if name.ends_with("autonat/1.0.0") {
+        let m: p2p.proto.autonat1.Message = if rng.below(2) == 0 { .Dial { peer: who.to_bytes(), addrs: raw } } else { .Response { status: some, text: "", addr: .Some(raw[0].clone()) } }
+        p2p.multi.put_frame(mut tx, m.encode())
+    } else if name == KAD_TEST {
+        let kinds: Vec<p2p.kad.Kind> = [.PutValue, .GetValue, .AddProvider, .GetProviders, .FindNode, .Ping]
+        let named = [p2p.kad.WirePeer { id: ids[rng.below(ids.len())].to_bytes(), addrs: raw.clone() } for _ in 0..rng.below(6)]
+        p2p.multi.put_frame(mut tx, p2p.kad.Message { kind: kinds[rng.below(6)], key: [47, 116, 47, rng.below(4).to_u8()], closer: named.clone(), providers: named }.encode())
+    } else if name.starts_with("/meshsub") {
+        let topic: str = ["a", "b", "c"][rng.below(3)].clone()
+        let m = p2p.gossipsub.Rpc { subscriptions: [p2p.gossipsub.Subscription { subscribe: rng.below(3) > 0, topic: topic.clone() }] }
+        if rng.below(2) == 0 { m.graft = [topic.clone()] }
+        if rng.below(3) == 0 { m.prune = [p2p.gossipsub.Prune { topic: topic.clone(), backoff: .Some(rng.below(100)) }] }
+        if rng.below(2) == 0 { m.ihave = [p2p.gossipsub.IHave { topic: topic.clone(), ids: [[rng.below(9).to_u8()]] }] }
+        if rng.below(2) == 0 { m.iwant = [[rng.below(9).to_u8()]] }
+        if rng.below(2) == 0 { m.publish = [p2p.gossipsub.Message { topic: topic.clone(), data: .Some([1, 2, 3]), author: .Some(who.to_bytes()), seqno: .Some([rng.below(9).to_u8()]) }] }
+        if name.ends_with("1.3.0") {
+            if rng.below(2) == 0 { m.extensions = .Some(p2p.gossipsub.Extensions { partial: rng.below(4) > 0, test_extension: rng.below(2) == 0 }) }
+            let some: Vec<u8> = [rng.below(4).to_u8()]
+            if rng.below(2) == 0 { m.partial = .Some(p2p.gossipsub.Partial { topic, group: some.clone(), parts: if rng.below(2) == 0 { .Some(some.clone()) } else { .None }, metadata: .Some(some) }) }
+            m.test_extension = rng.below(4) == 0
+        }
+        p2p.multi.put_frame(mut tx, m.encode())
+    } else if name.ends_with("push/1.0.0") {
+        let protocols: Vec<str> = [p.clone() for p in TALK if rng.below(2) == 0]
+        let m = p2p.proto.identify.Message { listen_addrs: raw.clone(), protocols, observed_addr: .Some(raw[0].clone()), agent_version: .Some("go-libp2p") }
+        let _ = p2p.proto.identify.Sender.start(m, mut tx, 0, 1)
+    } else {
+        for _ in 0..rng.below(3000) { tx.push_byte(rng.below(256).to_u8()) }
+    }
+    // One in four is damaged, and one in eight comes with more.
+    if rng.below(4) == 0 && !tx.is_empty() {
+        let k: u64 = rng.below(tx.len())
+        tx.set(k, tx.byte(k) ^ (1 + rng.below(255)).to_u8())
+    }
+    if rng.below(8) == 0 { for _ in 0..rng.below(200) { tx.push_byte(rng.below(256).to_u8()) } }
+    tx
+}
+
+/// A hostile peer: a node that answers for every protocol itself.
+pub struct Foe { node: Node, streams: Vec<(StreamId, str)>, conns: Vec<ConnId> }
+
+pub fn Foe.run(mut f: Foe, mut rng: p2p.multi.Prng, to: p2p.peer.PeerId, ids: Vec<p2p.peer.PeerId>, at: Vec<p2p.multi.Multiaddr>, home: Vec<p2p.multi.Multiaddr>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        let .Some(e) = f.node.poll(.Some(0))? else { break }
+        match e {
+            .StreamOpened { stream, protocol, side, .. } => if side is .Listener { f.streams.push((stream, protocol)) }
+            .StreamReset(id) | .StreamFailed(id) => f.streams.retain { s => s.0 != id }
+            .Readable(id) => {
+                let into: std.bytes.Bytes = std.bytes.Bytes.new()
+                let _ = f.node.read(id, mut into, 100_000) ?? 0
+                if rng.below(4) > 0 && f.streams.find_index({ s => s.0 == id }) is .Some(i) {
+                    let out: std.bytes.Bytes = say(f.streams[i].1, mut rng, ids, at)
+                    let _ = f.node.write(id, out) ?? 0
+                }
+            }
+            _ => {}
+        }
+    }
+    for _ in 0..rng.below(4) {
+        match rng.below(12) {
+            0 => { let _ = (try f.node.dial_peer(to, home)).is_ok() }
+            1 | 2 | 3 | 4 | 5 | 6 => {
+                let name: str = TALK[rng.below(TALK.len())].clone()
+                let ids_of: Vec<ConnId> = f.node.connections(to)
+                if ids_of.is_empty() { continue }
+                if (try f.node.open_stream_on(ids_of[rng.below(ids_of.len())], [name.clone()])) is .Ok(id) {
+                    let out: std.bytes.Bytes = say(name, mut rng, ids, at)
+                    let _ = f.node.write(id, out) ?? 0
+                    if name.ends_with("push/1.0.0") || rng.below(3) == 0 { f.node.close_write(id) ?? () } else { f.streams.push((id, name)) }
+                }
+            }
+            7 | 8 => if !f.streams.is_empty() {
+                let i: u64 = rng.below(f.streams.len())
+                let s: (StreamId, str) = f.streams[i].clone()
+                match rng.below(4) {
+                    0 => f.node.reset(s.0) ?? ()
+                    1 => f.node.close(s.0) ?? ()
+                    2 => f.node.close_write(s.0) ?? ()
+                    _ => { let _ = f.node.write(s.0, say(s.1, mut rng, ids, at)) ?? 0 }
+                }
+            }
+            9 => if rng.below(6) == 0 { for id in f.node.connections(to) { f.node.disconnect(id) ?? () } }
+            10 => if rng.below(3) == 0 { f.node.reserve(to) ?? () }
+            _ => {}
+        }
+    }
+}
+
+/// Polls the node dry, and complains if it then doesn't want to rest.
+priv fn drain_events(mut n: Node, mut l: Ledger) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    let restless: u64 = 0
+    for _ in 0..3000 {
+        if n.poll(.Some(0))? is .Some(e) {
+            l.take(e)
+            restless = 0
+            continue
+        }
+        if wait_ns(n, std.u64.MAX) != .Some(0) { break }
+        restless += 1
+        if restless > 200 {
+            l.blame("it spins")
+            break
+        }
+    }
+    let state: str = sound(n)
+    if state != "ok" { l.blame(state) }
+}
+
+priv fn storm(seed: u64, foes: u64, rounds: u64) -> (str, u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError } {
+    std.sim.Env.seed(seed)
+    let salt: [u8; 32] = test_seed(3)
+    std.bytes.store_u64_le_slice(mut salt, 0, seed)
+    let rng = p2p.multi.Prng.new(salt)
+    // 0 is under attack. 1 is honest and a relay at which 0 has a slot.
+    let n: Node = storm_node(1, true)?
+    let good: Node = storm_node(2, false)?
+    let (ln, lg): (Ledger, Ledger) = (Ledger { conns: [], streams: [], over: [], half: [], ended: [] }, Ledger { conns: [], streams: [], over: [], half: [], ended: [] })
+    let home: p2p.multi.Multiaddr = n.listen(loopback()?)?
+    let relay: p2p.multi.Multiaddr = good.listen(loopback()?)?
+    let bad: Vec<Foe> = []
+    let ids: Vec<p2p.peer.PeerId> = [n.peer_id(), good.peer_id()]
+    let at: Vec<p2p.multi.Multiaddr> = [home.clone(), relay.clone(), p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?, p2p.multi.Multiaddr.parse("/ip4/8.8.4.4/tcp/1234")?]
+    for i in 0..foes {
+        let f: Node = sim_node((10 + i).to_u8(), Limits {})?
+        for p in TALK { if !p.starts_with("/ipfs/") { f.handle(p)? } }
+        ids.push(f.peer_id())
+        at.push(f.listen(loopback()?)?)
+        bad.push(Foe { node: move f, streams: [], conns: [] })
+    }
+    // Ways through relays: the honest one, the node itself, and a hostile one.
+    let ways: Vec<p2p.multi.Multiaddr> = []
+    for (a, r, t) in [(1u64, 1u64, 0u64), (1, 1, 2), (0, 0, 2), (4, 2, 3)] {
+        ways.push(p2p.multi.Multiaddr.parse("${at[a].to_text()}/p2p/${ids[r].to_text()}/p2p-circuit/p2p/${ids[t % ids.len()].to_text()}")?)
+    }
+    for w in ways { at.push(w.clone()) }
+    let (straight, around): (Vec<p2p.multi.Multiaddr>, Vec<p2p.multi.Multiaddr>) = ([home.clone()], [ways[0].clone()])
+    n.dial_peer(ids[1], [relay])?
+    n.subscribe("a") ?? false
+    good.subscribe("a") ?? false
+    std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 20, reset_one_in: 5000, base_delay_ns: MS, max_jitter_ns: 5 * MS })
+    for round in 0..rounds {
+        drain_events(mut n, mut ln)?
+        drain_events(mut good, mut lg)?
+        for i in 0..bad.len() {
+            let detour: bool = rng.below(3) == 0
+            bad[i].run(mut rng, ids[0], ids, at, if detour { around } else { straight })?
+        }
+        if round == 50 { n.reserve(ids[1]) ?? () }
+        // What the application of the node does meanwhile
+        let who: p2p.peer.PeerId = ids[1 + rng.below(ids.len() - 1)].clone()
+        match rng.below(24) {
+            0 | 1 => { let _ = (try n.dial_peer(who, [at[rng.below(at.len())].clone() for _ in 0..3])).is_ok() }
+            2 => { let _ = (try n.dial(ways[rng.below(ways.len())])).is_ok() }
+            3 | 4 => if (try n.open_stream(who, [TALK[rng.below(TALK.len())].clone()])) is .Ok(id) { ln.streams.push(id) }
+            5 | 6 | 7 => if !ln.streams.is_empty() { let _ = n.write(ln.streams[rng.below(ln.streams.len())], [5u8; 3000]) ?? 0 }
+            8 | 9 => for id in ln.streams { let _ = n.read(id, mut std.bytes.Bytes.new(), 5000) ?? 0 }
+            10 | 11 => if !ln.streams.is_empty() {
+                let id: StreamId = ln.streams[rng.below(ln.streams.len())]
+                if rng.below(3) == 0 { 
+                    if (try n.close_write(id)).is_ok() {
+                        ln.half.push(id)
+                        Ledger.finish(mut ln, id)
+                    }
+                } else {
+                    if rng.below(2) == 0 { n.reset(id) ?? () } else { n.close(id) ?? () }
+                    // Unless it has no such stream, because it draws to an end or both sides have finished
+                    ln.over.push(id)
+                    ln.streams.retain { s => s != id }
+                }
+            }
+            12 => for id in n.connections(who) { if rng.below(3) == 0 { n.disconnect(id) ?? () } }
+            13 => for id in n.connections(who) { n.ping(id) ?? () }
+            14 => n.reserve(who) ?? ()
+            15 => { let _x: Option<p2p.gossipsub.Published> = try n.publish("a", [rng.below(256).to_u8(), 1, 2]) }
+            16 => { let _x: Option<u64> = try n.ask_kad(.FindPeer(who)) }
+            17 => { let _x: Option<u64> = try n.ask_kad(.FindProviders { key: [18, 3, 1, 2, rng.below(3).to_u8()], want: 2 }) }
+            18 => { let _x: Option<u64> = try n.ask_kad(.Put { key: [47, 116, 47, rng.below(4).to_u8()], value: [1, 2] }) }
+            19 => { let _ = (try good.dial_peer(ids[0], straight)).is_ok() }
+            20 => if rng.below(10) == 0 { std.sim.Env.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.any()) }
+            21 | 22 => std.sim.Env.heal_all()
+            _ => {}
+        }
+        std.sim.Env.advance_ns(if rng.below(50) == 0 { rng.below(8000) * MS } else { rng.below(20) * MS })
+        if !ln.wrong.is_empty() || !lg.wrong.is_empty() { return ("round $round: ${ln.wrong} / ${lg.wrong}", ln.count) }
+    }
+    std.sim.Env.heal_all()
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+    // Everybody leaves, and nothing may remain.
+    for i in 0..bad.len() { bad[i].node.kill() }
+    good.kill()
+    for _ in 0..3000 {
+        drain_events(mut n, mut ln)?
+        std.sim.Env.advance_ns(100 * MS)
+    }
+    let left: str = "conns ${n.connection_count()} peers ${n.peers.len()} dials ${n.dials.len()} attempts ${n.attempts.len()} lookups ${n.lookups.len()} joints ${n.joints.len()} joining ${n.joining.len()} waits ${n.relay_waits.len()} held ${n.held.len()} climbs ${n.climbs.len()} punches ${n.punches.len()} jobs ${n.kad[0].jobs.len()} gossip ${n.gossip[0].out.len()} calls ${n.calls.len()} circuits ${n.relay[0].circuits()} used ${n.used} ledger ${ln.conns.len()} ${ln.streams.len()} ${ln.wrong}"
+    let none: str = "conns 0 peers 0 dials 0 attempts 0 lookups 0 joints 0 joining 0 waits 0 held 0 climbs 0 punches 0 jobs 0 gossip 0 calls 0 circuits 0 used 0 ledger 0 0 "
+    n.kill()
+    ("${if left == none { "ok" } else { left }}, relayed ${ln.relayed}, slots ${ln.slots}, punched ${ln.punched}, messages ${ln.messages}, kad ${ln.found}, reach ${ln.reach}", ln.count)
+}
+
+test "a node with every service among hostile peers keeps its books, its order and its rest" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for seed in 0..24 {
+            let (end, _) = storm(seed, 1 + seed % 6, 1500)?
+            assert end.starts_with("ok,")
+        }
+    }
+}

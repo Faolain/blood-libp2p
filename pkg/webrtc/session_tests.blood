@@ -1,0 +1,679 @@
+/// Two sessions joined without DTLS: the Noise handshake and the life of streams.
+namespace p2p.webrtc
+
+priv const MS: u64 = 1_000_000
+
+priv fn seed_of(n: u64) -> [u8; 32] {
+    let s: [u8; 32] = [5; 32]
+    for i in 0..8 { s[i] = ((n >> (8 * i)) & 255).to_u8() }
+    s
+}
+
+priv fn key_of(n: u64) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519(seed_of(n + 1000)) }
+
+/// `c` is the client.
+priv struct Pair { c: Session, s: Session, now: u64 }
+
+priv fn pair_with(cfg: Config, expect: u64, same_prologue: bool) -> Pair fails { Error } { pair_of(cfg, cfg, expect, same_prologue)? }
+
+priv fn pair_of(client: Config, server: Config, expect: u64, same_prologue: bool) -> Pair fails { Error } {
+    let p = Pair { c: session_new(client, true, seed_of(1))?, s: session_new(server, false, seed_of(2))?, now: 1000 }
+    let theirs = noise_prologue([1; 32], [2; 32])
+    let ours = if same_prologue { theirs.clone() } else { noise_prologue([1; 32], [3; 32]) }
+    session_start(mut p.c, key_of(1), .Some(key_of(expect).peer_id()), move ours, seed_of(3), p.now)
+    session_start(mut p.s, key_of(2), .None, move theirs, seed_of(4), p.now)
+    p
+}
+
+/// Carries packets, a millisecond each way, and runs timers for `ms`.
+priv fn run(mut p: Pair, ms: u64) {
+    for _ in 0..ms {
+        while p.c.sctp.poll_transmit() is .Some(b) { session_receive(mut p.s, b, p.now) }
+        while p.s.sctp.poll_transmit() is .Some(b) { session_receive(mut p.c, b, p.now) }
+        p.now += MS
+        turn(mut p.c, p.now)
+        turn(mut p.s, p.now)
+    }
+}
+
+/// Ticks if it is time to. The next time then lies ahead, or its host would never sleep again.
+priv fn turn(mut s: Session, now: u64) {
+    if session_deadline(s) > now { return }
+    session_tick(mut s, now)
+    assert session_deadline(s) > now
+}
+
+priv fn joined(cfg: Config) -> Pair fails { Error } {
+    let p = pair_with(cfg, 2, true)?
+    // The server pauses.
+    run(mut p, 40)
+    assert p.c.events.pop_front() == .Some(.Proven(key_of(2).peer_id()))
+    assert p.s.events.pop_front() == .Some(.Proven(key_of(1).peer_id()))
+    p
+}
+
+priv fn news(mut s: Session) -> Option<StreamEvent> {
+    match s.events.pop_front() {
+        .Some(.Stream(e)) => .Some(e)
+        _ => .None
+    }
+}
+
+/// Everything that can be read now.
+priv fn read_all(mut s: Session, id: u64, now: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    while (try stream_read(mut s, id, mut out, 1 << 20, now)) is .Ok(n) { if n == 0 { break } }
+    out.into_vec()
+}
+
+test "both sides learn who the other is, and the handshake's channel goes" {
+    let p = joined(Config {})?
+    run(mut p, 100)
+    assert p.c.streams.is_empty() && p.s.streams.is_empty() && p.c.events.is_empty() && p.s.events.is_empty()
+}
+
+/// Both have proven themselves, but the server pauses.
+priv fn paused() -> Pair fails { Error } {
+    let p = pair_with(Config {}, 2, true)?
+    for _ in 0u64..100 { if p.s.proof is .None { run(mut p, 1) } }
+    assert p.s.proof is .Some(_) && !p.s.proven && p.s.events.is_empty()
+    p
+}
+
+test "a server waits before it uses the connection" {
+    // rust-libp2p can't take a channel any sooner.
+    let p = paused()?
+    // A round trip each for the cookie, SCTP and Noise: nothing else takes time.
+    assert p.now <= 1000 + 8 * MS
+    let done = p.now
+    for _ in 0u64..100 { if !p.s.proven { run(mut p, 1) } }
+    // Nobody says a word in between, so its own timer does it.
+    assert p.c.proven && p.s.proven && p.now >= done + PAUSE - MS && p.now <= done + PAUSE + 2 * MS
+}
+
+test "a server stops waiting once the client opens a channel" {
+    let p = paused()?
+    let done = p.now
+    for _ in 0u64..100 { if !p.c.proven { run(mut p, 1) } }
+    let id = stream_open(mut p.c, p.now)?
+    assert stream_write(mut p.c, id, b"question", p.now)? == 8
+    for _ in 0u64..100 { if !p.s.proven { run(mut p, 1) } }
+    assert p.now <= done + 4 * MS && p.now < done + PAUSE - MS
+    assert p.s.events.pop_front() == .Some(.Proven(key_of(1).peer_id()))
+    assert news(mut p.s) is .Some(.Opened(_))
+}
+
+test "what is owed leaves out the handshake and the streams named" {
+    let p = paused()?
+    for _ in 0u64..100 { if !p.c.proven { run(mut p, 1) } }
+    // Its FIN on the handshake's channel is on the way.
+    assert p.c.proven && session_held(p.c) > 0 && session_owed(p.c, []) == 0
+    let (small, big) = (stream_open(mut p.c, p.now)?, stream_open(mut p.c, p.now)?)
+    run(mut p, 200)
+    assert session_owed(p.c, []) == 0
+    assert stream_write(mut p.c, small, b"question", p.now)? == 8
+    assert session_owed(p.c, []) >= 8 && session_owed(p.c, [small]) == 0
+    assert stream_write(mut p.c, big, b"data", p.now)? == 4
+    assert session_owed(p.c, [small]) >= 4 && session_owed(p.c, [small]) < session_owed(p.c, [])
+    run(mut p, 200)
+    assert session_owed(p.c, []) == 0
+    // What it hasn't read isn't owed.
+    let .Some(.Proven(_)) = p.s.events.pop_front() else { assert false; return }
+    let .Some(.Opened(at)) = news(mut p.s) else { assert false; return }
+    assert stream_write(mut p.s, at, b"answer", p.now)? == 6
+    run(mut p, 200)
+    assert session_held(p.c) >= 6 && session_owed(p.c, []) == 0
+}
+
+test "a peer other than the expected one is refused" {
+    let p = pair_with(Config {}, 7, true)?
+    run(mut p, 40)
+    assert p.c.events.pop_front() == .Some(.Over(.Noise { error: .PeerMismatch }))
+    // The server is done one message earlier, but hears of it during its pause.
+    assert p.s.events.pop_front() == .Some(.Over(.Remote)) && p.s.events.is_empty()
+}
+
+test "a handshake through other certificates fails" {
+    let p = pair_with(Config {}, 2, false)?
+    run(mut p, 40)
+    assert p.c.events.pop_front() == .Some(.Over(.Noise { error: .Decrypt })) || p.s.events.pop_front() == .Some(.Over(.Noise { error: .Decrypt }))
+    assert !p.c.proven && !p.s.proven
+}
+
+test "a stream carries data, half-closes and leaves nothing" {
+    let p = joined(Config {})?
+    let id = stream_open(mut p.c, p.now)?
+    assert stream_write(mut p.c, id, b"question", p.now)? == 8
+    stream_close_write(mut p.c, id, p.now)?
+    let again = try stream_close_write(mut p.c, id, p.now)
+    assert again is .Err(Error.WriteClosed)
+    run(mut p, 10)
+    let .Some(.Opened(at)) = news(mut p.s) else {
+        assert false
+        return
+    }
+    assert news(mut p.s) == .Some(.Readable(at)) && read_all(mut p.s, at, p.now) == b"question"
+    assert news(mut p.s) == .Some(.RemoteClosed(at)) && news(mut p.s) is .None
+    // The other direction still works, also long after.
+    run(mut p, 30_000)
+    assert stream_write(mut p.s, at, b"answer", p.now)? == 6
+    stream_close_write(mut p.s, at, p.now)?
+    run(mut p, 10)
+    assert news(mut p.c) == .Some(.Readable(id)) && read_all(mut p.c, id, p.now) == b"answer"
+    assert news(mut p.c) == .Some(.RemoteClosed(id))
+    run(mut p, 100)
+    assert p.c.streams.is_empty() && p.s.streams.is_empty() && p.s.inbound == 0
+}
+
+test "much data keeps its order and is held back by a slow reader" {
+    let p = joined(Config { window: 100_000, stream_buffer: 60_000, credit: 0 })?
+    let id = stream_open(mut p.c, p.now)?
+    let total: u64 = 1_000_000
+    let data = std.rand.stream_bytes(5, total)
+    let sent = stream_write(mut p.c, id, data, p.now)?
+    assert sent < total && sent <= 60_000
+    let got: Vec<u8> = []
+    let at: u64 = 0
+    // Nobody reads: the peer's window and our buffer fill, and no more is taken.
+    for _ in 0u64..50 {
+        run(mut p, 20)
+        while news(mut p.c) is .Some(e) { if e is .Writable(_) { sent += stream_write(mut p.c, id, data[sent..], p.now)? } }
+    }
+    assert sent < 300_000 && session_held(p.s) <= 120_000
+    while got.len() < total {
+        while news(mut p.s) is .Some(e) { if e is .Opened(x) { at = x } }
+        got.push_bytes(read_all(mut p.s, at, p.now))
+        run(mut p, 5)
+        while news(mut p.c) is .Some(e) { if e is .Writable(_) { sent += stream_write(mut p.c, id, data[sent..], p.now)? } }
+        assert p.now < 600_000 * MS
+    }
+    assert got == data
+}
+
+/// Writes as much as is taken for `ms`.
+priv fn fill(mut p: Pair, id: u64, ms: u64) -> u64 fails { Error } {
+    let total: u64 = 0
+    for _ in 0..ms / 10 {
+        total += stream_write(mut p.c, id, Vec.zeroed_u8(20_000), p.now)?
+        run(mut p, 10)
+    }
+    total
+}
+
+test "a stream nobody reads stops the others only for a while" {
+    let p = joined(Config { window: 100_000, stream_buffer: 60_000, credit: 0 })?
+    let bad = stream_open(mut p.c, p.now)?
+    let good = stream_open(mut p.c, p.now)?
+    let _ = fill(mut p, bad, 1000)?
+    // Its data fills the window, so nothing comes through on the other stream, although we can still send.
+    assert stream_write(mut p.c, good, b"stuck", p.now)? == 5
+    let back = stream_open(mut p.s, p.now)?
+    assert stream_write(mut p.s, back, b"not stuck", p.now)? == 9
+    p.s.events.clear()
+    p.c.events.clear()
+    run(mut p, 5000)
+    assert p.s.events.is_empty() && read_all(mut p.c, back, p.now).view_of() == b"not stuck"
+    p.c.events.clear()
+    run(mut p, 6000)
+    assert news(mut p.s) == .Some(.Reset(bad)) && news(mut p.c) == .Some(.Reset(bad))
+    assert read_all(mut p.s, good, p.now).view_of() == b"stuck" && p.s.streams.len() == 2
+}
+
+/// Answers with what came, as ping does. It reads no more while its last
+/// answer hasn't gone out whole.
+priv fn answer_pings(mut p: Pair, id: u64, mut rest: std.bytes.Bytes) fails { Error } {
+    if rest.is_empty() { let _ = stream_read(mut p.s, id, mut rest, 4096, p.now)? }
+    let n = stream_write(mut p.s, id, rest, p.now)?
+    rest.consume(n)
+}
+
+test "somebody who sends pings and never reads the answers stops the others only for a while" {
+    let p = joined(Config { window: 100_000, stream_buffer: 60_000, credit: 0 })?
+    let bad = stream_open(mut p.c, p.now)?
+    let good = stream_open(mut p.c, p.now)?
+    let rest = std.bytes.Bytes.new()
+    let stuck: u64 = 0
+    // The client's window fills with our answers, then our buffer, and only then do we stop reading.
+    for _ in 0u64..400 {
+        let _ = stream_write(mut p.c, bad, Vec.zeroed_u8(4096), p.now)?
+        run(mut p, 10)
+        if p.s.places.contains(bad) { answer_pings(mut p, bad, mut rest)? }
+    }
+    assert !rest.is_empty() && p.s.streams.len() == 2
+    p.s.events.clear()
+    let sent_at = p.now
+    assert stream_write(mut p.c, good, b"a real question", p.now)? == 15
+    while read_all(mut p.s, good, p.now).is_empty() {
+        run(mut p, 100)
+        stuck = p.now - sent_at
+        assert stuck < 11_000 * MS
+    }
+    // It did stand in the way, and then only that stream was reset.
+    assert stuck > 1000 * MS && !p.s.places.contains(bad) && p.s.places.contains(good) && !p.s.over && !p.c.over
+    let resets: u64 = 0
+    while news(mut p.s) is .Some(e) { if e is .Reset(id) { if id == bad { resets += 1 } else { assert false } } }
+    assert resets == 1
+}
+
+test "a slow reader is not taken for one that sleeps" {
+    let p = joined(Config { window: 100_000, stream_buffer: 60_000, credit: 0 })?
+    let slow = stream_open(mut p.c, p.now)?
+    let idle = stream_open(mut p.c, p.now)?
+    assert stream_write(mut p.c, idle, b"unread, but in nobody's way", p.now)? > 0
+    let got = std.bytes.Bytes.new()
+    for _ in 0u64..12 {
+        let _ = fill(mut p, slow, 2500)?
+        assert stream_read(mut p.s, slow, mut got, 100, p.now)? == 100
+    }
+    while news(mut p.s) is .Some(e) { assert !(e is .Reset(_)) }
+    assert read_all(mut p.s, idle, p.now).len() == 27
+}
+
+/// Writes for `ms` on `id` of the client while the server reads `at`. Answers how much was read.
+priv fn pass_on(mut p: Pair, id: u64, at: u64, ms: u64) -> u64 fails { Error } {
+    let read: u64 = 0
+    for _ in 0..ms / 10 {
+        let _ = stream_write(mut p.c, id, Vec.zeroed_u8(100_000), p.now)?
+        run(mut p, 10)
+        read += read_all(mut p.s, at, p.now).len()
+    }
+    read
+}
+
+test "with credit, streams nobody reads stop their own sender, and nobody else, for as long as they like" {
+    let p = joined(Config {})?
+    let data = std.rand.stream_bytes(9, 400_000)
+    let slow = [stream_open(mut p.c, p.now)?, stream_open(mut p.c, p.now)?, stream_open(mut p.c, p.now)?]
+    let good = stream_open(mut p.c, p.now)?
+    for id in slow {
+        let n = stream_write(mut p.c, id, data, p.now)?
+        run(mut p, 200)
+        n += stream_write(mut p.c, id, data[n..], p.now)?
+        run(mut p, 200)
+        assert n == 262_144
+        // Everything has arrived, and there is no more credit.
+        assert p.c.sctp.unconfirmed() == 0 && stream_write(mut p.c, id, b"more", p.now)? == 0
+    }
+    p.c.events.clear()
+    assert pass_on(mut p, good, good, 60_000)? > 10_000_000
+    while news(mut p.s) is .Some(e) { assert !(e is .Reset(_)) }
+    while news(mut p.c) is .Some(e) { assert !(e is .Reset(_)) && !(e is .Writable(id) && id != good) }
+    for id in slow {
+        let got = read_all(mut p.s, id, p.now)
+        run(mut p, 10)
+        let told = false
+        while news(mut p.c) is .Some(e) { if e == .Writable(id) { told = true } }
+        assert told && stream_write(mut p.c, id, data[262_144..], p.now)? == data.len() - 262_144
+        run(mut p, 200)
+        got.push_bytes(read_all(mut p.s, id, p.now))
+        assert got == data
+    }
+}
+
+test "credit grows with what has been read, up to the window" {
+    let p = joined(Config {})?
+    let id = stream_open(mut p.c, p.now)?
+    assert pass_on(mut p, id, id, 1000)? > 2_000_000
+    run(mut p, 100)
+    let _ = read_all(mut p.s, id, p.now)
+    run(mut p, 100)
+    let more: u64 = 0
+    for _ in 0u64..100 {
+        more += stream_write(mut p.c, id, Vec.zeroed_u8(100_000), p.now)?
+        run(mut p, 10)
+    }
+    assert more > 500_000 && more <= 1_048_576 && session_held(p.s) <= 1_048_576 + 65_536
+}
+
+test "a peer that goes beyond its credit loses that stream" {
+    let p = joined(Config {})?
+    let bad = stream_open(mut p.c, p.now)?
+    let good = stream_open(mut p.c, p.now)?
+    let i = p.c.places.lookup(bad) ?? 0
+    p.c.streams[i].allowed = NEVER
+    for _ in 0u64..100 {
+        let _ = try stream_write(mut p.c, bad, Vec.zeroed_u8(20_000), p.now)
+        run(mut p, 10)
+    }
+    assert !p.s.places.contains(bad) && session_held(p.s) < 65_536
+    assert pass_on(mut p, good, good, 100)? > 0 && !p.s.over
+}
+
+test "credit is for two who both know it" {
+    for one in [true, false] {
+        let (plain, ours) = (Config { credit: 0 }, Config {})
+        let p = if one { pair_of(plain, ours, 2, true)? } else { pair_of(ours, plain, 2, true)? }
+        run(mut p, 40)
+        assert p.c.proven && p.s.proven && p.c.allowance is .None && p.s.allowance is .None
+        assert p.c.window == 1_048_576 && p.s.window == 1_048_576
+        let id = stream_open(mut p.c, p.now)?
+        assert pass_on(mut p, id, id, 1000)? > 2_000_000
+    }
+}
+
+test "frames that never end are cleared away too" {
+    let p = joined(Config { window: 100_000, credit: 0 })?
+    for _ in 0u64..12 {
+        let id = stream_open(mut p.c, p.now)?
+        // 9000 bytes of a frame of 10,000.
+        let part = std.bytes.Bytes.new()
+        p2p.multi.put_uvarint(mut part, 10_000)
+        part.push_bytes(Vec.zeroed_u8(9000))
+        p.c.sctp.send(id, part, p.now) catch { _ => fail Error.NoStream }
+    }
+    run(mut p, 1000)
+    let other = stream_open(mut p.c, p.now)?
+    assert stream_write(mut p.c, other, b"hello", p.now)? == 5
+    run(mut p, 12_000)
+    assert read_all(mut p.s, other, p.now).view_of() == b"hello"
+}
+
+test "a reset reaches the other side and frees both" {
+    let p = joined(Config {})?
+    let id = stream_open(mut p.c, p.now)?
+    let _ = stream_write(mut p.c, id, b"x", p.now)?
+    run(mut p, 10)
+    let .Some(.Opened(at)) = news(mut p.s) else {
+        assert false
+        return
+    }
+    let _ = news(mut p.s)
+    let _ = read_all(mut p.s, at, p.now)
+    stream_reset(mut p.s, at, p.now)?
+    let gone = try stream_write(mut p.s, at, b"y", p.now)
+    assert gone is .Err(Error.NoStream)
+    run(mut p, 50)
+    assert news(mut p.c) == .Some(.Reset(id)) && news(mut p.c) is .None && news(mut p.s) is .None
+    assert p.c.streams.is_empty() && p.s.streams.is_empty()
+}
+
+test "streams over the limit are refused, and closed ones make room" {
+    let p = joined(Config { max_streams: 3 })?
+    let ids: Vec<u64> = []
+    for _ in 0u64..5 { ids.push(stream_open(mut p.c, p.now)?) }
+    run(mut p, 20)
+    let opened: Vec<u64> = []
+    while news(mut p.s) is .Some(e) { if e is .Opened(id) { opened.push(id) } }
+    assert opened.len() == 3 && p.s.inbound == 3
+    assert news(mut p.c) == .Some(.Reset(ids[3])) && news(mut p.c) == .Some(.Reset(ids[4]))
+    stream_reset(mut p.s, opened[0], p.now)?
+    run(mut p, 20)
+    let more = stream_open(mut p.c, p.now)?
+    run(mut p, 20)
+    assert p.s.inbound == 3 && p.c.places.contains(more)
+}
+
+// ---- a peer that follows the rules in its own way ----
+
+/// A stream both sides know, and its place at the server's.
+priv fn one_stream(mut p: Pair) -> (u64, u64) fails { Error } {
+    let id = stream_open(mut p.c, p.now)?
+    run(mut p, 10)
+    let .Some(.Opened(at)) = news(mut p.s) else { fail Error.NoStream }
+    (id, at)
+}
+
+/// Sends raw bytes as the server's, past its state machine.
+priv fn inject(mut p: Pair, at: u64, bytes: [u8]) {
+    assert (try p.s.sctp.send(at, bytes, p.now)) is .Ok(_)
+    run(mut p, 10)
+}
+
+test "a frame may come in pieces and several in one message" {
+    // js-libp2p may send the length and the rest as two messages.
+    let p = joined(Config {})?
+    let (id, at) = one_stream(mut p)?
+    let one = data_frame(b"hello")
+    inject(mut p, at, one[..1])
+    assert news(mut p.c) is .None
+    let rest = one[1..].to_vec()
+    rest.push_bytes(data_frame(b" world"))
+    rest.push_bytes(flag_frame(FLAG_FIN))
+    inject(mut p, at, rest)
+    assert news(mut p.c) == .Some(.Readable(id)) && read_all(mut p.c, id, p.now) == b"hello world"
+    let ended = false
+    while news(mut p.c) is .Some(e) { if e == .RemoteClosed(id) { ended = true } }
+    assert ended
+}
+
+test "a FIN_ACK waits for our FIN, but not for long" {
+    let p = joined(Config {})?
+    let (id, at) = one_stream(mut p)?
+    stream_close_write(mut p.s, at, p.now)?
+    run(mut p, 900)
+    let i = place_of(p.s, at)?
+    assert news(mut p.c) == .Some(.RemoteClosed(id)) && !p.s.streams[i].acked
+    run(mut p, 200)
+    assert p.s.streams[i].acked
+    // With our FIN gone first, the answer comes at once.
+    let (id2, at2) = one_stream(mut p)?
+    stream_close_write(mut p.c, id2, p.now)?
+    stream_close_write(mut p.s, at2, p.now)?
+    run(mut p, 50)
+    assert !p.s.places.contains(at2) && !p.c.places.contains(id2)
+}
+
+test "without a FIN_ACK the channel still closes, after ten seconds or when many wait" {
+    // rust-libp2p never sends one.
+    let p = joined(Config {})?
+    let waiting: Vec<u64> = []
+    for _ in 0u64..LINGER_MOST + 10 {
+        while p.s.events.pop_front() is .Some(_) {}
+        let (id, at) = one_stream(mut p)?
+        stream_close_write(mut p.c, id, p.now)?
+        // The FIN alone, and the server's own state never hears of ours.
+        inject(mut p, at, flag_frame(FLAG_FIN))
+        let i = place_of(p.s, at)?
+        p.s.streams[i].ack_at = NEVER
+        waiting.push(id)
+    }
+    while news(mut p.c) is .Some(_) {}
+    run(mut p, 10)
+    assert p.c.streams.len() <= LINGER_MOST + 1
+    run(mut p, 11_000)
+    assert p.c.streams.is_empty() && p.c.lingering.is_empty() && waiting.len() > 0
+}
+
+test "STOP_SENDING ends writing, keeps reading, and gets no reset back" {
+    let p = joined(Config {})?
+    let (id, at) = one_stream(mut p)?
+    inject(mut p, at, flag_frame(FLAG_STOP_SENDING))
+    assert news(mut p.c) == .Some(.Stopped(id))
+    let late = try stream_write(mut p.c, id, b"x", p.now)
+    assert late is .Err(Error.WriteClosed)
+    // A FIN goes back at once, for js-libp2p waits for it.
+    assert news(mut p.s) == .Some(.RemoteClosed(at)) && news(mut p.s) is .None
+    inject(mut p, at, data_frame(b"still here"))
+    assert news(mut p.c) == .Some(.Readable(id)) && read_all(mut p.c, id, p.now) == b"still here"
+    stream_close_write(mut p.c, id, p.now)?
+    run(mut p, 10)
+    assert news(mut p.s) is .None
+}
+
+test "a ping from js-libp2p ends at once, whenever its STOP_SENDING comes" {
+    // js says FIN right after its question and STOP_SENDING once it has the answer. Its ping() is over with our
+    // FIN_ACK, but its stream only with our FIN. Without that the next ping finds the old stream, over its limit of one.
+    for closes in [false, true] {
+        let p = joined(Config {})?
+        let id = stream_open(mut p.c, p.now)?
+        run(mut p, 10)
+        assert news(mut p.s) == .Some(.Opened(id))
+        assert stream_write(mut p.c, id, b"ping", p.now)? == 4
+        stream_close_write(mut p.c, id, p.now)?
+        run(mut p, 10)
+        assert read_all(mut p.s, id, p.now) == b"ping"
+        assert stream_write(mut p.s, id, b"ping", p.now)? == 4
+        send_flag(mut p.c, place_of(p.c, id)?, FLAG_STOP_SENDING, p.now)
+        run(mut p, 10)
+        if closes { stream_close_write(mut p.s, id, p.now) ?? () }
+        run(mut p, 40)
+        let heard: Vec<StreamEvent> = []
+        while news(mut p.c) is .Some(e) { heard.push(e) }
+        assert heard.contains(.Readable(id)) && read_all(mut p.c, id, p.now) == b"ping"
+        run(mut p, 100)
+        while news(mut p.c) is .Some(e) { heard.push(e) }
+        // Both flags have come, and neither had to wait for a timer.
+        assert heard.contains(.RemoteClosed(id)) && p.c.streams.is_empty() && p.s.streams.is_empty()
+    }
+}
+
+test "a channel closed without a FIN is a reset, not an end" {
+    let p = joined(Config {})?
+    let (id, at) = one_stream(mut p)?
+    let _ = stream_write(mut p.s, at, b"part of it", p.now)?
+    p.s.sctp.close(at, p.now)
+    // The close goes out once the data is confirmed, which may take a tenth of a second.
+    run(mut p, 300)
+    assert news(mut p.c) == .Some(.Readable(id)) && read_all(mut p.c, id, p.now) == b"part of it"
+    assert news(mut p.c) == .Some(.Reset(id)) && p.c.streams.is_empty()
+}
+
+test "a channel closed after a FIN still gives up its data" {
+    let p = joined(Config {})?
+    let (id, at) = one_stream(mut p)?
+    let _ = stream_write(mut p.s, at, b"all of it", p.now)?
+    stream_close_write(mut p.s, at, p.now)?
+    p.s.sctp.close(at, p.now)
+    // The close goes out once the data is confirmed, which may take a tenth of a second.
+    run(mut p, 300)
+    assert news(mut p.c) == .Some(.Readable(id)) && read_all(mut p.c, id, p.now) == b"all of it"
+    let events: Vec<StreamEvent> = []
+    while news(mut p.c) is .Some(e) { events.push(e) }
+    assert events.contains(.RemoteClosed(id)) && !events.contains(.Reset(id))
+    stream_close_write(mut p.c, id, p.now)?
+    assert p.c.streams.is_empty()
+}
+
+test "nonsense ends one stream and no more" {
+    for bad in [b"\xff\xff\x7f".to_vec(), b"\x02\x0b\x00".to_vec(), b"\x80\x00".to_vec()] {
+        let p = joined(Config {})?
+        let (id, at) = one_stream(mut p)?
+        let (other, _) = one_stream(mut p)?
+        inject(mut p, at, bad)
+        assert news(mut p.c) == .Some(.Reset(id)) && !p.c.over
+        assert stream_write(mut p.c, other, b"fine", p.now)? == 4
+    }
+}
+
+test "random frames never trap and never leak" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..10 {
+        let p = joined(Config {})?
+        for _ in 0u64..60 {
+            let made = try one_stream(mut p)
+            let .Ok(pair) = made else { break }
+            let (id, at) = pair
+            for _ in 0u64..1 + rng.below(5) {
+                let bytes = match rng.below(6) {
+                    0 => std.rand.stream_bytes(rng.next(), 1 + rng.below(20))
+                    1 => data_frame(std.rand.stream_bytes(rng.next(), 1 + rng.below(3000)))
+                    _ => flag_frame(rng.below(5))
+                }
+                let _ = try p.s.sctp.send(at, bytes, p.now)
+                if rng.below(3) == 0 { let _ = try stream_write(mut p.c, id, b"abc", p.now) }
+                if rng.below(4) == 0 { let _ = try stream_close_write(mut p.c, id, p.now) }
+                if rng.below(8) == 0 { let _ = try stream_reset(mut p.c, id, p.now) }
+                if rng.below(2) == 0 { let _ = read_all(mut p.c, id, p.now) }
+                run(mut p, rng.below(4))
+            }
+            p.s.sctp.close(at, p.now)
+            while p.s.events.pop_front() is .Some(_) {}
+        }
+        // The application lets go of everything it still has.
+        while p.c.streams.len() > 0 {
+            let id = p.c.streams[0].id
+            if (try stream_reset(mut p.c, id, p.now)) is .Err(_) { break }
+        }
+        run(mut p, 12_000)
+        assert p.c.streams.is_empty() && p.c.lingering.is_empty()
+    }
+}
+
+test "a stranger may keep little here before it says who it is" {
+    // DTLS is up with any certificate. The client opens streams, and leaves the Noise handshake alone.
+    let p = pair_with(Config {}, 2, true)?
+    let ids: Vec<u64> = []
+    for ms in 0u64..5000 {
+        while p.c.sctp.poll_transmit() is .Some(b) { session_receive(mut p.s, b, p.now) }
+        while p.s.sctp.poll_transmit() is .Some(b) { p.c.sctp.receive(b, p.now) }
+        while p.c.sctp.poll() is .Some(_) {}
+        if p.c.sctp.is_up() && ids.len() < 100 { ids.push(p.c.sctp.open(p.now) catch { _ => fail Error.NoStream }) }
+        if !ids.is_empty() && p.c.sctp.held() < 100_000 {
+            p.c.sctp.send(ids[ms % ids.len()], data_frame(std.rand.stream_bytes(ms, 4000)), p.now) catch { _ => fail Error.NoStream }
+        }
+        p.now += MS
+        if p.c.sctp.deadline() <= p.now { p.c.sctp.tick(p.now) }
+        turn(mut p.s, p.now)
+    }
+    assert !p.s.proven && !p.s.over
+    let kept: u64 = 0
+    for id in 1u64..300 { kept += p.s.sctp.unread(id) }
+    // One message may be on top.
+    assert kept > 50_000 && kept <= STRANGER_WINDOW + 5000
+}
+
+test "a reset is told although data before it is unread" {
+    let p = joined(Config {})?
+    let id = stream_open(mut p.c, p.now)?
+    let _ = stream_write(mut p.c, id, std.rand.stream_bytes(1, 50_000), p.now)?
+    run(mut p, 200)
+    let .Some(.Opened(at)) = news(mut p.s) else { fail Error.NoStream }
+    assert news(mut p.s) == .Some(.Readable(at)) && news(mut p.s) is .None
+    stream_reset(mut p.c, id, p.now)?
+    run(mut p, 20)
+    assert news(mut p.s) == .Some(.Reset(at)) && news(mut p.s) is .None
+    // It holds nothing any more.
+    assert p.s.streams.is_empty() && p.s.sctp.unread(at) == 0 && session_held(p.s) == 0
+}
+
+test "STOP_SENDING counts although data before it is unread, and the end only after it" {
+    let p = joined(Config {})?
+    let (id, at) = one_stream(mut p)?
+    let all = data_frame(b"unread")
+    all.push_bytes(flag_frame(FLAG_STOP_SENDING))
+    all.push_bytes(data_frame(b", but kept"))
+    all.push_bytes(flag_frame(FLAG_FIN))
+    inject(mut p, at, all)
+    // The contents are told once the whole message is in.
+    assert news(mut p.c) == .Some(.Stopped(id)) && news(mut p.c) == .Some(.Readable(id)) && news(mut p.c) is .None
+    let some = std.bytes.Bytes.new()
+    assert stream_read(mut p.c, id, mut some, 3, p.now)? == 3 && news(mut p.c) == .Some(.Readable(id)) && news(mut p.c) is .None
+    assert read_all(mut p.c, id, p.now) == b"ead, but kept"
+    assert news(mut p.c) == .Some(.RemoteClosed(id)) && news(mut p.c) is .None
+}
+
+/// The shortest of several times that a message of `n` empty frames takes.
+priv fn empty_frames(n: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let p = joined(Config {})?
+    let (id, at) = one_stream(mut p)?
+    let best = std.u64.MAX
+    for _ in 0u64..7 {
+        p.c.sctp.send(id, Vec.zeroed_u8(n), p.now) catch { _ => fail Error.NoStream }
+        for _ in 0u64..100 {
+            while p.c.sctp.poll_transmit() is .Some(b) {
+                p.s.sctp.receive(b, p.now)
+                // The last fragment makes the message whole.
+                if p.s.sctp.unread(at) == 0 { continue }
+                let t = std.sys.Clock.now()
+                settle(mut p.s, p.now)
+                best = std.num.min(best, std.sys.Clock.now() - t)
+            }
+            while p.s.sctp.poll_transmit() is .Some(b) { session_receive(mut p.c, b, p.now) }
+            p.now += MS
+            turn(mut p.c, p.now)
+            turn(mut p.s, p.now)
+        }
+    }
+    // They fill nothing, and what follows them arrives.
+    let _ = stream_write(mut p.c, id, b"after", p.now)?
+    run(mut p, 20)
+    assert read_all(mut p.s, at, p.now) == b"after" && p.s.streams[0].owed_sum == 0
+    best
+}
+
+test "empty frames take time in proportion to their number" {
+    provide { std.sys.Clock.Live } {
+        // Sixteen times as many. It was the square of that.
+        assert empty_frames(65_536)? < 64 * empty_frames(4096)?
+    }
+}

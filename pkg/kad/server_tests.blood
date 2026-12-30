@@ -1,0 +1,341 @@
+/// The server side, and what a node accepts from others.
+namespace p2p.kad
+
+priv struct Pair {
+    d: Dht
+    me: p2p.peer.PeerId
+    them: p2p.peer.PeerId
+    rng: p2p.multi.Prng
+}
+
+priv fn a_pair(move cfg: Config) -> Pair {
+    let rng = seeded(20)
+    let me = random_peer(mut rng)
+    let them = random_peer(mut rng)
+    cfg.validators.push(counter_validator())
+    let d = Dht.new(me, move cfg, rng.next_seed(), 0, 1_700_000_000)
+    d.set_addrs([addr_of(1)])
+    Pair { d, me, them, rng }
+}
+
+priv fn ask(mut p: Pair, m: Message) -> Option<Message> fails { RequestError, MessageError } {
+    let them = p.them.clone()
+    let .Some(out) = p.d.request(them, m.encode())? else { return .None }
+    .Some(Message.decode(out)?)
+}
+
+priv fn refusal(mut p: Pair, m: Message) -> Option<RequestError> {
+    let them = p.them.clone()
+    (try p.d.request(them, m.encode())).err()
+}
+
+test "a client refuses every request" {
+    let p = a_pair(Config { server: false })
+    assert refusal(mut p, Message { kind: .FindNode, key: b"x" }) == .Some(.NotServing)
+}
+
+test "PING is still answered" {
+    let p = a_pair(Config {})
+    assert ask(mut p, Message { kind: .Ping })? == .Some(Message { kind: .Ping })
+}
+
+test "FIND_NODE names the k closest, but not the asker" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    for i in 0u64..60 {
+        let id = random_peer(mut p.rng)
+        p.d.peer_identified(id, [addr_of(i + 10)], true, near_by())
+    }
+    // One bit away from the asker's ID in the text, but anywhere at all in the key space
+    for n in 0u8..10 {
+        let .Some(m) = ask(mut p, Message { kind: .FindNode, key: [n] })? else { assert false; return }
+        assert m.closer.len() == 20
+        for c in m.closer { assert c.id != them.to_bytes() && c.addrs.len() == 1 && c.link == .Connected }
+    }
+}
+
+test "FIND_NODE puts the peer sought first, be it the server, the asker or a client" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    let client = random_peer(mut p.rng)
+    let other = random_peer(mut p.rng)
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    p.d.peer_identified(client, [addr_of(3)], false, near_by())
+    p.d.peer_identified(other, [addr_of(4)], true, near_by())
+    let who = [p.me.clone(), them, client]
+    for i in 0u64..3 {
+        let .Some(m) = ask(mut p, Message { kind: .FindNode, key: who[i].to_bytes() })? else { assert false; return }
+        assert m.closer.len() == 2
+        assert m.closer[0].id == who[i].to_bytes()
+        assert m.closer[0].addrs == [addr_of(i + 1).to_bytes()]
+        assert m.closer[1].id == other.to_bytes()
+    }
+}
+
+test "PUT_VALUE stores a good record and echoes it" {
+    let p = a_pair(Config {})
+    let put = Message { kind: .PutValue, key: b"/n/a", record: .Some(Record { key: b"/n/a", value: [7] }) }
+    assert ask(mut p, put)? == .Some(put.clone())
+    let .Some(got) = ask(mut p, Message { kind: .GetValue, key: b"/n/a" })? else { assert false; return }
+    let .Some(r) = got.record else { assert false; return }
+    assert r.value == [7]
+    assert std.bytes.eq(r.key, b"/n/a")
+    assert r.time_received == "2023-11-14T22:13:20Z"
+}
+
+test "PUT_VALUE refuses bad, outdated, mismatched and unvalidated records" {
+    let p = a_pair(Config {})
+    let put = Message { kind: .PutValue, key: b"/n/a", record: .Some(Record { key: b"/n/a", value: [7] }) }
+    let _ = ask(mut p, put)?
+    let with = Message { kind: .PutValue, key: b"/n/a", record: .Some(Record { key: b"/n/a", value: [250] }) }
+    assert refusal(mut p, with) == .Some(.InvalidRecord)
+    with.record = .Some(Record { key: b"/n/a", value: [6] })
+    assert refusal(mut p, with) == .Some(.Outdated)
+    with.record = .Some(Record { key: b"/n/b", value: [8] })
+    assert refusal(mut p, with) == .Some(.BadRecord)
+    with.record = .None
+    assert refusal(mut p, with) == .Some(.BadRecord)
+    assert refusal(mut p, Message { kind: .PutValue, record: .Some(Record {}) }) == .Some(.BadKey)
+    for key in ["plain", "/n", "//x", "/other/x", "foo/n/x"] {
+        let raw = std.bytes.of_str(key)
+        let m = Message { kind: .PutValue, key: raw.clone(), record: .Some(Record { key: raw, value: [1] }) }
+        assert refusal(mut p, m) == .Some(.InvalidRecord)
+    }
+}
+
+test "records without a validator need allow_unvalidated" {
+    let p = a_pair(Config { allow_unvalidated: true })
+    let put = Message { kind: .PutValue, key: b"any", record: .Some(Record { key: b"any", value: b"thing" }) }
+    assert ask(mut p, put)? == .Some(put.clone())
+}
+
+test "a public key record must match the peer ID in its key" {
+    let key = p2p.peer.Keypair.ed25519([4; 32]).public_key()
+    let other = p2p.peer.Keypair.ed25519([5; 32]).public_key()
+    let k = public_key_key(key.peer_id())
+    // js-libp2p packages/kad-dht/test/record/validator.spec.ts, "public key" cases
+    assert check_pk(k, key.to_proto(), 0)
+    assert !check_pk(k, other.to_proto(), 0)
+    assert !check_pk(k, b"junk", 0)
+    assert !check_pk(b"/pk/", key.to_proto(), 0)
+    assert !check_pk(b"/pk/random", key.to_proto(), 0)
+    let p = a_pair(Config {})
+    let put = Message { kind: .PutValue, key: k.clone(), record: .Some(Record { key: k, value: key.to_proto() }) }
+    assert ask(mut p, put)? == .Some(put.clone())
+}
+
+test "ADD_PROVIDER counts only for the sender, and gets no answer" {
+    let p = a_pair(Config {})
+    let other = random_peer(mut p.rng)
+    let key: Vec<u8> = b"content"
+    let forged = Message { kind: .AddProvider, key: key.clone(), providers: [WirePeer { id: other.to_bytes(), addrs: [addr_of(3).to_bytes()] }] }
+    assert ask(mut p, forged)?.is_none()
+    assert p.d.store.providers_of(key, 0).is_empty()
+    let bare = Message { kind: .AddProvider, key: key.clone(), providers: [WirePeer { id: p.them.to_bytes() }] }
+    assert ask(mut p, bare)?.is_none()
+    assert p.d.store.providers_of(key, 0).is_empty()
+    let real = Message { kind: .AddProvider, key: key.clone(), providers: [WirePeer { id: p.them.to_bytes(), addrs: [addr_of(4).to_bytes()] }] }
+    assert ask(mut p, real)?.is_none()
+    let .Some(got) = ask(mut p, Message { kind: .GetProviders, key: key.clone() })? else { assert false; return }
+    assert got.providers == [WirePeer { id: p.them.to_bytes(), addrs: [addr_of(4).to_bytes()] }]
+}
+
+test "provider keys are 1 to 80 bytes" {
+    let p = a_pair(Config {})
+    for n in [0u64, 81] {
+        assert refusal(mut p, Message { kind: .GetProviders, key: Vec.filled(n, 1u8) }) == .Some(.BadKey)
+        assert refusal(mut p, Message { kind: .AddProvider, key: Vec.filled(n, 1u8) }) == .Some(.BadKey)
+    }
+}
+
+test "an answer stays within rust-libp2p's 16 KiB limit" {
+    let p = a_pair(Config {})
+    for i in 0u64..40 {
+        let id = random_peer(mut p.rng)
+        let many: Vec<p2p.multi.Multiaddr> = []
+        for j in 0u64..16 { many.push(must_addr("/dns4/a-rather-long-host-name-to-fill-the-answer-with-${i}-${j}.example.com/tcp/4001")) }
+        p.d.peer_identified(id, many, true, near_by())
+    }
+    let them = p.them.clone()
+    let .Some(out) = p.d.request(them, Message { kind: .FindNode, key: b"x" }.encode())? else { assert false; return }
+    assert out.len() <= SMALL_MESSAGE
+    let m = Message.decode(out)?
+    assert m.closer.len() == 20
+    for c in m.closer { assert c.addrs.len() > 0 }
+}
+
+test "addresses from peers are checked" {
+    let rng = seeded(30)
+    let id = random_peer(mut rng).to_bytes()
+    let other = random_peer(mut rng).to_bytes()
+    let plain = must_addr("/ip4/8.8.8.8/tcp/1")
+    // rust-libp2p protocols/kad/src/protocol.rs, "append_p2p" and "skip_invalid_multiaddr"
+    assert clean_addr(plain.to_bytes(), id, .Public) == .Some(plain.clone())
+    assert clean_addr(plain.with_peer(id)?.to_bytes(), id, .Public) == .Some(plain.clone())
+    assert clean_addr(plain.with_peer(other)?.to_bytes(), id, .Public).is_none()
+    assert clean_addr([255, 255, 255, 255, 255, 255, 255, 255], id, .All).is_none()
+    assert clean_addr([], id, .All).is_none()
+    assert clean_addr(must_addr("/ip4/0.0.0.0/tcp/1").to_bytes(), id, .All).is_none()
+    assert clean_addr(must_addr("/ip6/::/tcp/1").to_bytes(), id, .All).is_none()
+    for private in ["/ip4/192.168.0.1/tcp/1", "/ip4/127.0.0.1/tcp/1", "/ip4/10.1.1.1/tcp/1", "/ip4/172.31.0.1/tcp/1",
+        "/ip4/169.254.169.254/tcp/80", "/ip4/100.64.0.1/tcp/1", "/ip6/::1/tcp/1", "/ip6/fe80::1/tcp/1",
+        "/ip6/fd00::1/tcp/1", "/ip6/::ffff:127.0.0.1/tcp/1", "/ip6/2002:7f00:1::/tcp/1"] {
+        let a = must_addr(private)
+        assert clean_addr(a.to_bytes(), id, .Public).is_none()
+        assert clean_addr(a.to_bytes(), id, .All).is_some()
+    }
+    for public in ["/ip4/172.32.0.1/tcp/1", "/ip6/2606:4700::1/tcp/1", "/dns4/example.com/tcp/1"] {
+        assert clean_addr(must_addr(public).to_bytes(), id, .Public).is_some()
+    }
+}
+
+priv fn real_requests(p: Pair) -> Vec<Vec<u8>> {
+    [
+        Message { kind: .FindNode, key: b"abc" }.encode(),
+        Message { kind: .PutValue, key: b"/n/a", record: .Some(Record { key: b"/n/a", value: [1], time_received: "2023-11-14T22:13:20Z" }) }.encode(),
+        Message { kind: .GetValue, key: b"/n/a" }.encode(),
+        Message { kind: .GetProviders, key: b"k" }.encode(),
+        Message { kind: .AddProvider, key: b"k", providers: [WirePeer { id: p.them.to_bytes(), addrs: [addr_of(4).to_bytes()] }] }.encode(),
+    ]
+}
+
+test "requests with any byte changed to any value, or cut anywhere, never trap" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    let tried: u64 = 0
+    for w in real_requests(p) {
+        for i in 0..w.len() {
+            let _ = (try p.d.request(them, w[..i])).is_ok()
+            for by in 1u8..=255 {
+                let bad = w.clone()
+                bad[i] = bad[i] ^ by
+                let _ = (try p.d.request(them, bad)).is_ok()
+                tried += 1
+            }
+        }
+    }
+    assert tried > 20_000
+}
+
+test "answers with any byte changed to any value, or cut anywhere, never trap" {
+    let p = a_pair(Config { request_timeout_ns: std.u64.MAX, query_timeout_ns: std.u64.MAX, max_peers: 64 })
+    let them = p.them.clone()
+    let other = random_peer(mut p.rng)
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let near = WirePeer { id: other.to_bytes(), addrs: [addr_of(7).to_bytes()], link: .Connected }
+    let value = Message { kind: .GetValue, key: b"/n/x", record: .Some(Record { key: b"/n/x", value: [1] }), closer: [near.clone()] }.encode()
+    let found = Message { kind: .GetProviders, key: b"k", providers: [near] }.encode()
+    let tried: u64 = 0
+    for w in [value.clone(), found] {
+        for i in 0..w.len() {
+            for by in 0u8..=255 {
+                // A cut stands in for "no change".
+                let bad = w.clone()
+                if by == 0 { bad.truncate(i) } else { bad[i] = bad[i] ^ by }
+                let q = if w == value { p.d.start_get_value(b"/n/x", 1)? } else { p.d.start_get_providers(b"k", 1)? }
+                p.d.response(q, them, bad)
+                p.d.cancel(q)
+                while p.d.poll().is_some() {}
+                // Failures drop the peer from the table.
+                p.d.peer_identified(them, [addr_of(2)], true, near_by())
+                tried += 1
+            }
+        }
+    }
+    assert tried > 20_000
+}
+
+test "clocks at their limits do not overflow" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    p.d.tick(std.u64.MAX)
+    let put = Message { kind: .PutValue, key: b"/n/a", record: .Some(Record { key: b"/n/a", value: [7] }) }
+    let _ = p.d.request(them, put.encode())?
+    let _ = p.d.start_find_closest(b"x")?
+    // Time never runs backwards here, whatever the caller passes.
+    p.d.tick(0)
+    let _ = p.d.deadline()
+}
+
+priv fn add_request(id: p2p.peer.PeerId, key: [u8], move addrs: Vec<Vec<u8>>) -> Vec<u8> {
+    Message { kind: .AddProvider, key: key.to_vec(), providers: [WirePeer { id: id.to_bytes(), addrs }] }.encode()
+}
+
+priv fn number_key(n: u64) -> Vec<u8> { std.bytes.of_str("key number $n") }
+
+test "one peer can't use up the provider store" {
+    let p = a_pair(Config {})
+    let bad = p.them.clone()
+    for n in 0..16_384u64 { let _ = (try p.d.request(bad, add_request(bad, number_key(n), move [addr_of(5).to_bytes()]))).is_ok() }
+    // A day later somebody else has something to announce.
+    p.d.tick(86_400 * SECOND)
+    let good = random_peer(mut p.rng)
+    let theirs = (try p.d.request(good, add_request(good, b"honest", move [addr_of(6).to_bytes()]))).is_ok()
+    let ours = (try p.d.start_provide(b"our own")).is_ok()
+    assert (theirs, ours) == (true, true)
+}
+
+test "one peer can't use up the record store" {
+    let p = a_pair(Config {})
+    let bad = p.them.clone()
+    for n in 0..1024u64 {
+        let seed: [u8; 32] = [9; 32]
+        seed[0] = (n >> 8).to_u8()
+        seed[1] = (n & 255).to_u8()
+        let k = p2p.peer.Keypair.ed25519(seed).public_key()
+        let m = Message { kind: .PutValue, key: public_key_key(k.peer_id()), record: .Some(Record { key: public_key_key(k.peer_id()), value: k.to_proto() }) }
+        let _ = (try p.d.request(bad, m.encode())).is_ok()
+    }
+    p.d.tick(86_400 * SECOND)
+    let good = random_peer(mut p.rng)
+    let m = Message { kind: .PutValue, key: b"/n/honest", record: .Some(Record { key: b"/n/honest", value: [7] }) }
+    let theirs = (try p.d.request(good, m.encode())).is_ok()
+    let ours = (try p.d.start_put_value(b"/n/ours", [7])).is_ok()
+    assert (theirs, ours) == (true, true)
+}
+
+test "one peer with long addresses can make us keep only so many bytes" {
+    let p = a_pair(Config {})
+    let bad = p.them.clone()
+    let total: u64 = 0
+    for n in 0..2000u64 {
+        let addrs: Vec<Vec<u8>> = []
+        for i in 0..16u64 {
+            let raw: Vec<u8> = Vec.filled(200, 0x61)
+            let name = std.text.from_utf8_lossy(raw)
+            addrs.push(must_addr("/dns4/${name}/tcp/${i + 1}").to_bytes())
+        }
+        if (try p.d.request(bad, add_request(bad, number_key(n), move addrs))).is_err() { break }
+        for c in p.d.store.providers_of(number_key(n), 0) { for a in c.addrs { total += a.to_bytes().len() } }
+    }
+    assert total > 3_000_000 && total <= 4_194_304
+}
+
+test "a record in an outside name is stored only once the caller has judged it" {
+    let p = a_pair(Config { outside_names: ["n", "app"] })
+    let them = p.them.clone()
+    let put = Message { kind: .PutValue, key: b"/app/a", record: .Some(Record { key: b"/app/a", value: [7] }) }
+    // Even where there is a validator, and never without a verdict
+    let own = Message { kind: .PutValue, key: b"/n/a", record: .Some(Record { key: b"/n/a", value: [7] }) }
+    assert refusal(mut p, put) == .Some(.InvalidRecord) && refusal(mut p, own) == .Some(.InvalidRecord)
+    assert p.d.to_judge(own.encode()).is_some()
+    assert p.d.to_judge(put.encode()) == put.record
+    assert p.d.held(b"/app/a").is_none()
+    let echo = p.d.keep(them, b"/app/a", [7])?
+    assert Message.decode(echo)? == put
+    let .Some(got) = ask(mut p, Message { kind: .GetValue, key: b"/app/a" })? else { assert false; return }
+    assert got.record is .Some(r) && r.value == [7]
+    // What the caller keeps later replaces it: it has ranked the two.
+    let _ = p.d.keep(them, b"/app/a", [3])?
+    assert p.d.held(b"/app/a") == .Some([3])
+    // Others are none of its business.
+    assert (try p.d.keep(them, b"/x/a", [3])).err() == .Some(.InvalidRecord)
+    let other = Message { kind: .PutValue, key: b"/x/a", record: .Some(Record { key: b"/x/a", value: [7] }) }
+    assert p.d.to_judge(other.encode()).is_none()
+    other.record = .Some(Record { key: b"/app/a", value: [7] })
+    assert p.d.to_judge(other.encode()).is_none() && p.d.to_judge([1, 2, 3]).is_none()
+    p.d.set_server(false)
+    assert p.d.to_judge(put.encode()).is_none()
+}

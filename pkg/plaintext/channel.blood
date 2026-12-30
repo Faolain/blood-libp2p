@@ -1,0 +1,88 @@
+/// `/plaintext/2.0.0` (specs/plaintext): both sides say who they are, and then everything goes out as it is. Anybody on the way can read
+/// and change all of it, and either side can say that it is anyone. It is there for tests and for looking at what goes over the wire.
+///
+/// The protocol's name is only in an [[Insecure]], and the one way to have that is to call [[no_encryption_no_identity]]. So a program
+/// that never calls it can't agree on this protocol with anybody: it doesn't even contain the name.
+namespace p2p.plaintext
+
+/// The most a peer may send about itself. The longest key, RSA with 8192 bits, takes 1100 bytes.
+priv const MAX_EXCHANGE: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not an `Exchange` message with a peer ID and a public key
+    BadExchange
+    /// The key isn't one that this implementation reads.
+    BadKey
+    /// The peer ID isn't that of the key.
+    Mismatch
+    /// The other side says that it is somebody else than the peer we wanted.
+    WrongPeer
+    /// The node belongs to a private network, whose traffic should not depend on this.
+    PrivateNetwork
+    /// The connection runs through a relay, which could read and change it.
+    Relayed
+}
+
+/// Permission to do without security
+pub struct Insecure { priv name: str }
+
+/// Turns off encryption, and all proof of who a peer is, wherever the result is given. Never do this outside a test.
+pub fn no_encryption_no_identity() -> Insecure { Insecure { name: "/plaintext/2.0.0" } }
+
+/// The protocol's name for multistream-select
+pub fn Insecure.name(i: Insecure) -> str { i.name.clone() }
+
+/// The greetings of one connection. Afterwards its bytes need no work.
+pub struct Channel {
+    priv expect: Option<p2p.peer.PeerId>
+    priv peer: Option<p2p.peer.PeerId>
+}
+
+pub fn Channel.new(expect: Option<p2p.peer.PeerId>) -> Channel { Channel { expect: expect.clone(), peer: .None } }
+
+/// Says who we are. Both sides do so at once.
+pub fn Channel.start(_c: Channel, key: p2p.peer.PublicKey, mut tx: std.bytes.Bytes) { p2p.multi.put_frame(mut tx, write_exchange(key)) }
+
+/// Takes the peer's greeting off `rx`. True once it is there; what follows it in `rx` is data already.
+pub fn Channel.handshake(mut c: Channel, mut rx: std.bytes.Bytes) -> bool fails { Error } {
+    if c.peer.is_some() { return true }
+    let raw = p2p.multi.take_frame(mut rx, MAX_EXCHANGE) catch { _ => fail Error.BadExchange }
+    let .Some(body) = raw else { return false }
+    let said = read_exchange(body)?
+    if c.expect is .Some(want) { if want != said { fail .WrongPeer } }
+    c.peer = .Some(said)
+    true
+}
+
+/// Who the other side says it is. Nothing proves it.
+pub fn Channel.claimed_peer(c: Channel) -> Option<p2p.peer.PeerId> { c.peer.clone() }
+
+priv fn write_exchange(key: p2p.peer.PublicKey) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x0a)
+    p2p.multi.put_frame(mut out, key.peer_id().to_bytes())
+    out.push_byte(0x12)
+    p2p.multi.put_frame(mut out, key.to_proto())
+    out.into_vec()
+}
+
+/// Field 1 has the peer ID and field 2 the public key. Others are skipped if they are strings of bytes, like these.
+priv fn read_exchange(src: [u8]) -> p2p.peer.PeerId fails { Error } {
+    let (id, key): (Option<Vec<u8>>, Option<Vec<u8>>) = (.None, .None)
+    let at: u64 = 0
+    while at < src.len {
+        let tag = p2p.multi.read_uvarint(src, at) catch { _ => fail Error.BadExchange }
+        if tag.value & 7 != 2 || tag.value < 8 { fail .BadExchange }
+        let body = p2p.multi.peek_frame(src, tag.next, MAX_EXCHANGE) catch { _ => fail Error.BadExchange }
+        let .Some(f) = body else { fail .BadExchange }
+        if tag.value >> 3 == 1 { id = .Some(src[f.from..f.to].to_vec()) }
+        if tag.value >> 3 == 2 { key = .Some(src[f.from..f.to].to_vec()) }
+        at = f.to
+    }
+    let (.Some(name), .Some(raw)) = (id, key) else { fail .BadExchange }
+    let public = p2p.peer.PublicKey.from_proto(raw) catch { _ => fail Error.BadKey }
+    let peer = public.peer_id()
+    if peer.to_bytes() != name { fail .Mismatch }
+    peer
+}

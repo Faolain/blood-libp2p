@@ -1,0 +1,324 @@
+/// RSA private keys: making them, and checking those over 4096 bits, which `tls` does not read.
+namespace p2p.peer
+
+/// The first odd primes. Trying them first spares most candidates the power.
+priv const RSA_SMALL_PRIMES: [u64; 255] = [
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227,
+    229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367,
+    373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509,
+    521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661,
+    673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829,
+    839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997, 1009,
+    1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051, 1061, 1063, 1069, 1087, 1091, 1093, 1097, 1103, 1109, 1117, 1123, 1129, 1151, 1153, 1163, 1171,
+    1181, 1187, 1193, 1201, 1213, 1217, 1223, 1229, 1231, 1237, 1249, 1259, 1277, 1279, 1283, 1289, 1291, 1297, 1301, 1303, 1307, 1319, 1321, 1327,
+    1361, 1367, 1373, 1381, 1399, 1409, 1423, 1427, 1429, 1433, 1439, 1447, 1451, 1453, 1459, 1471, 1481, 1483, 1487, 1489, 1493, 1499, 1511, 1523,
+    1531, 1543, 1549, 1553, 1559, 1567, 1571, 1579, 1583, 1597, 1601, 1607, 1609, 1613, 1619,
+]
+priv const RSA_ROUNDS: u64 = 8
+
+/// Random bytes from a seed: SHA-256 of the seed and a counter.
+priv struct RsaDraw { seed: [u8; 32], at: u64 }
+
+priv fn rsa_draw(mut r: RsaDraw, mut out: [u64]) {
+    let block = std.bytes.Bytes.with_capacity(72)
+    let made: u64 = 0
+    while made < out.len {
+        block.clear()
+        block.push_str("libp2p rsa key ")
+        block.push_bytes(r.seed)
+        block.push_u64_le(r.at)
+        r.at += 1
+        let digest = std.crypto.sha256(block)
+        for i in 0u64..4 {
+            if made == out.len { break }
+            limbs_load(mut out[made..made + 1], digest[8 * i..8 * i + 8])
+            made += 1
+        }
+        std.mem.volatile_zero(mut digest)
+    }
+    block.zeroize()
+}
+
+/// `x mod m` for a small `m`.
+priv fn limbs_rem_word(x: [u64], m: u64) -> u64 requires m > 0 && m < 0x1_0000_0000 {
+    let rem: u64 = 0
+    for i in 1..=x.len {
+        let w = x[x.len - i]
+        rem = ((rem << 32) | (w >> 32)) % m
+        rem = ((rem << 32) | (w & 0xffff_ffff)) % m
+    }
+    rem
+}
+
+/// `out = x mod m`, a bit of `x` at a time.
+priv fn limbs_rem(mut out: [u64], x: [u64], m: [u64]) requires out.len == m.len {
+    for w in mut out { w = 0 }
+    for i in 1..=64 * x.len {
+        let bit = 64 * x.len - i
+        let carry = (x[bit / 64] >> (bit % 64)) & 1
+        for w in mut out {
+            let high = w >> 63
+            w = (w << 1) | carry
+            carry = high
+        }
+        limbs_trim(mut out, carry, m)
+    }
+}
+
+/// `out = a * b`.
+priv fn limbs_product(mut out: [u64], a: [u64], b: [u64]) requires out.len == a.len + b.len {
+    for w in mut out { w = 0 }
+    for i in 0..a.len {
+        let carry: u64 = 0
+        for j in 0..b.len {
+            let (lo, hi) = limb_mac(out[i + j], a[i], b[j], carry)
+            out[i + j] = lo
+            carry = hi
+        }
+        out[i + b.len] = carry
+    }
+}
+
+/// `x -= 1` for an odd `x`.
+priv fn limbs_less_one(x: [u64]) -> Vec<u64> requires x.len > 0 {
+    let out = x.to_vec()
+    out[0] = out[0] & 0xffff_ffff_ffff_fffe
+    out
+}
+
+/// Miller and Rabin's test with witnesses drawn from `r`. `x` is odd, with its highest limb in use.
+priv fn rsa_prime(x: [u64], mut r: RsaDraw) -> bool {
+    let k = x.len
+    let less = limbs_less_one(x)
+    let odd = less.clone()
+    defer limbs_wipe(mut less)
+    defer limbs_wipe(mut odd)
+    let halvings: u64 = 0
+    while odd[0] & 1 == 0 && halvings < 64 * k {
+        for i in 0..k { odd[i] = (odd[i] >> 1) | (if i + 1 < k { odd[i + 1] << 63 } else { 0 }) }
+        halvings += 1
+    }
+    let rr = limbs_new(k)
+    mont_rr(mut rr, x)
+    let inv = limb_n0inv(x[0])
+    let t = limbs_new(k + 2)
+    let witness = limbs_new(2 * k)
+    let power = limbs_new(k)
+    let next = limbs_new(k)
+    // 1 and -1 in Montgomery form
+    let unit = limbs_new(k)
+    let one = limbs_new(k)
+    let minus = limbs_new(k)
+    unit[0] = 1
+    mont_mul(mut one, unit, rr, x, inv, mut t)
+    limbs_sub_mod(mut minus, one, x)
+    defer limbs_wipe(mut rr)
+    defer limbs_wipe(mut t)
+    defer limbs_wipe(mut power)
+    defer limbs_wipe(mut next)
+    for _ in 0..RSA_ROUNDS {
+        rsa_draw(mut r, mut witness)
+        rsa_half(mut power, witness, odd, x, rr, inv)
+        // A witness that is a multiple of `x` proves nothing, and happens as good as never.
+        let held = limbs_same(power, one) | limbs_same(power, minus) | limbs_zero(power)
+        for _ in 1..halvings {
+            mont_mul(mut next, power, power, x, inv, mut t)
+            for i in 0..k { power[i] = next[i] }
+            held = held | limbs_same(power, minus)
+        }
+        if held == 0 { return false }
+    }
+    true
+}
+
+/// A prime of 64k bits whose two highest bits are set, so that the product of two has all its bits. `p - 1` has no factor in common with
+/// the exponent, 65537.
+priv fn rsa_new_prime(mut r: RsaDraw, k: u64) -> Vec<u64> requires k >= 16 {
+    let x = limbs_new(k)
+    loop {
+        rsa_draw(mut r, mut x)
+        x[k - 1] = x[k - 1] | 0xc000_0000_0000_0000
+        x[0] = x[0] | 1
+        let small = limbs_rem_word(x, 65537) == 1
+        for m in RSA_SMALL_PRIMES {
+            if small { break }
+            small = limbs_rem_word(x, m) == 0
+        }
+        if !small && rsa_prime(x, mut r) { return x }
+    }
+}
+
+/// `1 / 65537 mod m`, where `m` and 65537 have no common factor: (1 + t m) / 65537 for the one `t` that leaves no rest.
+priv fn rsa_private_exponent(m: [u64]) -> Vec<u64> {
+    let e: u64 = 65537
+    let rest = limbs_rem_word(m, e)
+    // 1 / rest mod e, by Fermat: rest^(e - 2), whose sixteen bits are all set
+    let inv: u64 = 1
+    for _ in 0u64..16 { inv = inv * inv % e * rest % e }
+    let out = limbs_new(m.len + 1)
+    limbs_product(mut out, [e - inv], m)
+    let _ = limbs_add_masked(mut out, limbs_small(1, m.len + 1), 0xffff_ffff_ffff_ffff)
+    let rem: u64 = 0
+    for i in 1..=out.len() {
+        let w = out[out.len() - i]
+        let high = (rem << 32) | (w >> 32)
+        let low = ((high % e) << 32) | (w & 0xffff_ffff)
+        out[out.len() - i] = ((high / e) << 32) | (low / e)
+        rem = low % e
+    }
+    out.truncate(m.len)
+    out
+}
+
+priv fn limbs_small(value: u64, len: u64) -> Vec<u64> requires len > 0 {
+    let out = limbs_new(len)
+    out[0] = value
+    out
+}
+
+priv fn limbs_der(mut out: std.bytes.Bytes, x: [u64]) {
+    let raw: Vec<u8> = Vec.filled(8 * x.len, 0)
+    limbs_store(x, mut raw)
+    der_put_uint(mut out, raw)
+    raw.zeroize()
+}
+
+/// Makes an RSA key pair from 32 random bytes, which must be secret and never used again. `bits` is 2048, 3072, 4096 or another multiple
+/// of 256 up to 8192. The same seed gives the same key. This takes a second or more at 4096 bits and up, so not in the middle of a node's
+/// loop, and its time depends on the primes it finds: make a key where nobody can measure it. Only Ed25519 keys are worth making for a new
+/// identity; this is for a peer that needs an RSA key for another reason.
+pub fn Keypair.generate_rsa(bits: u64, seed: [u8; 32]) -> Keypair fails { KeyError } {
+    if bits < 2048 || bits > 8192 || bits % 256 != 0 { fail .BadKey }
+    let k = bits / 128
+    let r = RsaDraw { seed, at: 0 }
+    defer std.mem.volatile_zero(mut r.seed)
+    let p = rsa_new_prime(mut r, k)
+    let q = rsa_new_prime(mut r, k)
+    // Primes that agree in their highest 128 bits could be found from n. This happens as good as never.
+    while p[k - 1] == q[k - 1] && p[k - 2] == q[k - 2] { q = rsa_new_prime(mut r, k) }
+    let der = rsa_private_write(p, q)
+    limbs_wipe(mut p)
+    limbs_wipe(mut q)
+    defer der.zeroize()
+    Keypair.rsa(der)?
+}
+
+/// The PKCS#1 key of two primes and the exponent 65537.
+priv fn rsa_private_write(p: [u64], q: [u64]) -> Vec<u8> requires p.len == q.len {
+    let k = p.len
+    let n = limbs_new(2 * k)
+    limbs_product(mut n, p, q)
+    let p1 = limbs_less_one(p)
+    let q1 = limbs_less_one(q)
+    let phi = limbs_new(2 * k)
+    limbs_product(mut phi, p1, q1)
+    let d = rsa_private_exponent(phi)
+    let dp = rsa_private_exponent(p1)
+    let dq = rsa_private_exponent(q1)
+    // 1 / q mod p is q^(p - 2)
+    let exp = p.to_vec()
+    exp[0] = exp[0] - 2
+    let wide = limbs_new(2 * k)
+    for i in 0..k { wide[i] = q[i] }
+    let rr = limbs_new(k)
+    mont_rr(mut rr, p)
+    let power = limbs_new(k)
+    let qi = limbs_new(k)
+    let t = limbs_new(k + 2)
+    rsa_half(mut power, wide, exp, p, rr, limb_n0inv(p[0]))
+    mont_mul(mut qi, power, limbs_small(1, k), p, limb_n0inv(p[0]), mut t)
+    let body = std.bytes.Bytes.with_capacity(40 * k + 64)
+    body.push_bytes([0x02, 0x01, 0x00])
+    limbs_der(mut body, n)
+    body.push_bytes([0x02, 0x03, 0x01, 0x00, 0x01])
+    limbs_der(mut body, d)
+    limbs_der(mut body, p)
+    limbs_der(mut body, q)
+    limbs_der(mut body, dp)
+    limbs_der(mut body, dq)
+    limbs_der(mut body, qi)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4)
+    der_put(mut out, 0x30, body)
+    body.zeroize()
+    limbs_wipe(mut p1)
+    limbs_wipe(mut q1)
+    limbs_wipe(mut phi)
+    limbs_wipe(mut d)
+    limbs_wipe(mut dp)
+    limbs_wipe(mut dq)
+    limbs_wipe(mut exp)
+    limbs_wipe(mut wide)
+    limbs_wipe(mut rr)
+    limbs_wipe(mut power)
+    limbs_wipe(mut qi)
+    limbs_wipe(mut t)
+    out.into_vec()
+}
+
+/// What `tls.rsa_private_valid` checks, for keys of 4097 to 8192 bits: two different primes of the same length whose product is `n`, and
+/// `d`, `dp`, `dq` and `qi` that belong to them.
+priv fn rsa_large_valid(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], qi: [u8]) -> bool {
+    if !tls.rsa_key_ok(n, e) || e.len > 8 || p.len != q.len || 2 * p.len != n.len + n.len % 2 { return false }
+    if d.len > n.len || dp.len > p.len || dq.len > p.len || qi.len > p.len { return false }
+    let k = (p.len + 7) / 8
+    let ps = limbs_of(p, k)
+    let qs = limbs_of(q, k)
+    let ds = limbs_of(d, 2 * k)
+    let dps = limbs_of(dp, k)
+    let dqs = limbs_of(dq, k)
+    let qis = limbs_of(qi, k)
+    let es = limbs_of(e, 1)
+    let product = limbs_new(2 * k)
+    limbs_product(mut product, ps, qs)
+    let ok = limbs_same(product, limbs_of(n, 2 * k)) == 1 && ps[0] & qs[0] & 1 == 1 && limbs_same(ps, qs) == 0
+        && rsa_exponent_ok(ds, dps, ps, es) && rsa_exponent_ok(ds, dqs, qs, es) && rsa_inverse_ok(qis, qs, ps)
+    if ok {
+        let r = RsaDraw { seed: std.crypto.sha256(d), at: 0 }
+        ok = rsa_prime(ps, mut r) && rsa_prime(qs, mut r)
+        std.mem.volatile_zero(mut r.seed)
+    }
+    limbs_wipe(mut ps)
+    limbs_wipe(mut qs)
+    limbs_wipe(mut ds)
+    limbs_wipe(mut dps)
+    limbs_wipe(mut dqs)
+    limbs_wipe(mut qis)
+    limbs_wipe(mut product)
+    ok
+}
+
+priv fn limbs_of(be: [u8], len: u64) -> Vec<u64> requires be.len <= 8 * len {
+    let out = limbs_new(len)
+    limbs_load(mut out, be)
+    out
+}
+
+/// Whether `dp` is `d mod p - 1` and `dp e` is 1 there.
+priv fn rsa_exponent_ok(d: [u64], dp: [u64], p: [u64], e: [u64]) -> bool requires e.len == 1 && dp.len == p.len && p.len > 0 {
+    let m = limbs_less_one(p)
+    let rem = limbs_new(p.len)
+    let product = limbs_new(p.len + 1)
+    limbs_rem(mut rem, d, m)
+    let ok = limbs_same(rem, dp) == 1
+    limbs_product(mut product, dp, e)
+    limbs_rem(mut rem, product, m)
+    ok = ok && limbs_same(rem, limbs_small(1, p.len)) == 1
+    limbs_wipe(mut m)
+    limbs_wipe(mut rem)
+    limbs_wipe(mut product)
+    ok
+}
+
+/// Whether `qi q` is 1 mod `p`.
+priv fn rsa_inverse_ok(qi: [u64], q: [u64], p: [u64]) -> bool requires qi.len == p.len && q.len == p.len && p.len > 0 {
+    if limbs_less(qi, p) == 0 { return false }
+    let product = limbs_new(2 * p.len)
+    let rem = limbs_new(p.len)
+    limbs_product(mut product, qi, q)
+    limbs_rem(mut rem, product, p)
+    let ok = limbs_same(rem, limbs_small(1, p.len)) == 1
+    limbs_wipe(mut product)
+    limbs_wipe(mut rem)
+    ok
+}

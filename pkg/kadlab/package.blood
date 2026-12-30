@@ -1,0 +1,18 @@
+/// `p2p.kadlab`: one DHT node for the closed networks of interop/dht.
+Package {
+    name: "p2p.kadlab"
+    version: "0.1.0"
+    entry: "p2p.kadlab.main"
+    // For the C calls of `p2p.quic`, `p2p.webrtc` and `p2p.swarm`, which `main` provides.
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.kad", caps: [.Fs] }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.engines", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+    ]
+}

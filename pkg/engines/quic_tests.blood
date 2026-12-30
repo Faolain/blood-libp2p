@@ -1,0 +1,465 @@
+/// Nodes that talk QUIC, over real UDP sockets on the loopback interface, in one thread.
+namespace p2p.engines
+
+priv struct Side { node: p2p.swarm.Node, log: Vec<str>, conns: Vec<p2p.swarm.ConnId>, streams: Vec<p2p.swarm.StreamId> }
+
+priv fn side(n: u8, limits: p2p.swarm.Limits) -> Side needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([n; 32]), agent_version: "test", limits: limits.clone() }
+    Side { node: p2p.swarm.Node.new(move cfg, [n; 32])?, log: [], conns: [], streams: [] }
+}
+
+priv fn step(mut s: Side) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError } {
+    for _ in 0..64 {
+        let .Some(e) = s.node.poll(.Some(100_000))? else { return }
+        match e {
+            .Connected(c) => {
+                s.conns.push(c.conn)
+                s.log.push("connected ${c.security}")
+            }
+            .Disconnected { why, .. } => s.log.push("disconnected $why")
+            .DialFailed { failures, .. } => s.log.push("dial failed ${if failures.is_empty() { "" } else { "${failures[0].why}" }}")
+            .StreamOpened { stream, .. } => {
+                s.streams.push(stream)
+                s.log.push("opened")
+            }
+            .StreamReset(_) => s.log.push("reset")
+            .StreamFailed(_) => s.log.push("stream failed")
+            .RemoteClosed(_) => s.log.push("ended")
+            .Pong { .. } => s.log.push("pong")
+            .AddressesChanged => s.log.push("moved")
+            .Punched { .. } | .PunchFailed { .. } => s.log.push("punch")
+            .CallRestarted { .. } => s.log.push("restarted")
+            .Identified { .. } => s.log.push("identified")
+            _ => {}
+        }
+    }
+}
+
+priv fn times(s: Side, what: str) -> u64 { [l.clone() for l in s.log if l == what].len() }
+
+priv fn quic_at(mut s: Side) -> p2p.multi.Multiaddr needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError, p2p.swarm.Error, p2p.multi.AddrError } {
+    s.node.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/udp/0/quic-v1")?)?
+}
+
+/// Two nodes with a QUIC connection between them; the first listens.
+priv fn pair(limits: p2p.swarm.Limits) -> (Side, Side) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError, p2p.swarm.Error, p2p.multi.AddrError } {
+    pair_at("/ip4/127.0.0.1/udp/0/quic-v1", limits)?
+}
+
+priv fn pair_at(at: str, limits: p2p.swarm.Limits) -> (Side, Side) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError, p2p.swarm.Error, p2p.multi.AddrError } {
+    let a: Side = side(1, limits)?
+    let b: Side = side(2, p2p.swarm.Limits {})?
+    a.node.handle("/any/1")?
+    let to: p2p.multi.Multiaddr = a.node.listen(p2p.multi.Multiaddr.parse(at)?)?
+    b.node.dial_peer(a.node.peer_id(), [to.clone()])?
+    let end: u64 = std.sys.Clock.now() + 60_000_000_000
+    while (a.conns.is_empty() || b.conns.is_empty()) && std.sys.Clock.now() < end {
+        step(mut a)?
+        step(mut b)?
+    }
+    (move a, move b)
+}
+
+test "streams over QUIC carry everything both ways and end" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let (a, b): (Side, Side) = pair(p2p.swarm.Limits {})?
+        assert a.log[0] == "connected /tls/1.0.0"
+        let total: u64 = 300_000
+        let count: u64 = 40
+        let data: Vec<u8> = [(i * 7 % 251).to_u8() for i in 0..total]
+        let ids: Vec<p2p.swarm.StreamId> = []
+        for _ in 0..count { ids.push(b.node.open_stream(a.node.peer_id(), ["/any/1"])?) }
+        let sent: Vec<u64> = [0u64 for _ in 0..count]
+        let back: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in 0..count]
+        // The far side sends back what it gets and closes when the near side has.
+        let held: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in 0..count]
+        let end: u64 = std.sys.Clock.now() + 100_000_000_000
+        while times(b, "ended") < count && std.sys.Clock.now() < end {
+            for i in 0..count {
+                if sent[i] < total {
+                    sent[i] += b.node.write(ids[i], data[sent[i]..total])?
+                    if sent[i] == total { b.node.close_write(ids[i])? }
+                }
+                let _ = (try b.node.read(ids[i], mut back[i], 100_000))
+            }
+            for i in 0..a.streams.len() {
+                let _ = (try a.node.read(a.streams[i], mut held[i], 100_000 - std.num.min(held[i].len(), 100_000)))
+                if (try a.node.write(a.streams[i], held[i])) is .Ok(took) { held[i].consume(took) }
+            }
+            step(mut a)?
+            step(mut b)?
+            if times(a, "ended") == count {
+                for i in 0..count { if held[i].is_empty() { let _ = (try a.node.close_write(a.streams[i])) } }
+            }
+        }
+        assert times(b, "ended") == count && times(b, "reset") == 0
+        for i in 0..count { assert back[i].len() == total && back[i].view_of() == data.view_of() }
+        a.node.kill()
+        b.node.kill()
+    }
+}
+
+test "a reset stream and a closed connection reach the other side of QUIC" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let (a, b): (Side, Side) = pair(p2p.swarm.Limits {})?
+        let s: p2p.swarm.StreamId = b.node.open_stream(a.node.peer_id(), ["/any/1"])?
+        let _ = b.node.write(s, [1u8, 2, 3])?
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while a.streams.is_empty() && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        b.node.reset(s)?
+        while times(a, "reset") == 0 && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        assert times(a, "reset") == 1
+        b.node.disconnect(b.conns[0])?
+        while !a.log.contains("disconnected Reason.Remote") && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        assert a.log.contains("disconnected Reason.Remote") && b.log.contains("disconnected Reason.Local")
+        assert a.node.connection_count() == 0 && b.node.connection_count() == 0
+        a.node.kill()
+        b.node.kill()
+    }
+}
+
+test "closing over QUIC waits for the application's data, but not for our own identify" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let (a, b): (Side, Side) = (side(1, p2p.swarm.Limits {})?, side(2, p2p.swarm.Limits {})?)
+        b.node.dial(quic_at(mut a)?)?
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while b.conns.is_empty() && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        // `a` stands still from here on, so nothing more that `b` sends is acknowledged.
+        b.node.disconnect(b.conns[0])?
+        for _ in 0..5 { step(mut b)? }
+        assert times(b, "disconnected Reason.Local") == 1
+        // `a` finds the end of the handshake and the goodbye together, so it may not mention the connection.
+        for _ in 0..50 { step(mut a)? }
+        assert a.node.connection_count() == 0 && a.conns.len() == times(a, "disconnected Reason.Remote")
+        a.node.kill()
+        b.node.kill()
+
+        let (c, d): (Side, Side) = pair(p2p.swarm.Limits {})?
+        let s: p2p.swarm.StreamId = d.node.open_stream(c.node.peer_id(), ["/any/1"])?
+        assert d.node.write(s, [7u8; 1000])? == 1000
+        d.node.close_write(s)?
+        d.node.disconnect(d.conns[0])?
+        for _ in 0..5 { step(mut d)? }
+        assert times(d, "disconnected Reason.Local") == 0
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        while times(d, "disconnected Reason.Local") == 0 && std.sys.Clock.now() < end {
+            step(mut c)?
+            if !c.streams.is_empty() { let _ = (try c.node.read(c.streams[0], mut got, 1000)) }
+            step(mut d)?
+        }
+        assert got.len() == 1000 && times(d, "disconnected Reason.Local") == 1
+        c.node.kill()
+        d.node.kill()
+    }
+}
+
+test "strangers' datagrams and the wrong peer don't disturb a QUIC listener" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let (a, b): (Side, Side) = pair(p2p.swarm.Limits {})?
+        let at: p2p.multi.Multiaddr = a.node.addresses()[0].clone()
+        let .Some(to) = at.socket_addr() else { fail p2p.swarm.Error.BadAddress }
+        let raw: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move raw)
+        let rng = p2p.multi.Prng.new([9; 32])
+        for i in 0..2000 {
+            let junk: Vec<u8> = [rng.below(256).to_u8() for _ in 0..rng.below(1400)]
+            // Half of them look like the start of a QUIC v1 connection.
+            if i % 2 == 0 && junk.len() > 6 {
+                junk[0] = 0xc0 | (junk[0] & 0x0f)
+                for k in 0..4 { junk[1 + k] = if k == 3 { 1 } else { 0 } }
+                junk[5] = 8
+            }
+            let _ = try std.sys.Net.send_to(raw, to, junk)
+            if i % 20 == 0 { step(mut a)? }
+        }
+        let c: Side = side(3, p2p.swarm.Limits {})?
+        c.node.dial_peer(p2p.peer.Keypair.ed25519([77; 32]).peer_id(), [at])?
+        b.node.ping(b.conns[0])?
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while (times(b, "pong") == 0 || c.log.is_empty()) && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+            step(mut c)?
+        }
+        assert times(b, "pong") == 1
+        assert c.log == ["dial failed Reason.Quic { 0: QuicFault.PeerMismatch }"]
+        assert times(a, "disconnected Reason.Remote") == 0
+        a.node.kill()
+        b.node.kill()
+        c.node.kill()
+    }
+}
+
+test "limits hold for QUIC as for TCP" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        // Three places for a host, whoever is behind it.
+        let a: Side = side(1, p2p.swarm.Limits { per_ip: 3, limit_loopback: true })?
+        let at: p2p.multi.Multiaddr = quic_at(mut a)?
+        let all: Vec<Side> = []
+        for i in 0..6 {
+            let s: Side = side((10 + i).to_u8(), p2p.swarm.Limits {})?
+            s.node.dial_peer(a.node.peer_id(), [at.clone()])?
+            all.push(move s)
+        }
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        let refused: u64 = 0
+        while refused < 3 && std.sys.Clock.now() < end {
+            step(mut a)?
+            refused = 0
+            for i in 0..6 {
+                step(mut all[i])?
+                // A dialer is told after it thought itself connected, or before.
+                if [l.clone() for l in all[i].log if l.contains("Reason.Remote")].len() > 0 { refused += 1 }
+            }
+        }
+        assert refused == 3 && a.conns.len() == 3 && a.node.connection_count() == 3
+        a.node.kill()
+        for i in 0..6 { all[i].node.kill() }
+    }
+}
+
+test "an application that never reads QUIC streams loses them, not the node its memory" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        // Less than one stream's first window
+        let (a, b): (Side, Side) = pair(p2p.swarm.Limits { conn_memory: 200_000 })?
+        let part: Vec<u8> = [1u8 for _ in 0..60_000]
+        let ids: Vec<p2p.swarm.StreamId> = []
+        for _ in 0..4 { ids.push(b.node.open_stream(a.node.peer_id(), ["/any/1"])?) }
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while times(a, "reset") == 0 && std.sys.Clock.now() < end {
+            for id in ids { let _ = (try b.node.write(id, part)) }
+            step(mut a)?
+            step(mut b)?
+        }
+        assert times(a, "reset") > 0
+        // The connection itself goes on.
+        b.node.ping(b.conns[0])?
+        while times(b, "pong") == 0 && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        assert times(b, "pong") == 1 && times(a, "disconnected Reason.Remote") == 0
+        a.node.kill()
+        b.node.kill()
+    }
+}
+
+test "streams that nobody reads don't hold up the others of their connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for at in ["/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/127.0.0.1/tcp/0"] {
+            let (a, b): (Side, Side) = pair_at(at, p2p.swarm.Limits {})?
+            let part: Vec<u8> = [1u8 for _ in 0..60_000]
+            // Three that `a`'s application doesn't read, and a ping stream whose answers `b` doesn't read
+            let ids: Vec<p2p.swarm.StreamId> = [b.node.open_stream(a.node.peer_id(), ["/ipfs/ping/1.0.0"])?]
+            for _ in 0..4 { ids.push(b.node.open_stream(a.node.peer_id(), ["/any/1"])?) }
+            let end: u64 = std.sys.Clock.now() + 15_000_000_000
+            // They are filled until nothing more goes in.
+            let quiet: u64 = 0
+            while quiet < 100 && std.sys.Clock.now() < end {
+                let took: u64 = 0
+                for i in 0..4 { took += b.node.write(ids[i], part) ?? 0 }
+                quiet = if took == 0 { quiet + 1 } else { 0 }
+                step(mut a)?
+                step(mut b)?
+            }
+            assert quiet == 100 && a.streams.len() == 4
+            // The last one still carries much, and a ping comes back.
+            let total: u64 = 3_000_000
+            let (sent, got): (u64, u64) = (0, 0)
+            let into: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.node.ping(b.conns[0])?
+            while (got < total || times(b, "pong") == 0) && std.sys.Clock.now() < end {
+                if sent < total { sent += b.node.write(ids[4], part) ?? 0 }
+                into.clear()
+                got += a.node.read(a.streams[3], mut into, 100_000) ?? 0
+                step(mut a)?
+                step(mut b)?
+            }
+            assert times(b, "pong") == 1
+            assert got >= total && times(b, "reset") == 0
+            a.node.kill()
+            b.node.kill()
+        }
+    }
+}
+
+test "a node dials both transports of a peer and keeps one connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let a: Side = side(1, p2p.swarm.Limits {})?
+        let b: Side = side(2, p2p.swarm.Limits {})?
+        let quic: p2p.multi.Multiaddr = quic_at(mut a)?
+        let tcp: p2p.multi.Multiaddr = a.node.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0")?)?
+        assert a.node.addresses().len() == 2
+        // Nobody answers at the first.
+        let dead: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/udp/9/quic-v1")?
+        b.node.dial_peer(a.node.peer_id(), [dead, quic, tcp])?
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while times(b, "identified") == 0 && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        for _ in 0..200 {
+            step(mut a)?
+            step(mut b)?
+        }
+        assert b.conns.len() == 1 && b.node.connections(a.node.peer_id()).len() == 1 && b.node.connection_count() == 1
+        a.node.kill()
+        b.node.kill()
+    }
+}
+
+priv fn udp_port(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port) }
+
+test "stopping an engine leaves every other number with its own engine" {
+    provide { p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let limits = p2p.swarm.QuicLimits { inbound: 8, per_host: 8, limit_loopback: false, streams: 8, conn_memory: 1_000_000, handshake_timeout_ns: 10_000_000_000 }
+        let ids: Vec<u64> = []
+        let conns: Vec<u64> = []
+        for i in 0..5 {
+            let id = p2p.swarm.Quic.start(p2p.peer.Keypair.ed25519([7; 32]), limits, [i.to_u8(); 32], 1_000, 1_800_000_000)
+            let .Some(engine) = id else { assert false }
+            ids.push(engine)
+            // Each has a connection to a port of its own to know it by.
+            let conn = p2p.swarm.Quic.dial(engine, udp_port(1), udp_port(1000 + i.to_u16()), .None, 1_000)
+            let .Some(c) = conn else { assert false }
+            conns.push(c)
+        }
+        let gone: Vec<u64> = []
+        for stop in [0u64, 3, 1] {
+            p2p.swarm.Quic.stop(ids[stop])
+            gone.push(stop)
+            for i in 0..5 {
+                let want: Option<std.sys.SocketAddr> = if gone.contains(i) { .None } else { .Some(udp_port(1000 + i.to_u16())) }
+                assert p2p.swarm.Quic.remote(ids[i], conns[i]) == want
+            }
+        }
+    }
+}
+
+/// Runs both until the DHT query `id` of one of them ends.
+priv fn kad_answer(mut a: p2p.swarm.Node, mut b: p2p.swarm.Node, id: u64) -> Option<p2p.kad.Event> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError } {
+    let end: u64 = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        if a.poll(.Some(100_000))? is .Some(.Kad(e)) {
+            let over: bool = match e {
+                .Provided { query, .. } | .Providers { query, .. } => query == id
+                _ => false
+            }
+            if over { return .Some(e) }
+        }
+        b.poll(.Some(100_000))?
+    }
+    .None
+}
+
+/// Doesn't wait long for those that have gone without a word.
+priv fn hasty(n: u8) -> Side needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([n; 32]), stage_timeout_ns: 2_000_000_000 }
+    Side { node: p2p.swarm.Node.new(move cfg, [n; 32])?, log: [], conns: [], streams: [] }
+}
+
+test "a node that announces something over QUIC can go at once, and the record is there" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let config = p2p.kad.Config { server: true, bootstrap_interval_ns: 0 }
+        let server: Side = side(1, p2p.swarm.Limits {})?
+        server.node.start_kad("/test/kad", config, true)?
+        let to: p2p.multi.Multiaddr = quic_at(mut server)?
+        for i in 2..6 {
+            let n: Side = hasty(i.to_u8())?
+            n.node.start_kad("/test/kad", p2p.kad.Config { bootstrap_interval_ns: 0 }, true)?
+            quic_at(mut n)?
+            n.node.add_kad_seed(server.node.peer_id(), [to.clone()])?
+            let key: Vec<u8> = p2p.multi.Multihash.sha256([i.to_u8()]).to_bytes()
+            let tell: u64 = n.node.ask_kad(.Provide { key: key.clone() })?
+            assert kad_answer(mut n.node, mut server.node, tell)? is .Some(.Provided { peers, .. }) && peers.len() == 1
+            // No goodbye that would give the server time.
+            n.node.kill()
+            let other: Side = hasty(100)?
+            other.node.start_kad("/test/kad", p2p.kad.Config { bootstrap_interval_ns: 0 }, true)?
+            other.node.add_kad_seed(server.node.peer_id(), [to.clone()])?
+            let find: u64 = other.node.ask_kad(.FindProviders { key, want: 0 })?
+            assert kad_answer(mut other.node, mut server.node, find)? is .Some(.Providers { providers, .. }) && providers.len() == 1 && providers[0].peer == n.node.peer_id()
+            other.node.kill()
+        }
+        server.node.kill()
+    }
+}
+
+test "many streams that send a lot at once over QUIC all get through" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        // Less than the engines would take for these streams, but more than the peer may leave unread.
+        let limits = p2p.swarm.Limits { conn_memory: 24_000_000 }
+        let a: Side = side(1, limits)?
+        let b: Side = side(2, limits)?
+        a.node.handle("/any/1")?
+        let to: p2p.multi.Multiaddr = quic_at(mut a)?
+        b.node.dial_peer(a.node.peer_id(), [to])?
+        let end: u64 = std.sys.Clock.now() + 100_000_000_000
+        while (a.conns.is_empty() || b.conns.is_empty()) && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        let (count, total): (u64, u64) = (100, 1_000_000)
+        let ids: Vec<p2p.swarm.StreamId> = []
+        for _ in 0..count { ids.push(b.node.open_stream(a.node.peer_id(), ["/any/1"])?) }
+        let sent: Vec<u64> = [0u64 for _ in 0..count]
+        let data: Vec<u8> = [7u8; 65_536].to_vec()
+        let got: u64 = 0
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        while got < count * total && std.sys.Clock.now() < end && times(b, "stream failed") == 0 {
+            for i in 0..count {
+                if sent[i] == total { continue }
+                sent[i] += b.node.write(ids[i], data[0..std.num.min(data.len(), total - sent[i])])?
+                if sent[i] == total { b.node.close_write(ids[i])? }
+            }
+            step(mut a)?
+            step(mut b)?
+            for s in a.streams {
+                into.clear()
+                if (try a.node.read(s, mut into, 1_000_000)) is .Ok(_) { got += into.len() }
+            }
+        }
+        assert got == count * total && times(b, "stream failed") == 0 && times(a, "stream failed") == 0
+        a.node.kill()
+        b.node.kill()
+    }
+}
+
+test "one port serves IPv4 and IPv6, over TCP and QUIC alike" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for kind in ["tcp/PORT", "udp/PORT/quic-v1"] {
+            let a: Side = side(1, p2p.swarm.Limits {})?
+            let first: p2p.multi.Multiaddr = a.node.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/${kind.replace("PORT", "0")}")?)?
+            let rest: str = kind.replace("PORT", "${first.port() ?? 0}")
+            let _ = a.node.listen(p2p.multi.Multiaddr.parse("/ip6/::/$rest")?)?
+            for home in ["/ip4/127.0.0.1/", "/ip6/::1/"] {
+                let to: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("$home$rest")?
+                assert a.node.addresses().contains(to)
+                let b: Side = side(2, p2p.swarm.Limits {})?
+                b.node.dial_peer(a.node.peer_id(), [to.clone()])?
+                let end: u64 = std.sys.Clock.now() + 60_000_000_000
+                while times(b, "pong") == 0 && std.sys.Clock.now() < end {
+                    let had: bool = b.conns.is_empty()
+                    step(mut a)?
+                    step(mut b)?
+                    if had && !b.conns.is_empty() { b.node.ping(b.conns[0])? }
+                }
+                assert times(b, "pong") == 1
+                b.node.kill()
+            }
+            a.node.kill()
+        }
+    }
+}

@@ -1,0 +1,143 @@
+namespace p2p.proto.dcutr
+
+priv fn at(text: str) -> p2p.multi.Multiaddr { (try p2p.multi.Multiaddr.parse(text)).ok() ?? p2p.multi.Multiaddr.empty() }
+
+priv fn id(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519([n; 32]).peer_id() }
+
+priv fn buf() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+priv const MS: u64 = 1_000_000
+
+/// B is peer 2, whom peer 1, A, dialed through a relay.
+priv fn setup(b: bool) -> Setup {
+    Setup {
+        peer: id(if b { 1 } else { 2 })
+        own_addrs: [at(if b { "/ip4/2.2.2.2/tcp/2" } else { "/ip4/1.1.1.1/tcp/1" })]
+        policy: p2p.proto.addr.DialPolicy {}
+        relayed: true
+        outbound: !b
+    }
+}
+
+// Field numbers and types from relay/DCUtR.md, written out by hand.
+test "the messages on the wire" {
+    let want: Vec<u8> = [0x08, 100, 0x12, 2, 7, 8]
+    assert encode(Message { kind: CONNECT, addrs: [[7, 8]] }) == want
+    let sync: Vec<u8> = [0x08, 0xac, 2]
+    assert encode(Message { kind: SYNC }) == sync
+    let m = decode(want)?
+    assert m.kind == CONNECT && m.addrs.len() == 1
+}
+
+test "both sides dial at the same moment, whatever the split" {
+    for cut in 0..14 {
+        let up = buf()
+        let down = buf()
+        // The relay takes 40 ms each way.
+        let b = Initiator.start(setup(true), mut up, 0)
+        let a = Responder.new(setup(false), 0)
+        let part = buf()
+        let n: u64 = std.num.min(cut, up.len())
+        part.push_bytes(up.view_range(0, n))
+        a.receive(mut part, mut down, 40 * MS)
+        part.push_bytes(up.view_range(n, up.len()))
+        a.receive(mut part, mut down, 40 * MS)
+        up.clear()
+        assert a.poll() is .None
+        b.receive(mut down, mut up, 80 * MS)
+        let .Some(.Punch(pb)) = b.poll() else { fail p2p.proto.Error.BadMessage }
+        assert pb.at_ns == 120 * MS && pb.rtt_ns == 80 * MS && pb.role is .Listener
+        assert pb.addrs == [at("/ip4/1.1.1.1/tcp/1")] && b.next() is .Done
+        a.receive(mut up, mut down, 120 * MS)
+        let .Some(.Punch(pa)) = a.poll() else { fail p2p.proto.Error.BadMessage }
+        assert pa.at_ns == pb.at_ns && pa.rtt_ns == 80 * MS && pa.role is .Dialer
+        assert pa.addrs == [at("/ip4/2.2.2.2/tcp/2")] && a.next() is .Done
+    }
+}
+
+test "only B starts, and only over a relay" {
+    let tx = buf()
+    let wrong = setup(false)
+    assert Initiator.start(wrong, mut tx, 0).next() is .Reset && tx.is_empty()
+    assert Responder.new(setup(true), 0).next() is .Reset
+    let direct = setup(false)
+    direct.relayed = false
+    let a = Responder.new(direct, 0)
+    assert a.poll() is .Some(.Failed(.WrongSide))
+    let none = setup(true)
+    none.own_addrs = [at("/ip4/9.9.9.9/tcp/1/p2p-circuit")]
+    let b = Initiator.start(none, mut tx, 0)
+    assert b.poll() is .Some(.Failed(.NoOwnAddress)) && tx.is_empty()
+}
+
+test "a peer can't aim the punch at a private network" {
+    let up = buf()
+    let down = buf()
+    let bad = setup(true)
+    bad.own_addrs = [at("/ip4/192.168.0.1/tcp/2"), at("/ip4/127.0.0.1/tcp/2"), at("/dns4/router.local/tcp/80")]
+    let _b = Initiator.start(bad, mut up, 0)
+    let a = Responder.new(setup(false), 0)
+    a.receive(mut up, mut down, 1)
+    assert a.poll() is .Some(.Failed(.NoPeerAddress)) && a.next() is .Reset && down.is_empty()
+}
+
+test "messages out of order, ends and silence fail" {
+    let up = buf()
+    let down = buf()
+    p2p.multi.put_frame(mut up, encode(Message { kind: SYNC }))
+    let a = Responder.new(setup(false), 0)
+    a.receive(mut up, mut down, 1)
+    assert a.poll() is .Some(.Failed(.Stream(.Unexpected)))
+    let b = Initiator.start(setup(true), mut up, 0)
+    p2p.multi.put_frame(mut down, encode(Message { kind: SYNC }))
+    b.receive(mut down, mut up, 1)
+    assert b.poll() is .Some(.Failed(.Stream(.Unexpected)))
+    let c = Responder.new(setup(false), 0)
+    c.remote_closed()
+    assert c.poll() is .Some(.Failed(.Stream(.Closed)))
+    let d = Responder.new(setup(false), 5)
+    assert !d.expired(4 + TIMEOUT_NS) && d.expired(5 + TIMEOUT_NS) && d.poll() is .Some(.Failed(.Stream(.TimedOut)))
+    let e = Responder.new(setup(false), 0)
+    let long = buf()
+    p2p.multi.put_uvarint(mut long, MAX_MESSAGE + 1)
+    e.receive(mut long, mut down, 1)
+    assert e.poll() is .Some(.Failed(.Stream(.TooLarge)))
+}
+
+test "an upgrade tries a direct dial and three punches" {
+    let policy = p2p.proto.addr.DialPolicy {}
+    let u = Upgrade.start(id(1), [at("/ip4/1.1.1.1/tcp/1"), at("/ip4/10.0.0.1/tcp/1")], policy, MAX_ATTEMPTS)
+    assert u.poll() == .Some(.DialDirect([at("/ip4/1.1.1.1/tcp/1")])) && u.poll() == .None
+    for n in 1..=MAX_ATTEMPTS {
+        u.failed()
+        assert u.poll() == .Some(.OpenStream(n))
+    }
+    u.failed()
+    assert u.poll() == .Some(.GaveUp)
+    u.failed()
+    u.connected()
+    assert u.poll() == .None
+    let v = Upgrade.start(id(1), [], policy, MAX_ATTEMPTS)
+    assert v.poll() == .Some(.OpenStream(1))
+    v.connected()
+    v.failed()
+    assert v.poll() == .Some(.Upgraded) && v.poll() == .None
+}
+
+test "damaged messages never trap" {
+    let good: Vec<u8> = encode(Message { kind: CONNECT, addrs: [at("/ip4/1.1.1.1/tcp/1").to_bytes()] })
+    let rng = p2p.multi.Prng.new([3; 32])
+    let ended: u64 = 0
+    for _ in 0..400 {
+        let raw: Vec<u8> = good.clone()
+        raw[rng.below(good.len())] = rng.below(256).to_u8()
+        raw.truncate(rng.below(good.len() + 1))
+        let up = buf()
+        let down = buf()
+        p2p.multi.put_frame(mut up, raw)
+        let a = Responder.new(setup(false), 0)
+        a.receive(mut up, mut down, 1)
+        if a.next() is .Reset { ended += 1 }
+    }
+    assert ended > 0
+}

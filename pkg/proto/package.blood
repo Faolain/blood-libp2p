@@ -1,0 +1,11 @@
+/// `p2p.proto`: libp2p's application protocols as state machines without I/O.
+/// `p2p.peer` passes `.Fs` on to `tls`; nothing here asks for a host service.
+Package {
+    name: "p2p.proto"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

@@ -1,0 +1,224 @@
+/// `p2p.peer`'s own secp256k1 against libsecp256k1, over seeded random keys, messages, signatures and
+/// damaged encodings. Neither implementation is taken as right: any disagreement fails.
+namespace p2p.secp_native
+
+/// The group order n, big-endian.
+priv const ORDER: [u8; 32] = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xba\xae\xdc\xe6\xaf\x48\xa0\x3b\xbf\xd2\x5e\x8c\xd0\x36\x41\x41"
+
+priv struct Counts { cases: u64, accepted: u64 }
+
+priv fn random_message(mut rng: p2p.multi.Prng) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..rng.below(200) { out.push(rng.below(256).to_u8()) }
+    out
+}
+
+/// Both verifiers' answer, after checking that they agree. A key only one of them reads counts as a
+/// disagreement; hybrid keys, which libsecp256k1 reads and libp2p does not, are never passed here.
+priv fn check_verify(ctx: Context, public: [u8], message: [u8], sig: [u8]) -> bool needs { Native } {
+    let native = ctx.verify(public, message, sig)
+    let key = try p2p.peer.PublicKey.from_data(.Secp256k1, public)
+    let pure = if key is .Ok(k) { k.verify(message, sig) } else { false }
+    assert native == pure
+    native
+}
+
+/// DER of `r` and `s` as big-endian numbers with their leading zeros stripped.
+priv fn der_of(r: [u8], s: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for part in 0u64..2 {
+        let be = if part == 0 { r } else { s }
+        let at: u64 = 0
+        while at + 1 < be.len && be[at] == 0 { at += 1 }
+        let pad: u64 = if be[at] >= 0x80 { 1 } else { 0 }
+        body.push(2)
+        body.push((be.len - at + pad).to_u8())
+        if pad == 1 { body.push(0) }
+        for b in be[at..] { body.push(b) }
+    }
+    let out: Vec<u8> = [0x30, body.len().to_u8()]
+    for b in body { out.push(b) }
+    out
+}
+
+/// The 32-byte `r` and `s` of a valid DER signature.
+priv fn split_der(sig: [u8]) -> ([u8; 32], [u8; 32]) {
+    let r: [u8; 32] = [0; 32]
+    let s: [u8; 32] = [0; 32]
+    let r_len = sig[3].to_u64()
+    let s_len = sig[5 + r_len].to_u64()
+    for i in 0..r_len { if i < 32 { r[31 - i] = sig[3 + r_len - i] } }
+    for i in 0..s_len { if i < 32 { s[31 - i] = sig[5 + r_len + s_len - i] } }
+    (r, s)
+}
+
+/// n - s.
+priv fn negate(s: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let borrow: i64 = 0
+    for i in 0u64..32 {
+        let d = ORDER[31 - i].to_i64() - s[31 - i].to_i64() - borrow
+        borrow = if d < 0 { 1 } else { 0 }
+        out[31 - i] = (d + 256 * borrow).to_u8()
+    }
+    out
+}
+
+/// Keys, signatures and verification for `rounds` random keys.
+priv fn check_signing(seed: u8, rounds: u64) needs { Native } fails { Error, p2p.peer.KeyError } {
+    let rng = p2p.multi.Prng.new([seed; 32])
+    let ctx = Context.open(rng.next_seed())?
+    defer ctx.close()
+    for _ in 0..rounds {
+        let secret = rng.next_seed()
+        let message = random_message(mut rng)
+        let pair = p2p.peer.Keypair.secp256k1(secret)?
+        let public = ctx.public_key(secret)?
+        assert public[..] == pair.public_key().data()
+        // Same nonce rule, same low s: the very same bytes.
+        let sig = ctx.sign(secret, message)?
+        assert sig == pair.sign(message)?
+        assert check_verify(ctx, public, message, sig)
+        message.push(1)
+        assert !check_verify(ctx, public, message, sig)
+        message.truncate(message.len() - 1)
+
+        // High s, swapped halves, and values at the edges of the range.
+        let (r, s) = split_der(sig)
+        assert der_of(r, s) == sig
+        assert !check_verify(ctx, public, message, der_of(r, negate(s)))
+        assert !check_verify(ctx, public, message, der_of(s, r))
+        assert !check_verify(ctx, public, message, der_of(r, ORDER))
+        assert !check_verify(ctx, public, message, der_of(ORDER, s))
+        assert !check_verify(ctx, public, message, der_of([0], s))
+    }
+}
+
+/// One random edit: a changed byte, a dropped one, an added one, or a cut.
+priv fn damage(mut rng: p2p.multi.Prng, src: [u8]) -> Vec<u8> {
+    let out = src.to_vec()
+    let at = rng.below(src.len)
+    match rng.below(5) {
+        0 => { out[at] = rng.below(256).to_u8() }
+        1 => { out[at] = out[at] ^ (1u8 << rng.below(8).to_u8()) }
+        2 => { out = src[0..at].to_vec() }
+        3 => {
+            out = src[0..at].to_vec()
+            for b in src[at + 1..] { out.push(b) }
+        }
+        _ => {
+            out = src[0..at].to_vec()
+            out.push(rng.below(256).to_u8())
+            for b in src[at..] { out.push(b) }
+        }
+    }
+    out
+}
+
+/// Damaged signatures, whole and in their first bytes, where the DER structure is.
+priv fn check_damaged(seed: u8, rounds: u64) -> Counts needs { Native } fails { Error } {
+    let rng = p2p.multi.Prng.new([seed; 32])
+    let ctx = Context.open(rng.next_seed())?
+    defer ctx.close()
+    let secret = rng.next_seed()
+    let message = random_message(mut rng)
+    let sig = ctx.sign(secret, message)?
+    let public = ctx.public_key(secret)?
+    let n = Counts { cases: 0, accepted: 0 }
+    for _ in 0..rounds {
+        let bad = damage(mut rng, sig)
+        if check_verify(ctx, public, message, bad) {
+            // Only an edit that changed nothing may pass.
+            assert bad == sig
+            n.accepted += 1
+        }
+        n.cases += 1
+    }
+    n
+}
+
+test "keys and signatures match libsecp256k1 byte for byte, first half" {
+    provide { Native } { check_signing(1, 60)? }
+}
+
+test "keys and signatures match libsecp256k1 byte for byte, second half" {
+    provide { Native } { check_signing(2, 60)? }
+}
+
+test "damaged signatures get the same answer" {
+    provide { Native } {
+        let n = check_damaged(3, 400)?
+        assert n.cases == 400 && n.accepted < 10
+    }
+}
+
+test "damaged DER lengths and tags get the same answer, one byte at a time" {
+    provide { Native } {
+        let ctx = Context.open([9; 32])?
+        defer ctx.close()
+        let sig = ctx.sign([5; 32], b"m")?
+        let public = ctx.public_key([5; 32])?
+        // Every value of every structural byte.
+        let second = 4 + sig[3].to_u64()
+        for at in [0u64, 1, 2, 3, second, second + 1] {
+            for v in 0u64..256 {
+                let bad = sig.clone()
+                bad[at] = v.to_u8()
+                assert check_verify(ctx, public, b"m", bad) == (bad == sig)
+            }
+        }
+    }
+}
+
+test "random and damaged public keys are read alike" {
+    provide { Native } {
+        let rng = p2p.multi.Prng.new([4; 32])
+        let ctx = Context.open(rng.next_seed())?
+        defer ctx.close()
+        let read: u64 = 0
+        for i in 0u64..600 {
+            // A random x is on the curve about half the time.
+            let raw = rng.next_seed()[..].to_vec()
+            let public: Vec<u8> = [2 + (i & 1).to_u8()]
+            for b in raw { public.push(b) }
+            if i % 3 == 0 { public = damage(mut rng, public) }
+            let pure = (try p2p.peer.PublicKey.from_data(.Secp256k1, public)).is_ok()
+            let key: [u8; 64] = [0; 64]
+            let native = !public.is_empty() && Native.pubkey_parse(ctx, mut key, public) == 1
+            assert pure == native
+            if pure { read += 1 }
+        }
+        assert read > 150 && read < 450
+    }
+}
+
+test "secrets out of range are refused alike" {
+    provide { Native } {
+        let ctx = Context.open([1; 32])?
+        defer ctx.close()
+        let last = ORDER
+        last[31] -= 1
+        assert ctx.public_key(last)?[..] == p2p.peer.Keypair.secp256k1(last)?.public_key().data()
+        let zero: [u8; 32] = [0; 32]
+        let ones: [u8; 32] = [0xff; 32]
+        for bad in [zero, ORDER, ones] {
+            assert (try ctx.public_key(bad)) is .Err(Error.BadSecret)
+            assert (try ctx.sign(bad, b"m")) is .Err(Error.BadSecret)
+            assert (try p2p.peer.Keypair.secp256k1(bad)) is .Err(p2p.peer.KeyError.BadKey)
+        }
+        assert !ctx.verify([], b"m", []) && !ctx.verify([2], b"m", [0x30])
+    }
+}
+
+test "the go-libp2p fixture signs to the same bytes" {
+    // go-libp2p core/crypto/test_data/2.priv and 2.sig, over fixture_test.go's message.
+    let secret: [u8; 32] = b"\x31\x41\xbd\x60\x6a\x50\x4c\x44\xf2\x34\x94\xd8\xf3\x17\x4e\xf2\x5b\x1f\xb9\xb5\x2d\xaa\x07\xd0\x58\xbe\x83\xb6\xe0\x46\xb1\x58"
+    provide { Native } {
+        let ctx = Context.open([1; 32])?
+        defer ctx.close()
+        let text = ""
+        let sig = ctx.sign(secret, "Libp2p is the _best_!")?
+        std.enc.push_hex_in(mut text, sig, sig.len(), .Lower)
+        assert text == "3044022031a7d633c2f3e45a16128d43751afaa8dc9ba24092c5f5b3cad2c8fe4cf388f2022049ea8d219f458683d24775d543ea8fb290704347fb35493c403bc2c259b29d9e"
+    }
+}

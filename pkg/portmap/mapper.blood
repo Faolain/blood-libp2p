@@ -1,0 +1,726 @@
+/// Has a router pass ports on to us: finds out what it speaks, asks, asks again before the time is up, notices when it
+/// has forgotten us, and takes everything back at the end.
+///
+/// One thing at a time: a question goes out, and the next only after its answer or when none has come for long enough.
+/// PCP is preferred, since only there does a secret protect what is ours, then NAT-PMP, then UPnP.
+namespace p2p.portmap
+
+priv const MILLI: u64 = 1_000_000
+priv const SECOND: u64 = 1_000_000_000
+/// A question over UDP goes out four times, after 250 ms, 500 ms and 1 s, and has failed 2 s later. Whether anybody is
+/// there at all is asked once less, since UPnP has to wait for it.
+priv const FIRST_WAIT: u64 = 250 * MILLI
+priv const UDP_TRIES: u64 = 4
+/// Searches for UPnP go out a second apart. A device may take up to two to answer.
+priv const SEARCH_TRIES: u64 = 3
+priv const SEARCH_LAST: u64 = 2500 * MILLI
+/// For a whole request over TCP
+priv const CALL_NS: u64 = 5 * SECOND
+/// How long to stay away after a failure: twice as long each time.
+priv const FIRST_PAUSE: u64 = 30 * SECOND
+priv const LONGEST_PAUSE: u64 = 3600 * SECOND
+/// The shortest time between two requests for the same mapping, whatever lease the router gives.
+priv const LEAST_RENEW: u64 = 5 * SECOND
+/// How long taking things back may hold up the end.
+priv const STOP_NS: u64 = 2 * SECOND
+priv const MAX_PORTS: u64 = 16
+/// Other ports tried in one go if somebody has the one we want
+priv const CLASHES: u64 = 4
+/// Places with a description that are looked at after one search
+priv const MAX_PLACES: u64 = 4
+
+pub struct Config {
+    /// What the router's own list calls our mappings, at most 64 bytes. Everybody on the network can read it. With UPnP,
+    /// mappings with another name are never touched, so it should always be the same.
+    pub name: str = "libp2p"
+    /// How long a mapping may outlive a node that ends without taking it back. It is renewed after half of that.
+    pub lease_s: u32 = 3600
+    /// How often to ask whether the router still knows us, and what its address is.
+    pub watch_s: u32 = 10
+    /// Also use routers that can't let a mapping run out. If the node ends without taking it back, it stays until
+    /// somebody removes it by hand, or the node runs again on the same port.
+    pub permanent: bool = false
+}
+
+/// Why there is no mapping
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The router speaks none of the protocols, or they are turned off.
+    NoAnswer
+    /// The router's own address outside isn't a public one, so there is another router before the internet, or no internet.
+    NotPublic(std.sys.Ipv4Addr)
+    /// The router said no, with a number of the protocol's own.
+    Refused(u64)
+    /// It can't let mappings run out: see [[Config.permanent]].
+    OnlyPermanent
+    /// Others have every port that was tried.
+    Taken
+    /// It gave an answer that makes no sense.
+    Broken
+}
+
+/// A port of the router that leads to one of ours, or so the router says. Whether anybody gets through is another question.
+@derive(Copy, Eq, Show)
+pub struct Mapping { pub port: Port, pub external: std.sys.SocketAddr }
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Send this from the UDP socket, to the router or the group of [[SSDP_GROUP]].
+    Send { to: std.sys.SocketAddr, bytes: Vec<u8> }
+    /// Connect to the router, send this, and pass what comes back to [[Mapper.answered]].
+    Fetch { id: u64, to: std.sys.SocketAddr, request: Vec<u8> }
+    /// Close that connection, if it is still there.
+    Cancel { id: u64 }
+    /// New, or with another address outside. In that case the old one was taken back before.
+    Mapped(Mapping)
+    Unmapped(Mapping)
+    /// Nothing can be had from this router now. It will be asked again, less and less often.
+    Failed(Fault)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Way { Pcp, Pmp, Upnp }
+
+@derive(Copy)
+priv struct Held {
+    external: std.sys.SocketAddr
+    until: u64
+    way: Way
+    /// We made it. With UPnP there may be one that somebody else set up for this very port, and that isn't ours to touch.
+    own: bool
+    /// Told to the owner
+    told: bool
+}
+
+priv struct Slot {
+    port: Port
+    wanted: bool
+    held: Option<Held>
+    /// The port outside to ask for
+    ask: u16
+    /// When to ask, for the first time or again, and before when not to, whatever the router says
+    at: u64
+    not_before: u64
+    pause: u64
+    clashes: u64
+    /// The router takes only leases without an end.
+    endless: bool
+}
+
+/// What a look at the router's list of mappings is for
+@derive(Copy, Eq)
+priv enum After { Map, Drop, Watch }
+
+/// A question that waits for its answer. Numbers of ports count in `Mapper.slots`.
+@derive(Copy, Eq)
+priv enum Job {
+    /// PCP and NAT-PMP at once, to see which of them there is, or NAT-PMP alone
+    Probe { pcp: bool }
+    /// The router's address and epoch over NAT-PMP
+    Address
+    Ask(u64)
+    Drop(u64)
+    /// UPnP: search, read description `n` of those found, and ask service `n` of a description for the address
+    Search
+    Describe(u64)
+    Outside(u64)
+    Look { slot: u64, then: After }
+    Add(u64)
+    AddAny(u64)
+    Delete(u64)
+}
+
+priv struct Work {
+    job: Job
+    /// Datagrams to send again, or none for a request over TCP
+    again: Vec<(std.sys.SocketAddr, Vec<u8>)>
+    tries: u64
+    /// When to send again or give up
+    at: u64
+    id: u64
+    reader: p2p.h1.Reader
+}
+
+pub struct Mapper {
+    priv cfg: Config
+    priv own: std.sys.Ipv4Addr
+    priv router: std.sys.Ipv4Addr
+    priv secret: [u8; 32]
+    priv rng: p2p.multi.Prng
+    priv now: u64
+    priv slots: Vec<Slot>
+    priv way: Option<Way>
+    priv work: Option<Work>
+    /// When to look for the router's protocols, while there is no `way`
+    priv search_at: u64
+    priv pause: u64
+    priv watch_at: u64
+    /// Counts the looks at one mapping or another
+    priv turn: u64
+    /// The router's epoch and when we heard it, in seconds
+    priv epoch: Option<(u32, u64)>
+    priv outside: std.sys.Ipv4Addr
+    priv places: Vec<Place>
+    priv services: Vec<Service>
+    priv service: u64
+    /// Why the ways tried since the last pause didn't work, and what the owner was told last
+    priv why: Fault
+    priv told: Option<Fault>
+    /// Give back what we have, and then rest for this reason
+    priv retreat: Option<Fault>
+    priv stop_by: Option<u64>
+    priv next_id: u64
+    priv events: std.VecDeque<Event>
+}
+
+/// For the machine with address `own` behind `router`, both on the same network. `secret` has to be the same in every run:
+/// what PCP's nonces are made of, without which a router won't give us back our own mappings.
+pub fn Mapper.new(move config: Config, own: std.sys.Ipv4Addr, router: std.sys.Ipv4Addr, secret: [u8; 32], seed: [u8; 32], now_ns: u64) -> Mapper {
+    config.name = config.name[..config.name.floor_char_boundary(std.num.min(config.name.len(), 64))].clone()
+    config.lease_s = std.num.clamp(config.lease_s, 10, 86_400)
+    config.watch_s = std.num.max(config.watch_s, 5)
+    Mapper {
+        cfg: config, own, router, secret, rng: p2p.multi.Prng.new(seed), now: now_ns, slots: [], way: .None, work: .None
+        search_at: now_ns, pause: FIRST_PAUSE, watch_at: 0, turn: 0, epoch: .None, outside: std.sys.Ipv4Addr.UNSPECIFIED, places: [], services: [], service: 0
+        why: .NoAnswer, told: .None, retreat: .None, stop_by: .None, next_id: 0, events: std.VecDeque.new()
+    }
+}
+
+/// The next thing to do. Drain this after every call.
+pub fn Mapper.poll(mut m: Mapper) -> Option<Event> { m.events.pop_front() }
+
+/// What the router passes on to us, as far as we know
+pub fn Mapper.mappings(m: Mapper) -> Vec<Mapping> {
+    let out: Vec<Mapping> = []
+    for s in m.slots { if s.held is .Some(h) && h.told { out.push(Mapping { port: s.port, external: h.external }) } }
+    out
+}
+
+/// The ports to have mapped, at most 16. What isn't among them any more is taken back.
+pub fn Mapper.set_ports(mut m: Mapper, ports: Vec<Port>) {
+    if m.stop_by is .Some(_) { return }
+    for s in mut m.slots { s.wanted = ports.contains(s.port) }
+    for p in ports {
+        if p.number == 0 || m.slots.any({ s => s.port == p }) || m.slots.len() >= MAX_PORTS { continue }
+        m.slots.push(Slot { port: p, wanted: true, held: .None, ask: p.number, at: m.now, not_before: 0, pause: FIRST_PAUSE, clashes: 0, endless: false })
+    }
+    go_on(mut m)
+}
+
+/// Takes everything back. Go on until [[Mapper.is_done]], which takes two seconds at most.
+pub fn Mapper.stop(mut m: Mapper, now_ns: u64) {
+    m.now = std.num.max(m.now, now_ns)
+    if m.stop_by is .Some(_) { return }
+    m.stop_by = .Some(m.now.saturating_add(STOP_NS))
+    for s in mut m.slots { s.wanted = false }
+    // A question about something else may as well go unanswered.
+    if m.work is .Some(w) && !changes(w.job) { cancel(mut m) }
+    go_on(mut m)
+}
+
+/// Whether the router may have something of ours after this question that it didn't have before
+priv fn changes(j: Job) -> bool { j is .Ask(_) | .Add(_) | .AddAny(_) | .Drop(_) | .Delete(_) || j is .Look { then, .. } && then == .Drop }
+
+pub fn Mapper.is_done(m: Mapper) -> bool { m.stop_by is .Some(_) && m.work is .None && !m.slots.any({ s => s.held is .Some(_) }) }
+
+/// When `tick` is next needed.
+pub fn Mapper.deadline(m: Mapper) -> u64 {
+    if m.is_done() { return std.u64.MAX }
+    let at: u64 = m.stop_by ?? std.u64.MAX
+    for s in m.slots { if s.held is .Some(h) { at = std.num.min(at, h.until) } }
+    if m.work is .Some(w) { return std.num.min(at, w.at) }
+    if m.stop_by is .Some(_) || m.slots.is_empty() { return at }
+    if m.way is .None { return std.num.min(at, m.search_at) }
+    for s in m.slots { if s.wanted { at = std.num.min(at, s.at) } }
+    std.num.min(at, m.watch_at)
+}
+
+pub fn Mapper.tick(mut m: Mapper, now_ns: u64) {
+    m.now = std.num.max(m.now, now_ns)
+    if m.stop_by is .Some(at) && m.now >= at {
+        cancel(mut m)
+        for i in 0..m.slots.len() { let_go(mut m, i) }
+        return
+    }
+    for i in 0..m.slots.len() { if m.slots[i].held is .Some(h) && m.now >= h.until { let_go(mut m, i) } }
+    let late: bool = m.work is .Some(w) && m.now >= w.at
+    if late && !send_again(mut m) { unanswered(mut m) }
+    go_on(mut m)
+}
+
+/// Takes a datagram that came to the UDP socket.
+pub fn Mapper.receive(mut m: Mapper, from: std.sys.SocketAddr, data: [u8], now_ns: u64) {
+    m.tick(now_ns)
+    // Nobody else on the network has a say.
+    if from.ip() != .V4(m.router) { return }
+    let job: Job = if m.work is .Some(w) { w.job } else { return }
+    if from.port() == PMP_PORT {
+        if read_answer(data) is .Some(a) { on_answer(mut m, job, a) }
+    } else if job == .Search && read_found(data, m.router) is .Some(p) {
+        // The others that come before the description has been read are good for a second try.
+        m.places = [p]
+        start_get(mut m, 0)
+    } else if job is .Describe(_) && read_found(data, m.router) is .Some(p) && !m.places.contains(p) && m.places.len() < MAX_PLACES { m.places.push(p) }
+    go_on(mut m)
+}
+
+/// Takes what came over connection `id`. `ended` says that the router has closed it, or that it broke, or never came to be.
+pub fn Mapper.answered(mut m: Mapper, id: u64, data: [u8], ended: bool, now_ns: u64) {
+    m.tick(now_ns)
+    let .Some(w) = std.mem.take(mut m.work) else { return }
+    if w.id != id || id == 0 {
+        m.work = .Some(w)
+        return
+    }
+    let whole: Result<bool, p2p.h1.Error> = try w.reader.read(data, ended)
+    if whole == .Ok(false) {
+        m.work = .Some(w)
+        return
+    }
+    if !ended { m.events.push_back(.Cancel { id }) }
+    if whole is .Err(_) {
+        // With nothing at all, it never listened.
+        failed(mut m, w.job, if w.reader.is_blank() { .NoAnswer } else { .Broken })
+    } else { on_reply(mut m, w.job, w.reader.status, w.reader.body) }
+    go_on(mut m)
+}
+
+// Questions
+
+priv fn cancel(mut m: Mapper) {
+    if m.work is .Some(w) && w.id != 0 { m.events.push_back(.Cancel { id: w.id }) }
+    m.work = .None
+}
+
+/// Puts a question over UDP.
+priv fn ask(mut m: Mapper, job: Job, move what: Vec<(std.sys.SocketAddr, Vec<u8>)>) {
+    for x in what { m.events.push_back(.Send { to: x.0, bytes: x.1.clone() }) }
+    let wait: u64 = if job == .Search { SECOND } else { FIRST_WAIT }
+    m.work = .Some(Work { job, again: what, tries: 1, at: m.now.saturating_add(wait), id: 0, reader: p2p.h1.Reader.new(p2p.h1.Limits { body: MAX_BODY }) })
+}
+
+priv fn ask_router(mut m: Mapper, job: Job, move bytes: Vec<u8>) { ask(mut m, job, [(std.sys.SocketAddr.v4(m.router, PMP_PORT), bytes)]) }
+
+/// False once it has gone out often enough, or if it can't go out again.
+priv fn send_again(mut m: Mapper) -> bool {
+    let .Some(w) = std.mem.take(mut m.work) else { return true }
+    let search: bool = w.job == .Search
+    let most: u64 = if search || w.job is .Probe { .. } { SEARCH_TRIES } else { UDP_TRIES }
+    if w.again.is_empty() || w.tries >= most {
+        m.work = .Some(w)
+        return false
+    }
+    for x in w.again { m.events.push_back(.Send { to: x.0, bytes: x.1.clone() }) }
+    w.tries += 1
+    let wait: u64 = if search { if w.tries == SEARCH_TRIES { SEARCH_LAST } else { SECOND } } else { FIRST_WAIT << (w.tries - 1) }
+    w.at = m.now.saturating_add(wait)
+    m.work = .Some(w)
+    true
+}
+
+/// Puts a question over TCP.
+priv fn fetch(mut m: Mapper, job: Job, to: std.sys.SocketAddr, move request: Vec<u8>) {
+    m.next_id += 1
+    m.events.push_back(.Fetch { id: m.next_id, to, request })
+    m.work = .Some(Work { job, again: [], tries: 1, at: m.now.saturating_add(CALL_NS), id: m.next_id, reader: p2p.h1.Reader.new(p2p.h1.Limits { body: MAX_BODY }) })
+}
+
+priv fn start_get(mut m: Mapper, n: u64) {
+    let p: Place = m.places[n].clone()
+    fetch(mut m, .Describe(n), p.at, http_get(p.at, p.target))
+}
+
+priv fn start_call(mut m: Mapper, job: Job, action: str, args: Vec<(str, str)>) {
+    let s: Service = m.services[m.service].clone()
+    fetch(mut m, job, s.place.at, call(s, action, args))
+}
+
+priv fn start_look(mut m: Mapper, slot: u64, then: After) {
+    let external: u16 = if m.slots[slot].held is .Some(h) { h.external.port() } else { m.slots[slot].ask }
+    start_call(mut m, .Look { slot, then }, "GetSpecificPortMappingEntry", entry(m.slots[slot].port.protocol, external))
+}
+
+priv fn start_add(mut m: Mapper, i: u64, any: bool) {
+    let s: Slot = m.slots[i].clone()
+    let args: Vec<(str, str)> = new_entry(s.port, s.ask, m.own, m.cfg.name, if s.endless { 0 } else { m.cfg.lease_s })
+    if any { start_call(mut m, .AddAny(i), "AddAnyPortMapping", args) } else { start_call(mut m, .Add(i), "AddPortMapping", args) }
+}
+
+/// The same for a port in every run, and nobody else can know it.
+priv fn nonce(m: Mapper, p: Port) -> [u8; 12] {
+    let h = std.crypto.HmacSha256.new(m.secret)
+    h.update([ip_protocol(p.protocol), (p.number >> 8).to_u8(), (p.number & 255).to_u8()])
+    let full: [u8; 32] = h.finish()
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12 { out[i] = full[i] }
+    out
+}
+
+priv fn map_message(m: Mapper, i: u64, way: Way, lifetime: u32) -> Vec<u8> {
+    let (port, want): (Port, u16) = (m.slots[i].port, m.slots[i].ask)
+    if way == .Pcp { pcp_map(m.own, nonce(m, port), port, want, lifetime) } else { pmp_map(port, want, lifetime) }
+}
+
+/// Starts on whatever is next, if nothing is under way.
+priv fn go_on(mut m: Mapper) {
+    while m.work is .None && start_next(mut m) {}
+}
+
+/// True if there may be more to do without waiting for an answer.
+priv fn start_next(mut m: Mapper) -> bool {
+    if m.slots.find_index({ s => !s.wanted || m.retreat is .Some(_) && s.held is .Some(_) }) is .Some(i) { return give_back(mut m, i) }
+    if m.stop_by is .Some(_) || m.slots.is_empty() { return false }
+    if m.retreat is .Some(why) {
+        m.retreat = .None
+        rest(mut m, why)
+        return false
+    }
+    let .Some(way) = m.way else {
+        if m.now < m.search_at { return false }
+        m.why = .NoAnswer
+        probe(mut m, true)
+        return false
+    }
+    if m.now >= m.watch_at {
+        m.watch_at = m.now.saturating_add(m.cfg.watch_s.to_u64() * SECOND)
+        watch(mut m, way)
+        return true
+    }
+    let .Some(i) = m.slots.find_index({ s => m.now >= s.at }) else { return false }
+    if way == .Upnp { start_look(mut m, i, .Map) } else { ask_router(mut m, .Ask(i), map_message(m, i, way, m.cfg.lease_s)) }
+    false
+}
+
+priv fn probe(mut m: Mapper, pcp: bool) {
+    let to = std.sys.SocketAddr.v4(m.router, PMP_PORT)
+    let what: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+    // A router that speaks both answers in this order.
+    if pcp { what.push((to, pcp_announce(m.own))) }
+    what.push((to, pmp_address()))
+    ask(mut m, .Probe { pcp }, what)
+}
+
+/// Asks something that shows whether the router still knows us, and where it is.
+priv fn watch(mut m: Mapper, way: Way) {
+    match way {
+        .Pmp => ask_router(mut m, .Address, pmp_address())
+        .Upnp => start_call(mut m, .Outside(m.service), "GetExternalIPAddress", [])
+        // Its answer to an ordinary request has everything.
+        .Pcp => renew_one(mut m)
+    }
+}
+
+/// The mapping whose turn it is to be looked at
+priv fn next_held(mut m: Mapper) -> Option<u64> {
+    let held: Vec<u64> = [i for i in 0..m.slots.len() if m.slots[i].held is .Some(_)]
+    if held.is_empty() { return .None }
+    m.turn += 1
+    .Some(held[m.turn % held.len()])
+}
+
+/// Asks for a mapping before its time. Some routers' epochs say nothing, and one that starts twice in a row looks the same
+/// both times. What it has forgotten still comes back, one by one.
+priv fn renew_one(mut m: Mapper) { if next_held(mut m) is .Some(i) { m.slots[i].at = m.now } }
+
+/// Takes a mapping back, or forgets a port that has none. True if there is nothing to wait for.
+priv fn give_back(mut m: Mapper, i: u64) -> bool {
+    let held: Option<Held> = m.slots[i].held
+    let way: Option<Way> = if held is .Some(h) && h.own { .Some(h.way) } else { .None }
+    // What isn't ours stays, and what was made in another way than the router speaks now runs out by itself.
+    if way is .None || way != m.way {
+        dropped(mut m, i)
+        return true
+    }
+    if way == .Some(.Upnp) { start_look(mut m, i, .Drop) } else { ask_router(mut m, .Drop(i), map_message(m, i, way ?? .Pmp, 0)) }
+    // Peers shouldn't hear of it any longer, however long this takes.
+    unmap(mut m, i)
+    false
+}
+
+priv fn dropped(mut m: Mapper, i: u64) {
+    let_go(mut m, i)
+    m.slots[i].at = m.now
+    if !m.slots[i].wanted { m.slots.retain { s => s.wanted || s.held is .Some(_) } }
+}
+
+/// The mapping is gone, or as good as.
+priv fn let_go(mut m: Mapper, i: u64) {
+    unmap(mut m, i)
+    m.slots[i].held = .None
+}
+
+priv fn unmap(mut m: Mapper, i: u64) {
+    let .Some(h) = m.slots[i].held else { return }
+    if h.told { m.events.push_back(.Unmapped(Mapping { port: m.slots[i].port, external: h.external })) }
+    m.slots[i].held = .Some(Held { told: false, ..h })
+}
+
+// Answers
+
+/// No way to a mapping, for now
+priv fn rest(mut m: Mapper, why: Fault) {
+    m.way = .None
+    m.epoch = .None
+    m.search_at = m.now.saturating_add(m.pause)
+    m.pause = std.num.min(m.pause * 2, LONGEST_PAUSE)
+    if m.told != .Some(why) { m.events.push_back(.Failed(why)) }
+    m.told = .Some(why)
+}
+
+/// The way that we have, or tried, doesn't work. The next one may.
+priv fn next_way(mut m: Mapper, from: Option<Way>, why: Fault) {
+    if why != .NoAnswer { m.why = why }
+    m.way = .None
+    m.epoch = .None
+    if m.stop_by is .Some(_) { return }
+    match from {
+        .Some(.Pcp) => probe(mut m, false)
+        .Some(.Pmp) => {
+            let to = std.sys.SocketAddr.v4(SSDP_GROUP, SSDP_PORT)
+            ask(mut m, .Search, [(to, search_message(t)) for t in TARGETS])
+        }
+        .Some(.Upnp) | .None => rest(mut m, m.why)
+    }
+}
+
+/// Nothing came in time.
+priv fn unanswered(mut m: Mapper) {
+    let .Some(w) = m.work else { return }
+    let job: Job = w.job
+    cancel(mut m)
+    failed(mut m, job, .NoAnswer)
+}
+
+/// `job` came to nothing. Its question isn't under way any more.
+priv fn failed(mut m: Mapper, job: Job, why: Fault) {
+    match job {
+        .Probe { .. } | .Address => next_way(mut m, .Some(.Pmp), why)
+        .Search | .Outside(_) if m.way == .Some(.Upnp) || job == .Search => next_way(mut m, .Some(.Upnp), why)
+        .Outside(n) => try_service(mut m, n + 1, why)
+        .Describe(n) => if n + 1 < m.places.len() { start_get(mut m, n + 1) } else { next_way(mut m, .Some(.Upnp), why) }
+        .Ask(i) | .Add(i) | .AddAny(i) => refused(mut m, i, why)
+        .Look { slot, then } => if then == .Drop { dropped(mut m, slot) } else { refused(mut m, slot, why) }
+        .Drop(i) | .Delete(i) => dropped(mut m, i)
+        _ => {}
+    }
+}
+
+/// No mapping for this port. If there is another, that is a matter of this port alone, or else of the way.
+priv fn refused(mut m: Mapper, i: u64, why: Fault) {
+    // What the router doesn't renew may be gone already. Only of one that is silent we don't know.
+    if why != .NoAnswer { let_go(mut m, i) }
+    let others: bool = why != .NoAnswer && m.slots.any({ s => s.held is .Some(_) && s.port != m.slots[i].port })
+    let way: Option<Way> = m.way
+    if !others { return next_way(mut m, way, why) }
+    m.slots[i].at = m.now.saturating_add(m.slots[i].pause)
+    m.slots[i].pause = std.num.min(m.slots[i].pause * 2, LONGEST_PAUSE)
+}
+
+/// Notes the epoch. If the router has started anew, every mapping has to be asked for again.
+priv fn heard_epoch(mut m: Mapper, epoch: u32) {
+    let now_s: u64 = m.now / SECOND
+    if m.epoch is .Some(last) && !epoch_holds(last, epoch, now_s) { ask_all(mut m) }
+    m.epoch = .Some((epoch, now_s))
+}
+
+priv fn ask_all(mut m: Mapper) { for s in mut m.slots { s.at = std.num.max(m.now, s.not_before) } }
+
+/// Notes the router's address. False if it is one that is of no use to anybody outside.
+priv fn heard_outside(mut m: Mapper, ip: std.sys.Ipv4Addr) -> bool {
+    m.outside = ip
+    // Whatever we have at another address has moved, or is lost.
+    if m.slots.any({ s => s.held is .Some(h) && h.external.ip() != .V4(ip) }) { ask_all(mut m) }
+    if p2p.proto.addr.is_public_ip(.V4(ip)) { return true }
+    m.retreat = .Some(.NotPublic(ip))
+    false
+}
+
+/// A way works.
+priv fn found_way(mut m: Mapper, way: Way) {
+    m.way = .Some(way)
+    m.watch_at = m.now.saturating_add(m.cfg.watch_s.to_u64() * SECOND)
+    ask_all(mut m)
+}
+
+priv fn on_answer(mut m: Mapper, job: Job, a: Answer) {
+    let pcp: bool = a.version == PCP_VERSION
+    match job {
+        .Probe { pcp: both } => {
+            if pcp && a.op == PCP_ANNOUNCE && both {
+                // An error is an answer too, but then the older protocol may do better.
+                if a.code != 0 { return }
+                m.work = .None
+                heard_epoch(mut m, a.epoch)
+                found_way(mut m, .Pcp)
+            } else if !pcp && a.op == PMP_ADDRESS && a.code != 1 { on_address(mut m, a) }
+        }
+        .Address => if !pcp && a.op == PMP_ADDRESS { on_address(mut m, a) }
+        .Ask(i) | .Drop(i) => {
+            let p: Port = m.slots[i].port
+            let expected: u8 = if m.way == .Some(.Pcp) { PCP_MAP } else { pmp_op(p.protocol) }
+            // To a version that it doesn't know, a router answers in one that it does.
+            let older: bool = m.way == .Some(.Pcp) && !pcp && a.code == 1
+            if !older {
+                if pcp != (m.way == .Some(.Pcp)) || a.op != expected || a.protocol != .Some(p.protocol) || a.internal != p.number { return }
+                if pcp && !std.bytes.eq(a.nonce, nonce(m, p)) { return }
+            }
+            m.work = .None
+            if job is .Drop(_) { return dropped(mut m, i) }
+            if a.code == if pcp { PCP_NO_NETWORK } else { PMP_NO_NETWORK } && !older { return no_network(mut m, a.code) }
+            if a.code != 0 || older { return refused(mut m, i, .Refused(a.code.to_u64())) }
+            on_mapped(mut m, i, a)
+        }
+        _ => {}
+    }
+}
+
+/// The router itself has no address outside, or none that is of use. Then no mapping of ours leads anywhere.
+priv fn no_network(mut m: Mapper, code: u8) {
+    let way: Option<Way> = m.way
+    let why: Fault = .Refused(code.to_u64())
+    if m.slots.any({ s => s.held is .Some(_) }) { m.retreat = .Some(why) } else { next_way(mut m, .Some(way ?? .Pmp), why) }
+}
+
+priv fn on_address(mut m: Mapper, a: Answer) {
+    m.work = .None
+    if a.code != 0 { return no_network(mut m, a.code) }
+    heard_epoch(mut m, a.epoch)
+    if m.way is .None { found_way(mut m, .Pmp) } else { renew_one(mut m) }
+    let _ = heard_outside(mut m, a.ip)
+}
+
+/// PCP or NAT-PMP has given us a port.
+priv fn on_mapped(mut m: Mapper, i: u64, a: Answer) {
+    heard_epoch(mut m, a.epoch)
+    if a.external == 0 || a.lifetime == 0 { return refused(mut m, i, .Broken) }
+    let way: Way = m.way ?? .Pmp
+    let fine: bool = way == .Pmp || heard_outside(mut m, a.ip)
+    hold(mut m, i, a.external, way, true, std.num.min(a.lifetime, m.cfg.lease_s), fine)
+}
+
+/// Notes a mapping, for `lease_s` seconds from now.
+priv fn hold(mut m: Mapper, i: u64, external: u16, way: Way, own: bool, lease_s: u32, tell: bool) {
+    let at = std.sys.SocketAddr.v4(m.outside, external)
+    let lease: u64 = lease_s.to_u64() * SECOND
+    let known: bool = m.slots[i].held is .Some(h) && h.told && h.external == at
+    if !known { unmap(mut m, i) }
+    let told: bool = tell && m.slots[i].wanted
+    m.slots[i].held = .Some(Held { external: at, until: m.now.saturating_add(lease), way, own, told })
+    m.slots[i].ask = external
+    m.slots[i].not_before = m.now.saturating_add(LEAST_RENEW)
+    m.slots[i].at = m.now.saturating_add(std.num.max(lease / 2, LEAST_RENEW))
+    m.slots[i].pause = FIRST_PAUSE
+    m.slots[i].clashes = 0
+    if !told { return }
+    m.pause = FIRST_PAUSE
+    m.told = .None
+    if !known { m.events.push_back(.Mapped(Mapping { port: m.slots[i].port, external: at })) }
+}
+
+// UPnP's answers
+
+/// Asks service `n` for the address outside, or gives up if there is none.
+priv fn try_service(mut m: Mapper, n: u64, why: Fault) {
+    if n >= m.services.len() { return next_way(mut m, .Some(.Upnp), why) }
+    m.service = n
+    start_call(mut m, .Outside(n), "GetExternalIPAddress", [])
+}
+
+priv fn on_reply(mut m: Mapper, job: Job, status: u16, body: std.bytes.Bytes) {
+    if job is .Describe(n) {
+        m.services = if status == 200 { read_description(body, m.places[n], m.router) } else { [] }
+        return if m.services.is_empty() { failed(mut m, job, .Broken) } else { try_service(mut m, 0, .Broken) }
+    }
+    let said: Said = read_said(status, body)
+    match job {
+        .Outside(_) => match said {
+            .No(code) => failed(mut m, job, .Refused(code))
+            .Yes(items) => on_outside(mut m, job, std.sys.Ipv4Addr.parse(value(items, "NewExternalIPAddress") ?? "") ?? std.sys.Ipv4Addr.UNSPECIFIED)
+        }
+        .Look { slot, then } => on_look(mut m, slot, then, said)
+        .Add(i) => match said {
+            .Yes(_) => hold(mut m, i, m.slots[i].ask, .Upnp, true, m.cfg.lease_s, true)
+            .No(code) => on_no(mut m, i, code)
+        }
+        .AddAny(i) => match said {
+            .Yes(items) => if port_value(items, "NewReservedPort") is .Some(p) { hold(mut m, i, p, .Upnp, true, m.cfg.lease_s, true) } else { refused(mut m, i, .Broken) }
+            .No(code) => on_no(mut m, i, code)
+        }
+        .Delete(i) => dropped(mut m, i)
+        _ => {}
+    }
+}
+
+priv fn on_outside(mut m: Mapper, job: Job, ip: std.sys.Ipv4Addr) {
+    // Of two connections, one is often idle and has no address.
+    if m.way is .None && ip == std.sys.Ipv4Addr.UNSPECIFIED && job is .Outside(n) && n + 1 < m.services.len() { return try_service(mut m, n + 1, .Broken) }
+    let first: bool = m.way is .None
+    if first { found_way(mut m, .Upnp) }
+    if !heard_outside(mut m, ip) || first { return }
+    // UPnP has no epoch. One of our mappings has to do.
+    if next_held(mut m) is .Some(i) && m.now < m.slots[i].at { start_look(mut m, i, .Watch) }
+}
+
+/// What the router has at the port that we want, have or want to be rid of
+priv fn on_look(mut m: Mapper, i: u64, then: After, said: Said) {
+    let (ours, named): (bool, bool) = match said {
+        .Yes(items) => (
+            value(items, "NewInternalClient") == .Some(m.own.text()) && port_value(items, "NewInternalPort") == .Some(m.slots[i].port.number),
+            value(items, "NewPortMappingDescription") == .Some(m.cfg.name.clone()),
+        )
+        .No(_) => (false, false)
+    }
+    if then == .Drop {
+        // Somebody else may have got the port since.
+        if !ours { return dropped(mut m, i) }
+        let external: u16 = if m.slots[i].held is .Some(h) { h.external.port() } else { return dropped(mut m, i) }
+        return start_call(mut m, .Delete(i), "DeletePortMapping", entry(m.slots[i].port.protocol, external))
+    }
+    if then == .Watch {
+        if !ours { ask_all(mut m) }
+        return
+    }
+    if ours {
+        let made: bool = m.slots[i].held is .Some(h) && h.own
+        if made || named { return start_add(mut m, i, false) }
+        // Set up by hand, or by another program. It does what we want, for as long as it's there.
+        return hold(mut m, i, m.slots[i].ask, .Upnp, false, m.cfg.lease_s, true)
+    }
+    match said {
+        // 606: it is somebody's, and we may not know whose.
+        .Yes(_) | .No(606) => on_clash(mut m, i)
+        // 714: there is none. With any other error we don't know, and the router has to refuse if the port is taken.
+        .No(_) => start_add(mut m, i, false)
+    }
+}
+
+/// Somebody else has that port.
+priv fn on_clash(mut m: Mapper, i: u64) {
+    let_go(mut m, i)
+    m.slots[i].clashes += 1
+    let own: u16 = m.slots[i].port.number
+    if m.slots[i].clashes > CLASHES {
+        m.slots[i].clashes = 0
+        m.slots[i].ask = own
+        return refused(mut m, i, .Taken)
+    }
+    // A router of version 2 finds a free one itself.
+    if m.services[m.service].kind == 0 && m.slots[i].clashes == 1 { return start_add(mut m, i, true) }
+    m.slots[i].ask = (10_000 + m.rng.below(50_000)).to_u16()
+    start_look(mut m, i, .Map)
+}
+
+/// The router won't map the port.
+priv fn on_no(mut m: Mapper, i: u64, code: u64) {
+    match code {
+        // ConflictInMappingEntry, what some say if a static mapping is there, and that this port isn't for us
+        718 | 729 | 606 => on_clash(mut m, i)
+        // OnlyPermanentLeasesSupported. Some say "invalid arguments" instead.
+        725 | 402 if !m.slots[i].endless => {
+            if !m.cfg.permanent { return refused(mut m, i, if code == 725 { .OnlyPermanent } else { .Refused(code) }) }
+            m.slots[i].endless = true
+            start_add(mut m, i, false)
+        }
+        _ => refused(mut m, i, .Refused(code))
+    }
+}

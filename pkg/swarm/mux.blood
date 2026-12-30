@@ -1,0 +1,151 @@
+/// Stream calls of a connection, whichever muxer it has: yamux or mplex in its [[Link]], or QUIC itself.
+///
+/// Streams go by number here. QUIC counts from 0, which stands for "no stream yet" in this package,
+/// so its numbers are one higher than on the wire.
+namespace p2p.swarm
+
+/// The engine and connection number of a connection over QUIC, WebTransport or WebRTC, which work alike.
+@derive(Copy)
+priv struct QuicRef { socket: u64, engine: u64, conn: u64, kind: QuicKind }
+
+@derive(Copy)
+priv enum MuxEvent {
+    Opened(u64)
+    Readable(u64)
+    Writable(u64)
+    RemoteClosed(u64)
+    Reset(u64)
+    /// The peer reads no more of what we send.
+    Stopped(u64)
+    GoAway(u32)
+}
+
+/// The muxer has no such stream, or no longer takes what was asked.
+@derive(Copy)
+priv struct MuxError {}
+
+priv fn mux_poll(mut n: Node, c: u64) -> Option<MuxEvent> {
+    if n.conns[c].quic is .Some(_) {
+        return match n.conns[c].inbox.pop_front()? {
+            .Opened(id) => .Some(.Opened(id + 1))
+            .Readable(id) => .Some(.Readable(id + 1))
+            .Writable(id) => .Some(.Writable(id + 1))
+            .RemoteClosed(id) => .Some(.RemoteClosed(id + 1))
+            .Reset(id) => .Some(.Reset(id + 1))
+            .Stopped(id) => .Some(.Stopped(id + 1))
+        }
+    }
+    match n.conns[c].link.poll()? {
+        .Opened(id) => .Some(.Opened(id.to_u64()))
+        .Readable(id) => .Some(.Readable(id.to_u64()))
+        .Writable(id) => .Some(.Writable(id.to_u64()))
+        .RemoteClosed(id) => .Some(.RemoteClosed(id.to_u64()))
+        .Reset(id) => .Some(.Reset(id.to_u64()))
+        .GoAway(code) => .Some(.GoAway(code))
+    }
+}
+
+priv fn mux_can_open(n: Node, c: u64) -> bool needs { Quic } {
+    match n.conns[c].quic {
+        .Some(q) => Quic.room(q.engine, q.conn) > 0
+        .None => n.conns[c].link.can_open()
+    }
+}
+
+priv fn mux_open(mut n: Node, c: u64) -> Option<u64> needs { Quic } {
+    if n.conns[c].quic is .Some(q) {
+        let .Ok(id) = try Quic.open(q.engine, q.conn, n.now) else { return .None }
+        return .Some(id + 1)
+    }
+    let .Ok(id) = try n.conns[c].link.open() else { return .None }
+    .Some(id.to_u64())
+}
+
+/// What a stream may have on its way while its QUIC connection holds too much
+priv const CHOKED_WRITE: u64 = 16_384
+
+/// Whether a QUIC connection holds so much that its streams have to wait. A count looks at every stream,
+/// so there is one only when what went in since the last could have filled it.
+priv fn overfull(mut n: Node, c: u64, q: QuicRef) -> bool needs { Quic } {
+    let most: u64 = n.cfg.limits.conn_memory / 4
+    if n.conns[c].handed < most { return false }
+    n.conns[c].handed = Quic.unsent(q.engine, q.conn)
+    n.conns[c].handed >= most
+}
+
+/// Lets streams go on that [[mux_write]] has held back, once acknowledgements have made room.
+priv fn unchoke(mut n: Node, c: u64) needs { Quic } {
+    let .Some(q) = n.conns[c].quic else { return }
+    let room: bool = !overfull(mut n, c, q)
+    for s in std.mem.replace(mut n.conns[c].choked, []) {
+        if s >= n.conns[c].streams.len() || !n.conns[c].streams[s].live { continue }
+        if room || Quic.stream_held(q.engine, q.conn, n.conns[c].streams[s].id.saturating_sub(1)) == 0 { wake_stream(mut n, c, s) } else { n.conns[c].choked.push(s) }
+    }
+}
+
+/// Hands over what the stream has to send, as far as the muxer takes it, and answers how much.
+priv fn mux_write(mut n: Node, c: u64, s: u64) -> u64 needs { Quic } fails { MuxError } {
+    let id: u64 = n.conns[c].streams[s].id
+    if n.conns[c].quic is .Some(q) {
+        let size: u64 = n.conns[c].streams[s].io.tx.len()
+        // The engine takes a lot for each stream, and with many streams that adds up to more than
+        // `conn_memory` allows. So beyond a part of that, a stream waits until its last bytes have arrived.
+        if overfull(mut n, c, q) {
+            if !n.conns[c].choked.contains(s) { n.conns[c].choked.push(s) }
+            if Quic.stream_held(q.engine, q.conn, id - 1) > 0 { return 0 }
+            size = std.num.min(size, CHOKED_WRITE)
+        }
+        let took: u64 = Quic.write(q.engine, q.conn, id - 1, n.conns[c].streams[s].io.tx.view_of()[0..size], n.now) catch { _ => fail MuxError {} }
+        n.conns[c].handed += took
+        return took
+    }
+    let size: u64 = std.num.min(n.conns[c].streams[s].io.tx.len(), n.cfg.limits.stream_buffer)
+    n.conns[c].link.write(id.to_u32(), n.conns[c].streams[s].io.tx.view_of()[0..size]) catch { _ => fail MuxError {} }
+}
+
+/// Takes up to `max` bytes of what the stream has received. If the muxer has given up on the stream,
+/// an event says so.
+priv fn mux_read(mut n: Node, c: u64, s: u64, max: u64) needs { Quic } {
+    let id: u64 = n.conns[c].streams[s].id
+    if n.conns[c].quic is .Some(q) {
+        n.conns[c].streams[s].got += Quic.read(q.engine, q.conn, id - 1, mut n.conns[c].streams[s].io.rx, max, n.now) ?? 0
+    } else {
+        n.conns[c].streams[s].got += n.conns[c].link.read(id.to_u32(), mut n.conns[c].streams[s].io.rx, max) ?? 0
+        if n.conns[c].link.is_released() { wake(mut n, c) }
+    }
+}
+
+priv fn mux_close_write(mut n: Node, c: u64, id: u64) needs { Quic } {
+    if n.conns[c].quic is .Some(q) {
+        Quic.close_write(q.engine, q.conn, id - 1, n.now) ?? ()
+    } else {
+        n.conns[c].link.close_write(id.to_u32()) ?? ()
+    }
+}
+
+/// Gives a stream up. On QUIC that happens in the connection's turn, which the caller has to see to.
+priv fn mux_reset(mut n: Node, c: u64, id: u64) {
+    if id == 0 { return }
+    if n.conns[c].quic is .Some(_) {
+        n.conns[c].resets.push(id - 1)
+    } else {
+        n.conns[c].link.reset(id.to_u32()) ?? ()
+        if n.conns[c].link.is_released() { wake(mut n, c) }
+    }
+}
+
+priv fn send_resets(mut n: Node, c: u64) needs { Quic } {
+    if n.conns[c].resets.is_empty() { return }
+    let ids: Vec<u64> = std.mem.replace(mut n.conns[c].resets, [])
+    let .Some(q) = n.conns[c].quic else { return }
+    for id in ids { Quic.reset(q.engine, q.conn, id, n.now) ?? () }
+}
+
+/// Bytes the muxer holds for one stream, and for the connection besides its streams' own buffers.
+priv fn mux_stream_held(n: Node, c: u64, id: u64) -> u64 needs { Quic } {
+    if id == 0 { return 0 }
+    match n.conns[c].quic {
+        .Some(q) => Quic.stream_held(q.engine, q.conn, id - 1)
+        .None => n.conns[c].link.unread(id.to_u32())
+    }
+}

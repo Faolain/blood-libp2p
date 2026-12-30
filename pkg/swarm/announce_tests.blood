@@ -1,0 +1,51 @@
+namespace p2p.swarm
+
+priv fn some_keys(n: u64) -> Vec<Vec<u8>> { [p2p.multi.Multihash.sha256(std.bytes.of_str("content $i")).to_bytes() for i in 0..n] }
+
+test "many keys are announced over real streams, a hundred on each, and found by others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(5)
+        let w: Crowd = kad_line(5)?
+        // The clock starts at 0, which would mean "never".
+        w.run(2000)?
+        let keys: Vec<Vec<u8>> = some_keys(250)
+        let bad: Option<u64> = try w.nodes[0].announce_kad([[]])
+        assert bad is .None
+        assert w.nodes[0].announce_kad(keys)? == 250
+        let told: u64 = 0
+        for _ in 0..1000 {
+            for k in 0..5 {
+                while w.nodes[k].poll(.Some(0))? is .Some(e) { if k == 0 && e is .Kad(.Announced { keys: n }) { told += n } }
+                assert sound(w.nodes[k]) == "ok"
+            }
+            if told > 0 { break }
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        assert told == 250
+        assert w.nodes[0].announcing() == p2p.kad.Announcing { keys: 250, told: 250 }
+        assert w.nodes[0].kad[0].jobs.is_empty()
+        let saved: Vec<p2p.kad.Announcement> = w.nodes[0].announcements()
+        assert saved.len() == 250 && saved.all({ a => a.told_unix_s > 0 })
+        for i in [0u64, 99, 100, 249] {
+            let id: u64 = w.nodes[4].ask_kad(.FindProviders { key: keys[i].clone(), want: 1 })?
+            let found: Option<p2p.kad.Event> = w.kad_end(4, id)?
+            assert found is .Some(.Providers { providers, .. }) && providers.len() == 1 && providers[0].peer == w.nodes[0].peer_id()
+        }
+        w.nodes[0].stop_announcing(keys)?
+        assert w.nodes[0].announcing().keys == 0 && w.nodes[0].announcements().is_empty()
+        assert w.nodes[0].resume_announcing(saved)? == 250
+        assert w.nodes[0].announcing().waiting == 0
+        for i in 0..5 { w.nodes[i].kill() }
+    }
+}
+
+test "a node without the DHT announces nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        let n: Node = sim_node(1, Limits {})?
+        let none: Option<u64> = try n.announce_kad(some_keys(1))
+        assert none is .None
+        assert (try n.stop_announcing(some_keys(1))) is .Err(.NoKad)
+        assert n.announcing() == p2p.kad.Announcing {} && n.announcements().is_empty() && n.kad_size() is .None
+        n.kill()
+    }
+}

@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Shows which reference packages in our locks have a newer release: python3 interop/latest
+Run it before a full comparison. It only reads the locks and asks proxy.golang.org, registry.npmjs.org and crates.io.
+Exit code 1 if something that we choose ourselves is old. What only another package pins is counted, not listed (--all lists it)."""
+import concurrent.futures, json, pathlib, re, sys, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+# webrtc-rs is left out: it compares old and new versions on purpose.
+# Held back on purpose, and why.
+HELD = {("interop/autotls/peers/go", "github.com/libp2p/go-libp2p"): "p2p-forge v0.10.1 needs it",
+        ("interop/peers/go", "github.com/multiformats/go-multihash"): "the one that go-libp2p v0.55.0 uses"}
+NAMES = {"go": r"github\.com/(libp2p|pion|quic-go|multiformats)/", "js": r"(@libp2p/|libp2p$|@chainsafe/libp2p|@multiformats/|datastore-core$)",
+         "rust": r"(libp2p|webrtc$|quinn$|yamux$|rustls$)"}
+
+
+def get(url):
+    return json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "version-check"}), timeout=20))
+
+
+def latest(key):
+    kind, name = key
+    if kind == "go":
+        return get("https://proxy.golang.org/" + re.sub("[A-Z]", lambda m: "!" + m[0].lower(), name) + "/@latest")["Version"]
+    if kind == "js":
+        return get("https://registry.npmjs.org/" + name.replace("/", "%2f") + "/latest")["version"]
+    c = get("https://crates.io/api/v1/crates/" + name)["crate"]
+    return c["max_stable_version"] or c["newest_version"]
+
+
+def locked():
+    """(kind, name, version, folder, whether we choose it)"""
+    files = [f for top in ("interop", "web") for f in (ROOT / top).rglob("*")
+             if f.name in ("go.mod", "package-lock.json", "Cargo.lock") and not {"node_modules", "target", "webrtc-rs"} & set(f.parts)]
+    for f in files:
+        where, text = str(f.parent.relative_to(ROOT)), f.read_text()
+        if f.name == "go.mod":
+            for m in re.finditer(r"^(?:require)?\s+(\S+) (v\S+)(.*)$", text, re.M):
+                yield "go", m[1], m[2], where, "indirect" not in m[3]
+        elif f.name == "package-lock.json":
+            all_ = json.loads(text)["packages"]
+            ours = {**all_[""].get("dependencies", {}), **all_[""].get("devDependencies", {})}
+            for path, p in all_.items():
+                if path.count("node_modules/") == 1 and "version" in p:
+                    name = path.split("node_modules/")[1]
+                    yield "js", name, p["version"], where, name in ours
+        else:
+            ours = (f.parent / "Cargo.toml").read_text()
+            for m in re.finditer(r'name = "([^"]+)"\nversion = "([^"]+)"\nsource = "registry', text):
+                yield "rust", m[1], m[2], where, bool(re.search(rf"^{re.escape(m[1])}\s*=", ours, re.M))
+
+
+have = [p for p in set(locked()) if re.match(NAMES[p[0]], p[1])]
+keys = sorted({p[:2] for p in have})
+with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    newest = dict(zip(keys, pool.map(latest, keys)))
+old, pinned = 0, 0
+for kind, name, version, where, ours in sorted(have):
+    if version == newest[kind, name]:
+        continue
+    held = HELD.get((where, name))
+    if ours and not held:
+        old += 1
+    else:
+        pinned += 1
+    if ours or "--all" in sys.argv:
+        print(f"{'held' if held else 'OLD' if ours else 'pinned':7}{kind:5} {name} {version}, newest {newest[kind, name]}  ({where}){': ' + held if held else ''}")
+print(f"{len(have)} looked at: {old} old, {pinned} held back or pinned by another package")
+sys.exit(old > 0)

@@ -1,0 +1,8 @@
+/// `p2p.mss`: multistream-select 1.0 protocol negotiation as a sans-I/O state machine.
+Package {
+    name: "p2p.mss"
+    version: "0.1.0"
+    test_caps: [.Clock]
+    caps: []
+    deps: [Dep { name: "p2p.multi", caps: [] }]
+}

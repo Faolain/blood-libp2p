@@ -1,0 +1,457 @@
+/// The pubsub RPC: specs/pubsub/README.md with the control messages of gossipsub 1.0 to 1.3 and the
+/// extensions of 1.3 (specs/pubsub/gossipsub/extensions/extensions.proto).
+namespace p2p.gossipsub
+
+/// A subscription change announced by a peer.
+@derive(Eq, Show)
+pub struct Subscription {
+    pub subscribe: bool
+    pub topic: str
+    /// 1.3, Partial Messages: the sender wants parts in place of whole messages.
+    pub requests_partial: bool = false
+    /// 1.3, Partial Messages: the sender can send parts. `requests_partial` implies it.
+    pub supports_partial: bool = false
+}
+
+/// The number of the test extension, in `ControlExtensions` as well as in `RPC`.
+priv const TEST_EXTENSION: u32 = 6_492_434
+
+/// The extensions a peer says it has, in the first message on a 1.3 stream.
+@derive(Copy, Eq, Show)
+pub struct Extensions {
+    pub partial: bool = false
+    pub test_extension: bool = false
+}
+
+/// What the Partial Messages extension carries. The application defines `parts` and `metadata`.
+@derive(Eq, Show)
+pub struct Partial {
+    pub topic: str
+    /// Which whole message the parts belong to.
+    pub group: Vec<u8>
+    pub parts: Option<Vec<u8>> = .None
+    /// The parts the sender has and wants. Absent says nothing; empty is for the application to judge.
+    pub metadata: Option<Vec<u8>> = .None
+}
+
+/// A published message as it travels. Absent and empty fields are different on the wire and in
+/// the signature, so both are kept apart; so are fields this version does not know.
+@derive(Eq, Show)
+pub struct Message {
+    /// `from`: the author's peer ID.
+    pub author: Option<Vec<u8>> = .None
+    pub data: Option<Vec<u8>> = .None
+    pub seqno: Option<Vec<u8>> = .None
+    pub topic: str
+    pub signature: Option<Vec<u8>> = .None
+    pub key: Option<Vec<u8>> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq, Show)
+pub struct IHave {
+    pub topic: str
+    pub ids: Vec<Vec<u8>>
+}
+
+/// A peer offered by peer exchange. `record` is its signed envelope, empty when not sent.
+@derive(Eq, Show)
+pub struct PeerInfo {
+    pub id: Vec<u8>
+    pub record: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct Prune {
+    pub topic: str
+    pub peers: Vec<PeerInfo> = []
+    /// Seconds.
+    pub backoff: Option<u64> = .None
+}
+
+/// One RPC. `iwant` and `idontwant` hold the IDs of all such control messages together.
+@derive(Eq, Show)
+pub struct Rpc {
+    pub subscriptions: Vec<Subscription> = []
+    pub publish: Vec<Message> = []
+    pub ihave: Vec<IHave> = []
+    pub iwant: Vec<Vec<u8>> = []
+    pub graft: Vec<str> = []
+    pub prune: Vec<Prune> = []
+    pub idontwant: Vec<Vec<u8>> = []
+    pub extensions: Option<Extensions> = .None
+    pub partial: Option<Partial> = .None
+    /// Whether it carries the message of the test extension.
+    pub test_extension: bool = false
+}
+
+/// What one received RPC may hold. Too many bytes, subscriptions or messages refuse the RPC;
+/// control entries past their limit are ignored.
+@derive(Copy)
+pub struct Limits {
+    pub rpc_bytes: u64 = 1_048_576
+    pub subscriptions: u64 = 5000
+    pub messages: u64 = 5000
+    /// Of each kind of control message.
+    pub control: u64 = 5000
+    /// Message IDs in all IHAVEs, IWANTs and IDONTWANTs.
+    pub ids: u64 = 5000
+    pub iwant_ids: u64 = 5000
+    pub idontwant_ids: u64 = 5000
+    pub px_peers: u64 = 16
+    /// Instead, an RPC with too many of anything but bytes is `.OverLimit`. The router passes it over, as js-libp2p does.
+    pub whole: bool = false
+}
+
+@derive(Eq, Show)
+pub enum RpcError {
+    /// More bytes, subscriptions or messages than the limits allow.
+    TooLarge
+    /// More of something than the limits allow, if they count for the whole RPC.
+    OverLimit
+    /// Not a protobuf RPC.
+    Malformed
+}
+
+pub fn Message.payload(m: Message) -> [u8] {
+    match m.data {
+        .Some(d) => d.view_of(),
+        .None => [],
+    }
+}
+
+/// The bytes a signature covers. Go, Rust and JavaScript all leave out `key` as well as
+/// `signature`, although the spec only names `signature`.
+pub fn Message.encode_unsigned(m: Message) -> Vec<u8> {
+    let w = proto.Writer.new()
+    put_body(mut w, m)
+    w.unknown_fields(m.unknown)
+    w.finish()
+}
+
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(m.payload().len() + 256)
+    put_body(mut w, m)
+    if m.signature is .Some(v) { w.present_bytes(5, v) }
+    if m.key is .Some(v) { w.present_bytes(6, v) }
+    w.unknown_fields(m.unknown)
+    w.finish()
+}
+
+priv fn put_body(mut w: proto.Writer, m: Message) {
+    if m.author is .Some(v) { w.present_bytes(1, v) }
+    if m.data is .Some(v) { w.present_bytes(2, v) }
+    if m.seqno is .Some(v) { w.present_bytes(3, v) }
+    w.present_string(4, m.topic)
+}
+
+priv fn read_message(r: proto.Reader, data: [u8]) -> Message fails { proto.Error } {
+    let m = Message { topic: "" }
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        match f.number() {
+            1 => m.author = .Some(at.bytes(data, f)?),
+            2 => m.data = .Some(at.bytes(data, f)?),
+            3 => m.seqno = .Some(at.bytes(data, f)?),
+            4 => m.topic = at.string(data, f)?,
+            5 => m.signature = .Some(at.bytes(data, f)?),
+            6 => m.key = .Some(at.bytes(data, f)?),
+            _ => at.keep_unknown(data, f, mut m.unknown)?,
+        }
+    }
+    m
+}
+
+/// Appends the IDs in field `number` of a control message, up to `limit` in `out`.
+priv fn read_ids(r: proto.Reader, data: [u8], number: u32, mut out: Vec<Vec<u8>>, limit: u64) fails { proto.Error } {
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        if f.number() == number && out.len() < limit { out.push(at.bytes(data, f)?) }
+    }
+}
+
+priv fn read_topic(r: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let topic: str = ""
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        if f.number() == 1 { topic = at.string(data, f)? }
+    }
+    topic
+}
+
+priv fn read_peer_info(r: proto.Reader, data: [u8]) -> PeerInfo fails { proto.Error } {
+    let p = PeerInfo { id: [] }
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        match f.number() {
+            1 => p.id = at.bytes(data, f)?,
+            2 => p.record = at.bytes(data, f)?,
+            _ => {}
+        }
+    }
+    p
+}
+
+priv fn read_prune(r: proto.Reader, data: [u8], limits: Limits) -> Prune fails { proto.Error } {
+    let p = Prune { topic: "" }
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        match f.number() {
+            1 => p.topic = at.string(data, f)?,
+            2 => {
+                if p.peers.len() < limits.px_peers { p.peers.push(read_peer_info(at.child(data, f)?, data)?) }
+            }
+            3 => p.backoff = .Some(at.uint64(data, f)?),
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Fields it doesn't know are extensions we don't have.
+priv fn read_extensions(r: proto.Reader, data: [u8], mut out: Extensions) fails { proto.Error } {
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        match f.number() {
+            10 => out.partial = at.bool(data, f)?,
+            TEST_EXTENSION => out.test_extension = at.bool(data, f)?,
+            _ => {}
+        }
+    }
+}
+
+/// `.None` without a topic, which must be text because ours are, or without a group.
+priv fn read_partial(r: proto.Reader, data: [u8]) -> Option<Partial> fails { proto.Error } {
+    let (topic, group): (Option<Vec<u8>>, Option<Vec<u8>>) = (.None, .None)
+    let p = Partial { topic: "", group: [] }
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        match f.number() {
+            1 => topic = .Some(at.bytes(data, f)?),
+            2 => group = .Some(at.bytes(data, f)?),
+            3 => p.parts = .Some(at.bytes(data, f)?),
+            4 => p.metadata = .Some(at.bytes(data, f)?),
+            _ => {}
+        }
+    }
+    let .Some(name) = topic else { return .None }
+    p.topic = std.text.from_utf8(name) catch { std.Malformed { .. } => return .None }
+    let .Some(id) = group else { return .None }
+    p.group = id
+    .Some(p)
+}
+
+priv fn read_control(r: proto.Reader, data: [u8], limits: Limits, extended: bool, mut ids: u64, mut out: Rpc) fails { proto.Error } {
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                if out.ihave.len() < limits.control {
+                    let c = at.child(data, f)?
+                    let have = IHave { topic: read_topic(c, data)?, ids: [] }
+                    read_ids(c, data, 2, mut have.ids, limits.ids - ids)?
+                    ids += have.ids.len()
+                    out.ihave.push(have)
+                }
+            }
+            2 => read_ids(at.child(data, f)?, data, 1, mut out.iwant, limits.iwant_ids)?,
+            3 => {
+                if out.graft.len() < limits.control { out.graft.push(read_topic(at.child(data, f)?, data)?) }
+            }
+            4 => {
+                if out.prune.len() < limits.control { out.prune.push(read_prune(at.child(data, f)?, data, limits)?) }
+            }
+            5 => read_ids(at.child(data, f)?, data, 1, mut out.idontwant, limits.idontwant_ids)?,
+            6 if extended => {
+                let e: Extensions = out.extensions ?? Extensions {}
+                read_extensions(at.child(data, f)?, data, mut e)?
+                out.extensions = .Some(e)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn read_subscription(r: proto.Reader, data: [u8], extended: bool) -> Subscription fails { proto.Error } {
+    let s = Subscription { subscribe: false, topic: "" }
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        match f.number() {
+            1 => s.subscribe = at.bool(data, f)?,
+            2 => s.topic = at.string(data, f)?,
+            3 if extended => s.requests_partial = at.bool(data, f)?,
+            4 if extended => s.supports_partial = at.bool(data, f)?,
+            _ => {}
+        }
+    }
+    s.supports_partial = s.supports_partial || s.requests_partial
+    s
+}
+
+/// Reads one RPC without its length prefix, as 1.3 has it.
+pub fn Rpc.decode(data: [u8], limits: Limits) -> Rpc fails { RpcError } { decode_rpc(data, limits, true)? }
+
+/// Before 1.3, the fields of extensions are unknown and passed over, whatever they hold: rust-libp2p
+/// sends its Extensions on streams of every version.
+priv fn decode_rpc(data: [u8], limits: Limits, extended: bool) -> Rpc fails { RpcError } {
+    if !limits.whole { return read_rpc(data, limits, extended)? }
+    // With room for one more, so that it shows.
+    let room = Limits {
+        rpc_bytes: limits.rpc_bytes, subscriptions: limits.subscriptions + 1, messages: limits.messages + 1, control: limits.control + 1
+        ids: limits.ids + 1, iwant_ids: limits.iwant_ids + 1, idontwant_ids: limits.idontwant_ids + 1, px_peers: limits.px_peers + 1
+    }
+    let m = read_rpc(data, room, extended) catch {
+        RpcError.TooLarge => fail if data.len() > limits.rpc_bytes { RpcError.TooLarge } else { RpcError.OverLimit }
+        e => { fail e }
+    }
+    if is_over(m, limits) { fail .OverLimit }
+    m
+}
+
+/// Whether an RPC names an author, or a peer to connect to, whose key only a [[p2p.peer.KeyType]] that `is_rare` could be. Their IDs are
+/// hashes, as the keys are long. A program that has yet to get the code for them lets such an RPC wait.
+pub fn names_rare_key(rpc: [u8]) -> bool {
+    try {
+        let r = proto.Reader.new(rpc, proto.Options { max_message_bytes: std.num.max(rpc.len(), 1) })?
+        while r.next(rpc)? is .Some(f) {
+            if f.number() == 2 && has_hashed_id(r.child(rpc, f)?, rpc)? { return true }
+            if f.number() != 3 { continue }
+            let control = r.child(rpc, f)?
+            while control.next(rpc)? is .Some(g) {
+                if g.number() != 4 { continue }
+                let prune = control.child(rpc, g)?
+                while prune.next(rpc)? is .Some(h) { if h.number() == 2 && has_hashed_id(prune.child(rpc, h)?, rpc)? { return true } }
+            }
+        }
+        false
+    } catch { proto.Error { .. } => false }
+}
+
+/// The author of a message and the peer in an offer are both field 1.
+priv fn has_hashed_id(r: proto.Reader, data: [u8]) -> bool fails { proto.Error } {
+    let at: proto.Reader = r
+    while at.next(data)? is .Some(f) {
+        if f.number() != 1 { continue }
+        let id: Vec<u8> = at.bytes(data, f)?
+        if id.len() == 34 && id[0] == 0x12 && id[1] == 0x20 { return true }
+    }
+    false
+}
+
+priv fn is_over(m: Rpc, l: Limits) -> bool {
+    let ids: u64 = 0
+    for h in m.ihave { ids += h.ids.len() }
+    let control: u64 = std.num.max(m.ihave.len(), std.num.max(m.graft.len(), m.prune.len()))
+    m.subscriptions.len() > l.subscriptions || m.publish.len() > l.messages || control > l.control || ids > l.ids || m.iwant.len() > l.iwant_ids ||
+        m.idontwant.len() > l.idontwant_ids || m.prune.any({ p => p.peers.len() > l.px_peers })
+}
+
+priv fn read_rpc(data: [u8], limits: Limits, extended: bool) -> Rpc fails { RpcError } {
+    if data.len() > limits.rpc_bytes { fail .TooLarge }
+    try {
+        let out = Rpc {}
+        let ids: u64 = 0
+        let r = proto.Reader.new(data, proto.Options { max_message_bytes: limits.rpc_bytes })?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1 => {
+                    if out.subscriptions.len() >= limits.subscriptions { fail .TooLarge }
+                    out.subscriptions.push(read_subscription(r.child(data, f)?, data, extended)?)
+                }
+                2 => {
+                    if out.publish.len() >= limits.messages { fail .TooLarge }
+                    out.publish.push(read_message(r.child(data, f)?, data)?)
+                }
+                3 => read_control(r.child(data, f)?, data, limits, extended, mut ids, mut out)?,
+                10 if extended => out.partial = read_partial(r.child(data, f)?, data)?,
+                TEST_EXTENSION if extended => {
+                    let _ = r.child(data, f)?
+                    out.test_extension = true
+                }
+                _ => {}
+            }
+        }
+        out
+    } catch {
+        proto.Error { .. } => fail .Malformed,
+        _ => ?,
+    }
+}
+
+/// Encodes the whole RPC as one body, without a length prefix. The router sends through
+/// [[Outbox]] instead, which splits.
+pub fn Rpc.encode(m: Rpc) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for s in m.subscriptions { w.message(1, encode_subscription(s)) }
+    for p in m.publish { w.message(2, p.encode()) }
+    let c = proto.Writer.new()
+    for h in m.ihave { c.message(1, encode_ihave(h.topic, h.ids)) }
+    if !m.iwant.is_empty() { c.message(2, encode_ids(m.iwant)) }
+    for g in m.graft { c.message(3, encode_graft(g)) }
+    for p in m.prune { c.message(4, encode_prune(p)) }
+    if !m.idontwant.is_empty() { c.message(5, encode_ids(m.idontwant)) }
+    if m.extensions is .Some(e) { c.message(6, encode_extensions(e)) }
+    if c.len() > 0 { w.message(3, c.view_of()) }
+    if m.partial is .Some(p) { w.message(10, encode_partial(p)) }
+    if m.test_extension { w.message(TEST_EXTENSION, []) }
+    w.finish()
+}
+
+priv fn encode_subscription(s: Subscription) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_bool(1, s.subscribe)
+    w.present_string(2, s.topic)
+    if s.requests_partial { w.present_bool(3, true) }
+    // rust-libp2p doesn't take it as implied.
+    if s.requests_partial || s.supports_partial { w.present_bool(4, true) }
+    w.finish()
+}
+
+priv fn encode_extensions(e: Extensions) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if e.partial { w.present_bool(10, true) }
+    if e.test_extension { w.present_bool(TEST_EXTENSION, true) }
+    w.finish()
+}
+
+priv fn encode_partial(p: Partial) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_string(1, p.topic)
+    w.present_bytes(2, p.group)
+    if p.parts is .Some(v) { w.present_bytes(3, v) }
+    if p.metadata is .Some(v) { w.present_bytes(4, v) }
+    w.finish()
+}
+
+priv fn encode_graft(topic: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_string(1, topic)
+    w.finish()
+}
+
+priv fn encode_ihave(topic: str, ids: [Vec<u8>]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_string(1, topic)
+    for id in ids { w.present_bytes(2, id) }
+    w.finish()
+}
+
+/// An IWANT or IDONTWANT.
+priv fn encode_ids(ids: [Vec<u8>]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for id in ids { w.present_bytes(1, id) }
+    w.finish()
+}
+
+priv fn encode_prune(p: Prune) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_string(1, p.topic)
+    for peer in p.peers {
+        let info = proto.Writer.new()
+        info.present_bytes(1, peer.id)
+        if !peer.record.is_empty() { info.present_bytes(2, peer.record) }
+        w.message(2, info.view_of())
+    }
+    if p.backoff is .Some(s) { w.present_uint64(3, s) }
+    w.finish()
+}

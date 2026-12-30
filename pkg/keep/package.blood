@@ -1,0 +1,13 @@
+/// `p2p.keep`: a file for what a node of `p2p.swarm` wants to have again after a restart.
+Package {
+    name: "p2p.keep"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Fs, .Stdio, .Net]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.kad", caps: [.Fs] }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,290 @@
+/// The TURN client on a stream, as over TCP and TLS: cut anywhere, stuck, broken, and with nonsense in it.
+namespace p2p.ice
+
+priv const HERE: str = "10.0.0.5:52001"
+priv const DESK: str = "9.9.9.9:3478"
+
+priv fn stream_account() -> TurnServer { TurnServer { addr: at(DESK), via: .Tcp, user: "ann", password: "secret" } }
+
+/// The bench speaks in datagrams. This is what stands between it and a stream.
+priv struct Pipe { r: Relay, b: TurnBench, now: u64, up: Vec<u8>, down: Vec<u8>, peers: Vec<TurnFlight>, news: Vec<RelayEvent>, asked: u64 }
+
+priv fn pipe(move b: TurnBench, seed: u64) -> Pipe {
+    let account = stream_account()
+    account.password = b.account.password.clone()
+    Pipe { r: Relay.new(account, seed_of(seed), 1000), b, now: 1000, up: [], down: [], peers: [], news: [], asked: 0 }
+}
+
+/// The length of the message at the start as RFC 8656 §12.5 has it, or 0 if it isn't whole.
+priv fn whole(b: [u8]) -> u64 {
+    if b.len() < 4 { return 0 }
+    let body = std.bytes.load_u16_be(b, 2).to_u64()
+    let size = if b[0] >= 0x40 { 4 + (body + 3) / 4 * 4 } else { 20 + body }
+    if b.len() < size { 0 } else { size }
+}
+
+priv fn padded(b: [u8]) -> Vec<u8> {
+    let out = b.to_vec()
+    while out.len() % 4 != 0 { out.push(0xee) }
+    out
+}
+
+/// Lets the server have what is there, and puts what it says into `down`.
+priv fn serve(mut p: Pipe) {
+    while p.r.transmit() is .Some(x) {
+        p.asked += 1
+        p.up.push_bytes(x)
+    }
+    let from: u64 = 0
+    loop {
+        let n = whole(p.up[from..])
+        if n == 0 { break }
+        for f in p.b.receive(at(HERE), at(DESK), p.up[from..from + n], p.now) { if f.to == at(HERE) { p.down.push_bytes(padded(f.bytes)) } else { p.peers.push(f.clone()) } }
+        from += n
+    }
+    // Nothing is ever left over: whole messages with their padding.
+    assert from == p.up.len()
+    p.up.clear()
+}
+
+/// Has the client take what is at the front of `rx`, and leaves the rest there.
+priv fn swallow(mut p: Pipe, mut rx: Vec<u8>) {
+    let from: u64 = 0
+    while from < rx.len() {
+        let n = p.r.take(rx[from..], p.now)
+        while p.r.poll() is .Some(e) { p.news.push(e) }
+        if n == 0 { break }
+        from += n
+    }
+    rx = rx[from..].to_vec()
+}
+
+priv fn turns(mut p: Pipe, count: u64) {
+    for _ in 0..count {
+        serve(mut p)
+        let rx = std.mem.take(mut p.down)
+        swallow(mut p, mut rx)
+        assert rx.is_empty()
+    }
+}
+
+priv fn told(mut p: Pipe, from: str, b: [u8]) {
+    let mine = p.r.addr() ?? at(HERE)
+    for f in p.b.receive(at(from), mine, b, p.now) { p.down.push_bytes(padded(f.bytes)) }
+}
+
+/// One with an address, a permission and a channel
+priv fn ready(modern: bool, seed: u64) -> Pipe {
+    let p = pipe(move TurnBench { account: account(), modern }, seed)
+    turns(mut p, 4)
+    p.r.send(at("5.5.5.5:7"), b"first", p.now)
+    p.r.bind(at("5.5.5.5:7"), p.now)
+    turns(mut p, 3)
+    assert p.r.addr() is .Some(_) && p.peers.len() == 1
+    p.news.clear()
+    p.peers.clear()
+    p
+}
+
+test "over a stream an address is lent too, and channel data is padded" {
+    for modern in [false, true] {
+        let p = ready(modern, 1)
+        for n in 0u64..9 {
+            p.r.send(at("5.5.5.5:7"), std.rand.stream_bytes(n, n), p.now)
+            serve(mut p)
+            assert p.peers.len() == n + 1 && p.peers[n].bytes == std.rand.stream_bytes(n, n)
+        }
+        assert p.b.short == 9
+        // To another port it goes the long way.
+        p.r.send(at("5.5.5.5:8"), b"xyz", p.now)
+        serve(mut p)
+        assert p.peers.len() == 10 && p.peers[9].bytes == b"xyz" && p.b.short == 9
+        p.r.leave(p.now)
+        turns(mut p, 1)
+        assert p.r.is_over() && p.b.seat_count() == 0 && p.r.take([1, 2, 3], p.now) == 3
+    }
+}
+
+test "the stream may be cut anywhere" {
+    // The answers to the first requests, in every two parts
+    for modern in [false, true] {
+        let cut: u64 = 0
+        loop {
+            let p = pipe(move TurnBench { account: account(), modern }, 2)
+            let longest: u64 = 0
+            for _ in 0u64..3 {
+                serve(mut p)
+                let all = std.mem.take(mut p.down)
+                longest = std.num.max(longest, all.len())
+                let k = std.num.min(cut, all.len())
+                let rx = all[..k].to_vec()
+                swallow(mut p, mut rx)
+                rx.push_bytes(all[k..])
+                swallow(mut p, mut rx)
+                assert rx.is_empty()
+            }
+            assert p.r.addr() is .Some(_) && p.news.len() == 1
+            cut += 1
+            if cut > longest { break }
+        }
+        assert cut > 60
+    }
+    // Data in both forms and all lengths of padding, in every three parts, and byte by byte
+    let p = ready(false, 3)
+    for n in 0u64..6 {
+        told(mut p, "5.5.5.5:7", std.rand.stream_bytes(n, n))
+        told(mut p, "5.5.5.5:9", std.rand.stream_bytes(n, n + 1))
+    }
+    let all = std.mem.take(mut p.down)
+    let want: Vec<RelayEvent> = []
+    for n in 0u64..6 {
+        want.push(.Data { from: at("5.5.5.5:7"), bytes: std.rand.stream_bytes(n, n) })
+        want.push(.Data { from: at("5.5.5.5:9"), bytes: std.rand.stream_bytes(n, n + 1) })
+    }
+    for i in 0..all.len() + 1 {
+        for j in [i, i + 1, i + 3, i + 21, all.len()] {
+            let k = std.num.min(std.num.max(i, j), all.len())
+            p.news.clear()
+            let rx = all[..i].to_vec()
+            swallow(mut p, mut rx)
+            rx.push_bytes(all[i..k])
+            swallow(mut p, mut rx)
+            rx.push_bytes(all[k..])
+            swallow(mut p, mut rx)
+            assert rx.is_empty() && p.news == want
+        }
+    }
+    p.news.clear()
+    let rx: Vec<u8> = []
+    for c in all {
+        rx.push(c)
+        swallow(mut p, mut rx)
+        assert rx.len() < 100
+    }
+    assert rx.is_empty() && p.news == want
+}
+
+test "on a stream a request is sent once, and silence ends it after 39.5 seconds" {
+    let p = pipe(move TurnBench { account: account() }, 4)
+    let n: u64 = 0
+    while !p.r.is_over() {
+        while p.r.transmit() is .Some(_) { n += 1 }
+        p.now = p.r.deadline()
+        p.r.tick(p.now)
+    }
+    assert n == 1 && p.now == 1000 + STREAM_WAIT && p.r.poll() == .Some(.Failed(.NoAnswer))
+}
+
+test "it lasts for hours on a stream, with a new nonce now and then" {
+    let p = ready(true, 5)
+    p.b.nonce_uses = 2
+    for _ in 0u64..180 {
+        p.now += 60 * SECOND
+        while p.r.deadline() <= p.now { p.r.tick(p.now) }
+        turns(mut p, 3)
+        p.news.clear()
+        p.peers.clear()
+        p.r.send(at("5.5.5.5:7"), b"on we go", p.now)
+        told(mut p, "5.5.5.5:7", b"yes")
+        turns(mut p, 1)
+        assert p.peers.len() == 1 && p.news == [RelayEvent.Data { from: at("5.5.5.5:7"), bytes: b"yes" }]
+    }
+    assert p.b.seat_count() == 1
+}
+
+test "a wrong password and a refusal are told apart on a stream" {
+    let p = pipe(move TurnBench { account: TurnServer { addr: at(DESK), user: "ann", password: "secret" }, refuse: 486 }, 6)
+    turns(mut p, 3)
+    assert p.news == [RelayEvent.Failed(.Refused(486))]
+    let q = pipe(move TurnBench { account: account() }, 7)
+    q.b.account.password = "other"
+    turns(mut q, 3)
+    assert q.news == [RelayEvent.Failed(.Credentials)] && q.r.is_over()
+}
+
+test "a stream that has no room keeps a bounded queue, and requests get in all the same" {
+    let p = ready(false, 8)
+    for _ in 0u64..2000 { p.r.send(at("5.5.5.5:7"), Vec.zeroed_u8(1200), p.now) }
+    assert p.r.queued <= STREAM_QUEUE + 1204 && p.r.queued > STREAM_QUEUE - 1204
+    p.r.send(at("6.6.6.6:7"), b"x", p.now)
+    turns(mut p, 1)
+    assert p.r.queued == 5 + 3 + 36 || p.r.queued < 100
+    assert p.r.permits.len() == 2 && p.r.permits[1].open && p.peers.len() * 1204 <= STREAM_QUEUE + 1204 && p.peers.len() > 200
+    turns(mut p, 1)
+    assert p.r.queued == 0 && p.r.out.is_empty()
+}
+
+test "a stream that breaks ends it, and leaving takes no fault from that" {
+    let p = ready(false, 9)
+    p.r.lose()
+    p.r.lose()
+    assert p.r.poll() == .Some(.Failed(.Broken)) && p.r.poll() is .None && p.r.is_over() && p.r.addr() is .None && p.r.deadline() == NEVER
+    let q = ready(false, 10)
+    q.r.leave(q.now)
+    q.r.lose()
+    assert q.r.poll() is .None && q.r.is_over()
+}
+
+test "what is no TURN ends it, and what is too long is skipped without being kept" {
+    let binding = std.bytes.Bytes.new()
+    binding.push_u16_be(0x0101)
+    binding.push_u16_be(6)
+    binding.push_u32_be(STUN_COOKIE)
+    for bad in [b"HTTP/1.1 400 Bad Request\r\n".to_vec(), [0x50u8], [0xffu8, 1], [22u8, 3, 3, 0, 40, 1, 0, 0], [1u8, 1, 0, 0, 0, 0, 0, 0], binding.into_vec()] {
+        let p = ready(false, 11)
+        assert p.r.take(bad, p.now) == bad.len() && p.r.poll() == .Some(.Failed(.Broken))
+    }
+    let p = ready(false, 12)
+    // 65535 bytes on a channel, and as long a message with STUN's head
+    for head in [[0x40u8, 0, 0xff, 0xff, 0, 0, 0, 0], [0u8, 0x17, 0xff, 0xfc, 0x21, 0x12, 0xa4, 0x42]] {
+        let size: u64 = if head[0] == 0x40 { 4 + 65_536 } else { 20 + 65_532 }
+        assert p.r.take(head, p.now) == 8
+        let left: u64 = size - 8
+        while left > 0 {
+            let n = std.num.min(left, 1000)
+            assert p.r.take(Vec.zeroed_u8(n), p.now) == n
+            left -= n
+        }
+        // The next one is read again.
+        told(mut p, "5.5.5.5:7", b"after")
+        p.news.clear()
+        turns(mut p, 1)
+        assert p.news == [RelayEvent.Data { from: at("5.5.5.5:7"), bytes: b"after" }]
+    }
+}
+
+test "random and damaged streams never trap, and always get on or wait for little" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let p = ready(seed % 2 == 0, seed)
+    for _ in 0u64..200 {
+        if rng.below(4) == 0 { p.r.send(at("5.5.5.5:${7 + rng.below(3)}"), std.rand.stream_bytes(seed, rng.below(60)), p.now) }
+        serve(mut p)
+        for _ in 0u64..1 + rng.below(4) { told(mut p, "5.5.5.5:${7 + rng.below(3)}", std.rand.stream_bytes(seed, rng.below(60))) }
+        let rx = std.mem.take(mut p.down)
+        if rx.is_empty() { rx.push(0) }
+        for _ in 0u64..rng.below(3) { rx[rng.below(rx.len())] = rng.below(256).to_u8() }
+        rx.truncate(rx.len().saturating_sub(rng.below(3) * rng.below(8)))
+        swallow(mut p, mut rx)
+        // It waits for no more than one message of the longest kind.
+        assert rx.len() < TURN_MAX
+        p.news.clear()
+        p.peers.clear()
+        p.now += rng.below(30) * SECOND
+        p.r.tick(p.now)
+        assert p.r.is_over() || p.r.deadline() > p.now
+        // Bytes were lost, so a new stream begins now and then.
+        if p.r.is_over() || rng.below(5) == 0 { p = ready(seed % 2 == 1, rng.below(1 << 40)) }
+    }
+}
+
+test "of two TURN servers that both work the one behind loses" {
+    let a = Agent.new(Config { controlling: true }, [Base { socket: at(HERE), addr: at(HERE) }], [], seed_of(5), 0)
+    a.add_relay(at("9.9.9.9:50000"), at(HERE), .None, 0, 256)
+    a.add_relay(at("9.9.9.8:50000"), at(HERE), .None, 0)
+    let seen: Vec<Candidate> = []
+    while a.poll() is .Some(e) { if e is .Candidate(c) { seen.push(c.clone()) } }
+    assert seen.len() == 3 && seen[1].kind == Kind.Relayed && seen[2].kind == Kind.Relayed
+    assert seen[0].priority > seen[2].priority && seen[2].priority > seen[1].priority
+    a.drop_relay(at("9.9.9.8:50000"), 0)
+    assert a.relays.len() == 1 && a.relays[0].1 == 256
+}

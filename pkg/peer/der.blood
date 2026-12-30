@@ -1,0 +1,36 @@
+/// The DER this package writes, and small helpers over `tls.DerReader` for what it reads.
+namespace p2p.peer
+
+priv fn der_span(src: [u8], s: std.bytes.Span) -> [u8] from { src } {
+    let at = s.off.to_u64()
+    src[at..at + s.len.to_u64()]
+}
+
+/// One value: identifier `tag`, the shortest length, then `body`. Also for the certificate requests of `p2p.autotls`.
+pub fn der_put(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    if body.len < 0x80 {
+        out.push_byte(body.len.to_u8())
+    } else if body.len < 0x100 {
+        out.push_byte(0x81)
+        out.push_byte(body.len.to_u8())
+    } else if body.len < 0x1_0000 {
+        out.push_byte(0x82)
+        out.push_u16_be(body.len.to_u16())
+    } else {
+        out.push_byte(0x84)
+        out.push_u32_be(body.len.to_u32())
+    }
+    out.push_bytes(body)
+}
+
+/// A non-negative INTEGER from big-endian bytes with any number of leading zeros.
+priv fn der_put_uint(mut out: std.bytes.Bytes, be: [u8]) requires be.len > 0 {
+    let at: u64 = 0
+    while at + 1 < be.len && be[at] == 0 { at += 1 }
+    let body = std.bytes.Bytes.with_capacity(be.len - at + 1)
+    if be[at] >= 0x80 { body.push_byte(0) }
+    body.push_bytes(be[at..])
+    der_put(mut out, 0x02, body)
+    body.zeroize()
+}

@@ -1,0 +1,114 @@
+/// The part of HTTP/3 (RFC 9114) that one libp2p WebTransport session needs, as a state machine over any QUIC.
+/// Ported from `h3` of blood-net (MIT, see LICENSE-THIRD-PARTY) and cut down. Sans-I/O.
+namespace p2p.h3
+
+// Connection and stream errors of RFC 9114 §8.1 and RFC 9204 §6.
+pub const NO_ERROR: u64 = 0x100
+pub const INTERNAL_ERROR: u64 = 0x102
+pub const STREAM_CREATION_ERROR: u64 = 0x103
+pub const CLOSED_CRITICAL_STREAM: u64 = 0x104
+pub const FRAME_UNEXPECTED: u64 = 0x105
+pub const FRAME_ERROR: u64 = 0x106
+pub const EXCESSIVE_LOAD: u64 = 0x107
+pub const ID_ERROR: u64 = 0x108
+pub const SETTINGS_ERROR: u64 = 0x109
+pub const MISSING_SETTINGS: u64 = 0x10a
+pub const REQUEST_REJECTED: u64 = 0x10b
+pub const REQUEST_CANCELLED: u64 = 0x10c
+pub const REQUEST_INCOMPLETE: u64 = 0x10d
+pub const MESSAGE_ERROR: u64 = 0x10e
+pub const DECOMPRESSION_FAILED: u64 = 0x200
+pub const ENCODER_STREAM_ERROR: u64 = 0x201
+pub const DECODER_STREAM_ERROR: u64 = 0x202
+
+// Errors of WebTransport (draft-ietf-webtrans-http3-15 §9.5) and of the capsule protocol (RFC 9297 §5.2).
+pub const DATAGRAM_ERROR: u64 = 0x33
+pub const WT_STREAM_REJECTED: u64 = 0x3994bd84
+pub const WT_SESSION_GONE: u64 = 0x170d7b68
+
+priv const FRAME_DATA: u64 = 0x0
+priv const FRAME_HEADERS: u64 = 0x1
+priv const FRAME_CANCEL_PUSH: u64 = 0x3
+priv const FRAME_SETTINGS: u64 = 0x4
+priv const FRAME_PUSH_PROMISE: u64 = 0x5
+priv const FRAME_GOAWAY: u64 = 0x7
+priv const FRAME_MAX_PUSH_ID: u64 = 0xd
+/// Not a frame: it marks a bidirectional stream as WebTransport's, and the session's number follows.
+priv const WT_STREAM: u64 = 0x41
+
+priv const UNI_CONTROL: u64 = 0x0
+priv const UNI_PUSH: u64 = 0x1
+priv const UNI_ENCODER: u64 = 0x2
+priv const UNI_DECODER: u64 = 0x3
+
+priv const SET_MAX_FIELDS: u64 = 0x6
+priv const SET_CONNECT: u64 = 0x8
+priv const SET_DATAGRAM: u64 = 0x33
+// WebTransport had another setting in nearly every draft. The first and the third also count sessions.
+priv const SET_WT_DRAFT2: u64 = 0x2b603742
+priv const SET_WT_DRAFT7: u64 = 0xc671706a
+priv const SET_WT_DRAFT13: u64 = 0x14e9cd29
+priv const SET_WT_DRAFT15: u64 = 0x2c7cf000
+priv const SET_WT_DATA: u64 = 0x2b61
+priv const SET_WT_BIDI: u64 = 0x2b65
+
+priv const CAPSULE_CLOSE: u64 = 0x2843
+priv const CAPSULE_MAX_STREAM_DATA: u64 = 0x190b4d3e
+priv const CAPSULE_STREAM_DATA_BLOCKED: u64 = 0x190b4d42
+
+/// The largest quarter of a stream's number (RFC 9297 §2.1)
+priv const QUARTER_MAX: u64 = 1152921504606846975
+
+/// The largest number a QUIC varint holds.
+pub const VARINT_MAX: u64 = 4611686018427387903
+
+// The codes a WebTransport application may reset a stream with are 32 bits wide. On the wire they fill
+// this range of HTTP/3 codes, all but the reserved ones (draft-15 §4.4).
+priv const WT_FIRST: u64 = 0x52e4a40fa8db
+priv const WT_LAST: u64 = 0x52e5ac983162
+
+/// The code on the wire for an application's stream error `code`.
+pub fn wire_code(code: u32) -> u64 {
+    let n = code.to_u64()
+    WT_FIRST + n + n / 30
+}
+
+/// The application's stream error for a code from the wire. `.None` if it isn't an application's.
+pub fn app_code(wire: u64) -> Option<u32> {
+    if wire < WT_FIRST || wire > WT_LAST || (wire - 0x21) % 31 == 0 { return .None }
+    let n = wire - WT_FIRST
+    .Some((n - n / 31).to_u32())
+}
+
+/// Appends `v` as a QUIC varint (RFC 9000 §16).
+priv fn put_varint(mut out: std.bytes.Bytes, v: u64) requires v <= VARINT_MAX {
+    if v < 0x40 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x4000 {
+        out.push_u16_be((v | 0x4000).to_u16())
+    } else if v < 0x40000000 {
+        out.push_u32_be((v | 0x80000000).to_u32())
+    } else {
+        out.push_u64_be(v | 0xc000000000000000)
+    }
+}
+
+/// How many bytes the varint takes that starts with `first`.
+priv fn varint_size(first: u8) -> u64 { 1u64 << (first >> 6).to_u64() }
+
+/// The varint that starts at `at`, which moves past it. `.None` if the bytes end first.
+priv fn take_varint(b: [u8], mut at: u64) -> Option<u64> {
+    if at >= b.len { return .None }
+    let size = varint_size(b[at])
+    if b.len - at < size { return .None }
+    let v: u64 = (b[at] & 0x3f).to_u64()
+    for i in at + 1..at + size { v = v << 8 | b[i].to_u64() }
+    at += size
+    .Some(v)
+}
+
+priv fn put_frame(mut out: std.bytes.Bytes, kind: u64, body: [u8]) {
+    put_varint(mut out, kind)
+    put_varint(mut out, body.len)
+    out.push_bytes(body)
+}

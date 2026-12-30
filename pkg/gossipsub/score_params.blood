@@ -1,0 +1,136 @@
+/// The peer score's parameters, named and checked as in specs/pubsub/gossipsub/gossipsub-v1.1.md.
+/// The defaults are rust-libp2p's; go-libp2p-pubsub has none and asks for every value.
+namespace p2p.gossipsub
+
+pub const MILLISECOND: u64 = 1_000_000
+pub const SECOND: u64 = 1_000_000_000
+
+/// A setting that cannot be used, by field name.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub field: str
+}
+
+/// Times are in nanoseconds.
+@derive(Copy)
+pub struct TopicScore {
+    pub topic_weight: f64 = 0.5
+    /// P1
+    pub time_in_mesh_weight: f64 = 1.0
+    pub time_in_mesh_quantum: u64 = 1_000_000
+    pub time_in_mesh_cap: f64 = 3600.0
+    /// P2
+    pub first_message_deliveries_weight: f64 = 1.0
+    pub first_message_deliveries_decay: f64 = 0.5
+    pub first_message_deliveries_cap: f64 = 2000.0
+    /// P3
+    pub mesh_message_deliveries_weight: f64 = -1.0
+    pub mesh_message_deliveries_decay: f64 = 0.5
+    pub mesh_message_deliveries_cap: f64 = 100.0
+    pub mesh_message_deliveries_threshold: f64 = 20.0
+    pub mesh_message_deliveries_window: u64 = 10_000_000
+    pub mesh_message_deliveries_activation: u64 = 5_000_000_000
+    /// P3b
+    pub mesh_failure_penalty_weight: f64 = -1.0
+    pub mesh_failure_penalty_decay: f64 = 0.5
+    /// P4
+    pub invalid_message_deliveries_weight: f64 = -1.0
+    pub invalid_message_deliveries_decay: f64 = 0.3
+}
+
+@derive(Copy)
+pub struct Thresholds {
+    pub gossip: f64 = -10.0
+    pub publish: f64 = -50.0
+    pub graylist: f64 = -80.0
+    pub accept_px: f64 = 10.0
+    pub opportunistic_graft: f64 = 20.0
+}
+
+pub struct ScoreConfig {
+    /// Topics missing here add nothing to a score.
+    pub topics: Map<str, TopicScore> = Map.new()
+    pub thresholds: Thresholds = Thresholds {}
+    /// The most that topics can add to a score; 0 for no cap.
+    pub topic_score_cap: f64 = 3600.0
+    /// P5
+    pub app_specific_weight: f64 = 10.0
+    /// P6
+    pub ip_colocation_factor_weight: f64 = -5.0
+    pub ip_colocation_factor_threshold: f64 = 10.0
+    /// Addresses, 4 or 16 bytes each, that P6 leaves out.
+    pub ip_colocation_whitelist: Vec<Vec<u8>> = []
+    /// Ranges of addresses that P6 leaves out, such as those of a proxy that many come through.
+    pub ip_colocation_subnets: Vec<Subnet> = []
+    /// P7
+    pub behaviour_penalty_weight: f64 = -10.0
+    pub behaviour_penalty_threshold: f64 = 0.0
+    pub behaviour_penalty_decay: f64 = 0.2
+    /// For peers too slow to take what we send. Not in the spec; rust-libp2p has it.
+    pub slow_peer_weight: f64 = -0.2
+    pub slow_peer_threshold: f64 = 0.0
+    pub slow_peer_decay: f64 = 0.2
+    pub decay_interval: u64 = 1_000_000_000
+    pub decay_to_zero: f64 = 0.1
+    /// How long a disconnected peer's score is kept, and for how many peers.
+    pub retain_score: u64 = 3_600_000_000_000
+    pub max_retained: u64 = 10_000
+}
+
+/// The decay factor that takes a counter from 1 to `decay_to_zero` in `decay` nanoseconds.
+pub fn score_decay(decay: u64, interval: u64, decay_to_zero: f64) -> f64 {
+    decay_to_zero.pow(1.0 / (decay.to_f64() / interval.to_f64()))
+}
+
+priv fn need(ok: bool, field: str) fails { ConfigError } {
+    if !ok { fail ConfigError { field: field.clone() } }
+}
+
+priv fn is_decay(x: f64) -> bool { x > 0.0 && x < 1.0 }
+
+pub fn Thresholds.check(t: Thresholds) fails { ConfigError } {
+    need(t.gossip <= 0.0, "gossip")?
+    need(t.publish <= 0.0 && t.publish <= t.gossip, "publish")?
+    need(t.graylist <= 0.0 && t.graylist <= t.publish, "graylist")?
+    need(t.accept_px >= 0.0, "accept_px")?
+    need(t.opportunistic_graft >= 0.0, "opportunistic_graft")?
+}
+
+pub fn TopicScore.check(t: TopicScore) fails { ConfigError } {
+    need(t.topic_weight >= 0.0, "topic_weight")?
+    need(t.time_in_mesh_quantum > 0, "time_in_mesh_quantum")?
+    need(t.time_in_mesh_weight >= 0.0, "time_in_mesh_weight")?
+    need(t.time_in_mesh_weight == 0.0 || t.time_in_mesh_cap > 0.0, "time_in_mesh_cap")?
+    need(t.first_message_deliveries_weight >= 0.0, "first_message_deliveries_weight")?
+    if t.first_message_deliveries_weight != 0.0 {
+        need(is_decay(t.first_message_deliveries_decay), "first_message_deliveries_decay")?
+        need(t.first_message_deliveries_cap > 0.0, "first_message_deliveries_cap")?
+    }
+    need(t.mesh_message_deliveries_weight <= 0.0, "mesh_message_deliveries_weight")?
+    if t.mesh_message_deliveries_weight != 0.0 {
+        need(is_decay(t.mesh_message_deliveries_decay), "mesh_message_deliveries_decay")?
+        need(t.mesh_message_deliveries_threshold > 0.0, "mesh_message_deliveries_threshold")?
+        need(t.mesh_message_deliveries_cap >= t.mesh_message_deliveries_threshold, "mesh_message_deliveries_cap")?
+        need(t.mesh_message_deliveries_activation >= SECOND, "mesh_message_deliveries_activation")?
+    }
+    need(t.mesh_failure_penalty_weight <= 0.0, "mesh_failure_penalty_weight")?
+    need(t.mesh_failure_penalty_weight == 0.0 || is_decay(t.mesh_failure_penalty_decay), "mesh_failure_penalty_decay")?
+    need(t.invalid_message_deliveries_weight <= 0.0, "invalid_message_deliveries_weight")?
+    need(is_decay(t.invalid_message_deliveries_decay), "invalid_message_deliveries_decay")?
+}
+
+pub fn ScoreConfig.check(c: ScoreConfig) fails { ConfigError } {
+    c.thresholds.check()?
+    for t in c.topics.values_view() { t.check()? }
+    need(c.topic_score_cap >= 0.0, "topic_score_cap")?
+    need(c.app_specific_weight >= 0.0, "app_specific_weight")?
+    need(c.ip_colocation_factor_weight <= 0.0, "ip_colocation_factor_weight")?
+    need(c.ip_colocation_factor_weight == 0.0 || c.ip_colocation_factor_threshold >= 1.0, "ip_colocation_factor_threshold")?
+    need(c.ip_colocation_subnets.all { s => subnet_ok(s) }, "ip_colocation_subnets")?
+    need(c.behaviour_penalty_weight <= 0.0, "behaviour_penalty_weight")?
+    need(c.behaviour_penalty_weight == 0.0 || is_decay(c.behaviour_penalty_decay), "behaviour_penalty_decay")?
+    need(c.behaviour_penalty_threshold >= 0.0, "behaviour_penalty_threshold")?
+    need(c.slow_peer_weight <= 0.0, "slow_peer_weight")?
+    need(c.decay_interval >= SECOND, "decay_interval")?
+    need(is_decay(c.decay_to_zero), "decay_to_zero")?
+}

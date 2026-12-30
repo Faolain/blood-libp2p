@@ -1,0 +1,17 @@
+/// `p2p.autotls`: a web certificate for `*.<peer ID>.libp2p.direct`, from an ACME authority with the help of a broker
+/// that owns the domain, as a state machine. No sockets, clock or randomness of its own.
+/// `.Fs` is only passed on to `tls`, which declares it for its trust store.
+Package {
+    name: "p2p.autotls"
+    version: "0.1.0"
+    test_caps: [.Clock]
+    caps: [.Fs]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.proto", caps: [.Fs] }
+        Dep { name: "p2p.h1" }
+        Dep { name: "p2p.httpauth", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

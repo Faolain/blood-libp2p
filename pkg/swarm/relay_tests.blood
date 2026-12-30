@@ -1,0 +1,323 @@
+/// Connections through a relay, between whole nodes over the simulated network.
+namespace p2p.swarm
+
+/// A relay counts slots by IP address, and the DHT wants one, which simulated sockets don't have.
+priv layer NearPeers: SockCalls {
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 4001)) }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+}
+
+/// Node 0 is a relay, 1 has a slot there, and 2 isn't connected to anybody.
+priv fn relayed(data: u64, seconds: u32) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } { relayed_in(.None, data, seconds)? }
+
+priv fn relayed_in(psk: Option<p2p.pnet.Psk>, data: u64, seconds: u32) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0..3 {
+        let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+        n.cfg.psk = psk.clone()
+        n.handle("/echo/1")?
+        if i == 0 { n.serve_relay(p2p.proto.relay.Config { allow_private: true, limit: p2p.proto.relay.Limit { duration_s: seconds, data } })? }
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    w.join(1, 0)?
+    w.run(200)?
+    w.nodes[1].reserve(w.nodes[0].peer_id())?
+    w.run(200)?
+    assert w.count(1, "reserved 1") == 1
+    w
+}
+
+pub fn Crowd.through(w: Crowd) -> p2p.multi.Multiaddr { w.nodes[1].held[0].addrs[0].clone() }
+
+/// The connection from node 2 to node 1.
+pub fn Crowd.circuit(w: Crowd) -> Option<u64> {
+    let ids: Vec<ConnId> = w.nodes[2].connections(w.nodes[1].peer_id())
+    if ids.is_empty() { .None } else { .Some(ids[0].raw & SLOT_MASK) }
+}
+
+test "a peer is reached through a relay, and every byte gets there" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = relayed(0, 0)?
+        assert w.nodes[1].addresses().contains(w.through())
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        let c: u64 = w.circuit() ?? 99
+        let seen: Connection = describe(w.nodes[2], c, w.nodes[1].peer_id())
+        assert seen.relayed && seen.addr.to_text().ends_with("/p2p-circuit")
+        assert w.nodes[2].connection_count() == 2 && w.nodes[1].connection_count() == 2
+        assert w.count(1, "connected in") == 1
+        let out: StreamId = w.nodes[2].open_stream(w.nodes[1].peer_id(), ["/echo/1"])?
+        let src: Source = Source { stream: out, total: 700_000 }
+        let echo: Vec<Echo> = []
+        for _ in 0..3000 {
+            src.run(mut w.nodes[2])?
+            w.run(10)?
+            if echo.is_empty() && !w.seen[1].streams.is_empty() { echo.push(Echo { stream: w.seen[1].streams[0], held: std.bytes.Bytes.new() }) }
+            if !echo.is_empty() {
+                let ended: bool = remote_done(w.nodes[1], echo[0].stream)
+                echo[0].run(mut w.nodes[1], 60_000, ended)?
+            }
+            if src.got == src.total { break }
+        }
+        assert src.good && src.got == 700_000
+        assert w.nodes[0].joints.len() == 1
+        // Ending the connection leaves nothing behind at the relay.
+        w.nodes[2].disconnect(conn_id(w.nodes[2], c))?
+        w.run(1000)?
+        assert w.nodes[0].joints.is_empty() && w.nodes[0].relay[0].circuits() == 0
+        assert w.count(1, "disconnected Reason.Remote") == 1
+        assert w.nodes[0].connection_count() == 2 && w.nodes[1].connection_count() == 1
+    }
+}
+
+test "the relay calls a peer on its newest connection, as the one before may be dead" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = relayed(0, 0)?
+        w.nodes[1].dial(w.at[0])?
+        w.run(300)?
+        let both: Vec<ConnId> = w.nodes[1].connections(w.nodes[0].peer_id())
+        assert both.len() == 2
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        let ids: Vec<ConnId> = w.nodes[1].connections(w.nodes[2].peer_id())
+        let .Some(via) = w.nodes[1].conns[ids[0].raw & SLOT_MASK].via else { assert false }
+        let .Some((c, _)) = stream_at(w.nodes[1], via.stream) else { assert false }
+        assert conn_id(w.nodes[1], c) == both[1]
+    }
+}
+
+test "the relay ends a connection at its limits, and a direct one can take over" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = relayed(20_000, 30)?
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit() is .Some(c) && describe(w.nodes[2], c, w.nodes[1].peer_id()).limit is .Some(l) && l.data == 20_000
+        let out: StreamId = w.nodes[2].open_stream(w.nodes[1].peer_id(), ["/echo/1"])?
+        let _ = w.nodes[2].write(out, [0u8; 40_000].to_vec())?
+        w.run(500)?
+        assert w.circuit() is .None && w.nodes[0].relay[0].circuits() == 0
+        w.nodes[2].dial(w.through())?
+        w.run(29_000)?
+        assert w.circuit() is .Some(_)
+        // Direct connections come first.
+        w.join(2, 1)?
+        w.run(300)?
+        let ids: Vec<ConnId> = w.nodes[2].connections(w.nodes[1].peer_id())
+        assert ids.len() == 2 && w.nodes[2].conns[ids[0].raw & SLOT_MASK].via is .None
+        w.run(2000)?
+        assert w.nodes[2].connections(w.nodes[1].peer_id()).len() == 1 && direct(w.nodes[2], w.nodes[1].peer_id()) is .Some(_)
+    }
+}
+
+test "without a slot, a relay or a listener there is no connection, and every dial says so" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = relayed(0, 0)?
+        let text: str = "${w.at[0].to_text()}/p2p/${w.nodes[0].peer_id().to_text()}/p2p-circuit/p2p/"
+        let nobody: str = p2p.peer.Keypair.ed25519(test_seed(77)).peer_id().to_text()
+        w.nodes[2].dial(p2p.multi.Multiaddr.parse("$text$nobody")?)?
+        w.run(500)?
+        assert w.count(2, "dial failed 1 Reason.Relay { 0: Status.NoReservation }") == 1
+        // Node 1 isn't a relay.
+        let wrong: str = "${w.at[1].to_text()}/p2p/${w.nodes[1].peer_id().to_text()}/p2p-circuit/p2p/$nobody"
+        w.nodes[2].dial(p2p.multi.Multiaddr.parse(wrong)?)?
+        w.run(500)?
+        assert w.count(2, "dial failed 1 Reason.ConnectFailed") == 1
+        // Nobody is at the relay's address: both dials end.
+        let gone: str = "/ip4/127.0.0.1/tcp/9/p2p/${p2p.peer.Keypair.ed25519(test_seed(78)).peer_id().to_text()}/p2p-circuit/p2p/$nobody"
+        w.nodes[2].dial(p2p.multi.Multiaddr.parse(gone)?)?
+        w.run(500)?
+        assert w.count(2, "dial failed 1 Reason.ConnectFailed") == 3
+        assert w.nodes[2].dials.is_empty() && w.nodes[2].relay_waits.is_empty()
+        // Asking somebody who is no relay for a slot.
+        w.nodes[2].reserve(w.nodes[1].peer_id())?
+        w.run(500)?
+        assert w.nodes[2].held.is_empty() && w.count(2, "slot lost RelayFault.Failed { 0: Error.Closed }") == 1
+    }
+}
+
+test "a slot is renewed, keeps its connection, and goes with it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = relayed(0, 0)?
+        // Slots last an hour, and idle connections five minutes.
+        for _ in 0..4000 {
+            for i in 0..3 { spin(mut w.nodes[i], mut w.seen[i])? }
+            std.sim.Env.advance_ns(2_000 * MS)
+        }
+        assert w.nodes[0].relay[0].has_slot(w.nodes[1].peer_id(), w.nodes[0].unix_s)
+        assert w.count(1, "reserved 1") == 1 && w.nodes[1].addresses().len() == 2
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit() is .Some(_)
+        // The relay goes away, and everything that ran through it.
+        w.nodes[0].kill()
+        w.run(500)?
+        assert w.circuit() is .None && w.nodes[1].connection_count() == 0
+        assert w.count(1, "slot lost RelayFault.Closed") == 1 && w.nodes[1].addresses().len() == 1
+    }
+}
+
+test "a peer can't bring us connections unless we hold a slot there" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(5)
+        let w: Crowd = relayed(0, 0)?
+        w.join(2, 1)?
+        w.run(300)?
+        let s: StreamId = w.nodes[2].open_stream(w.nodes[1].peer_id(), [p2p.proto.relay.STOP_PROTOCOL])?
+        w.run(300)?
+        assert w.count(2, "reset") + w.count(2, "stream failed") == 1
+        // And one that does has to talk sense.
+        let bad: StreamId = w.nodes[0].open_stream(w.nodes[1].peer_id(), [p2p.proto.relay.STOP_PROTOCOL])?
+        let _ = w.nodes[0].write(bad, [3u8, 255, 255, 255])?
+        let rude: StreamId = w.nodes[2].open_stream(w.nodes[1].peer_id(), [p2p.proto.relay.HOP_PROTOCOL])?
+        w.run(300)?
+        assert w.nodes[1].connection_count() == 2 && w.nodes[1].joining.is_empty()
+        assert s != rude && w.count(2, "stream failed") >= 1
+    }
+}
+
+test "a private network keeps others out, and works through its relays" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(6)
+        let w: Crowd = relayed_in(.Some(p2p.pnet.Psk.new([5; 32])), 0, 0)?
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit() is .Some(_)
+        // One with another key, and one with none.
+        for i in 0..2 {
+            let n: Node = sim_node(20 + i.to_u8(), Limits {})?
+            if i == 0 { n.cfg.psk = .Some(p2p.pnet.Psk.new([6; 32])) }
+            n.dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+            w.nodes.push(move n)
+            w.seen.push(new_watch())
+        }
+        w.run(12_000)?
+        for i in 3..5 { assert w.seen[i].log.len() == 1 && w.seen[i].log[0].starts_with("dial failed 1") }
+        assert w.nodes[0].connection_count() == 2
+        let quic = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/udp/0/quic-v1")?
+        let bound: Option<p2p.multi.Multiaddr> = try w.nodes[0].listen(quic)
+        assert bound is .None
+    }
+}
+
+test "a peer that becomes a relay after refusing us can still give us a slot" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(7)
+        let w: Crowd = relayed(0, 0)?
+        w.join(2, 1)?
+        w.run(300)?
+        w.nodes[2].reserve(w.nodes[1].peer_id())?
+        w.run(300)?
+        assert w.nodes[2].held.is_empty()
+        w.nodes[1].serve_relay(p2p.proto.relay.Config { allow_private: true })?
+        w.run(1500)?
+        assert w.seen[2].log.contains("identified blood-libp2p/0.1.0 7 true")
+        w.nodes[2].reserve(w.nodes[1].peer_id())?
+        w.run(300)?
+        assert w.nodes[2].held.len() == 1 && w.count(2, "reserved 1") == 1
+    }
+}
+
+test "a relay whose addresses never stay the same makes us tell our peers only now and then" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(8)
+        let w: Crowd = relayed(0, 0)?
+        w.join(2, 1)?
+        w.run(300)?
+        let before: u64 = w.seen[2].log.len()
+        for i in 0..600 {
+            w.nodes[0].external = [p2p.multi.Multiaddr.parse("/ip4/9.9.9.9/tcp/${1000 + i}")?]
+            changed(mut w.nodes[0])
+            for _ in 0..10 {
+                for k in 0..3 { spin(mut w.nodes[k], mut w.seen[k])? }
+                std.sim.Env.advance_ns(100 * MS)
+            }
+        }
+        let made: u64 = w.count(1, "reserved 2")
+        let pushed: u64 = w.seen[2].log.len() - before
+        // At once at first, and then once a minute.
+        assert made >= 10 && made <= 18 && pushed <= 20
+        assert w.nodes[1].held.len() == 1
+        // It has calmed down, and the next change is taken up as quickly as the first.
+        w.run(200_000)?
+        w.nodes[0].external = [p2p.multi.Multiaddr.parse("/ip4/9.9.9.9/tcp/99")?]
+        changed(mut w.nodes[0])
+        w.run(4_000)?
+        assert w.nodes[1].held[0].addrs.any({ a => a.to_text().starts_with("/ip4/9.9.9.9/tcp/99/") })
+    }
+}
+
+test "a dial that waits for a relay ends when the relay itself is only reached through another" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(9)
+        let w: Crowd = relayed(0, 0)?
+        let relay: str = w.nodes[1].peer_id().to_text()
+        let target: str = p2p.peer.Keypair.ed25519(test_seed(77)).peer_id().to_text()
+        w.nodes[2].dial(w.through())?
+        w.nodes[2].dial(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9/p2p/$relay/p2p-circuit/p2p/$target")?)?
+        w.run(5_000)?
+        assert w.circuit() is .Some(_)
+        assert w.count(2, "dial failed 1 Reason.ConnectFailed") == 1 && w.nodes[2].dials.is_empty() && w.nodes[2].relay_waits.is_empty()
+    }
+}
+
+test "a relay brings no more connections at once than we allow it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(9)
+        let w: Crowd = relayed(0, 0)?
+        w.nodes[1].set_per_relay(1)
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit().is_some()
+        // The relay itself tries for the second.
+        let ends: Vec<StreamId> = [w.nodes[0].open_stream(w.nodes[1].peer_id(), [p2p.proto.relay.STOP_PROTOCOL])?]
+        w.run(300)?
+        assert stream_at(w.nodes[0], ends[0]) is .None
+        assert w.circuit().is_some() && w.nodes[1].connection_count() == 2
+    }
+}
+
+test "a slot that is given up is told to nobody, and what the application announces takes the place of the rest" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(8)
+        let w: Crowd = relayed(0, 0)?
+        let (relay, known): (p2p.peer.PeerId, Vec<p2p.multi.Multiaddr>) = (w.nodes[0].peer_id(), w.nodes[1].addresses())
+        assert known.len() == 2
+        w.nodes[1].release(relay)
+        assert w.nodes[1].addresses().len() == 1 && w.nodes[1].held.is_empty()
+        w.nodes[1].release(relay)
+        let c: u64 = direct(w.nodes[1], relay) ?? std.u64.MAX
+        let before: u64 = w.nodes[1].conns[c].live
+        w.nodes[1].reserve(relay)?
+        assert w.nodes[1].conns[c].live == before + 1
+        w.nodes[1].release(relay)
+        assert w.nodes[1].conns[c].live == before
+        w.run(500)?
+        assert w.nodes[1].addresses().len() == 1
+        w.nodes[1].reserve(relay)?
+        w.run(500)?
+        assert w.nodes[1].addresses() == known
+        let mine: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/dns4/example.com/tcp/443/wss")?
+        w.nodes[1].announce(.Some([mine.clone()]))
+        assert w.nodes[1].addresses() == [mine.clone()]
+        // A peer that comes now hears that one.
+        w.join(2, 1)?
+        let heard: Vec<p2p.multi.Multiaddr> = []
+        for _ in 0..50 {
+            for i in 0..2 { spin(mut w.nodes[i], mut w.seen[i])? }
+            while w.nodes[2].poll(.Some(0))? is .Some(e) { if e is .Identified { info, .. } { heard = info.listen_addrs.clone() } }
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        assert heard == [mine]
+        w.nodes[1].announce(.None)
+        assert w.nodes[1].addresses() == known
+    }
+}

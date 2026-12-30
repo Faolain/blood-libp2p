@@ -1,0 +1,256 @@
+namespace p2p.web
+
+priv struct State {
+    node: p2p.swarm.Node
+    signing: Option<p2p.peer.Keypair>
+    drafts: Map<u32, p2p.gossipsub.Draft> = Map.new()
+    pending: Option<p2p.swarm.Event> = .None
+    conns: Map<u32, p2p.swarm.ConnId>
+    streams: Map<u32, p2p.swarm.StreamId> = Map.new()
+    dials: Map<u32, p2p.swarm.DialId> = Map.new()
+    dhts: Map<u32, Kad> = Map.new()
+    next: u32 = 1
+}
+
+/// The most that a page can hand over at once, which is a message of pubsub and what goes with it
+priv const MAX_COMMAND: u64 = 4_194_304 + 65_536
+
+priv fn emit(s: str) needs { Host } { Host.result(std.bytes.of_str(s)) }
+
+// Only web_wait suspends. The node stays owned by this call across browser turns.
+@export("web_run")
+pub fn run() {
+    provide { Browser } {
+        let key: [u8; 4096] = [0; 4096]
+        let key_len = Host.input(mut key).to_u64()
+        if key_len > 4096 { return }
+        let seed: [u8; 32] = [0; 32]
+        if Host.random(mut seed) != 1 { return }
+        let flags = Host.id()
+        let kind: p2p.peer.KeyType = if flags & 8 != 0 { .Secp256k1 } else if flags & 16 != 0 { .Rsa } else { .Ed25519 }
+        // The name to go by comes first, after its length.
+        let name_len = key[0].to_u64()
+        if key_len < 1 + name_len { return }
+        let .Ok(agent) = try std.text.from_utf8_slice(key[1..1 + name_len]) else { return }
+        let raw = key[1 + name_len..key_len]
+        // Without our own Ed25519 the browser's has made this key.
+        let vouched = if kind is .Ed25519 && !p2p.peer.has_ed25519() { p2p.peer.Keypair.vouched(raw) } else { (try p2p.peer.Keypair.from_data(kind, raw)).ok() }
+        let .Some(pair) = vouched else { return }
+        let cfg = p2p.swarm.Config {
+            key: pair
+            agent_version: agent
+            outside_keys: !p2p.peer.has_ed25519()
+            security: ["/noise"]
+            webrtc: flags & 4 != 0 && p2p.swarm.has_transports() && Sessions.rtc() == 1
+            direct_over: [p2p.multi.Transport.Ws, .Wss, .WebTransport, .WebRtcDirect]
+            dial_timeout_ns: Host.setting(2).to_u64() * 1_000_000
+            inbound_upgrade_timeout_ns: Host.setting(7).to_u64() * 1_000_000
+            stage_timeout_ns: Host.setting(3).to_u64() * 1_000_000
+            // The page counts the streams of a protocol by itself, on each connection and against the handler's own `maxInboundStreams`.
+            limits: p2p.swarm.Limits { per_protocol: 4096, upgrading: Host.setting(6).to_u64(), connections: Host.setting(0).to_u64(), attempts: Host.setting(1).to_u64(), dials: Host.setting(1).to_u64(), memory: 33_554_432 }
+        }
+        let signing: Option<p2p.peer.Keypair> = if flags & 1 != 0 { .Some(cfg.key.clone()) } else { .None }
+        std.mem.volatile_zero_slice(mut key)
+        let .Ok(node) = try p2p.swarm.Node.new(move cfg, seed) else { return }
+        emit(node.peer_id().to_text())
+        // These wait for the page to have the service.
+        for of in [p2p.swarm.Builtin.Push, .Identify, .Ping] {
+            let r: p2p.swarm.ProtocolRules = node.rules(of)
+            r.served = false
+            r.auto = false
+            let _ = try node.set_rules(of, r)
+        }
+        let s = State { node, signing, conns: Map.new() }
+        let buf: Vec<u8> = [0 for _ in 0..65536]
+        let status: i32 = 0
+        loop {
+            let op = Host.wait(status)
+            if op == 255 { break }
+            let size = Host.input(mut buf.items.slice_mut(0, 65536)).to_u64()
+            if size <= 65536 {
+                status = call(mut s, op, Host.id(), buf.view_of()[0..size])
+            } else if size <= MAX_COMMAND {
+                let large: Vec<u8> = [0 for _ in 0..size]
+                let _ = Host.input(mut large.items.slice_mut(0, size))
+                status = call(mut s, op, Host.id(), large)
+            } else { status = -1 }
+        }
+        s.node.kill()
+    }
+}
+
+priv fn conn_id(s: State, conn: p2p.swarm.ConnId) -> u32 {
+    for id in s.conns.keys_view() { if s.conns.lookup(id) == .Some(conn) { return id } }
+    0
+}
+
+/// The page's numbers for a dial, which two of its dials may share
+priv fn dials(s: State, dial: Option<p2p.swarm.DialId>) -> str {
+    let out = ""
+    let .Some(d) = dial else { return out }
+    for k in s.dials.keys_view() { if s.dials.lookup(k) == .Some(d) { out.push(" $k") } }
+    out
+}
+
+priv fn begin_dial(mut s: State, op: u32, id: u32, data: [u8]) -> i32 needs { Host, std.sys.Net, std.sys.Random } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { return -1 }
+    if op == 61 {
+        // The socket's number, the side, the peer that has to be there and the address
+        let part = text.split(" ")
+        if part.len() != 4 { return -1 }
+        let number: Option<i64> = try std.num.parse_i64(part[0])
+        let .Some(fd) = number else { return -1 }
+        let addr = (try p2p.multi.Multiaddr.parse(part[3])).ok()
+        // The page may have protocols of its own in there.
+        if addr is .None { addr = (try p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/1")).ok() }
+        let .Some(at) = addr else { return -1 }
+        let side: p2p.swarm.Side = if part[1] == "in" { .Listener } else { .Dialer }
+        let .Ok(made) = try s.node.attach(fd.to_i32(), side, at, parse_peer(std.bytes.of_str(part[2]), false)) else { return -1 }
+        s.dials.insert(id, made.0)
+        emit("${made.1.number()}")
+        return 0
+    }
+    if data.len() > 1024 { return -1 }
+    let .Ok(addr) = try p2p.multi.Multiaddr.parse(text) else { return -1 }
+    match (if op == 60 { try s.node.dial_anew(addr) } else { try s.node.dial(addr) }) {
+        .Ok(dial) => {
+            s.dials.insert(id, dial)
+            0
+        }
+        .Err(.AlreadyConnected) => -2
+        .Err(.Limit) => -3
+        .Err(_) => -1
+    }
+}
+
+priv fn track(mut s: State, st: p2p.swarm.StreamId) -> u32 {
+    for k in s.streams.keys_view() { if s.streams.lookup(k) == .Some(st) { return k } }
+    let k = s.next
+    s.next += 1
+    s.streams.insert(k, st)
+    k
+}
+
+priv fn notify(mut s: State, st: p2p.swarm.StreamId, name: str, remove: bool) needs { Host } {
+    for k in s.streams.keys_view().to_vec() {
+        if s.streams.lookup(k) == .Some(st) {
+            emit("$name $k")
+            if remove { let _ = s.streams.remove(k) }
+            return
+        }
+    }
+}
+
+priv fn event(mut s: State, e: p2p.swarm.Event) needs { Host } {
+    match e {
+        .Connected(c) => {
+            let id = s.next
+            s.next += 1
+            s.conns.insert(id, c.conn)
+            if c.limit is .Some(l) { emit("${l.duration_s} ${l.data}") }
+            emit("open $id ${c.peer} ${c.addr.to_text()} ${c.security} ${c.muxer} ${s.node.descriptor(c.conn) ?? -1} ${c.side}${dials(s, c.dial)}")
+        }
+        .Disconnected { conn, why, .. } => {
+            let id = conn_id(s, conn)
+            let _ = s.conns.remove(id)
+            emit("closed $id $why")
+        }
+        .DialFailed { dial, failures, .. } => {
+            let why = if failures.is_empty() { "timeout" } else { "${failures[0].why}" }
+            emit("failed 0 ${why.replace(" ", "")}${dials(s, .Some(dial))}")
+        }
+        .StreamOpened { stream, protocol, .. } => {
+            let id = track(mut s, stream)
+            if s.node.engine_stream(stream) is .Some((conn, at)) { emit("$conn $at") }
+            emit("stream $id ${conn_id(s, stream.conn)} $protocol")
+        }
+        .StreamFailed(st) => notify(mut s, st, "refused", true)
+        .Readable(st) => notify(mut s, st, "data", false)
+        .Writable(st) => notify(mut s, st, "drain", false)
+        .RemoteClosed(st) => notify(mut s, st, "fin", false)
+        .StreamReset(st) => notify(mut s, st, "reset", true)
+        .IdentifyFailed { conn, why } => emit("identifyFailed ${conn_id(s, conn)} $why")
+        .Identified { conn, info, .. } => {
+            let addrs: Vec<str> = [a.to_text() for a in info.listen_addrs]
+            let details: Vec<Vec<str>> = [info.protocols.clone(), addrs, [info.agent_version.clone() ?? "", info.protocol_version.clone() ?? ""]]
+            if info.public_key is .Some(key) { Host.result(key.to_proto()) } else { Host.result([]) }
+            emit(if info.observed_addr is .Some(addr) { addr.to_text() } else { "" })
+            Host.result(info.signed_peer_record.clone() ?? [])
+            emit("${info.seq}")
+            emit("identify ${conn_id(s, conn)} ${std.json.encode(details)}")
+        }
+        .RelayReserved { relay, addrs, expire_s, .. } => emit("reserved $relay $expire_s ${std.json.encode([a.to_text() for a in addrs])}")
+        .RelayLost { relay, why } => emit("lost $relay $why")
+        .Pong { conn, rtt_ns } => emit("pong ${conn_id(s, conn)} $rtt_ns")
+        .PingFailed { conn, why } => emit("pingFailed ${conn_id(s, conn)} $why")
+        _ => service_event(mut s, e)
+    }
+}
+
+priv fn call(mut s: State, op: u32, id: u32, data: [u8]) -> i32 needs {
+    Host, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic
+} {
+    let code: i32 = -1
+    if op == 0 {
+        // Deliver any progress made in the same poll before its terminal event.
+        if s.pending.is_none() {
+            let .Ok(ev) = try s.node.poll(.Some(0)) else { return -1 }
+            s.pending = move ev
+        }
+        let ev: Option<p2p.swarm.Event> = std.mem.replace(mut s.pending, .None)
+        if ev is .Some(e) {
+            event(mut s, e)
+            return 1
+        }
+        return 0
+    } else if op == 1 || op == 60 || op == 61 {
+        return begin_dial(mut s, op, id, data)
+    } else if op == 62 {
+        // The addresses to tell peers, one on a line
+        let .Ok(all) = try std.text.from_utf8_slice(data) else { return -1 }
+        let addrs: Vec<p2p.multi.Multiaddr> = []
+        for line in all.lines() { if (try p2p.multi.Multiaddr.parse(line)) is .Ok(addr) { addrs.push(addr) } }
+        s.node.announce(.Some(addrs))
+        code = 0
+    } else if op == 63 {
+        if p2p.swarm.has_transports() && parse_peer(data, false) is .Some(peer) { s.node.release(peer) }
+        code = 0
+    } else if op == 32 || op == 33 {
+        if s.dials.remove(id) is .Some(dial) && op == 32 && dials(s, .Some(dial)).is_empty() { s.node.cancel_dial(dial) }
+        code = 0
+    } else if op == 34 {
+        s.node.identify_push()
+        code = 0
+    } else if op == 4 || op == 5 {
+        let .Ok(p) = try std.text.from_utf8_slice(data) else { return -1 }
+        if op == 4 { return if (try s.node.handle(p)).is_ok() { 0 } else { -1 } }
+        s.node.unhandle(p)
+        code = 0
+    } else if op >= 13 {
+        return service(mut s, op, id, data)
+    } else if op == 12 {
+        if p2p.swarm.has_transports() && parse_peer(data, false) is .Some(peer) && (try s.node.reserve(peer)).is_ok() { return 0 }
+    } else if op >= 7 {
+        let .Some(st) = s.streams.lookup(id) else { return -1 }
+        if op == 7 && (try s.node.write(st, data)) is .Ok(n) { return n.to_i32() }
+        if op == 8 {
+            let buf = std.bytes.Bytes.new()
+            if (try s.node.read(st, mut buf, 65536)) is .Ok(n) {
+                Host.result(buf)
+                return n.to_i32()
+            }
+        }
+        if op == 9 && (try s.node.close_write(st)).is_ok() { return 0 }
+        if op == 10 || op == 11 {
+            if op == 10 { s.node.reset(st) ?? () }
+            let _ = s.streams.remove(id)
+            code = 0
+        }
+    } else if s.conns.lookup(id) is .Some(conn) {
+        if op == 6 && (try std.text.from_utf8_slice(data)) is .Ok(ps) &&
+            (try s.node.open_stream_on(conn, ps.split("\n"))) is .Ok(st) { return track(mut s, st).to_i32() }
+        if op == 2 && (try s.node.ping(conn)).is_ok() { code = 0 }
+        if op == 3 && (try s.node.disconnect(conn)).is_ok() { code = 0 }
+    }
+    code
+}

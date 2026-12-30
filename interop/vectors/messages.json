@@ -1,0 +1,250 @@
+{
+ "about": "identify, gossipsub, kad and relay messages for the spec-ed25519 key. rust-libp2p keeps its encoders private, so it is not here. Protobuf leaves field order free: differing bytes can still both be valid.",
+ "agreed_by": {
+  "gossipsub/control": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "gossipsub/idontwant": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "gossipsub/publish": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "gossipsub/signature input": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "gossipsub/signed message": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "gossipsub/subscribe": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "identify/protocols only": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/add provider": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/find node request": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/find node response": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/get providers response": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/get value request": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/get value response": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/ping": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "kad/put value": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "relay/hop connect": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "relay/hop refused": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "relay/hop reservation ok": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "relay/hop reserve": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "relay/stop connect": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "relay/stop ok": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  },
+  "relay/voucher envelope": {
+   "bytes": [
+    "go",
+    "js"
+   ]
+  }
+ },
+ "cases": {
+  "gossipsub/1.3 greeting": {},
+  "gossipsub/1.3 metadata": {},
+  "gossipsub/1.3 partial": {},
+  "gossipsub/1.3 test extension": {},
+  "gossipsub/control": {
+   "bytes": "1a94030a3e0a07696e7465726f70122e0024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e00000000000000011203ff00fe12300a2e0024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e00000000000000011a090a07696e7465726f702294020a07696e7465726f701286020a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e12db010a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203011a6d0a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1080e2cfaa061a0a0a08047f000001060fa11a190a17290000000000000000000000000000000191020fa1cd031a160a14360b6578616d706c652e636f6d0601bbc003dd032a4033a4d64b24e3861039f946dccdccf0d3ca9c050a5da454b230ad43b067a714874b6012ac45a43899940e53190f864ef81f7ffc90789568a1d0b4f837aa7d9b0e183c"
+  },
+  "gossipsub/idontwant": {
+   "bytes": "1a372a350a2e0024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e00000000000000010a03ff00fe"
+  },
+  "gossipsub/publish": {
+   "bytes": "128b010a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120c68656c6c6f20676f737369701a0800000000000000012207696e7465726f702a40d4ffab6bc34a7d41adf56c7cf4cedf7ad528475e991bfc8de80ba35a27a3b9e0b260a38b2b6d438424d5f12473a50c8c3458169ca81dcbf656b4c398dbda3002"
+  },
+  "gossipsub/signature input": {
+   "bytes": "6c69627032702d7075627375623a0a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120c68656c6c6f20676f737369701a0800000000000000012207696e7465726f70"
+  },
+  "gossipsub/signed message": {
+   "bytes": "0a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120c68656c6c6f20676f737369701a0800000000000000012207696e7465726f702a40d4ffab6bc34a7d41adf56c7cf4cedf7ad528475e991bfc8de80ba35a27a3b9e0b260a38b2b6d438424d5f12473a50c8c3458169ca81dcbf656b4c398dbda3002"
+  },
+  "gossipsub/subscribe": {
+   "bytes": "0a0b08011207696e7465726f700a07080012036f6c64"
+  },
+  "identify/full": {},
+  "identify/protocols only": {
+   "bytes": "1a102f697066732f70696e672f312e302e30"
+  },
+  "kad/add provider": {
+   "bytes": "0802120c2f696e7465726f702f6b65794a630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+  },
+  "kad/find node request": {
+   "bytes": "080412260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+  },
+  "kad/find node response": {
+   "bytes": "080442630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+  },
+  "kad/get providers response": {
+   "bytes": "0803120c2f696e7465726f702f6b657942630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd0318014a630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+  },
+  "kad/get value request": {
+   "bytes": "0801120c2f696e7465726f702f6b6579"
+  },
+  "kad/get value response": {
+   "bytes": "0801120c2f696e7465726f702f6b65791a2b0a0c2f696e7465726f702f6b6579120576616c75652a14323032362d30312d30325430333a30343a30355a42630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+  },
+  "kad/ping": {
+   "bytes": "0805"
+  },
+  "kad/put value": {
+   "bytes": "120c2f696e7465726f702f6b65791a2b0a0c2f696e7465726f702f6b6579120576616c75652a14323032362d30312d30325430333a30343a30355a"
+  },
+  "relay/hop connect": {
+   "bytes": "080112320a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa1"
+  },
+  "relay/hop refused": {
+   "bytes": "080228c801"
+  },
+  "relay/hop reservation ok": {
+   "bytes": "08021ad7010880a4a7da061208047f000001060fa11ac4010a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203021a560a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e12260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1880a4a7da062a400e0150c02db93d3dd3a9a6a9780dd74dd8adfd24837c9262d756fd853b66f98a4a0623c0d05026031fd4143ad9ef0898c5f43b776429735f10fbd9ce43bd2d0c22060878108080082864"
+  },
+  "relay/hop reserve": {
+   "bytes": "0800"
+  },
+  "relay/stop connect": {
+   "bytes": "080012320a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11a06087810808008"
+  },
+  "relay/stop ok": {
+   "bytes": "08012064"
+  },
+  "relay/voucher envelope": {
+   "bytes": "0a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203021a560a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e12260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1880a4a7da062a400e0150c02db93d3dd3a9a6a9780dd74dd8adfd24837c9262d756fd853b66f98a4a0623c0d05026031fd4143ad9ef0898c5f43b776429735f10fbd9ce43bd2d0c"
+  }
+ },
+ "disagree": {
+  "identify/full": {
+   "bytes": {
+    "go": "0a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031a0e2f697066732f69642f312e302e301a102f697066732f70696e672f312e302e302208040102030406162e2a0d696e7465726f702f312e302e30320f696e7465726f702d766563746f727342db010a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203011a6d0a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1080e2cfaa061a0a0a08047f000001060fa11a190a17290000000000000000000000000000000191020fa1cd031a160a14360b6578616d706c652e636f6d0601bbc003dd032a4033a4d64b24e3861039f946dccdccf0d3ca9c050a5da454b230ad43b067a714874b6012ac45a43899940e53190f864ef81f7ffc90789568a1d0b4f837aa7d9b0e",
+    "js": "2a0d696e7465726f702f312e302e30320f696e7465726f702d766563746f72730a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd032208040102030406162e1a0e2f697066732f69642f312e302e301a102f697066732f70696e672f312e302e3042db010a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203011a6d0a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1080e2cfaa061a0a0a08047f000001060fa11a190a17290000000000000000000000000000000191020fa1cd031a160a14360b6578616d706c652e636f6d0601bbc003dd032a4033a4d64b24e3861039f946dccdccf0d3ca9c050a5da454b230ad43b067a714874b6012ac45a43899940e53190f864ef81f7ffc90789568a1d0b4f837aa7d9b0e"
+   }
+  }
+ },
+ "single": {
+  "gossipsub/1.3 greeting": {
+   "bytes": {
+    "go": "0a0f08011207696e7465726f70180120011a09320750019091e21801"
+   }
+  },
+  "gossipsub/1.3 metadata": {
+   "bytes": {
+    "go": "52100a07696e7465726f7012020100220105"
+   }
+  },
+  "gossipsub/1.3 partial": {
+   "bytes": {
+    "go": "52140a07696e7465726f70120201001a020304220105"
+   }
+  },
+  "gossipsub/1.3 test extension": {
+   "bytes": {
+    "go": "9291e21800"
+   }
+  },
+  "gossipsub/signed message": {
+   "js_accepts": {
+    "js": true
+   }
+  }
+ },
+ "status": "disagreeing",
+ "versions": {
+  "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0",
+  "js": "libp2p 3.6.1, @libp2p/noise 17.0.15, @libp2p/tls 3.1.19, @libp2p/yamux 8.0.15, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7"
+ }
+}

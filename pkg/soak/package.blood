@@ -1,0 +1,23 @@
+/// `p2p.soak`: nodes under a load of peers that come and go, for watching memory over hours and days.
+Package {
+    name: "p2p.soak"
+    version: "0.1.0"
+    entry: "p2p.soak.main"
+    // Its own shim, and the C calls of `p2p.quic`, `p2p.webrtc` and `p2p.swarm`, which `main` provides.
+    ffi: Ffi {
+        symbols: ["p2p_soak_heap", "p2p_soak_trim"]
+        common: Link { c_sources: ["p2p_soak_shim.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.gossipsub", caps: [.Fs] }
+        Dep { name: "p2p.kad", caps: [.Fs] }
+        Dep { name: "p2p.proto", caps: [.Fs] }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.engines", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+    ]
+}

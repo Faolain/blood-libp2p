@@ -1,0 +1,263 @@
+/// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 §8.2). `tls` verifies and checks private keys on
+/// import; signing is here because `tls` signs only RSA-PSS.
+namespace p2p.peer
+
+/// The longest key encoding worth reading: an 8192-bit PKCS#1 private key is about 4660 bytes, and
+/// its public key 1060.
+priv const RSA_MAX_PRIVATE_DER: u64 = 4800
+priv const RSA_MAX_PUBLIC_DER: u64 = 1100
+/// rsaEncryption with its NULL parameters, as an AlgorithmIdentifier.
+priv const RSA_ALGORITHM: [u8; 15] = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00"
+/// The DER DigestInfo ahead of a SHA-256 digest (RFC 8017 §9.2 note 1).
+priv const RSA_SHA256_INFO: [u8; 19] = b"\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+
+@derive(Copy)
+priv struct RsaPublic { n: std.bytes.Span, e: std.bytes.Span }
+
+@derive(Copy)
+priv struct RsaPrivate {
+    n: std.bytes.Span
+    e: std.bytes.Span
+    d: std.bytes.Span
+    p: std.bytes.Span
+    q: std.bytes.Span
+    dp: std.bytes.Span
+    dq: std.bytes.Span
+    qi: std.bytes.Span
+}
+
+priv fn rsa_int(mut r: tls.DerReader, der: [u8]) -> std.bytes.Span fails { tls.BadDer } {
+    let item = r.expect(der, 0x02)?
+    tls.der_uint(der, item)?
+}
+
+/// Reads a PKIX SubjectPublicKeyInfo holding an RSA key. The DER is strict and every field fixed or
+/// minimal, so one key has one encoding.
+priv fn rsa_public_read(der: [u8]) -> RsaPublic fails { tls.BadDer } {
+    if der.len > RSA_MAX_PUBLIC_DER { fail tls.BadDer { at: 0 } }
+    let top = tls.DerReader.new(der)
+    let spki = top.expect(der, 0x30)?
+    top.finish()?
+    let r = top.enter(spki)?
+    let alg = r.expect(der, 0x30)?
+    if !std.bytes.eq(der_span(der, alg.whole), RSA_ALGORITHM) { fail tls.BadDer { at: 0 } }
+    let raw = r.expect(der, 0x03)?
+    r.finish()?
+    let bits = tls.der_bits(der, raw)?
+    if bits.unused != 0 { fail tls.BadDer { at: 0 } }
+    let inner = r.over(bits.bytes)?
+    let seq = inner.expect(der, 0x30)?
+    inner.finish()?
+    let key = inner.enter(seq)?
+    let n = rsa_int(mut key, der)?
+    let e = rsa_int(mut key, der)?
+    key.finish()?
+    RsaPublic { n, e }
+}
+
+priv fn rsa_public_write(n: [u8], e: [u8]) -> Vec<u8> {
+    let ints = std.bytes.Bytes.new()
+    der_put_uint(mut ints, n)
+    der_put_uint(mut ints, e)
+    let bits = std.bytes.Bytes.new()
+    bits.push_byte(0)
+    der_put(mut bits, 0x30, ints)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(RSA_ALGORITHM)
+    der_put(mut body, 0x03, bits)
+    let out = std.bytes.Bytes.new()
+    der_put(mut out, 0x30, body)
+    out.into_vec()
+}
+
+/// Whether `der` is a public key of 2048 to 8192 bits with an exponent `tls` accepts.
+priv fn rsa_public_ok(der: [u8]) -> bool {
+    try {
+        let key = rsa_public_read(der)?
+        tls.rsa_key_ok(der_span(der, key.n), der_span(der, key.e))
+    } catch { tls.BadDer { .. } => false }
+}
+
+priv fn rsa_verify(der: [u8], digest: [u8; 32], sig: [u8]) -> bool {
+    try {
+        let key = rsa_public_read(der)?
+        tls.rsa_pkcs1_verify(der_span(der, key.n), der_span(der, key.e), .Sha256, digest, sig)?
+        true
+    } catch { tls.BadDer { .. } | tls.BadSignature { .. } => false }
+}
+
+/// Reads a two-prime PKCS#1 RSAPrivateKey (RFC 8017 §A.1.2).
+priv fn rsa_private_read(der: [u8]) -> RsaPrivate fails { tls.BadDer } {
+    if der.len > RSA_MAX_PRIVATE_DER { fail tls.BadDer { at: 0 } }
+    let top = tls.DerReader.new(der)
+    let seq = top.expect(der, 0x30)?
+    top.finish()?
+    let r = top.enter(seq)?
+    let version = r.expect(der, 0x02)?
+    if tls.der_u64(der, version)? != 0 { fail tls.BadDer { at: 0 } }
+    let n = rsa_int(mut r, der)?
+    let e = rsa_int(mut r, der)?
+    let d = rsa_int(mut r, der)?
+    let p = rsa_int(mut r, der)?
+    let q = rsa_int(mut r, der)?
+    let dp = rsa_int(mut r, der)?
+    let dq = rsa_int(mut r, der)?
+    let qi = rsa_int(mut r, der)?
+    r.finish()?
+    RsaPrivate { n, e, d, p, q, dp, dq, qi }
+}
+
+/// Checks a private key whole (the factors, their primality, and every CRT value) and answers its public half.
+priv fn rsa_private_check(der: [u8]) -> Vec<u8> fails { tls.BadDer } {
+    let k = rsa_private_read(der)?
+    let check: fn([u8], [u8], [u8], [u8], [u8], [u8], [u8], [u8]) -> bool = tls.rsa_private_valid
+    if k.n.len > 512 && has_wide_keys() { check = rsa_large_valid }
+    let ok = check(
+        der_span(der, k.n), der_span(der, k.e), der_span(der, k.d), der_span(der, k.p),
+        der_span(der, k.q), der_span(der, k.dp), der_span(der, k.dq), der_span(der, k.qi),
+    )
+    if !ok { fail tls.BadDer { at: 0 } }
+    rsa_public_write(der_span(der, k.n), der_span(der, k.e))
+}
+
+/// The same for a key of up to 4096 bits, whose private numbers the caller vouches for.
+priv fn rsa_private_vouched(der: [u8]) -> Keypair fails { tls.BadDer } {
+    let k = rsa_private_read(der)?
+    let (n, e) = (der_span(der, k.n), der_span(der, k.e))
+    if n.len > 512 || !tls.rsa_key_ok(n, e) { fail tls.BadDer { at: 0 } }
+    Keypair { secret: der.to_vec(), public: PublicKey { kind: .Rsa, data: rsa_public_write(n, e), point: [] } }
+}
+
+priv fn limbs_new(len: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(len)
+    for _ in 0..len { v.push(0) }
+    v
+}
+
+/// `out = m^exp mod n` in Montgomery form, for `m` of `2k` limbs. Every one of the `64k` exponent
+/// bits is walked in 4-bit windows, and each window reads the whole table.
+priv fn rsa_half(mut out: [u64], m: [u64], exp: [u64], n: [u64], rr: [u64], n0inv: u64)
+    requires m.len == 2 * n.len && exp.len == n.len && out.len == n.len && rr.len == n.len {
+    let k = n.len
+    let t = limbs_new(k + 2)
+    let acc = limbs_new(k)
+    let base = limbs_new(k)
+    let tab = limbs_new(16 * k)
+    defer limbs_wipe(mut t)
+    defer limbs_wipe(mut acc)
+    defer limbs_wipe(mut base)
+    defer limbs_wipe(mut tab)
+    // m = hi * 2^(64k) + lo, and each product with rr multiplies by 2^(64k).
+    mont_mul(mut acc, m[k..2 * k], rr, n, n0inv, mut t)
+    mont_mul(mut base, acc, rr, n, n0inv, mut t)
+    mont_mul(mut acc, m[0..k], rr, n, n0inv, mut t)
+    limbs_add_mod(mut base, acc, n)
+    for i in 0..k { acc[i] = 0 }
+    acc[0] = 1
+    mont_mul(mut out, acc, rr, n, n0inv, mut t)
+    for i in 0..k { tab[i] = out[i] }
+    for w in 1u64..16 {
+        mont_mul(mut acc, tab[(w - 1) * k..w * k], base, n, n0inv, mut t)
+        for i in 0..k { tab[w * k + i] = acc[i] }
+    }
+    for w in 0..16 * k {
+        for _ in 0u64..2 {
+            mont_mul(mut acc, out, out, n, n0inv, mut t)
+            mont_mul(mut out, acc, acc, n, n0inv, mut t)
+        }
+        let bit = 64 * k - 4 - 4 * w
+        let digit = (exp[bit / 64] >> (bit % 64)) & 15
+        for i in 0..k { base[i] = 0 }
+        for j in 0u64..16 {
+            let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(j ^ digit))
+            for i in 0..k { base[i] = base[i] | (tab[j * k + i] & mask) }
+        }
+        mont_mul(mut acc, out, base, n, n0inv, mut t)
+        for i in 0..k { out[i] = acc[i] }
+    }
+}
+
+/// Signs `digest` with a key `rsa_private_check` accepted: CRT, constant-time in the key, and the
+/// result is verified before it leaves, so a miscomputed half cannot give away a factor. `.None`
+/// only when that check fails.
+priv fn rsa_sign(der: [u8], digest: [u8; 32]) -> Option<Vec<u8>> {
+    let key = try rsa_private_read(der)
+    let .Ok(at) = key else { return .None }
+    let n = der_span(der, at.n)
+    let e = der_span(der, at.e)
+    let longest = if at.p.len > at.q.len { at.p.len.to_u64() } else { at.q.len.to_u64() }
+    let k = (longest + 7) / 8
+    // `rsa_private_check` holds this for every key it accepts; the padding below relies on it.
+    if n.len < 256 || k == 0 { return .None }
+
+    // EMSA-PKCS1-v1_5: 00 01 FF.. 00 DigestInfo digest.
+    let em: Vec<u8> = Vec.with_capacity(n.len)
+    em.push(0)
+    em.push(1)
+    for _ in 0..n.len - 3 - RSA_SHA256_INFO.len() - 32 { em.push(0xff) }
+    em.push(0)
+    for b in RSA_SHA256_INFO { em.push(b) }
+    for b in digest { em.push(b) }
+    let m = limbs_new(2 * k)
+    limbs_load(mut m, em)
+
+    let p = limbs_new(k)
+    let q = limbs_new(k)
+    let exp = limbs_new(k)
+    let rr = limbs_new(k)
+    let t = limbs_new(k + 2)
+    let one = limbs_new(k)
+    let half = limbs_new(k)
+    let h = limbs_new(k)
+    let low = limbs_new(k)
+    let s = limbs_new(2 * k)
+    defer limbs_wipe(mut p)
+    defer limbs_wipe(mut q)
+    defer limbs_wipe(mut exp)
+    defer limbs_wipe(mut rr)
+    defer limbs_wipe(mut t)
+    defer limbs_wipe(mut half)
+    defer limbs_wipe(mut h)
+    defer limbs_wipe(mut low)
+    defer limbs_wipe(mut s)
+    limbs_load(mut p, der_span(der, at.p))
+    limbs_load(mut q, der_span(der, at.q))
+    one[0] = 1
+
+    // low = m^dq mod q, a plain number.
+    let inv = limb_n0inv(q[0])
+    mont_rr(mut rr, q)
+    limbs_load(mut exp, der_span(der, at.dq))
+    rsa_half(mut half, m, exp, q, rr, inv)
+    mont_mul(mut low, half, one, q, inv, mut t)
+
+    // h = (m^dp - low) / q mod p.
+    inv = limb_n0inv(p[0])
+    mont_rr(mut rr, p)
+    limbs_load(mut exp, der_span(der, at.dp))
+    rsa_half(mut half, m, exp, p, rr, inv)
+    mont_mul(mut h, low, rr, p, inv, mut t)
+    limbs_sub_mod(mut half, h, p)
+    limbs_load(mut exp, der_span(der, at.qi))
+    mont_mul(mut h, half, exp, p, inv, mut t)
+
+    // s = low + h * q, which is below n.
+    for i in 0..k { s[i] = low[i] }
+    for i in 0..k {
+        let carry: u64 = 0
+        for j in 0..k {
+            let (lo, hi) = limb_mac(s[i + j], h[i], q[j], carry)
+            s[i + j] = lo
+            carry = hi
+        }
+        s[i + k] = carry
+    }
+    for i in 0..n.len { em[i] = 0 }
+    limbs_store(s, mut em)
+    let good = (try tls.rsa_pkcs1_verify(n, e, .Sha256, digest, em)).is_ok()
+    if !good {
+        em.zeroize()
+        return .None
+    }
+    .Some(em)
+}

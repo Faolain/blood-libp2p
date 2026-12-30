@@ -1,0 +1,250 @@
+/// Multibase: text encodings of bytes that name their own alphabet with the first character.
+namespace p2p.multi
+
+@derive(Copy, Eq, Show)
+pub enum BaseError {
+    /// No text at all, so no multibase prefix.
+    Empty
+    /// The prefix names no supported base.
+    UnknownBase
+    /// A character outside the alphabet, bad padding or stray trailing bits.
+    BadText
+    /// Longer than `MAX_RADIX_TEXT`. Base58 and base36 take quadratic time.
+    TooLong
+}
+
+/// The most base58 or base36 characters a decoder accepts.
+pub const MAX_RADIX_TEXT: u64 = 8192
+
+/// The bases this package reads and writes. `Pad` keeps the trailing `=`.
+@derive(Copy, Eq, Show)
+pub enum Base {
+    Base16
+    Base16Upper
+    Base32
+    Base32Upper
+    Base32Pad
+    Base32PadUpper
+    Base32Hex
+    Base32HexUpper
+    Base32HexPad
+    Base32HexPadUpper
+    Base36
+    Base36Upper
+    Base58Btc
+    Base64
+    Base64Pad
+    Base64Url
+    Base64UrlPad
+    // Not in the build for browsers
+    Base2
+    Base8
+    Base10
+    Base32Z
+    Base58Flickr
+    Base256Emoji
+}
+
+const BASE58: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+const BASE36: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// The multibase prefix character.
+pub fn Base.prefix(b: Base) -> u32 {
+    match b {
+        .Base16 => 'f'
+        .Base16Upper => 'F'
+        .Base32 => 'b'
+        .Base32Upper => 'B'
+        .Base32Pad => 'c'
+        .Base32PadUpper => 'C'
+        .Base32Hex => 'v'
+        .Base32HexUpper => 'V'
+        .Base32HexPad => 't'
+        .Base32HexPadUpper => 'T'
+        .Base36 => 'k'
+        .Base36Upper => 'K'
+        .Base58Btc => 'z'
+        .Base64 => 'm'
+        .Base64Pad => 'M'
+        .Base64Url => 'u'
+        .Base64UrlPad => 'U'
+        .Base2 => '0'
+        .Base8 => '7'
+        .Base10 => '9'
+        .Base32Z => 'h'
+        .Base58Flickr => 'Z'
+        .Base256Emoji => EMOJI_PREFIX
+    }
+}
+
+/// The base a prefix character names.
+pub fn Base.from_prefix(c: u32) -> Option<Base> {
+    match c {
+        'f' => .Some(.Base16)
+        'F' => .Some(.Base16Upper)
+        'b' => .Some(.Base32)
+        'B' => .Some(.Base32Upper)
+        'c' => .Some(.Base32Pad)
+        'C' => .Some(.Base32PadUpper)
+        'v' => .Some(.Base32Hex)
+        'V' => .Some(.Base32HexUpper)
+        't' => .Some(.Base32HexPad)
+        'T' => .Some(.Base32HexPadUpper)
+        'k' => .Some(.Base36)
+        'K' => .Some(.Base36Upper)
+        'z' => .Some(.Base58Btc)
+        'm' => .Some(.Base64)
+        'M' => .Some(.Base64Pad)
+        'u' => .Some(.Base64Url)
+        'U' => .Some(.Base64UrlPad)
+        _ => if has_rare() { rare_from_prefix(c) } else { .None }
+    }
+}
+
+/// `src` in `base`, without the multibase prefix.
+pub fn Base.encode(base: Base, src: [u8]) -> str {
+    match base {
+        .Base16 => std.enc.hex_str(src)
+        .Base16Upper => std.enc.hex_str_in(src, .Upper)
+        .Base32 => lower(std.enc.base32_str(src, .StandardNoPad))
+        .Base32Upper => std.enc.base32_str(src, .StandardNoPad)
+        .Base32Pad => lower(std.enc.base32_str(src, .Standard))
+        .Base32PadUpper => std.enc.base32_str(src, .Standard)
+        .Base32Hex => lower(std.enc.base32_str(src, .HexNoPad))
+        .Base32HexUpper => std.enc.base32_str(src, .HexNoPad)
+        .Base32HexPad => lower(std.enc.base32_str(src, .Hex))
+        .Base32HexPadUpper => std.enc.base32_str(src, .Hex)
+        .Base36 => radix_encode(src, BASE36)
+        .Base36Upper => upper(radix_encode(src, BASE36))
+        .Base58Btc => radix_encode(src, BASE58)
+        .Base64 => std.enc.base64_str(src, .StandardNoPad)
+        .Base64Pad => std.enc.base64_str(src, .Standard)
+        .Base64Url => std.enc.base64_str(src, .UrlNoPad)
+        .Base64UrlPad => std.enc.base64_str(src, .Url)
+        _ => if has_rare() { rare_encode(base, src) } else { "" }
+    }
+}
+
+/// Reads `text`, which has no multibase prefix. Base16, base32 and base36 take either case.
+pub fn Base.decode(base: Base, text: str) -> Vec<u8> fails { BaseError } {
+    try {
+        match base {
+            .Base16 | .Base16Upper => std.enc.hex_decode_vec(text)?
+            .Base32 | .Base32Upper => std.enc.base32_decode_vec(upper(text), .StandardNoPad)?
+            .Base32Pad | .Base32PadUpper => std.enc.base32_decode_vec(upper(text), .Standard)?
+            .Base32Hex | .Base32HexUpper => std.enc.base32_decode_vec(upper(text), .HexNoPad)?
+            .Base32HexPad | .Base32HexPadUpper => std.enc.base32_decode_vec(upper(text), .Hex)?
+            .Base36 | .Base36Upper => radix_decode(lower(text), BASE36)?
+            .Base58Btc => radix_decode(text, BASE58)?
+            .Base64 => std.enc.base64_decode_vec(text, .StandardNoPad)?
+            .Base64Pad => std.enc.base64_decode_vec(text, .Standard)?
+            .Base64Url => std.enc.base64_decode_vec(text, .UrlNoPad)?
+            .Base64UrlPad => std.enc.base64_decode_vec(text, .Url)?
+            _ => if has_rare() { rare_decode(base, text)? } else { fail BaseError.UnknownBase }
+        }
+    } catch {
+        std.Malformed { .. } => { fail BaseError.BadText }
+        _ => ?
+    }
+}
+
+pub fn base58_encode(src: [u8]) -> str { Base.encode(.Base58Btc, src) }
+
+pub fn base58_decode(text: str) -> Vec<u8> fails { BaseError } { Base.decode(.Base58Btc, text)? }
+
+/// The prefix character of `base`, then `src` in it.
+pub fn multibase_encode(base: Base, src: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if has_rare() && base is .Base256Emoji { out.push_str("🚀") } else { out.push_byte(base.prefix().to_u8()) }
+    out.push_str(base.encode(src))
+    ascii(move out)
+}
+
+/// Decodes text whose first character names its base.
+pub fn multibase_decode(text: str) -> Vec<u8> fails { BaseError } {
+    if text.is_empty() { fail .Empty }
+    if !has_rare() {
+        if text.byte(0) >= 0x80 { fail .UnknownBase }
+        let .Some(base) = Base.from_prefix(text.byte(0).to_u32()) else { fail .UnknownBase }
+        return base.decode(text[1..])?
+    }
+    let first = std.text.decode_char(text, 0)
+    let .Some(base) = Base.from_prefix(first.c) else { fail .UnknownBase }
+    base.decode(text[first.len..])?
+}
+
+/// Text from bytes this package wrote as UTF-8.
+priv fn ascii(move b: std.bytes.Bytes) -> str { b.into_str_lossy() }
+
+priv fn lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.into_str_lossy()
+}
+
+priv fn upper(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.into_str_lossy()
+}
+
+/// `src` as one big-endian number in the alphabet's radix; each leading zero byte is one zero digit.
+priv fn radix_encode(src: [u8], alphabet: [u8]) -> str {
+    let radix: u64 = alphabet.len()
+    let zeros: u64 = 0
+    while zeros < src.len() && src[zeros] == 0 { zeros += 1 }
+    let digits: Vec<u8> = []
+    for i in zeros..src.len() {
+        let carry: u64 = src[i].to_u64()
+        for d in mut digits {
+            carry += d.to_u64() << 8
+            d = (carry % radix).to_u8()
+            carry = carry / radix
+        }
+        while carry > 0 {
+            digits.push((carry % radix).to_u8())
+            carry = carry / radix
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(zeros + digits.len())
+    for _ in 0..zeros { out.push_byte(alphabet[0]) }
+    for i in 0..digits.len() { out.push_byte(alphabet[digits[digits.len() - 1 - i].to_u64()]) }
+    ascii(move out)
+}
+
+priv fn radix_decode(text: str, alphabet: [u8]) -> Vec<u8> fails { BaseError } {
+    if text.len() > MAX_RADIX_TEXT { fail .TooLong }
+    let radix: u64 = alphabet.len()
+    let zeros: u64 = 0
+    while zeros < text.len() && text.byte(zeros) == alphabet[0] { zeros += 1 }
+    let low: Vec<u8> = []
+    for i in zeros..text.len() {
+        let .Some(digit) = digit_of(text.byte(i), alphabet) else { fail .BadText }
+        let carry: u64 = digit
+        for b in mut low {
+            carry += b.to_u64() * radix
+            b = (carry & 255).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            low.push((carry & 255).to_u8())
+            carry = carry >> 8
+        }
+    }
+    for _ in 0..zeros { low.push(0) }
+    low.reverse()
+    low
+}
+
+priv fn digit_of(c: u8, alphabet: [u8]) -> Option<u64> {
+    for i in 0..alphabet.len() {
+        if alphabet[i] == c { return .Some(i) }
+    }
+    .None
+}

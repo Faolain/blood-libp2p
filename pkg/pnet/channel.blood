@@ -1,0 +1,84 @@
+/// The private-network layer: everything a connection carries, XSalsa20-encrypted under a shared key.
+///
+/// It gives no integrity and can't tell a wrong key: both sides just read noise, and the protocol
+/// above fails. Always run a secure channel on top.
+namespace p2p.pnet
+
+pub const NONCE_LEN: u64 = 24
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// `start` wasn't called, was called twice, or the channel is closed.
+    BadState
+    /// The remote sent our own nonce back, so it is replaying our bytes at us.
+    ReflectedNonce
+}
+
+@derive(Copy, Eq)
+priv enum Phase { New, Started, Open, Closed }
+
+pub struct Channel {
+    priv psk: Psk
+    priv nonce: [u8; 24]
+    priv send: Stream
+    priv receive: Stream
+    priv phase: Phase
+}
+
+/// `seed` must be fresh random bytes for every connection: a repeated nonce repeats the keystream.
+pub fn Channel.new(move psk: Psk, seed: [u8; 32]) -> Channel {
+    let digest = std.crypto.hmac_sha256(seed, b"p2p.pnet nonce")
+    let nonce: [u8; 24] = [0; 24]
+    for i in 0..24 { nonce[i] = digest[i] }
+    Channel { psk, nonce, send: Stream.blank(), receive: Stream.blank(), phase: .New }
+}
+
+/// Sends our nonce. Both sides start; there are no roles.
+pub fn Channel.start(mut c: Channel, mut tx: std.bytes.Bytes) fails { Error } {
+    if c.phase != Phase.New { fail .BadState }
+    tx.push_bytes(c.nonce)
+    c.send = Stream.xsalsa20(c.psk.key, c.nonce)
+    c.phase = .Started
+}
+
+/// Takes the remote's nonce from `rx`. True once it has arrived.
+///
+/// Don't hold back `seal` until then: go-libp2p sends its nonce only with its first write.
+pub fn Channel.handshake(mut c: Channel, mut rx: std.bytes.Bytes) -> bool fails { Error } {
+    if c.phase == Phase.Open { return true }
+    if c.phase != Phase.Started { fail .BadState }
+    if rx.len() < NONCE_LEN { return false }
+    let nonce: [u8; 24] = [0; 24]
+    let _ = std.slice.copy_bytes(mut nonce, rx.view_range(0, NONCE_LEN))
+    if std.crypto.ct_eq(nonce, c.nonce) {
+        c.close()
+        fail .ReflectedNonce
+    }
+    rx.consume(NONCE_LEN)
+    c.receive = Stream.xsalsa20(c.psk.key, nonce)
+    c.phase = .Open
+    // Both streams have their own derived keys now.
+    c.psk.wipe()
+    true
+}
+
+/// Encrypts `plain` onto `tx`. Works as soon as `start` has run.
+pub fn Channel.seal(mut c: Channel, plain: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    if c.phase == Phase.New || c.phase == Phase.Closed { fail .BadState }
+    c.send.apply(plain, mut tx)
+}
+
+/// Decrypts all of `rx` onto `out`, reading the remote's nonce first if it hasn't come yet.
+pub fn Channel.open(mut c: Channel, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Error } {
+    if !c.handshake(mut rx)? { return }
+    c.receive.apply(rx, mut out)
+    rx.clear()
+}
+
+/// Overwrites the keys. Every later call fails `Error.BadState`.
+pub fn Channel.close(mut c: Channel) {
+    c.psk.wipe()
+    c.send.wipe()
+    c.receive.wipe()
+    c.phase = .Closed
+}

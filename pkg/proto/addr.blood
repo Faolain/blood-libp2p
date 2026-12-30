@@ -1,0 +1,126 @@
+/// Which addresses are public, and which ones to dial because a remote peer asked for it.
+namespace p2p.proto.addr
+
+/// What this node dials when a remote peer names the address. The defaults refuse everything a
+/// peer could use to reach into a private network.
+@derive(Eq)
+pub struct DialPolicy {
+    /// Also dial private, loopback and link-local addresses. For tests and closed networks.
+    pub allow_private: bool = false
+    pub ip4: bool = true
+    pub ip6: bool = true
+    /// The transports this node can dial.
+    pub transports: Vec<p2p.multi.Transport> = [p2p.multi.Transport.Tcp]
+}
+
+/// Whether to dial `a` for a remote peer that says `target` is there. Names are refused, because
+/// whoever owns the name chooses which IP address it leads to; so are relayed addresses.
+pub fn DialPolicy.allows(p: DialPolicy, a: p2p.multi.Multiaddr, target: p2p.peer.PeerId) -> bool {
+    let .Some(ip) = a.ip() else { return false }
+    let family: bool = match ip {
+        .V4(_) => p.ip4
+        .V6(_) => p.ip6
+    }
+    if !family || !p.transports.contains(a.transport()) || (a.port() ?? 0) == 0 { return false }
+    if !p.allow_private && !is_public_ip(ip) { return false }
+    leads_to(a, target)
+}
+
+/// The addresses `p` allows, without repeats, at most `max`.
+pub fn DialPolicy.pick(
+    p: DialPolicy,
+    addrs: Vec<p2p.multi.Multiaddr>,
+    target: p2p.peer.PeerId,
+    max: u64,
+) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for a in addrs {
+        if out.len() >= max { break }
+        if p.allows(a, target) && !out.contains(a) { out.push(a.clone()) }
+    }
+    out
+}
+
+/// False when `a` ends in the ID of some other peer.
+pub fn leads_to(a: p2p.multi.Multiaddr, target: p2p.peer.PeerId) -> bool {
+    match a.peer_id_bytes() {
+        .Some(id) => id == target.to_bytes()
+        .None => true
+    }
+}
+
+pub fn is_relayed(a: p2p.multi.Multiaddr) -> bool { a.has(p2p.multi.P_CIRCUIT) }
+
+/// Starts with a public IP address and isn't relayed.
+pub fn is_public(a: p2p.multi.Multiaddr) -> bool {
+    let .Some(ip) = a.ip() else { return false }
+    !is_relayed(a) && is_public_ip(ip)
+}
+
+pub fn is_loopback(a: p2p.multi.Multiaddr) -> bool {
+    match a.ip() {
+        .Some(.V4(x)) => x.octets()[0] == 127
+        .Some(.V6(x)) => match embedded_ip4(x.octets()) {
+            .Some(v4) => v4[0] == 127
+            .None => x.octets() == LOOPBACK6
+        }
+        .None => false
+    }
+}
+
+/// The IP address a peer is seen at, with IPv4 addresses mapped into IPv6 turned back into IPv4.
+/// `.None` for a relayed address: the IP address in it is the relay's.
+pub fn observed_ip(a: p2p.multi.Multiaddr) -> Option<Vec<u8>> {
+    if is_relayed(a) { return .None }
+    match a.ip()? {
+        .V4(x) => .Some(x.octets().to_vec())
+        .V6(x) => {
+            let raw: [u8; 16] = x.octets()
+            if std.bytes.eq(raw[0..12], MAPPED4) { return .Some(raw[12..16].to_vec()) }
+            .Some(raw.to_vec())
+        }
+    }
+}
+
+priv const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+priv const MAPPED4: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+priv const NAT64: [u8; 12] = [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+
+pub fn is_public_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(x) => is_public4(x.octets())
+        .V6(x) => is_public6(x.octets())
+    }
+}
+
+/// Not in any block that IANA lists as private, shared, reserved, for documentation or multicast.
+priv fn is_public4(b: [u8]) -> bool {
+    match b[0] {
+        0 | 10 | 127 => false
+        100 => b[1] & 0xc0 != 64
+        169 => b[1] != 254
+        172 => b[1] & 0xf0 != 16
+        192 => !(b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2)) || (b[1] == 88 && b[2] == 99))
+        198 => !(b[1] & 0xfe == 18 || (b[1] == 51 && b[2] == 100))
+        203 => !(b[1] == 0 && b[2] == 113)
+        _ => b[0] < 224
+    }
+}
+
+/// In 2000::/3, outside the documentation blocks. An address that carries an IPv4 address is as
+/// public as that one.
+priv fn is_public6(b: [u8]) -> bool {
+    if embedded_ip4(b) is .Some(v4) { return is_public4(v4) }
+    if b[0] & 0xe0 != 0x20 { return false }
+    let teredo: bool = b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0
+    let docs: bool = b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8
+    let docs2: bool = b[0] == 0x3f && b[1] == 0xff && b[2] & 0xf0 == 0
+    !teredo && !docs && !docs2
+}
+
+/// The IPv4 address inside a mapped, NAT64 or 6to4 address.
+pub fn embedded_ip4(b: [u8]) -> Option<Vec<u8>> {
+    if std.bytes.eq(b[0..12], MAPPED4) || std.bytes.eq(b[0..12], NAT64) { return .Some(b[12..16].to_vec()) }
+    if b[0] == 0x20 && b[1] == 0x02 { return .Some(b[2..6].to_vec()) }
+    .None
+}

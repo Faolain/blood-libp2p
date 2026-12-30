@@ -1,0 +1,277 @@
+/// Who stays when there are too many, and who is dialed again.
+namespace p2p.swarm
+
+priv const S: u64 = 1000 * MS
+
+test "a weight is the sum of tags, which fade, end and are taken back" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let n: Node = sim_node(1, Limits {})?
+        let p: p2p.peer.PeerId = whose(2)
+        assert n.weight(p) == 0 && !n.untag(p, "a")
+        n.tag(p, "a", Tag { value: 100, half_ns: 10 * S })
+        n.tag(p, "b", Tag { value: -30, ttl_ns: 15 * S })
+        assert n.weight(p) == 70
+        n.tag(p, "b", Tag { value: -40, ttl_ns: 15 * S })
+        assert n.weight(p) == 60
+        for (after, want) in [(0u64, 60i64), (5, 35), (10, 10), (15, 37), (20, 25), (1000, 0)] {
+            n.now = after * S
+            assert n.weight(p) == want
+        }
+        // Small and frequent ones add up in spite of fading.
+        n.tag(p, "c", Tag { value: 0, half_ns: 600 * S })
+        for _ in 0..600 {
+            n.now += S / 2
+            n.bump(p, "c", 1, 200)
+        }
+        assert n.weight(p) == 200
+        n.bump(p, "d", 7, 5)
+        n.bump(p, "d", -3, 5)
+        assert n.weight(p) == 202 && n.untag(p, "d") && n.untag(p, "c") && n.weight(p) == 0
+        n.tag(p, "e", Tag { value: std.i64.MAX })
+        n.tag(p, "f", Tag { value: std.i64.MIN })
+        n.bump(p, "e", std.i64.MAX, std.i64.MAX)
+        assert n.weight(p) == 0
+        n.kill()
+    }
+}
+
+test "tags of peers that are gone are forgotten when there are too many" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = plain_crowd(2)?
+        w.join(1, 0)?
+        w.run(300)?
+        w.nodes[0].bump(whose(2), "good", 5, 10)
+        for i in 0u64..6000 {
+            let raw: [u8; 32] = [0; 32]
+            std.bytes.store_u64_be_slice(mut raw, 0, i)
+            w.nodes[0].bump(p2p.peer.PeerId.from_bytes(p2p.multi.Multihash.sha256(raw).to_bytes())?, "good", 1, 10)
+            assert w.nodes[0].rank[0].tags.len() <= 4096
+        }
+        assert w.nodes[0].weight(whose(2)) == 5
+        for i in 0..2 { w.nodes[i].kill() }
+    }
+}
+
+test "a protected peer isn't closed for being idle, for as long as there is a reason" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = plain_crowd(4)?
+        w.nodes[0].cfg.idle_timeout_ns = 5 * S
+        w.nodes[0].protect(.Peer(whose(2)), "a")
+        for i in 1..4 { w.join(i, 0)? }
+        w.run(500)?
+        // The second is protected only now, for two reasons.
+        for why in ["a", "b", "a"] { w.nodes[0].protect(.Peer(whose(3)), why) }
+        w.run(8000)?
+        assert w.nodes[0].connection_count() == 2 && w.nodes[0].is_protected(whose(3)) && !w.nodes[0].is_protected(whose(4))
+        assert w.nodes[0].unprotect(.Peer(whose(3)), "a") && w.nodes[0].unprotect(.Peer(whose(3)), "c")
+        w.run(8000)?
+        assert w.nodes[0].connection_count() == 2
+        assert !w.nodes[0].unprotect(.Peer(whose(3)), "b") && !w.nodes[0].unprotect(.Peer(whose(3)), "b")
+        w.run(1000)?
+        assert w.nodes[0].connections(whose(3)).is_empty() && w.nodes[0].connections(whose(2)).len() == 1
+        // By address, all of them
+        w.nodes[0].protect(net("127.0.0.0/8")?, "home")
+        w.nodes[0].unprotect(.Peer(whose(2)), "a")
+        w.run(8000)?
+        assert w.nodes[0].connections(whose(2)).len() == 1 && !w.nodes[0].is_protected(whose(2))
+        for i in 0..4 { w.nodes[i].kill() }
+    }
+}
+
+/// Node 0 with `count` peers that have been there for longer than a second
+priv fn settled(count: u64) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = plain_crowd(count + 1)?
+    for i in 1..count + 1 {
+        w.join(i, 0)?
+        w.run(100)?
+    }
+    w.run(1500)?
+    assert w.nodes[0].connection_count() == count
+    w
+}
+
+priv fn has(w: Crowd, who: u8) -> bool { !w.nodes[0].connections(whose(who)).is_empty() }
+
+test "above the high watermark the least go, and the protected, the heavy and the busy stay" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = settled(10)?
+        w.nodes[0].handle("/any/1")?
+        w.nodes[0].protect(.Peer(whose(11)), "a")
+        w.nodes[0].tag(whose(10), "good", Tag { value: 5 })
+        w.nodes[0].tag(whose(2), "bad", Tag { value: -5 })
+        w.nodes[8].open_stream(w.nodes[0].peer_id(), ["/any/1"])?
+        w.run(200)?
+        // Nine count.
+        let marks = Watermarks { low: 4, high: 9, grace_ns: S, every_ns: S }
+        w.nodes[0].trim_at(.Some(marks))
+        w.run(2000)?
+        assert w.nodes[0].connection_count() == 10
+        marks.high = 8
+        w.nodes[0].trim_at(.Some(marks))
+        w.run(300)?
+        assert w.nodes[0].connection_count() == 5 && w.count(0, "disconnected Reason.Trimmed") == 5
+        // The eldest of the rest, but not the one with a bad name
+        for who in [11u8, 10, 9, 3, 4] { assert has(w, who) }
+        w.nodes[0].trim_at(.None)
+        for i in 0..11 { w.nodes[i].kill() }
+    }
+}
+
+test "many strangers at once push out nobody who was there before" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = settled(4)?
+        w.nodes[0].trim_at(.Some(Watermarks { low: 4, high: 6, grace_ns: 20 * S, every_ns: S }))
+        w.run(20_000)?
+        for i in 0u8..12 {
+            w.nodes.push(sim_node(50 + i, Limits {})?)
+            w.seen.push(new_watch())
+            w.nodes[5 + i.to_u64()].dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        }
+        w.run(5000)?
+        // There are too many, but those who are new have their time.
+        assert w.nodes[0].connection_count() == 16
+        w.run(20_000)?
+        assert w.nodes[0].connection_count() == 4
+        for who in 2..6 { assert has(w, who.to_u8()) }
+        for i in 0..17 { w.nodes[i].kill() }
+    }
+}
+
+test "a dial that needs a place takes that of whom matters least" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for ranked in [false, true] {
+            std.sim.Env.seed(5)
+            let w: Crowd = settled(5)?
+            w.nodes[0].cfg.limits.connections = 5
+            if ranked {
+                w.nodes[0].protect(.Peer(whose(2)), "a")
+                w.nodes[0].tag(whose(3), "good", Tag { value: 1 })
+            }
+            w.nodes.push(sim_node(50, Limits {})?)
+            w.seen.push(new_watch())
+            w.at.push(w.nodes[6].listen(loopback()?)?)
+            w.run(4000)?
+            w.join(0, 6)?
+            w.run(1000)?
+            assert has(w, 50) && has(w, 2) == ranked && has(w, 3) && has(w, 4) != ranked && w.nodes[0].connection_count() == 5
+            for i in 0..7 { w.nodes[i].kill() }
+        }
+    }
+}
+
+test "the relay that holds our slot and an agreed peer stay, and the mesh weighs more than a server of the DHT" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(6)
+        let w: Crowd = plain_crowd(7)?
+        w.nodes[1].serve_relay(p2p.proto.relay.Config { allow_private: true })?
+        w.nodes[0].serve_relay(p2p.proto.relay.Config { allow_private: true })?
+        for i in [0u64, 2, 3] {
+            w.nodes[i].start_gossip(gossip_cfg())?
+            w.nodes[i].subscribe("news")?
+        }
+        for i in [0u64, 4] { w.nodes[i].start_kad("/x/kad/1.0.0", p2p.kad.Config { server: true, bootstrap_interval_ns: 0 }, true)? }
+        w.nodes[0].add_gossip_peer(whose(4))
+        for i in 1..7 { w.join(i, 0)? }
+        w.run(500)?
+        w.nodes[0].reserve(whose(2))?
+        w.nodes[5].reserve(whose(1))?
+        w.run(3000)?
+        let mine: [i64; 5] = [0, 20, 0, 5, 10]
+        for i in 0..5 { assert w.nodes[0].weight(whose(2 + i.to_u8())) == mine[i] }
+        w.nodes[0].trim_at(.Some(Watermarks { low: 2, high: 3, grace_ns: S, every_ns: S }))
+        w.run(500)?
+        // The relay and the agreed peer don't count: there were four others.
+        assert w.nodes[0].connection_count() == 4 && has(w, 2) && has(w, 4) && has(w, 3) && has(w, 6)
+        for i in 0..7 { w.nodes[i].kill() }
+    }
+}
+
+test "clients from protected addresses pass the limits on strangers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for home in [false, true] {
+            std.sim.Env.seed(7)
+            let w: Crowd = plain_crowd(6)?
+            w.nodes[0].cfg.limits = Limits { limit_loopback: true, per_ip: 2, inbound: 3, connections: 4 }
+            if home { w.nodes[0].protect(net("127.0.0.0/8")?, "home") }
+            for i in 1..6 {
+                w.join(i, 0)?
+                w.run(200)?
+            }
+            // All of them together still have to fit in.
+            assert w.nodes[0].connection_count() == (if home { 4 } else { 2 })
+            for i in 0..6 { w.nodes[i].kill() }
+        }
+    }
+}
+
+test "a kept peer is dialed again, sooner after a good connection and later after failures" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(8)
+        let w: Crowd = plain_crowd(2)?
+        w.nodes[1].cfg.idle_timeout_ns = 0
+        let p: p2p.peer.PeerId = whose(2)
+        assert (try w.nodes[0].keep(whose(1), [])) is .Err(.BadAddress) && !w.nodes[0].unkeep(p)
+        w.nodes[0].keep(p, [w.at[1].clone()])?
+        w.run(400)?
+        assert has(w, 2) && w.nodes[0].is_protected(p)
+        // Whoever closes it, it comes back.
+        for by in 0..2 {
+            let id: ConnId = w.nodes[by].connections(whose(2 - by.to_u8()))[0]
+            w.nodes[by].disconnect(id)?
+            w.run(100)?
+            assert !has(w, 2)
+            w.run(4500)?
+            assert has(w, 2)
+        }
+        // It lasts, so the next wait is short again.
+        w.run(61_000)?
+        w.nodes[0].disconnect(w.nodes[0].connections(p)[0])?
+        w.run(1300)?
+        assert has(w, 2)
+        // It is gone for an hour.
+        w.nodes[1].kill()
+        w.nodes.pop()?
+        w.run(3_600_000)?
+        let failed: u64 = [l.clone() for l in w.seen[0].log if l.starts_with("dial failed")].len()
+        assert failed > 10 && failed < 25 && w.nodes[0].rank[0].kept[0].wait_ns == KEEP_MOST_NS && w.nodes[0].dials.is_empty()
+        // Then it is there again, at the same place.
+        w.nodes.push(sim_node(2, Limits {})?)
+        w.nodes[1].listen(w.at[1])?
+        w.run(610_000)?
+        assert has(w, 2)
+        assert w.nodes[0].unkeep(p) && !w.nodes[0].is_protected(p)
+        w.nodes[1].disconnect(w.nodes[1].connections(whose(1))[0])?
+        w.run(20_000)?
+        assert !has(w, 2)
+        for i in 0..2 { w.nodes[i].kill() }
+    }
+}
+
+test "blocking goes before keeping, and one that came to us is found again where we once reached it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(9)
+        let w: Crowd = plain_crowd(2)?
+        let p: Who = .Peer(whose(2))
+        // Without an address there is nothing to do but wait.
+        w.nodes[0].keep(whose(2), [])?
+        w.run(5000)?
+        assert !has(w, 2) && w.nodes[0].dials.is_empty() && rank_due(w.nodes[0]) == std.u64.MAX
+        w.join(0, 1)?
+        w.run(300)?
+        assert w.nodes[0].rank[0].kept[0].addrs == [w.at[1].clone()]
+        w.nodes[0].block(p)
+        w.run(100)?
+        assert !has(w, 2)
+        w.run(100_000)?
+        assert !has(w, 2) && w.count(1, "connected in") == 1
+        w.nodes[0].unblock(p)
+        w.run(300)?
+        assert has(w, 2)
+        for i in 0..2 { w.nodes[i].kill() }
+    }
+}

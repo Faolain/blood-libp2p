@@ -1,0 +1,250 @@
+/// Two endpoints on a simulated network: seeded loss, duplication and reordering, virtual time.
+namespace p2p.quic
+
+priv const T0: u64 = 1_000_000_000
+priv const UNIX0: u64 = 1_800_000_000
+priv const MS: u64 = 1_000_000
+
+/// Percentages, and the one-way delay with its random addition.
+@derive(Copy)
+priv struct Weather {
+    loss: u64 = 0
+    twice: u64 = 0
+    delay_ms: u64 = 5
+    jitter_ms: u64 = 0
+    /// More of both, for short paths.
+    delay_us: u64 = 0
+    jitter_us: u64 = 0
+    /// How often a copy with a changed byte or a cut end travels ahead of the datagram.
+    damage: u64 = 0
+}
+
+priv struct Flight { at: u64, to_a: bool, path: Path, bytes: Vec<u8> }
+
+priv linear struct World {
+    a: Endpoint
+    b: Endpoint
+    now: u64
+    rng: p2p.multi.Prng
+    weather: Weather
+    /// From when on `weather.damage` applies.
+    damage_after: u64
+    /// Nothing arrives at all.
+    cut: bool
+    air: Vec<Flight>
+    /// How many times something was due: see [[arrive]]
+    step: u64
+    a_events: std.VecDeque<Event>
+    b_events: std.VecDeque<Event>
+    sent: u64
+    /// The largest datagram seen, and every one if `keep`.
+    largest: u64
+    keep: bool
+    log: Vec<Flight>
+}
+
+priv fn test_rng(n: u64) -> p2p.multi.Prng {
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..8 { seed[i] = ((n >> (8 * i)) & 0xff).to_u8() }
+    p2p.multi.Prng.new(seed)
+}
+
+priv fn test_seed(n: u64) -> [u8; 32] {
+    let rng = test_rng(n)
+    rng.next_seed()
+}
+
+priv fn test_key(n: u64) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519(test_seed(n + 1000)) }
+
+priv fn addr_a() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 4001) }
+priv fn addr_b() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]), 4002) }
+priv fn a_to_b() -> Path { Path { local: addr_a(), remote: addr_b() } }
+priv fn b_to_a() -> Path { Path { local: addr_b(), remote: addr_a() } }
+
+priv fn test_endpoint(n: u64, cfg: Config) -> Endpoint needs { Native } fails { Error } {
+    Endpoint.new(test_key(n), cfg, test_seed(n), T0, UNIX0)?
+}
+
+priv fn world_of(move a: Endpoint, move b: Endpoint, weather: Weather, seed: u64) -> World {
+    World {
+        a, b, now: T0, rng: test_rng(seed), weather, damage_after: 0, cut: false, air: [], step: 0
+        a_events: std.VecDeque.new(), b_events: std.VecDeque.new(), sent: 0, largest: 0, keep: false, log: []
+    }
+}
+
+priv fn world_new(cfg_a: Config, cfg_b: Config, weather: Weather, seed: u64) -> World needs { Native } fails { Error } {
+    let a = test_endpoint(1, cfg_a)?
+    errdefer a.destroy()
+    let b = test_endpoint(2, cfg_b)?
+    world_of(move a, move b, weather, seed)
+}
+
+priv fn world_end(move w: World) needs { Native } {
+    let World { a, b, .. } = move w
+    a.destroy()
+    b.destroy()
+}
+
+priv fn damaged(mut rng: p2p.multi.Prng, bytes: [u8]) -> Vec<u8> {
+    let bad = bytes.to_vec()
+    if rng.below(4) == 0 { return bad[0..rng.below(bytes.len())].to_vec() }
+    // The headers are where a change is not simply a failed decryption.
+    let span = if rng.below(2) == 0 { std.num.min(64, bytes.len()) } else { bytes.len() }
+    bad[rng.below(span)] ^= (1 + rng.below(255)).to_u8()
+    bad
+}
+
+priv fn world_launch(mut w: World, to_a: bool, path: Path, bytes: [u8]) {
+    w.sent += 1
+    w.largest = std.num.max(w.largest, bytes.len())
+    let seen = Path { local: path.remote, remote: path.local }
+    if w.keep { w.log.push(Flight { at: w.now, to_a, path: seen, bytes: bytes.to_vec() }) }
+    if !w.cut && w.now >= w.damage_after && bytes.len() > 0 && w.rng.below(100) < w.weather.damage {
+        w.air.push(Flight { at: w.now + w.weather.delay_ms * MS, to_a, path: seen, bytes: damaged(mut w.rng, bytes) })
+    }
+    let copies: u64 = if w.rng.below(100) < w.weather.twice { 2 } else { 1 }
+    for _ in 0..copies {
+        if w.cut || w.rng.below(100) < w.weather.loss { continue }
+        let delay = (w.weather.delay_ms + w.rng.below(w.weather.jitter_ms + 1)) * MS + w.weather.delay_us * 1000
+        let more = if w.weather.jitter_us > 0 { w.rng.below(w.weather.jitter_us * 1000) } else { 0 }
+        w.air.push(Flight { at: w.now + delay + more, to_a, path: seen, bytes: bytes.to_vec() })
+    }
+}
+
+/// Collects events and lets both sides send all they can.
+priv fn world_flush(mut w: World) needs { Native } {
+    let out = std.bytes.Bytes.new()
+    while w.a.transmit(mut out, w.now) is .Some(path) { world_launch(mut w, false, path, out) }
+    while w.b.transmit(mut out, w.now) is .Some(path) { world_launch(mut w, true, path, out) }
+    while w.a.poll() is .Some(ev) { w.a_events.push_back(ev) }
+    while w.b.poll() is .Some(ev) { w.b_events.push_back(ev) }
+}
+
+/// Hands over what has come: one by one, in trains as Linux joins them, or in trains by way of [[Job]].
+priv fn arrive(mut e: Endpoint, flights: Vec<Flight>, way: u64, now: u64) needs { Native } {
+    if way == 0 {
+        for f in flights { e.receive(f.bytes, f.path, now) }
+        return
+    }
+    let buffer = std.bytes.Bytes.new()
+    let parts: Vec<Part> = []
+    let open = false
+    for f in flights {
+        let from = buffer.len()
+        buffer.push_bytes(f.bytes)
+        if open && parts[parts.len() - 1].path == f.path && f.bytes.len() <= parts[parts.len() - 1].size {
+            parts[parts.len() - 1].to = buffer.len()
+            open = f.bytes.len() == parts[parts.len() - 1].size
+        } else {
+            parts.push(Part { buffer: 0, from, to: buffer.len(), size: f.bytes.len(), path: f.path })
+            open = f.bytes.len() > 0
+        }
+    }
+    if way == 1 {
+        for p in parts { e.receive_train(buffer.view_range(p.from, p.to), p.size, p.path, now) }
+        return
+    }
+    let buffers: Vec<std.bytes.Bytes> = [move buffer]
+    let (jobs, rest) = e.lend_reads(buffers, parts, now)
+    for i in 0..jobs.len() { jobs[i].run(buffers) }
+    e.take_reads(jobs, rest, buffers, now)
+}
+
+/// Moves time to the next thing due, at most to `limit`, and does it. False once `limit` is reached.
+priv fn world_step(mut w: World, limit: u64) -> bool needs { Native } {
+    world_flush(mut w)
+    let next = limit
+    for f in w.air { next = std.num.min(next, f.at) }
+    next = std.num.min(next, w.a.deadline() ?? limit)
+    next = std.num.min(next, w.b.deadline() ?? limit)
+    // A timer due at once must still move time, or a bug here would hang the test.
+    w.now = std.num.max(next, w.now + 1000)
+    let i: u64 = 0
+    let (to_a, to_b): (Vec<Flight>, Vec<Flight>) = ([], [])
+    while i < w.air.len() {
+        if w.air[i].at > w.now { i += 1; continue }
+        let f = w.air.remove(i) ?? break
+        if f.to_a { to_a.push(move f) } else { to_b.push(move f) }
+    }
+    w.step += 1
+    arrive(mut w.a, to_a, w.step % 3, w.now)
+    arrive(mut w.b, to_b, w.step % 3, w.now)
+    w.a.tick(w.now)
+    w.b.tick(w.now)
+    world_flush(mut w)
+    w.now < limit
+}
+
+priv fn world_run(mut w: World, ms: u64) needs { Native } {
+    let limit = w.now + ms * MS
+    while world_step(mut w, limit) {}
+}
+
+/// Runs until `a` hears how its dial went.
+priv fn world_dial(mut w: World, expect: Option<p2p.peer.PeerId>) -> Event needs { Native } fails { Error } {
+    let _ = w.a.dial(a_to_b(), expect, w.now)?
+    let limit = w.now + 60_000 * MS
+    while w.a_events.len() == 0 && world_step(mut w, limit) {}
+    w.a_events.pop_front() ?? fail Error.NoConnection
+}
+
+/// A connection from `a` to `b`, with both sides' IDs for it.
+priv fn world_connect(mut w: World) -> (u64, u64) needs { Native } fails { Error } {
+    let ours = match world_dial(mut w, .None)? {
+        .Connected { conn, .. } => conn
+        _ => fail Error.NoConnection
+    }
+    let limit = w.now + 60_000 * MS
+    while w.b_events.len() == 0 && world_step(mut w, limit) {}
+    match w.b_events.pop_front() {
+        .Some(.Connected { conn, .. }) => (ours, conn)
+        _ => fail Error.NoConnection
+    }
+}
+
+/// The next event of one side, waiting at most `ms`.
+priv fn next_a(mut w: World, ms: u64) -> Option<Event> needs { Native } {
+    let limit = w.now + ms * MS
+    while w.a_events.len() == 0 && world_step(mut w, limit) {}
+    w.a_events.pop_front()
+}
+
+priv fn next_b(mut w: World, ms: u64) -> Option<Event> needs { Native } {
+    let limit = w.now + ms * MS
+    while w.b_events.len() == 0 && world_step(mut w, limit) {}
+    w.b_events.pop_front()
+}
+
+/// Why a connection ended, if that is what the event says.
+priv fn reason_of(ev: Option<Event>) -> Option<Reason> {
+    match ev {
+        .Some(.Closed { reason, .. }) => .Some(reason.clone())
+        .Some(.InboundFailed { reason, .. }) => .Some(reason.clone())
+        _ => .None
+    }
+}
+
+/// Waits for `want`, dropping others.
+priv fn await_a(mut w: World, want: StreamEvent) -> bool needs { Native } {
+    while next_a(mut w, 20_000) is .Some(ev) { if ev is .Stream { event, .. } && event == want { return true } }
+    false
+}
+
+priv fn await_b(mut w: World, want: StreamEvent) -> bool needs { Native } {
+    while next_b(mut w, 20_000) is .Some(ev) { if ev is .Stream { event, .. } && event == want { return true } }
+    false
+}
+
+priv fn failed_with<T>(r: Result<T, Error>, want: Error) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e == want
+    }
+}
+
+/// What the streams of a connection hold, without what the engine needs for itself.
+priv fn data_held(e: Endpoint, conn: u64) -> u64 needs { Native } {
+    let sum: u64 = 0
+    for id in 0u64..800 { sum += e.stream_held(conn, id) }
+    sum
+}

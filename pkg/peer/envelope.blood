@@ -1,0 +1,92 @@
+/// Signed envelopes (RFC 0002): a payload, its type, and a signature bound to a domain string.
+namespace p2p.peer
+
+@derive(Copy, Eq, Show)
+pub enum EnvelopeError {
+    /// Not a valid protobuf message, or one without a valid public key.
+    Malformed
+    /// The payload type is not the one asked for.
+    WrongType
+    /// The signature does not hold for this domain.
+    BadSignature
+    /// Signing without a domain would drop the separation between uses.
+    EmptyDomain
+    /// The payload is not a peer record.
+    BadRecord
+    /// The record names a peer other than the one that signed it.
+    PeerMismatch
+    /// The key could not sign.
+    SignFailed
+}
+
+/// `from_bytes` checks no signature: trust the contents only from `open`, or after `verify`.
+@derive(Eq)
+pub struct SignedEnvelope {
+    pub key: PublicKey
+    pub payload_type: Vec<u8>
+    pub payload: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// The bytes the signature covers: domain, payload type and payload, each behind its varint length.
+pub fn envelope_signing_bytes(domain: str, payload_type: [u8], payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(domain.len() + payload_type.len + payload.len + 30)
+    p2p.multi.put_frame(mut out, domain)
+    p2p.multi.put_frame(mut out, payload_type)
+    p2p.multi.put_frame(mut out, payload)
+    out.into_vec()
+}
+
+/// Signs `payload` for use in `domain`.
+pub fn SignedEnvelope.seal(key: Keypair, domain: str, payload_type: [u8], payload: [u8]) -> SignedEnvelope fails { EnvelopeError } {
+    if domain.is_empty() { fail .EmptyDomain }
+    let signature = key.sign(envelope_signing_bytes(domain, payload_type, payload)) catch { _ => { fail EnvelopeError.SignFailed } }
+    SignedEnvelope { key: key.public_key(), payload_type: payload_type.to_vec(), payload: payload.to_vec(), signature }
+}
+
+/// Whether the signature holds in `domain`.
+pub fn SignedEnvelope.verify(e: SignedEnvelope, domain: str) -> bool {
+    !domain.is_empty() && e.key.verify(envelope_signing_bytes(domain, e.payload_type, e.payload), e.signature)
+}
+
+/// The protobuf message.
+pub fn SignedEnvelope.to_bytes(e: SignedEnvelope) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(e.payload.len() + 256)
+    pb_put_bytes(mut out, 1, e.key.to_proto())
+    pb_put_bytes(mut out, 2, e.payload_type)
+    pb_put_bytes(mut out, 3, e.payload)
+    pb_put_bytes(mut out, 5, e.signature)
+    out.into_vec()
+}
+
+/// Reads the protobuf message, which must fill `src`, without checking the signature.
+pub fn SignedEnvelope.from_bytes(src: [u8]) -> SignedEnvelope fails { EnvelopeError } {
+    // The last of a repeated field wins, so places are collected before anything is copied.
+    let froms: [u64; 6] = [0; 6]
+    let tos: [u64; 6] = [0; 6]
+    let at: u64 = 0
+    loop {
+        let next = pb_next(src, mut at) catch { BadPb { .. } => { fail EnvelopeError.Malformed } }
+        let .Some(f) = next else { break }
+        if f.num <= 5 && f.num != 4 {
+            if !f.bytes { fail .Malformed }
+            froms[f.num] = f.from
+            tos[f.num] = f.to
+        }
+    }
+    let key = PublicKey.from_proto(src[froms[1]..tos[1]]) catch { _ => { fail EnvelopeError.Malformed } }
+    SignedEnvelope {
+        key
+        payload_type: src[froms[2]..tos[2]].to_vec()
+        payload: src[froms[3]..tos[3]].to_vec()
+        signature: src[froms[5]..tos[5]].to_vec()
+    }
+}
+
+/// Reads an envelope and checks its payload type and its signature in `domain`.
+pub fn SignedEnvelope.open(src: [u8], domain: str, payload_type: [u8]) -> SignedEnvelope fails { EnvelopeError } {
+    let e = SignedEnvelope.from_bytes(src)?
+    if !std.bytes.eq(e.payload_type, payload_type) { fail .WrongType }
+    if !e.verify(domain) { fail .BadSignature }
+    e
+}

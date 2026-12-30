@@ -1,0 +1,10 @@
+Package {
+    name: "p2p.web_smoke"
+    caps: [.Fs]
+    ffi: Ffi { symbols: ["pair", "transfer"] }
+    deps: [
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.noise", caps: [.Fs] }
+        Dep { name: "p2p.yamux" }
+    ]
+}

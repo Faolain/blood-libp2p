@@ -1,0 +1,126 @@
+/// SCTP packets (RFC 9260 §3): the numbers in them, serial arithmetic, building and splitting.
+namespace p2p.sctp
+
+priv const DATA: u8 = 0
+priv const INIT: u8 = 1
+priv const INIT_ACK: u8 = 2
+priv const SACK: u8 = 3
+priv const HEARTBEAT: u8 = 4
+priv const HEARTBEAT_ACK: u8 = 5
+priv const ABORT: u8 = 6
+priv const SHUTDOWN: u8 = 7
+priv const SHUTDOWN_ACK: u8 = 8
+priv const ERROR: u8 = 9
+priv const COOKIE_ECHO: u8 = 10
+priv const COOKIE_ACK: u8 = 11
+priv const SHUTDOWN_COMPLETE: u8 = 14
+/// Stream resets (RFC 6525).
+priv const RECONFIG: u8 = 130
+
+priv const PARAM_COOKIE: u16 = 7
+priv const PARAM_RESET_OUT: u16 = 13
+priv const PARAM_RESET_ANSWER: u16 = 16
+priv const PARAM_EXTENSIONS: u16 = 0x8008
+
+priv const DATA_END: u8 = 1
+priv const DATA_BEGIN: u8 = 2
+priv const DATA_UNORDERED: u8 = 4
+/// The sender wants a report at once (RFC 7053).
+priv const DATA_NOW: u8 = 8
+
+/// The common header, a chunk's or parameter's header, and a DATA chunk's whole header.
+priv const HEAD: u64 = 12
+priv const CHUNK_HEAD: u64 = 4
+priv const DATA_HEAD: u64 = 16
+/// The longest chunk body the 16-bit length can tell.
+priv const BODY_MAX: u64 = 65_531
+
+/// The port of WebRTC data channels on both sides, as every libp2p implementation has it.
+priv const PORT: u16 = 5000
+
+@overflow(wrap)
+priv fn serial_add(a: u32, n: u32) -> u32 { a + n }
+
+/// How far `a` is past `b`, counting round.
+@overflow(wrap)
+priv fn serial_past(a: u32, b: u32) -> u32 { a - b }
+
+/// Whether `a` comes after `b` (RFC 1982).
+priv fn serial_after(a: u32, b: u32) -> bool { a != b && serial_past(a, b) < 0x8000_0000 }
+
+@overflow(wrap)
+priv fn ssn_next(a: u16) -> u16 { a + 1 }
+
+priv fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn pad(mut out: std.bytes.Bytes) { while out.len() % 4 != 0 { out.push_byte(0) } }
+
+/// Appends a chunk and its padding. Packets start aligned, so padding the whole pads the chunk.
+priv fn push_chunk(mut out: std.bytes.Bytes, kind: u8, flags: u8, body: [u8]) requires body.len() <= BODY_MAX {
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u16_be((body.len() + CHUNK_HEAD).to_u16())
+    out.push_bytes(body)
+    pad(mut out)
+}
+
+priv fn push_param(mut out: std.bytes.Bytes, kind: u16, body: [u8]) requires body.len() <= BODY_MAX {
+    out.push_u16_be(kind)
+    out.push_u16_be((body.len() + CHUNK_HEAD).to_u16())
+    out.push_bytes(body)
+    pad(mut out)
+}
+
+/// The common header, its checksum still zero.
+priv fn start_packet(tag: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u16_be(PORT)
+    out.push_u16_be(PORT)
+    out.push_u32_be(tag)
+    out.push_u32_be(0)
+    out
+}
+
+/// Fills in the CRC-32C, which goes least significant byte first (RFC 9260 appendix A).
+priv fn finish_packet(move p: std.bytes.Bytes) -> Vec<u8> requires p.len() >= HEAD {
+    p.put_u32_le(8, std.hash.crc32c(p))
+    p.into_vec()
+}
+
+priv fn is_intact(b: [u8]) -> bool requires b.len() >= HEAD {
+    let crc = std.hash.crc32c(b[..8])
+    crc = std.hash.crc32c_from(crc, b"\0\0\0\0")
+    std.hash.crc32c_from(crc, b[HEAD..]) == std.bytes.load_u32_le(b, 8)
+}
+
+/// One chunk or parameter: its body is `from..to`, and the next one starts at `next`, which may be
+/// past the end.
+@derive(Copy)
+priv struct Piece {
+    kind: u16
+    flags: u8
+    from: u64
+    to: u64
+    next: u64
+}
+
+/// The end of the piece at `at`, or 0 if it isn't whole or its length makes no sense.
+priv fn piece_end(b: [u8], at: u64) -> u64 {
+    if at + CHUNK_HEAD > b.len() { return 0 }
+    let len = std.bytes.load_u16_be(b, at + 2).to_u64()
+    if len < CHUNK_HEAD || at + len > b.len() { 0 } else { at + len }
+}
+
+/// The chunk at `at`, or `.None` at the end.
+priv fn chunk_at(b: [u8], at: u64) -> Option<Piece> {
+    let to = piece_end(b, at)
+    if to == 0 { return .None }
+    .Some(Piece { kind: b[at].to_u16(), flags: b[at + 1], from: at + CHUNK_HEAD, to, next: padded(to) })
+}
+
+/// The parameter at `at`: a chunk's layout with a 16-bit type. `b` starts aligned.
+priv fn param_at(b: [u8], at: u64) -> Option<Piece> {
+    let to = piece_end(b, at)
+    if to == 0 { return .None }
+    .Some(Piece { kind: std.bytes.load_u16_be(b, at), flags: 0, from: at + CHUNK_HEAD, to, next: padded(to) })
+}

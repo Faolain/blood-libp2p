@@ -1,0 +1,60 @@
+/// Browser-owned DTLS/SCTP. Share the native engine's wire codecs and Noise binding.
+namespace p2p.webrtc
+
+/// Derive the ICE-lite answer and Noise prologue from the local offer and a pinned address.
+pub fn browser_answer(offer: str, addr: p2p.multi.Multiaddr, version_one: bool) -> Option<(str, Vec<u8>, str)> {
+    let d = sdp_read(offer)?
+    let t = dial_target(addr)?
+    let hashes = sha256_hashes(t.certhashes)
+    if hashes.is_empty() || d.certs.len() != 1 || !p2p.ice.is_ice(std.bytes.of_str(d.pwd), 22) { return .None }
+    let secret = if version_one { "$UFRAG_V1${d.pwd}" } else { "$UFRAG_V2${d.pwd}" }
+    let local = if version_one { swap(swap(offer, "a=ice-ufrag:${d.ufrag}", "a=ice-ufrag:$secret"), "a=ice-pwd:${d.pwd}", "a=ice-pwd:$secret") } else { offer.clone() }
+    let answer = Description { ufrag: secret.clone(), pwd: secret, mid: d.mid.clone(), setup: .Server, bundled: d.bundled, certs: [hashes[0]] }
+    let text = swap(sdp_write(answer, 1, 2), "t=0 0\r\n", "t=0 0\r\na=ice-lite\r\n")
+    text.push("a=candidate:1 1 UDP 1467250027 ${t.remote.ip()} ${t.remote.port()} typ host\r\na=end-of-candidates\r\n")
+    .Some((text, noise_prologue(d.certs[0], hashes[0]), local))
+}
+
+/// The credit that a page gives on each stream at first. See [[Config]]`.credit`.
+pub const BROWSER_CREDIT: u64 = 262_144
+
+// `str.replace` would add 12 KB to the page.
+priv fn swap(text: str, from: str, to: str) -> str { std.text.join(text.split(from), to) }
+
+/// Frame data, a control flag, a signaling word, or credit in decimal. Reject unsupported flags.
+pub fn browser_frame(kind: u32, data: [u8]) -> Option<Vec<u8>> {
+    if kind < 4 { return .Some(flag_frame(kind.to_u64())) }
+    if kind == 4 && data.len() <= PAYLOAD_MAX { return .Some(data_frame(data)) }
+    if kind >= 5 && kind <= 7 && data.len() <= SIGNAL_MAX - 16 {
+        let .Ok(text) = try std.text.from_utf8_slice(data) else { return .None }
+        return .Some(word_frame(kind.to_u64() - 5, text))
+    }
+    if kind == 11 && (try std.text.from_utf8_slice(data)) is .Ok(text) {
+        let n: Option<u64> = try std.num.parse_u64(text)
+        if n is .Some(total) && total < 1 << 62 { return .Some(credit_frame(total)) }
+    }
+    .None
+}
+
+/// Read one length-prefixed message: flag, contents and credit. 4 denotes no flag.
+pub fn browser_read(mut rx: std.bytes.Bytes) -> Option<(u32, Vec<u8>, Option<u64>)> fails { FrameFault } {
+    let .Ok(body) = try p2p.multi.take_frame(mut rx, FRAME_MAX) else { fail .Malformed }
+    let .Some(b) = body else { return .None }
+    let f = frame_read(b)?
+    if f.flag is .Some(flag) && flag > 3 { fail .Malformed }
+    .Some(((f.flag ?? 4).to_u32(), b[f.from..f.to].to_vec(), f.credit))
+}
+
+test "browser and native frame boundaries agree" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(browser_frame(4, b"ok") ?? [])
+    rx.push_bytes(browser_frame(0, []) ?? [])
+    rx.push_bytes(browser_frame(11, b"262144") ?? [])
+    assert (try browser_read(mut rx)) == .Ok(.Some((4, b"ok".to_vec(), .None)))
+    assert (try browser_read(mut rx)) == .Ok(.Some((0, [], .None)))
+    assert (try browser_read(mut rx)) == .Ok(.Some((4, [], .Some(262_144))))
+    assert browser_frame(11, b"x") is .None
+    assert rx.is_empty()
+    rx.push_bytes([0xff, 0xff, 127])
+    assert (try browser_read(mut rx)).is_err()
+}

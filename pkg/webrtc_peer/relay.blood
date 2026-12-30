@@ -1,0 +1,111 @@
+/// For `--transport webrtc`: a node of `p2p.swarm` that holds the relayed connections, and moves bytes
+/// between their signaling streams and the endpoint's calls.
+namespace p2p.webrtc_peer
+
+/// A signaling stream.
+priv struct Wire {
+    stream: p2p.swarm.StreamId
+    call: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+}
+
+priv struct Switchboard {
+    node: p2p.swarm.Node
+    /// Where to take a slot, as a listener
+    relay: Option<p2p.peer.PeerId>
+    /// Whom to call, as a dialer
+    target: Option<p2p.peer.PeerId>
+    here: Vec<p2p.ice.Base>
+    wires: Vec<Wire>
+}
+
+priv fn board_new(a: Args, key: p2p.peer.Keypair, local: std.sys.SocketAddr) -> Switchboard needs { std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail halt("start", "no randomness") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    let node = p2p.swarm.Node.new(p2p.swarm.Config { key: key.clone(), agent_version: "interop-blood" }, seed) catch { e => fail halt("start", "$e") }
+    node.handle(p2p.webrtc.SIGNALING_PROTOCOL) catch { e => fail halt("start", "$e") }
+    let s = Switchboard { node, relay: .None, target: .None, here: [p2p.ice.Base { socket: local, addr: local }], wires: [] }
+    let text = if a.mode == "dial" { a.peer.clone() } else { a.relay.clone() }
+    let address = p2p.multi.Multiaddr.parse(text) catch { _ => fail halt("args", "bad address $text") }
+    if a.mode == "dial" {
+        let .Some(t) = p2p.webrtc.call_target(address) else { fail halt("args", "--peer is no /webrtc address") }
+        s.target = .Some(t.peer)
+        address = t.relayed
+    } else {
+        s.relay = peer_of(address)
+        if s.relay is .None { fail halt("args", "--relay needs the relay's peer ID") }
+    }
+    let _ = s.node.dial(address) catch { e => fail halt("relay", "$e") }
+    s
+}
+
+/// Does all there is to do for the relay now.
+priv fn board_turn(mut s: Switchboard, p: Peer, mut e: p2p.webrtc.Endpoint, now: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic, p2p.webrtc.Native } fails { Stop } {
+    // What an event leads to may need another round of the node before we sleep.
+    for _ in 0u64..64 {
+        for i in 0..s.wires.len() {
+            let call = s.wires[i].call
+            e.signals(call, mut s.wires[i].tx)
+            let n = s.node.write(s.wires[i].stream, s.wires[i].tx.view_of()) ?? 0
+            s.wires[i].tx.consume(n)
+            if p.up.contains(call) { let _ = try s.node.close(s.wires[i].stream) }
+            if p.down.contains(call) { let _ = try s.node.reset(s.wires[i].stream) }
+        }
+        s.wires.retain { w => !p.up.contains(w.call) && !p.down.contains(w.call) }
+        let .Some(ev) = s.node.poll(.Some(0)) catch { x => fail halt("relay", "$x") } else { return }
+        s.on_relay_event(ev, mut e, now)?
+    }
+}
+
+priv fn Switchboard.on_relay_event(mut s: Switchboard, ev: p2p.swarm.Event, mut e: p2p.webrtc.Endpoint, now: u64) needs { std.sys.Stdio, p2p.webrtc.Native } fails { Stop } {
+    match ev {
+        .Connected(c) => {
+            say("relay", ["peer", c.peer.to_text(), "addr", c.addr.to_text(), "relayed", "${c.relayed}"], "", 0)
+            if s.relay == .Some(c.peer.clone()) { s.node.reserve(c.peer) catch { x => fail halt("relay", "$x") } }
+            if c.relayed && s.target == .Some(c.peer.clone()) {
+                let _ = s.node.open_stream_on(c.conn, [p2p.webrtc.SIGNALING_PROTOCOL]) catch { x => fail halt("signal", "$x") }
+            }
+        }
+        .RelayReserved { addrs, .. } => {
+            let me = s.node.peer_id().to_text()
+            for a in addrs {
+                if p2p.webrtc.call_address(a) is .Some(at) {
+                    let text = at.to_text()
+                    say("listening", ["peer", me.clone(), "addr", if text.ends_with(me) { text } else { "$text/p2p/$me" }], "", 0)
+                }
+            }
+        }
+        .StreamOpened { stream, peer, side, .. } => {
+            let begun = if side is .Dialer { try e.call(peer, s.here, now) } else { try e.answer(peer, s.here, now) }
+            match begun {
+                .Ok(call) => s.wires.push(Wire { stream, call, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+                .Err(x) => {
+                    say("refused", ["peer", peer.to_text(), "reason", "$x"], "", 0)
+                    let _ = try s.node.reset(stream)
+                }
+            }
+        }
+        .Readable(stream) => if s.wire_of(stream) is .Some(i) {
+            while (s.node.read(stream, mut s.wires[i].rx, 65536) ?? 0) > 0 {}
+            let call = s.wires[i].call
+            let _ = try e.signal(call, mut s.wires[i].rx, now)
+        }
+        .RemoteClosed(stream) => s.hung_up(stream, mut e, now)
+        .StreamReset(stream) => s.hung_up(stream, mut e, now)
+        .StreamFailed(_) => if s.target is .Some(_) { fail halt("signal", "the peer doesn't speak it") }
+        .DialFailed { failures, .. } => fail halt("relay", if failures.is_empty() { "no address" } else { "${failures[0].why}" })
+        .RelayLost { why, .. } => fail halt("relay", "$why")
+        _ => ()
+    }
+}
+
+priv fn Switchboard.hung_up(mut s: Switchboard, stream: p2p.swarm.StreamId, mut e: p2p.webrtc.Endpoint, now: u64) needs { p2p.webrtc.Native } {
+    if s.wire_of(stream) is .Some(i) { e.signal_ended(s.wires[i].call, now) }
+}
+
+priv fn Switchboard.wire_of(s: Switchboard, stream: p2p.swarm.StreamId) -> Option<u64> {
+    for i in 0..s.wires.len() { if s.wires[i].stream == stream { return .Some(i) } }
+    .None
+}

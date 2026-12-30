@@ -1,0 +1,70 @@
+# Speed
+
+Measured on 29 December 2026 with Blood 0.0.25 against go-libp2p 0.55.0, rust-libp2p 0.57.1 and js-libp2p 3.6.2. Each implementation talks to itself over loopback, with two CPUs
+a side; medians of 5 rounds, and of 15 for connections over TLS and QUIC.
+
+**Read them with care.** They come from one shared virtual machine, whose neighbours took up to 17% of the CPU at times, so a few percent mean nothing. Nothing here was
+measured over a real network card. `interop/bench` repeats them.
+
+| TCP Noise | Blood | go | rust | js |
+|---|---|---|---|---|
+| upload, 1 stream, MB/s | 1,731 | 1,114 | 1,037 | 512 |
+| upload, 8 streams, MB/s | 1,572 | 1,533 | 1,073 | 528 |
+| download, 1 stream, MB/s | 1,609 | 1,173 | 1,028 | 597 |
+| download, 8 streams, MB/s | 1,956 | 1,434 | 1,034 | 550 |
+| connections a second | 2,527 | 785 | 1,116 | 285 |
+| pings a second | 54,266 | 21,252 | 31,393 | 14,829 |
+| streams a second | 96,668 | 11,491 | 10,574 | 5,912 |
+| requests of 1 KB a second | 75,698 | 9,614 | 9,206 | 4,160 |
+| gossip messages a second | 24,552 | 10,800 | 18,624 | 5,235 |
+
+| TCP TLS | Blood | go | rust | js |
+|---|---|---|---|---|
+| upload, 1 stream, MB/s | 1,965 | 1,105 | 896 | 565 |
+| upload, 8 streams, MB/s | 2,125 | 1,212 | 807 | 566 |
+| download, 1 stream, MB/s | 2,042 | 1,088 | 859 | 588 |
+| download, 8 streams, MB/s | 2,018 | 1,189 | 962 | 558 |
+| connections a second | 1,657 | 792 | 1,209; 693 without resumption | 111 |
+| pings a second | 44,181 | 22,630 | 23,828 | 7,314 |
+| streams a second | 94,550 | 12,407 | 10,410 | 4,810 |
+| requests of 1 KB a second | 97,475 | 11,224 | 8,241 | 5,100 |
+| gossip messages a second | 24,837 | 10,871 | 19,117 | 3,349 |
+
+| WebSocket Noise | Blood | go | rust | js |
+|---|---|---|---|---|
+| upload, 1 stream, MB/s | 1,443 | 394 | 490 | 233 |
+| upload, 8 streams, MB/s | 1,454 | 400 | 498 | 213 |
+| download, 1 stream, MB/s | 1,661 | 1,050 | 780 | 396 |
+| download, 8 streams, MB/s | 1,595 | 1,166 | 832 | 379 |
+| connections a second | 2,489 | 759 | 1,020 | 214 |
+| pings a second | 42,590 | 22,888 | 23,038 | 11,108 |
+| streams a second | 145,194 | 13,771 | 10,417 | 4,151 |
+| requests of 1 KB a second | 82,863 | 11,031 | 7,466 | 3,586 |
+| gossip messages a second | 28,596 | 11,316 | 19,177 | 5,699 |
+
+| QUIC | Blood | go | rust | js |
+|---|---|---|---|---|
+| upload, 1 stream, MB/s | 1,008 | 571 | 504 | 163 |
+| upload, 8 streams, MB/s | 1,077 | 596 | 525 | 189 |
+| download, 1 stream, MB/s | 1,113 | 567 | 482 | 165 |
+| download, 8 streams, MB/s | 1,191 | 542 | 485 | 212 |
+| connections a second | 715 | 663 | 1,053; 764 without resumption | 579 |
+| pings a second | 35,803 | 12,933 | fails | 10,501 |
+| streams a second | 92,450 | 14,661 | 11,297 | 3,823 |
+| requests of 1 KB a second | 66,760 | 12,047 | 11,597 | 3,195 |
+| gossip messages a second | 22,698 | 9,197 | 14,376 | 4,125 |
+
+## Opening connections
+
+Blood leads everywhere but in opening connections over QUIC, where it is level with go and behind rust.
+
+rust-libp2p resumes the TLS session when it dials a peer again, which leaves out certificates and signatures. go and Blood do the whole handshake each time, so the job
+compares unequal work; the tables have rust without resumption too. Blood doesn't resume, because it helps only with peers already met, makes a peer recognisable by its tickets,
+and needs a store of tickets, short-lived keys, and all checks of dates and identity a second time.
+
+## Where Blood isn't ahead
+
+- **Several CPUs.** A node is one loop, and [threads](../pkg/swarm/README.md), off by default, take work off it. With a server on 4 CPUs it is about level with go and rust over TCP. QUIC downloads
+  to go's clients are level with go and behind rust.
+- **Random loss on QUIC.** From 0.5% loss up, transfers are 10 to 20% slower than go's. Blood keeps to RFC 9438's growth after a loss.
+- **Pings over TCP** with one CPU a side are close to rust's and go's.

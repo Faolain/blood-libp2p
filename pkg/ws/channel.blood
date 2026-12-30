@@ -1,0 +1,162 @@
+/// A WebSocket (RFC 6455) as a plain byte stream, for multiaddrs that end in `/ws`, `/wss` or
+/// `/tls/ws` (specs/websockets/README.md). It neither encrypts nor authenticates: the libp2p
+/// security handshake runs over it.
+namespace p2p.ws
+
+@derive(Copy, Eq, Show)
+pub enum Role { Dialer, Listener }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A call out of order, or on a channel that has failed
+    BadState
+    /// Our own `Config.host` or `Config.path` can't go into a request.
+    BadTarget
+    /// The other side's handshake isn't HTTP/1.1, or isn't a valid WebSocket request or answer.
+    BadHead
+    /// A handshake over `MAX_HEAD` or `MAX_FIELDS`
+    HeadTooLarge
+    /// The listener answered with this HTTP status, not 101.
+    Refused(u16)
+    /// A malformed frame, or one out of place
+    BadFrame
+    /// An unmasked frame from a dialer, or a masked one from a listener
+    BadMask
+    /// A text message. libp2p sends only binary ones.
+    NotBinary
+    /// A frame over `MAX_FRAME`
+    FrameTooLarge
+    /// More than `MAX_CONTROLS` control frames at once
+    TooManyControls
+    /// Nothing can be sent any more: this side or the peer has closed.
+    Closed
+}
+
+/// What a dialer asks for. A listener doesn't use it: it accepts any host and path.
+pub struct Config {
+    /// The `Host` header, with the port unless it is the default one
+    pub host: str = ""
+    pub path: str = "/"
+}
+
+/// What to ask for when dialing `addr`: the host comes from its `/sni`, or else its name or IP
+/// address. `.None` unless it is a WebSocket address that needs no further resolving.
+pub fn Config.for_addr(addr: p2p.multi.Multiaddr) -> Option<Config> {
+    let usual: u16 = match addr.transport() {
+        .Ws => 80
+        .Wss => 443
+        _ => return .None
+    }
+    let host: str = match addr.host()? {
+        .Ip(.V4(ip)) => "$ip"
+        .Ip(.V6(ip)) => "[$ip]"
+        .Name { name, .. } => name.clone()
+    }
+    if addr.value_of(p2p.multi.P_SNI) is .Some(name) { host = std.text.from_utf8_lossy(name) }
+    let port: u16 = addr.port()?
+    .Some(Config { host: if port == usual { host } else { "$host:$port" } })
+}
+
+@derive(Copy, Eq)
+priv enum Phase { New, Shaking, Open, Failed }
+
+/// Any error ends the channel, and every later call fails `Error.BadState`.
+pub struct Channel {
+    priv cfg: Config
+    priv phase: Phase
+    priv framer: Framer
+    /// The `Sec-WebSocket-Accept` a dialer waits for.
+    priv accept: str
+    /// How far the search for the end of the other side's head has come.
+    priv scan: u64
+}
+
+/// `seed` must be fresh random bytes for every connection: a dialer's nonce and masking keys come
+/// from it. A listener doesn't use it.
+pub fn Channel.new(role: Role, move config: Config, seed: [u8; 32]) -> Channel {
+    Channel { cfg: config, phase: .New, framer: Framer { role, prng: p2p.multi.Prng.new(seed) }, accept: "", scan: 0 }
+}
+
+/// Begins the handshake: a dialer sends its request, a listener nothing.
+pub fn Channel.start(mut c: Channel, mut tx: std.bytes.Bytes) fails { Error } {
+    if c.phase != Phase.New { fail .BadState }
+    c.phase = .Failed
+    if c.framer.role is .Dialer {
+        let nonce: [u8; 16] = [0; 16]
+        c.framer.prng.fill(mut nonce)
+        c.accept = put_request(c.cfg, nonce, mut tx)?
+    }
+    c.phase = .Shaking
+}
+
+/// Takes the handshake as far as `rx` allows. True once it's done; bytes that came right behind it
+/// stay in `rx` for `open`. When a listener fails, `tx` holds an HTTP error worth sending.
+pub fn Channel.handshake(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { Error } {
+    if c.phase == Phase.Open { return true }
+    if c.phase != Phase.Shaking { fail .BadState }
+    c.phase = .Failed
+    let done: bool = if c.framer.role is .Dialer {
+        await_reply(mut c, mut rx)?
+    } else {
+        await_request(mut c, mut rx, mut tx)?
+    }
+    c.phase = if done { .Open } else { .Shaking }
+    done
+}
+
+priv fn await_reply(mut c: Channel, mut rx: std.bytes.Bytes) -> bool fails { Error } {
+    let .Some(head) = take_head(mut rx, mut c.scan, "HTTP/1.1 ")? else { return false }
+    check_reply(head, c.accept)?
+    true
+}
+
+priv fn await_request(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { Error } {
+    let head = take_head(mut rx, mut c.scan, "GET ") catch {
+        err => {
+            put_refusal(if err == Error.HeadTooLarge { 431 } else { 400 }, mut tx)
+            fail err
+        }
+    }
+    let .Some(request) = head else { return false }
+    match check_request(request) {
+        .Ok(key) => put_accept(key, mut tx)
+        .Err(status) => {
+            put_refusal(status, mut tx)
+            fail .BadHead
+        }
+    }
+    true
+}
+
+/// Sends `plain` in binary messages of at most `MAX_SEND` bytes. Nothing is written for empty `plain`.
+pub fn Channel.seal(mut c: Channel, plain: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    if c.phase != Phase.Open { fail .BadState }
+    if c.framer.close_sent { fail .Closed }
+    put_data(mut c.framer, plain, mut tx)
+}
+
+/// Appends all the data in `rx` to `out`, even from a frame that hasn't ended. At most 13 bytes of
+/// a header or one control frame stay behind. Answers to pings and to the peer's Close go to `tx`.
+/// After the peer's Close, whatever follows is dropped. If a frame is bad, the data before it is
+/// already in `out` and `tx` holds a Close worth sending.
+pub fn Channel.open(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Error } {
+    if c.phase != Phase.Open { fail .BadState }
+    let used: u64 = take_frames(mut c.framer, rx, mut tx, mut out) catch {
+        err => {
+            put_close(mut c.framer, code_bytes(close_code(err)), mut tx)
+            c.phase = .Failed
+            fail err
+        }
+    }
+    rx.consume(used)
+}
+
+/// Whether the peer has closed. No more data will come, and none can be sent: send what is in `tx`,
+/// then close the connection.
+pub fn Channel.is_closed(c: Channel) -> bool { c.framer.close_received }
+
+/// Says goodbye: sends a Close, if the handshake is done and none has been sent. `open` still
+/// delivers what the peer sends until its own Close. A handshake that isn't done is abandoned.
+pub fn Channel.close(mut c: Channel, mut tx: std.bytes.Bytes) {
+    if c.phase == Phase.Open { put_close(mut c.framer, code_bytes(CLOSE_NORMAL), mut tx) } else { c.phase = .Failed }
+}

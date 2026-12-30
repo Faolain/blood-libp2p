@@ -1,0 +1,349 @@
+/// A simulated network: routers wired together in memory, with a fixed seed.
+namespace p2p.gossipsub
+
+priv struct Net {
+    nodes: Vec<Router>
+    ids: Vec<p2p.peer.PeerId>
+    index: Map<str, u64>
+    up: Vec<bool>
+    links: Vec<Vec<u64>>
+    /// What each node has delivered, one entry per message.
+    got: Vec<Vec<Vec<u8>>>
+    rng: p2p.multi.Prng
+    now: u64 = 1_000_000_000
+    /// Of 100 RPCs that carry a message, how many are lost.
+    loss: u64 = 0
+    /// Whether nodes dial the peers their router suggests.
+    dial: bool = false
+    /// Nodes from here on speak only floodsub.
+    floodsub_from: u64 = 1000
+    /// What node `i` speaks at most: entry `i` modulo the length.
+    known: Vec<Protocol>
+    /// The parts each node has of the one group they exchange, a bit each, and how many it has received.
+    have: Vec<u8> = []
+    parts_got: Vec<u64> = []
+    /// Nodes that showed a node the test extension.
+    shown: u64 = 0
+}
+
+priv fn net_new(n: u64, policy: Policy) -> Net fails { ConfigError } { net_with(n, policy, [.V12, .V11, .V12, .V10, .V12])? }
+
+/// Nodes that speak 1.3 have its extensions on.
+priv fn net_with(n: u64, policy: Policy, known: Vec<Protocol>) -> Net fails { ConfigError } {
+    let net = Net { nodes: [], ids: [], index: Map.new(), up: [], links: [], got: [], rng: p2p.multi.Prng.new([11; 32]), known: known.clone() }
+    for i in 0..n {
+        let key = p2p.peer.Keypair.ed25519(net.rng.next_seed())
+        let s = ScoreConfig { ip_colocation_factor_weight: 0.0 }
+        net.ids.push(key.peer_id())
+        net.index.insert(key.peer_id().to_text(), i)
+        let cfg = Config { key, policy, flood_publish: false, score: .Some(s) }
+        if known[i % known.len()] == .V13 {
+            cfg.test_extension = true
+            cfg.partial = .Some(PartialConfig { blame_unasked: true })
+        }
+        net.have.push(0)
+        net.parts_got.push(0)
+        net.nodes.push(Router.new(move cfg, net.rng.next_seed(), net.now, 1_700_000_000)?)
+        net.up.push(true)
+        net.links.push([])
+        net.got.push([])
+    }
+    net
+}
+
+/// `a` dials `b`. A link speaks the older of what its two nodes do.
+priv fn link(mut net: Net, a: u64, b: u64) {
+    if a == b || net.links[a].contains(b) { return }
+    let (x, y) = (net.known[a % net.known.len()], net.known[b % net.known.len()])
+    let p: Protocol = if x < y { x } else { y }
+    if a >= net.floodsub_from || b >= net.floodsub_from { p = .Floodsub }
+    net.links[a].push(b)
+    net.links[b].push(a)
+    net.nodes[a].peer_connected(net.ids[b], p, .Outbound, [], net.now)
+    net.nodes[b].peer_connected(net.ids[a], p, .Inbound, [], net.now)
+}
+
+/// Every live node dials `degree` random live nodes.
+priv fn wire(mut net: Net, degree: u64) {
+    let n: u64 = net.nodes.len()
+    for a in 0..n {
+        for _ in 0..degree {
+            let b: u64 = net.rng.below(n)
+            if net.up[a] && net.up[b] { link(mut net, a, b) }
+        }
+    }
+}
+
+priv fn stop(mut net: Net, a: u64) {
+    net.up[a] = false
+    for b in net.links[a].clone() {
+        net.nodes[b].peer_disconnected(net.ids[a], net.now)
+        net.links[b].retain { x => x != a }
+    }
+    net.links[a].clear()
+}
+
+/// Delivers until nobody has anything to say, one event per node and turn.
+priv fn settle_net(mut net: Net) {
+    loop {
+        let quiet: bool = true
+        for a in 0..net.nodes.len() {
+            let .Some(e) = net.nodes[a].poll() else { continue }
+            quiet = false
+            if !net.up[a] { continue }
+            match e {
+                .Send { peer, rpc } => {
+                    let b: u64 = net.index.get_cloned(peer.to_text()) ?? NONE
+                    if !net.links[a].contains(b) { continue }
+                    if net.loss > 0 && net.rng.below(100) < net.loss && !(Rpc.decode(rpc, Limits {}) ?? Rpc {}).publish.is_empty() { continue }
+                    let ok = (try net.nodes[b].receive(net.ids[a], rpc, net.now)).is_ok()
+                    assert ok
+                }
+                .TestExtension { .. } => net.shown += 1,
+                .Partial { partial, .. } => {
+                    if partial.parts is .Some(p) {
+                        net.parts_got[a] += 1
+                        if p.len() == 1 && p[0] | net.have[a] != net.have[a] { net.have[a] = net.have[a] | p[0] }
+                    }
+                    let ok = (try exchange(mut net, a)).is_ok()
+                    assert ok
+                }
+                .Message { message, .. } => net.got[a].push(message.payload().to_vec()),
+                .Connect { peer, addrs, record } => {
+                    // Leaves offer peers they have no record of; nobody can dial those here.
+                    assert addrs.is_empty() == record.is_empty()
+                    if addrs.is_empty() { continue }
+                    let b: u64 = net.index.get_cloned(peer.to_text()) ?? NONE
+                    if net.dial && b != NONE { link(mut net, a, b) }
+                }
+                _ => {}
+            }
+        }
+        if quiet { return }
+    }
+}
+
+priv fn tick(mut net: Net, times: u64) {
+    for _ in 0..times {
+        net.now += SECOND
+        for a in 0..net.nodes.len() { if net.up[a] { net.nodes[a].heartbeat(net.now) } }
+        settle_net(mut net)
+    }
+}
+
+/// Live nodes have a mesh of 4 to 12, or all their links when they have fewer, and every mesh
+/// link is held by both ends.
+priv fn check_mesh(net: Net) {
+    for a in 0..net.nodes.len() {
+        if !net.up[a] { continue }
+        let mesh = net.nodes[a].mesh_peers("t")
+        assert mesh.len() >= std.num.min(4, net.links[a].len()) && mesh.len() <= 12
+        for peer in mesh {
+            let b: u64 = net.index.get_cloned(peer.to_text()) ?? NONE
+            assert net.up[b] && net.nodes[b].mesh_peers("t").contains(net.ids[a])
+        }
+    }
+}
+
+/// Publishes `count` messages from random live nodes, then runs `after` heartbeats.
+priv fn publish_some(mut net: Net, tag: u8, count: u8, after: u64) fails { PublishError } {
+    for a in 0..net.got.len() { net.got[a].clear() }
+    for k in 0..count {
+        let a: u64 = net.rng.below(net.nodes.len())
+        while !net.up[a] { a = net.rng.below(net.nodes.len()) }
+        let _ = net.nodes[a].publish("t", [tag, k], net.now)?
+        // Its own copy, so that every live node should end with every message.
+        net.got[a].push([tag, k])
+        settle_net(mut net)
+    }
+    tick(mut net, after)
+}
+
+/// Every live node has each message exactly once.
+priv fn check_delivery(net: Net, tag: u8, count: u8) {
+    for a in 0..net.nodes.len() {
+        if !net.up[a] { continue }
+        assert net.got[a].len() == count.to_u64()
+        for k in 0..count { assert net.got[a].contains([tag, k]) }
+    }
+}
+
+test "forty routers deliver everything once, with bounded meshes" {
+    let net = net_new(40, .StrictNoSign)?
+    for a in 0u64..40 { let _ = net.nodes[a].subscribe("t", net.now) }
+    wire(mut net, 6)
+    settle_net(mut net)
+    tick(mut net, 5)
+    check_mesh(net)
+    publish_some(mut net, 1, 20, 0)?
+    check_delivery(net, 1, 20)
+}
+
+test "the network heals after a third of it leaves and newcomers join" {
+    let net = net_new(36, .StrictNoSign)?
+    for a in 0u64..36 { let _ = net.nodes[a].subscribe("t", net.now) }
+    // The last six are not there yet.
+    for a in 30u64..36 { net.up[a] = false }
+    wire(mut net, 6)
+    settle_net(mut net)
+    tick(mut net, 5)
+    for a in 0u64..12 { stop(mut net, a) }
+    for a in 30u64..36 {
+        net.up[a] = true
+        for b in 12u64..20 { link(mut net, a, b) }
+    }
+    settle_net(mut net)
+    tick(mut net, 5)
+    check_mesh(net)
+    publish_some(mut net, 2, 15, 0)?
+    check_delivery(net, 2, 15)
+}
+
+test "gossip repairs losses" {
+    let net = net_new(24, .StrictNoSign)?
+    for a in 0u64..24 { let _ = net.nodes[a].subscribe("t", net.now) }
+    wire(mut net, 8)
+    settle_net(mut net)
+    tick(mut net, 3)
+    net.loss = 60
+    publish_some(mut net, 3, 5, 0)?
+    let short: u64 = 0
+    for a in 0u64..24 { if net.got[a].len() < 5 { short += 1 } }
+    assert short > 0
+    net.loss = 0
+    tick(mut net, 6)
+    check_delivery(net, 3, 5)
+}
+
+test "signed messages and unsubscribed publishers" {
+    let net = net_new(12, .StrictSign)?
+    for a in 0u64..12 { if a != 5 { let _ = net.nodes[a].subscribe("t", net.now) } }
+    wire(mut net, 4)
+    settle_net(mut net)
+    tick(mut net, 3)
+    let _ = net.nodes[5].publish("t", [9, 0], net.now)?
+    settle_net(mut net)
+    net.got[5].push([9, 0])
+    check_delivery(net, 9, 1)
+}
+
+test "a mix of gossipsub and floodsub routers" { // go TestMixedGossipsub
+    let net = net_new(30, .StrictNoSign)?
+    net.floodsub_from = 20
+    for a in 0u64..30 { let _ = net.nodes[a].subscribe("t", net.now) }
+    wire(mut net, 6)
+    settle_net(mut net)
+    tick(mut net, 3)
+    publish_some(mut net, 4, 10, 0)?
+    check_delivery(net, 4, 10)
+}
+
+test "peer exchange turns a star into a mesh" { // go TestGossipsubStarTopologyWithSignedPeerRecords
+    let net = net_new(20, .StrictNoSign)?
+    net.dial = true
+    for a in 0u64..20 {
+        let key = p2p.peer.Keypair.ed25519([a.to_u8() + 1; 32])
+        net.ids[a] = key.peer_id()
+        net.index.insert(key.peer_id().to_text(), a)
+        let cfg = Config { key, policy: .StrictNoSign, do_px: true, d: 4, d_low: 3, d_high: 5, d_score: 3, d_out: 1 }
+        // The centre keeps no mesh and only introduces the others.
+        if a == 0 {
+            cfg.d = 0
+            cfg.d_low = 0
+            cfg.d_high = 0
+            cfg.d_score = 0
+            cfg.d_out = 0
+        }
+        net.nodes[a] = Router.new(move cfg, net.rng.next_seed(), net.now, 1_700_000_000)?
+    }
+    for a in 1u64..20 {
+        link(mut net, a, 0)
+        let addr = p2p.multi.Multiaddr.parse("/ip4/10.0.0.$a/tcp/4001")?
+        let r = p2p.peer.PeerRecord { peer: net.ids[a].clone(), seq: 1, addrs: [addr] }
+        let sealed: Vec<u8> = r.seal(p2p.peer.Keypair.ed25519([a.to_u8() + 1; 32]))?.to_bytes()
+        assert net.nodes[0].set_peer_record(net.ids[a], sealed)
+    }
+    for a in 0u64..20 { let _ = net.nodes[a].subscribe("t", net.now) }
+    settle_net(mut net)
+    tick(mut net, 10)
+    // Nodes 3, 8, 13 and 18 speak 1.0, which has no peer exchange; others may still dial them.
+    for a in 1u64..20 { if a % 5 != 3 { assert net.links[a].len() > 1 } }
+    publish_some(mut net, 5, 20, 0)?
+    check_delivery(net, 5, 20)
+}
+
+/// What an application does whenever it has learnt something: says what it has, and gives every peer the
+/// parts it lacks. A part is one bit here, and metadata the parts that a node has.
+priv fn exchange(mut net: Net, a: u64) fails { PartialError } {
+    let have: u8 = net.have[a]
+    let _ = net.nodes[a].offer_partial("t", [7], [have], net.now)?
+    for p in net.nodes[a].partial_peers("t", [7], net.now)? {
+        let theirs: u8 = if p.metadata is .Some(m) && m.len() == 1 { m[0] } else { 0 }
+        // Nothing for a peer that hasn't said what it has.
+        if !p.wants_parts || p.metadata.is_none() || have & ~theirs == 0 { continue }
+        net.nodes[a].send_partial(p.peer, "t", [7], PartialSend { parts: .Some([have & ~theirs]), known: .Some([have | theirs]) })?
+    }
+}
+
+test "every version from 1.0 to 1.3 in one network" {
+    let net = net_with(40, .StrictNoSign, [.V13, .V12, .V13, .V11, .V10])?
+    net.floodsub_from = 36
+    for a in 0u64..40 {
+        if net.known[a % 5] == .V13 { net.nodes[a].set_partial("t", .Supports, net.now)? }
+        let _ = net.nodes[a].subscribe("t", net.now)
+    }
+    wire(mut net, 6)
+    settle_net(mut net)
+    tick(mut net, 5)
+    let pairs: u64 = 0
+    for a in 0u64..36 { for b in net.links[a] { if b < 36 && net.known[a % 5] == .V13 && net.known[b % 5] == .V13 { pairs += 1 } } }
+    assert net.shown == pairs && pairs > 0
+    publish_some(mut net, 6, 20, 0)?
+    check_delivery(net, 6, 20)
+}
+
+test "parts spread through a network until all have all, and whole messages reach the others" {
+    let net = net_with(30, .StrictNoSign, [.V13, .V13, .V12])?
+    for a in 0u64..30 {
+        if net.known[a % 3] == .V13 { net.nodes[a].set_partial("t", .Requests, net.now)? }
+        let _ = net.nodes[a].subscribe("t", net.now)
+    }
+    wire(mut net, 6)
+    settle_net(mut net)
+    tick(mut net, 3)
+    // Every node starts with one part of eight.
+    for a in 0u64..30 {
+        if net.known[a % 3] != .V13 { continue }
+        net.have[a] = 1u8 << (a % 8).to_u8()
+        exchange(mut net, a)?
+    }
+    settle_net(mut net)
+    tick(mut net, 4)
+    for a in 0u64..30 { if net.known[a % 3] == .V13 { assert net.have[a] == 255 && net.parts_got[a] > 0 } }
+    // Scores show that nobody was taken for an offender.
+    for a in 0u64..30 { for b in net.links[a] { assert net.nodes[a].peer_score(net.ids[b]) >= 0.0 } }
+}
+
+test "meshes of many sizes, relays and replay guards in one network lose nothing" {
+    let net = net_new(30, .StrictSign)?
+    for a in 0u64..30 {
+        let d: u64 = 2 + a % 7
+        let mesh = MeshSize { d, d_low: d - 1, d_high: d * 2, d_score: 1, d_out: 0, d_lazy: 3 }
+        net.nodes[a].configure_topic("t", TopicConfig { mesh: .Some(mesh) }, net.now)?
+        if a % 5 == 4 { let _ = net.nodes[a].relay("t", net.now) } else { let _ = net.nodes[a].subscribe("t", net.now) }
+    }
+    wire(mut net, 6)
+    settle_net(mut net)
+    tick(mut net, 5)
+    for a in 0u64..30 { assert net.nodes[a].mesh_peers("t").len() <= (2 + a % 7) * 2 }
+    publish_some(mut net, 7, 20, 3)?
+    for a in 0u64..30 {
+        if a % 5 != 4 {
+            assert net.got[a].len() == 20
+            continue
+        }
+        // Only its own copies
+        assert net.nodes[a].relayed_topics() == ["t"]
+        for k in 0u8..20 { assert net.got[a].count({ x => x == [7, k] }) <= 1 }
+    }
+}

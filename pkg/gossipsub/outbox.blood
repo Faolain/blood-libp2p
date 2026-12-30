@@ -1,0 +1,137 @@
+/// What waits to be sent to one peer, and its packing into RPCs the other implementations accept.
+namespace p2p.gossipsub
+
+/// rust-libp2p closes the stream when the subscriptions and control of one RPC pass this.
+priv const CONTROL_BYTES: u64 = 16_384
+/// rust-libp2p reads at most 500 of each control message in one RPC.
+priv const RPC_ITEMS: u64 = 500
+/// go-libp2p-pubsub reads at most 10 IDs of one IDONTWANT.
+priv const IDONTWANT_IDS: u64 = 10
+/// Several messages share an RPC up to this size, which every implementation accepts by default.
+priv const BATCH_BYTES: u64 = 65_536
+priv const FIELD_ROOM: u64 = 32
+
+priv struct Outbox {
+    subscriptions: Vec<Subscription> = []
+    /// Encoded messages.
+    messages: Vec<Vec<u8>> = []
+    ihave: Vec<IHave> = []
+    iwant: Vec<Vec<u8>> = []
+    graft: Vec<str> = []
+    prune: Vec<Prune> = []
+    idontwant: Vec<Vec<u8>> = []
+    /// Only in the first message on a stream.
+    extensions: Option<Extensions> = .None
+    /// Whole RPCs of extensions.
+    extra: Vec<Vec<u8>> = []
+}
+
+priv fn outbox_is_empty(o: Outbox) -> bool {
+    o.subscriptions.is_empty() && o.messages.is_empty() && o.ihave.is_empty() && o.iwant.is_empty()
+        && o.graft.is_empty() && o.prune.is_empty() && o.idontwant.is_empty() && o.extensions.is_none() && o.extra.is_empty()
+}
+
+priv struct Packer {
+    done: Vec<Vec<u8>> = []
+    subscriptions: std.bytes.Bytes = std.bytes.Bytes.new()
+    control: std.bytes.Bytes = std.bytes.Bytes.new()
+    messages: std.bytes.Bytes = std.bytes.Bytes.new()
+    items: u64 = 0
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, number: u8, body: [u8]) {
+    // Every field here is length-delimited and below 16, so its tag is one byte.
+    out.push_byte(number * 8 + 2)
+    let n: u64 = body.len()
+    while n >= 128 {
+        out.push_byte((n % 128 + 128).to_u8())
+        n = n / 128
+    }
+    out.push_byte(n.to_u8())
+    out.push_bytes(body)
+}
+
+priv fn pack_flush(mut p: Packer) {
+    if p.items == 0 { return }
+    let rpc = std.bytes.Bytes.with_capacity(p.subscriptions.len() + p.control.len() + p.messages.len() + FIELD_ROOM)
+    rpc.push_bytes(p.subscriptions)
+    if p.control.len() > 0 { put_field(mut rpc, 3, p.control) }
+    rpc.push_bytes(p.messages)
+    p.done.push(rpc.into_vec())
+    p.subscriptions.clear()
+    p.control.clear()
+    p.messages.clear()
+    p.items = 0
+}
+
+/// Starts a new RPC first if `body` does not fit in this one.
+priv fn pack_room(mut p: Packer, body: u64, is_control: bool) {
+    let control: u64 = p.subscriptions.len() + p.control.len() + FIELD_ROOM
+    let full: bool = p.items >= RPC_ITEMS || control + p.messages.len() + body > BATCH_BYTES
+    if full || (is_control && control + body > CONTROL_BYTES) { pack_flush(mut p) }
+    p.items += 1
+}
+
+priv fn pack_control(mut p: Packer, number: u8, body: [u8]) {
+    pack_room(mut p, body.len(), true)
+    put_field(mut p.control, number, body)
+}
+
+/// Where the run of IDs from `from` that fits one control message ends. Always moves on.
+priv fn run_end(ids: [Vec<u8>], from: u64, room: u64, most: u64) -> u64 {
+    let used: u64 = 0
+    for i in from..ids.len() {
+        used += ids[i].len() + 4
+        if i > from && (used > room || i - from >= most) { return i }
+    }
+    ids.len()
+}
+
+/// Empties the outbox into RPC bodies, none with a length prefix.
+priv fn outbox_drain(mut o: Outbox) -> Vec<Vec<u8>> {
+    let p = Packer {}
+    if o.extensions is .Some(e) { pack_control(mut p, 6, encode_extensions(e)) }
+    for s in o.subscriptions {
+        let body = encode_subscription(s)
+        pack_room(mut p, body.len(), true)
+        put_field(mut p.subscriptions, 1, body)
+    }
+    let whole: u64 = CONTROL_BYTES - 2 * FIELD_ROOM
+    let at: u64 = 0
+    while at < o.idontwant.len() {
+        let end: u64 = run_end(o.idontwant, at, whole, IDONTWANT_IDS)
+        pack_control(mut p, 5, encode_ids(o.idontwant.view_of()[at..end]))
+        at = end
+    }
+    for g in o.graft { pack_control(mut p, 3, encode_graft(g)) }
+    for r in mut o.prune {
+        let body = encode_prune(r)
+        while body.len() > whole && !r.peers.is_empty() {
+            r.peers.truncate(r.peers.len() - 1)
+            body = encode_prune(r)
+        }
+        pack_control(mut p, 4, body)
+    }
+    at = 0
+    while at < o.iwant.len() {
+        let end: u64 = run_end(o.iwant, at, whole, std.u64.MAX)
+        pack_control(mut p, 2, encode_ids(o.iwant.view_of()[at..end]))
+        at = end
+    }
+    for h in o.ihave {
+        at = 0
+        while at < h.ids.len() {
+            let end: u64 = run_end(h.ids, at, std.num.max(whole, h.topic.len()) - h.topic.len(), std.u64.MAX)
+            pack_control(mut p, 1, encode_ihave(h.topic, h.ids.view_of()[at..end]))
+            at = end
+        }
+    }
+    for m in o.messages {
+        pack_room(mut p, m.len(), false)
+        put_field(mut p.messages, 2, m)
+    }
+    pack_flush(mut p)
+    p.done.append_move(std.mem.take(mut o.extra))
+    o = Outbox {}
+    p.done
+}

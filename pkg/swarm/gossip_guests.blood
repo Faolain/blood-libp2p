@@ -1,0 +1,60 @@
+/// Pubsub with peers whose connection the node doesn't have. The application opens the streams, reads them and writes to them; the
+/// router and its mesh are the same as for the node's own peers. A browser needs this for connections that the page encrypts by itself.
+namespace p2p.swarm
+
+/// Takes in `peer`, or says anew how things stand with it: `writable` once it has taken our stream, whose protocol `name` is, and
+/// false while there is none. Then nothing is sent. False if the node has a stream of its own to the peer, or no such protocol.
+///
+/// What the peer is to be sent comes as `GossipHosted`, and [[Node.gossip_hosted]] says when that has gone out.
+pub fn Node.host_gossip(mut n: Node, peer: p2p.peer.PeerId, name: str, side: Side, addr: p2p.multi.Multiaddr, writable: bool) -> bool fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    let .Some(protocol) = n.gossip[0].router.version_of(name) else { return false }
+    let old: Option<GossipOut> = gossip_out(n, peer)
+    if old is .Some(o) && !o.guest { return false }
+    let waiting: u64 = if old is .Some(w) { w.waiting } else { 0 }
+    n.gossip[0].out.insert(peer.to_bytes(), GossipOut { stream: .None, ready: writable, known: true, heard: true, guest: true, waiting })
+    if old is .None {
+        let way: p2p.gossipsub.Direction = if side is .Dialer { .Outbound } else { .Inbound }
+        n.gossip[0].router.peer_connected(peer, protocol, way, octets(addr), n.now)
+    } else if writable { n.gossip[0].router.stream_reopened(peer, protocol) }
+    pump(mut n)
+    true
+}
+
+/// The guest has gone. Should the node be connected to it as well, the next heartbeat takes that connection.
+pub fn Node.unhost_gossip(mut n: Node, peer: p2p.peer.PeerId) {
+    let .Some(out) = gossip_out(n, peer) else { return }
+    if !out.guest { return }
+    if !gossip_inbound(n, peer) { return gossip_forget(mut n, peer, out) }
+    // It has a stream to the node, and won't say again on that what it follows.
+    n.gossip[0].out.insert(peer.to_bytes(), GossipOut { stream: .None, ready: false, known: true, heard: true })
+}
+
+/// So many bytes of the RPCs for a guest are on their way. Those that would make too many wait are dropped, as for others.
+pub fn Node.gossip_hosted(mut n: Node, peer: p2p.peer.PeerId, size: u64) {
+    let .Some(out) = gossip_out(n, peer) else { return }
+    out.waiting = out.waiting.saturating_sub(size)
+    n.gossip[0].out.insert(peer.to_bytes(), out)
+}
+
+/// An RPC, without its length, that a peer sent on a stream of the application's: `stream` is a number for it that isn't used again.
+/// False if it is broken, and the stream should end. A program without [[p2p.peer.has_rare_keys]] first asks
+/// [[p2p.gossipsub.names_rare_key]]. [[Node.host_gossip]] comes first, as nothing is heard from strangers.
+pub fn Node.hear_gossip(mut n: Node, peer: p2p.peer.PeerId, stream: u64, name: str, rpc: [u8]) -> bool {
+    if n.gossip.is_empty() || rpc.len() > n.gossip[0].max_rpc { return false }
+    let .Some(protocol) = n.gossip[0].router.version_of(name) else { return false }
+    let r = try n.gossip[0].router.receive_on(peer, (std.u64.MAX, stream), protocol, rpc, n.now)
+    pump(mut n)
+    !(r is .Err(.Bad(_)))
+}
+
+priv fn guest_send(mut n: Node, peer: p2p.peer.PeerId, move out: GossipOut, rpc: [u8]) {
+    if !gossip_fits(n, out.waiting, rpc.len()) {
+        n.gossip[0].router.dropped(peer, rpc)
+        saw_slow_peer(mut n)
+        return
+    }
+    out.waiting += rpc.len()
+    n.gossip[0].out.insert(peer.to_bytes(), out)
+    n.events.push_back(.GossipHosted { peer: peer.clone(), rpc: rpc.to_vec() })
+}

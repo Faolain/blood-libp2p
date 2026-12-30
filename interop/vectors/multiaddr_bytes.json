@@ -1,0 +1,304 @@
+{
+ "about": "Binary multiaddrs. text is null when the bytes are rejected.",
+ "agreed_by": {
+  "certhash-empty": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "circuit": {
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "code-varint-truncated": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "dns-invalid-utf8": {
+   "reencoded": [
+    "go",
+    "js"
+   ]
+  },
+  "dns-with-slash": {
+   "reencoded": [
+    "js",
+    "rust"
+   ]
+  },
+  "empty": {
+   "reencoded": [
+    "js",
+    "rust"
+   ]
+  },
+  "huge-length": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ip4-tcp": {
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ip4-truncated": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "nonminimal-code": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "p2p-empty": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "p2p-identity-short": {
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "p2p-nonminimal-length": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "tcp-one-byte": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "tcp-truncated": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "unknown-code": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  }
+ },
+ "cases": {
+  "certhash-empty": {
+   "input": "d20300",
+   "text": null
+  },
+  "circuit": {
+   "input": "a202",
+   "reencoded": "a202",
+   "text": "/p2p-circuit"
+  },
+  "code-varint-truncated": {
+   "input": "80",
+   "text": null
+  },
+  "dns-empty": {
+   "input": "3500"
+  },
+  "dns-invalid-utf8": {
+   "input": "3502fffe",
+   "reencoded": "3502fffe"
+  },
+  "dns-length-too-long": {
+   "input": "35ff0161"
+  },
+  "dns-with-slash": {
+   "input": "3503612f62",
+   "reencoded": "3503612f62"
+  },
+  "empty": {
+   "input": "",
+   "reencoded": ""
+  },
+  "huge-length": {
+   "input": "35ffffffffffffffff7f",
+   "text": null
+  },
+  "ip4-tcp": {
+   "input": "047f000001060fa1",
+   "reencoded": "047f000001060fa1",
+   "text": "/ip4/127.0.0.1/tcp/4001"
+  },
+  "ip4-truncated": {
+   "input": "047f0000",
+   "text": null
+  },
+  "ip6zone-empty": {
+   "input": "2a00"
+  },
+  "nonminimal-code": {
+   "input": "84007f000001",
+   "text": null
+  },
+  "p2p-bad-multihash": {
+   "input": "a50302ffff"
+  },
+  "p2p-empty": {
+   "input": "a50300",
+   "text": null
+  },
+  "p2p-identity-short": {
+   "input": "a5030400020102",
+   "reencoded": "a5030400020102",
+   "text": "/p2p/1g3K"
+  },
+  "p2p-nonminimal-length": {
+   "input": "a5038000",
+   "text": null
+  },
+  "p2p-trailing-bytes": {
+   "input": "a50303000000"
+  },
+  "tcp-one-byte": {
+   "input": "0600",
+   "text": null
+  },
+  "tcp-truncated": {
+   "input": "06",
+   "text": null
+  },
+  "unknown-code": {
+   "input": "ff7f",
+   "text": null
+  }
+ },
+ "disagree": {
+  "dns-empty": {
+   "text": {
+    "go": null,
+    "js": null,
+    "rust": "/dns/"
+   }
+  },
+  "dns-invalid-utf8": {
+   "text": {
+    "go": "/dns/��",
+    "js": "/dns/��",
+    "rust": null
+   }
+  },
+  "dns-length-too-long": {
+   "text": {
+    "go": null,
+    "js": "/dns/a",
+    "rust": null
+   }
+  },
+  "dns-with-slash": {
+   "text": {
+    "go": null,
+    "js": "/dns/a/b",
+    "rust": "/dns/a/b"
+   }
+  },
+  "empty": {
+   "text": {
+    "go": null,
+    "js": "/",
+    "rust": ""
+   }
+  },
+  "ip6zone-empty": {
+   "text": {
+    "go": null,
+    "js": null,
+    "rust": "/ip6zone/"
+   }
+  },
+  "p2p-bad-multihash": {
+   "text": {
+    "go": null,
+    "js": "/p2p/LUv",
+    "rust": null
+   }
+  },
+  "p2p-trailing-bytes": {
+   "text": {
+    "go": null,
+    "js": "/p2p/111",
+    "rust": null
+   }
+  }
+ },
+ "single": {
+  "dns-empty": {
+   "reencoded": {
+    "rust": "3500"
+   }
+  },
+  "dns-length-too-long": {
+   "reencoded": {
+    "js": "35ff0161"
+   }
+  },
+  "ip6zone-empty": {
+   "reencoded": {
+    "rust": "2a00"
+   }
+  },
+  "p2p-bad-multihash": {
+   "reencoded": {
+    "js": "a50302ffff"
+   }
+  },
+  "p2p-trailing-bytes": {
+   "reencoded": {
+    "js": "a50303000000"
+   }
+  }
+ },
+ "status": "disagreeing",
+ "versions": {
+  "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0",
+  "js": "libp2p 3.6.1, @libp2p/noise 17.0.15, @libp2p/tls 3.1.19, @libp2p/yamux 8.0.15, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7",
+  "rust": "libp2p 0.57.1 (crates.io)"
+ }
+}

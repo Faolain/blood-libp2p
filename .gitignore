@@ -1,0 +1,11 @@
+.blood/
+*.o
+/build/
+/interop/out/
+__pycache__/
+node_modules/
+target/
+.DS_Store
+
+/web/libp2p*.wasm
+/web/test/apps/build/

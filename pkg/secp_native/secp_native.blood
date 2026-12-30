@@ -1,0 +1,92 @@
+/// secp256k1 ECDSA over bitcoin-core's libsecp256k1, whose signing is constant-time in the key and the
+/// nonce. Keys and signatures are the bytes `p2p.peer` uses, and signatures are the same ones: both
+/// take RFC 6979 nonces and a low `s`.
+namespace p2p.secp_native
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// libsecp256k1 gave no context, or refused to randomise it.
+    NoContext
+    /// The secret is zero or not below the group order.
+    BadSecret
+    /// The library did not sign.
+    SignFailed
+}
+
+/// A libsecp256k1 context. Open one, reuse it, and close it.
+@repr(transparent)
+pub linear struct Context { priv raw: u64 }
+
+priv const CONTEXT_NONE: u32 = 1
+priv const EC_COMPRESSED: u32 = 0x102
+
+/// The library calls. Provide it with `provide { p2p.secp_native.Native }` in a `main` or a test. Only
+/// `context_randomize` writes to a context, and only `Context.open` calls it, so a context can be
+/// read from several threads.
+pub shareable extern service Native {
+    priv fn context_create(flags: u32) -> Option<Context> = "secp256k1_context_create";
+    priv fn context_destroy(ctx: Context) = "secp256k1_context_destroy";
+    priv fn context_randomize(ctx: Context, @ptr seed32: [u8]) -> i32 = "secp256k1_context_randomize";
+    priv fn seckey_verify(ctx: Context, @ptr seckey: [u8]) -> i32 = "secp256k1_ec_seckey_verify";
+    priv fn pubkey_create(ctx: Context, @ptr mut pubkey: [u8], @ptr seckey: [u8]) -> i32 = "secp256k1_ec_pubkey_create";
+    priv fn pubkey_parse(ctx: Context, @ptr mut pubkey: [u8], input: [u8]) -> i32 = "secp256k1_ec_pubkey_parse";
+    priv fn pubkey_serialize(ctx: Context, @ptr mut out: [u8], mut len: std.ffi.CSize, @ptr pubkey: [u8], flags: u32) -> i32 = "secp256k1_ec_pubkey_serialize";
+    /// The last two are the nonce function and its data; NULL picks RFC 6979.
+    priv fn ecdsa_sign(ctx: Context, @ptr mut sig: [u8], @ptr digest: [u8], @ptr seckey: [u8], noncefp: Option<std.ffi.Ptr<u8>>, ndata: Option<std.ffi.Ptr<u8>>) -> i32 = "secp256k1_ecdsa_sign";
+    priv fn sig_parse_der(ctx: Context, @ptr mut sig: [u8], input: [u8]) -> i32 = "secp256k1_ecdsa_signature_parse_der";
+    priv fn sig_serialize_der(ctx: Context, @ptr mut out: [u8], mut len: std.ffi.CSize, @ptr sig: [u8]) -> i32 = "secp256k1_ecdsa_signature_serialize_der";
+    priv fn ecdsa_verify(ctx: Context, @ptr sig: [u8], @ptr digest: [u8], @ptr pubkey: [u8]) -> i32 = "secp256k1_ecdsa_verify";
+}
+
+/// Opens a context blinded with `seed`, which must be random and secret. It hides the scalars of
+/// signing from power analysis and changes no result.
+pub fn Context.open(seed: [u8; 32]) -> Context needs { Native } fails { Error } {
+    let .Some(ctx) = Native.context_create(CONTEXT_NONE) else { fail Error.NoContext }
+    if Native.context_randomize(ctx, seed) != 1 {
+        ctx.close()
+        fail .NoContext
+    }
+    ctx
+}
+
+pub fn Context.close(move ctx: Context) needs { Native } {
+    Native.context_destroy(ctx)
+    let Context { raw: _ } = ctx
+}
+
+/// The compressed public key of a big-endian scalar.
+pub fn Context.public_key(ctx: Context, secret: [u8; 32]) -> [u8; 33] needs { Native } fails { Error } {
+    let key: [u8; 64] = [0; 64]
+    if Native.pubkey_create(ctx, mut key, secret) != 1 { fail .BadSecret }
+    let out: [u8; 33] = [0; 33]
+    let len = std.ffi.CSize.from_u64(33)
+    let _ = Native.pubkey_serialize(ctx, mut out, mut len, key, EC_COMPRESSED)
+    out
+}
+
+/// Signs a SHA-256 digest: strict DER with a low `s`.
+pub fn Context.sign_digest(ctx: Context, secret: [u8; 32], digest: [u8; 32]) -> Vec<u8> needs { Native } fails { Error } {
+    if Native.seckey_verify(ctx, secret) != 1 { fail .BadSecret }
+    let sig: [u8; 64] = [0; 64]
+    if Native.ecdsa_sign(ctx, mut sig, digest, secret, .None, .None) != 1 { fail .SignFailed }
+    let der: [u8; 72] = [0; 72]
+    let len = std.ffi.CSize.from_u64(72)
+    if Native.sig_serialize_der(ctx, mut der, mut len, sig) != 1 { fail .SignFailed }
+    der[0..len.to_u64()].to_vec()
+}
+
+/// Signs `message` as a libp2p secp256k1 key does, over its SHA-256 digest.
+pub fn Context.sign(ctx: Context, secret: [u8; 32], message: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    ctx.sign_digest(secret, std.crypto.sha256(message))?
+}
+
+/// Whether `signature` is strict DER with a low `s`, made over `message` by the key `public`
+/// (compressed or uncompressed).
+pub fn Context.verify(ctx: Context, public: [u8], message: [u8], signature: [u8]) -> bool needs { Native } {
+    if public.len == 0 || signature.len == 0 { return false }
+    let key: [u8; 64] = [0; 64]
+    if Native.pubkey_parse(ctx, mut key, public) != 1 { return false }
+    let sig: [u8; 64] = [0; 64]
+    if Native.sig_parse_der(ctx, mut sig, signature) != 1 { return false }
+    Native.ecdsa_verify(ctx, sig, std.crypto.sha256(message), key) == 1
+}

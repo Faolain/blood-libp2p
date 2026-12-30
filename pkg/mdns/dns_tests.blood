@@ -1,0 +1,184 @@
+namespace p2p.mdns
+
+priv fn refused(d: [u8]) -> Option<DnsError> { (try DnsMessage.decode(d)).err() }
+
+/// A header with these counts, then `rest`.
+priv fn raw_message(flags: u16, counts: [u16; 4], rest: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_u16(mut out, 0)
+    put_u16(mut out, flags)
+    for n in counts { put_u16(mut out, n) }
+    out.push_bytes(rest)
+    out
+}
+
+test "names compress as in RFC 1035 section 4.1.4" {
+    // The RFC's example: F.ISI.ARPA at 20, FOO.F.ISI.ARPA at 40, ARPA at 64, the root at 92.
+    let d: Vec<u8> = Vec.filled(93, 0u8)
+    put_at(mut d, 20, b"\x01F\x03ISI\x04ARPA\x00")
+    put_at(mut d, 40, b"\x03FOO\xc0\x14")
+    put_at(mut d, 64, b"\xc0\x1a")
+    let a = read_name(d, 20)?
+    assert a.0.to_text() == "F.ISI.ARPA" && a.1 == 32
+    let b = read_name(d, 40)?
+    assert b.0.to_text() == "FOO.F.ISI.ARPA" && b.1 == 46
+    let c = read_name(d, 64)?
+    assert c.0.to_text() == "ARPA" && c.1 == 66
+    let e = read_name(d, 92)?
+    assert e.0.labels.is_empty() && e.1 == 93
+}
+
+priv fn put_at(mut d: Vec<u8>, at: u64, src: [u8]) { for i in 0..src.len() { d[at + i] = src[i] } }
+
+priv fn name_error(d: [u8], at: u64) -> Option<DnsError> { (try read_name(d, at)).err() }
+
+test "pointers that loop, point forward or outside are refused" {
+    assert name_error(b"\xc0\x00", 0) == .Some(.BadPointer)
+    assert name_error(b"\x01a\xc0\x00", 0) == .Some(.BadPointer)
+    assert name_error(b"\xc0\x02\xc0\x00", 0) == .Some(.BadPointer)
+    assert name_error(b"\xc0\x02\xc0\x00", 2) == .Some(.BadPointer)
+    assert name_error(b"\xff\xff", 0) == .Some(.BadPointer)
+    assert name_error(b"\xc0", 0) == .Some(.Truncated)
+    // Reserved label types
+    assert name_error(b"\x40a\x00", 0) == .Some(.BadPointer)
+    assert name_error(b"\x80a\x00", 0) == .Some(.BadPointer)
+    assert name_error(b"\x05abc", 0) == .Some(.Truncated)
+    assert name_error(b"\x01a", 0) == .Some(.Truncated)
+    assert name_error([], 0) == .Some(.Truncated)
+}
+
+test "a chain of pointers cannot build an endless name" {
+    // Each step adds a 60-byte label and points at the one before.
+    let d: Vec<u8> = []
+    for i in 0u64..10 {
+        d.push(60)
+        d.push_bytes(Vec.filled(60, 0x78u8))
+        if i == 0 { d.push(0); d.push(0) } else {
+            let to = (i - 1) * 63
+            d.push(0xc0 | (to >> 8).to_u8())
+            d.push((to & 0xff).to_u8())
+        }
+    }
+    assert read_name(d, 63 * 3)?.0.labels.len() == 4
+    assert name_error(d, 63 * 4) == .Some(.BadName)
+}
+
+test "names have limits and ignore ASCII case" {
+    assert Name.parse("a.B.")?.same(Name.parse("A.b")?)
+    assert !Name.parse("a.b")?.same(Name.parse("a.c")?)
+    assert !Name.parse("a.b")?.same(Name.parse("a")?)
+    // `@` and a backquote differ only in the bit that marks case, and are not letters.
+    assert !Name { labels: [b"@"] }.same(Name { labels: [b"`"] })
+    for bad in ["", ".", "a..b", ".a"] { assert (try Name.parse(bad)).err() == .Some(.BadName) }
+    let long = std.text.from_utf8_lossy(Vec.filled(63, 0x61u8))
+    assert Name.parse(long)?.labels.len() == 1
+    assert (try Name.parse("${long}a")).err() == .Some(.BadName)
+    assert (try Name.parse("${long}.${long}.${long}.${long}")).err() == .Some(.BadName)
+    assert Name { labels: [b"a.b", [0, 255]] }.to_text() == "a?b.??"
+}
+
+priv fn every_kind() -> DnsMessage fails { DnsError } {
+    let n = Name.parse("host.local")?
+    DnsMessage {
+        id: 7,
+        flags: 0x8400,
+        questions: [Question { name: n.clone(), kind: T_ANY, unicast: true }],
+        answers: [
+            Answer { name: n.clone(), data: .A([1, 2, 3, 4]), ttl_s: 1, flush: true },
+            Answer { name: n.clone(), data: .Aaaa([9; 16]), ttl_s: 2 },
+            Answer { name: n.clone(), data: .Ptr(n.clone()), ttl_s: 3 },
+        ],
+        authorities: [Answer { name: n.clone(), data: .Other { kind: 47, raw: [1, 2, 3] }, ttl_s: 4 }],
+        additionals: [
+            Answer { name: n.clone(), data: .Txt([b"one", [], b"three"]), ttl_s: 5 },
+            Answer { name: n.clone(), data: .Srv { priority: 1, weight: 2, port: 4001, target: n }, ttl_s: 0x7fff_ffff },
+        ],
+    }
+}
+
+test "every record type survives a round trip" {
+    let m = every_kind()?
+    let wire = m.encode()?
+    let back = DnsMessage.decode(wire)?
+    assert back.encode()? == wire
+    assert back.id == 7 && back.is_response() && back.opcode() == 0
+    assert back.questions[0].unicast && back.questions[0].class == 1
+    assert back.answers[0].flush && !back.answers[1].flush
+    assert back.answers[0].data is .A(ip) && ip == [1, 2, 3, 4]
+    assert back.additionals[0].data is .Txt(t) && t.len() == 3 && t[1].is_empty()
+    assert back.additionals[1].data is .Srv { port, .. } && port == 4001
+    assert back.additionals[1].ttl_s == 0x7fff_ffff
+}
+
+test "a message cut anywhere is refused" {
+    let wire = every_kind()?.encode()?
+    for i in 0..wire.len() { assert refused(wire[..i]).is_some() }
+}
+
+test "a message with any byte changed to any value never traps" {
+    let wire = every_kind()?.encode()?
+    let tried: u64 = 0
+    for i in 0..wire.len() {
+        for by in 1u8..=255 {
+            let bad = wire.clone()
+            bad[i] = bad[i] ^ by
+            if (try DnsMessage.decode(bad)).ok() is .Some(m) { let _ = (try m.encode()).is_ok() }
+            tried += 1
+        }
+    }
+    assert tried == wire.len() * 255
+}
+
+test "bad records are refused, and counts are not trusted" {
+    // name, type, class, TTL, length, data
+    assert refused(raw_message(0, [0, 1, 0, 0], b"\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x03abc")) == .Some(.BadRecord)
+    assert refused(raw_message(0, [0, 1, 0, 0], b"\x00\x00\x1c\x00\x01\x00\x00\x00\x00\x00\x04abcd")) == .Some(.BadRecord)
+    // A string longer than its record
+    assert refused(raw_message(0, [0, 1, 0, 0], b"\x00\x00\x10\x00\x01\x00\x00\x00\x00\x00\x02\x05ab")) == .Some(.BadRecord)
+    // A PTR whose name goes on past its length
+    assert refused(raw_message(0, [0, 1, 0, 0], b"\x00\x00\x0c\x00\x01\x00\x00\x00\x00\x00\x02\x01a\x00")) == .Some(.BadRecord)
+    assert refused(raw_message(0, [0, 1, 0, 0], b"\x00\x00\x21\x00\x01\x00\x00\x00\x00\x00\x03abc")) == .Some(.BadRecord)
+    assert refused(raw_message(0, [0xffff, 0xffff, 0xffff, 0xffff], [])) == .Some(.Truncated)
+    assert refused(Vec.filled(9001, 0u8)) == .Some(.TooLong)
+    // RFC 2181: a TTL with the top bit counts as zero.
+    let m = DnsMessage.decode(raw_message(0, [0, 1, 0, 0], b"\x00\x00\x01\x00\x01\xff\xff\xff\xff\x00\x04abcd"))?
+    assert m.answers[0].ttl_s == 0
+}
+
+test "what doesn't fit isn't written" {
+    let n = Name.parse("a")?
+    let long = Answer { name: n.clone(), data: .Txt([Vec.filled(256, 1u8)]), ttl_s: 0 }
+    assert (try DnsMessage { answers: [long] }.encode()).err() == .Some(.TooLong)
+    assert (try DnsMessage { questions: [Question { name: Name { labels: [[]] }, kind: 1 }] }.encode()).err() == .Some(.BadName)
+    let big = Answer { name: n, data: .Other { kind: 99, raw: Vec.filled(9000, 1u8) }, ttl_s: 0 }
+    assert (try DnsMessage { answers: [big] }.encode()).err() == .Some(.TooLong)
+}
+
+test "dnsaddr TXT records are resolved" {
+    // The names and form of specs/addressing/README.md, "dnsaddr Links"
+    let q = DnsMessage.decode(dnsaddr_query(9, "bootstrap.libp2p.io")?)?
+    assert q.id == 9 && q.questions[0].name.to_text() == "_dnsaddr.bootstrap.libp2p.io" && q.questions[0].kind == T_TXT
+    let good = "/dnsaddr/sjc-1.bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN"
+    let name = Name.parse("_dnsaddr.BOOTSTRAP.libp2p.io")?
+    let m = DnsMessage {
+        id: 9,
+        flags: 0x8180,
+        questions: [Question { name: name.clone(), kind: T_TXT }],
+        answers: [
+            Answer { name: name.clone(), data: .Txt([b"v=spf1", b"dnsaddr=/bogus", std.bytes.of_str("dnsaddr=$good")]), ttl_s: 60 },
+            Answer { name: name.clone(), data: .Txt([b"dnsaddr=/ip4/1.2.3.4/tcp/1"]), ttl_s: 60 },
+        ],
+    }
+    let .Some(got) = read_dnsaddr(m, "bootstrap.libp2p.io", 10) else { assert false; return }
+    assert got.len() == 2 && got[0].to_text() == good
+    let .Some(one) = read_dnsaddr(m, "bootstrap.libp2p.io", 1) else { assert false; return }
+    assert one.len() == 1
+    assert read_dnsaddr(m, "other.io", 10).is_none()
+    m.flags = 0x8183
+    assert read_dnsaddr(m, "bootstrap.libp2p.io", 10).is_none()
+    m.flags = 0x8380
+    assert read_dnsaddr(m, "bootstrap.libp2p.io", 10).is_none()
+    assert parse_dnsaddr(b"dnsaddr=").is_none()
+    assert parse_dnsaddr(b"dnsaddr=\xff").is_none()
+    assert parse_dnsaddr(b"DNSADDR=/ip4/1.2.3.4").is_none()
+}

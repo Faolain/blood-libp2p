@@ -1,0 +1,283 @@
+/// Streams to TURN servers, with an engine that only plays one and servers that only play along.
+namespace p2p.swarm
+
+priv struct Plumbing { asks: std.VecDeque<TurnAsk>, lost: Vec<u64>, got: std.bytes.Bytes, left: u64, taken: u64 }
+
+/// An engine for streams alone. The tests steer it with [[bid]] and look into it with [[brought]], which come in by calls
+/// that streams have no use for.
+priv layer Plumber: Quic {
+    let cell: std.sync.Mutex<Plumbing> = std.sync.Mutex.new(Plumbing { asks: std.VecDeque.new(), lost: [], got: std.bytes.Bytes.new(), left: 0, taken: 0 })
+
+    fn counts(_engine: u64) -> Vec<(str, u64)> { [] }
+    fn start(_key: p2p.peer.Keypair, _limits: QuicLimits, _seed: [u8; 32], _now: u64, _unix_s: u64) -> Option<u64> { .Some(1) }
+    fn stop(_engine: u64) {}
+    fn receive(_engine: u64, _data: [u8], _size: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _now: u64) {}
+    fn transmit(_engine: u64, mut _out: std.bytes.Bytes, _now: u64) -> Option<std.sys.SocketAddr> { .None }
+    fn deadline(_engine: u64) -> u64 { std.u64.MAX }
+    fn tick(_engine: u64, _now: u64, _unix_s: u64) {}
+    fn poll(_engine: u64, _now: u64, _unix_s: u64) -> Option<QuicEvent> { .None }
+    fn dial(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> { .None }
+    fn punch(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _now: u64) {}
+    fn hang_up(_engine: u64, _conn: u64, _now: u64) {}
+    fn remote(_engine: u64, _conn: u64) -> Option<std.sys.SocketAddr> { .None }
+    fn held(_engine: u64, what: u64) -> u64 { cell.with { mut p => if what == 0 { p.taken } else { p.lost.len() } } }
+    fn stream_held(_engine: u64, _conn: u64, _id: u64) -> u64 { 0 }
+    fn unsent(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn owed(_engine: u64, _conn: u64, _but: Vec<u64>) -> u64 { 0 }
+    fn room(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn open(_engine: u64, _conn: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn write(_engine: u64, _conn: u64, _id: u64, _data: [u8], _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn close_write(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+    fn read(_engine: u64, _conn: u64, _id: u64, mut _into: std.bytes.Bytes, _max: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn reset(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+    /// `conn` 0 opens the stream whose port and name are in `rx`, 1 closes it, and more sends that many bytes.
+    fn signal(_engine: u64, conn: u64, mut rx: std.bytes.Bytes, _now: u64) {
+        cell.with { mut p =>
+            let words: Vec<str> = std.text.from_utf8_lossy(rx).split(" ")
+            if conn == 0 {
+                let name: Option<str> = if words[1].is_empty() { .None } else { .Some(words[1].clone()) }
+                p.asks.push_back(.Open { line: 7, addr: std.sys.SocketAddr.localhost((std.num.parse_u64(words[0]) ?? 0).to_u16()), name })
+            } else if conn == 1 { p.asks.push_back(.Close { line: 7 }) } else { p.left += conn }
+        }
+    }
+    fn signals(_engine: u64, _conn: u64, mut tx: std.bytes.Bytes) {
+        cell.with { mut p =>
+            tx.push_bytes(p.got)
+            p.got.clear()
+        }
+    }
+    fn turn_ask(_engine: u64) -> Option<TurnAsk> { cell.with { mut p => p.asks.pop_front() } }
+    /// Messages of eight bytes
+    fn turn_receive(_engine: u64, line: u64, mut rx: std.bytes.Bytes, _now: u64) {
+        cell.with { mut p =>
+            assert line == 7
+            let whole: u64 = rx.len() / 8 * 8
+            p.got.push_bytes(rx.view_range(0, whole))
+            rx.consume(whole)
+        }
+    }
+    fn turn_transmit(_engine: u64, line: u64, mut tx: std.bytes.Bytes, enough: u64) {
+        cell.with { mut p =>
+            assert line == 7
+            while p.left > 0 && tx.len() < enough {
+                tx.push_byte((p.taken % 251).to_u8())
+                p.taken += 1
+                p.left -= 1
+            }
+        }
+    }
+    fn turn_lost(_engine: u64, line: u64, _now: u64) { cell.with { mut p => p.lost.push(line) } }
+}
+
+priv fn bid(what: u64, text: str) needs { Quic } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(text)
+    Quic.signal(1, what, mut rx, 0)
+}
+
+priv fn brought() -> Vec<u8> needs { Quic } {
+    let out = std.bytes.Bytes.new()
+    Quic.signals(1, 0, mut out)
+    out.into_vec()
+}
+
+priv fn losses() -> u64 needs { Quic } { Quic.held(1, 1) }
+
+/// A server's end of a stream. `tls` is its number, or 0.
+priv struct Far { fd: i32, tls: u64, open: bool, wire: std.bytes.Bytes, tx: Outbox, got: std.bytes.Bytes, over: bool }
+
+priv fn far(fd: i32, own: u64) -> Far needs { SockCalls } {
+    Far { fd, tls: if own == 0 { 0 } else { SockCalls.wss_accept(own, [9; 32]) ?? 0 }, open: own == 0, wire: std.bytes.Bytes.new(), tx: Outbox {}, got: std.bytes.Bytes.new(), over: false }
+}
+
+/// Reads up to `max` bytes, and sends what waits.
+priv fn far_turn(mut f: Far, max: u64) needs { std.sys.Net, SockCalls } {
+    if max > 0 && !f.over {
+        let flow: Flow = if f.tls == 0 { sock_recv(f.fd, mut f.got, max) } else { sock_recv(f.fd, mut f.wire, max) }
+        if flow is .Ended | .Failed { f.over = true }
+        if f.tls != 0 {
+            match (try SockCalls.wss_run(f.tls, mut f.wire, mut f.got, mut f.tx.data)) {
+                .Ok(state) => f.open = state is .Open
+                .Err(_) => f.over = true
+            }
+        }
+    }
+    while f.tx.pending() > 0 { if sock_send(f.fd, f.tx.data, f.tx.from) is .Moved(count) { f.tx.sent(count) } else { break } }
+}
+
+priv fn far_say(mut f: Far, b: [u8]) needs { std.sys.Net, SockCalls } fails { WssFault } {
+    if f.tls == 0 { f.tx.data.push_bytes(b) } else { SockCalls.wss_seal(f.tls, b, mut f.tx.data)? }
+    far_turn(mut f, 0)
+}
+
+/// Turns the node, and waits a moment.
+priv fn crank(mut n: Node, times: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..times { let _ = n.poll(.Some(MS))? }
+}
+
+/// A node with an engine, and a listener for its streams
+priv fn plumbed(roots: Option<WebRoots>) -> (Node, i32, u16) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    let n: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), web_roots: roots.clone() }, test_seed(51))?
+    let _ = open_udp(mut n, std.sys.SocketAddr.localhost(0), false)
+    let fd: i32 = sock_listen(std.sys.SocketAddr.localhost(0), false)?
+    (n, fd, sock_port(fd)?)
+}
+
+priv fn admitted(mut n: Node, listener: i32) -> i32 needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..2000 {
+        crank(mut n, 1)?
+        if sock_accept(listener) is .Got(fd) { return fd }
+    }
+    -1
+}
+
+priv fn is_count(b: [u8], from: u64) -> bool {
+    for i in 0..b.len() { if b[i] != ((from + i) % 251).to_u8() { return false } }
+    true
+}
+
+/// The number of a server's certificate for `name`
+priv fn own_for(name: str, to_s: i64) -> u64 needs { SockCalls } fails { tls.CertWriteError, tls.ServerConfigError } {
+    SockCalls.wss_serve(move tls.ServerIdentity.from_pem(chain_for(name, to_s)?, tls.p256_pkcs8_pem(LEAF_KEY)?, [])?) ?? 0
+}
+
+test "a stream to a TURN server carries bytes both ways, over TCP and over TLS" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        for name in ["", "turn.example", "127.0.0.1"] {
+            provide { Plumber } {
+                let (n, listener, port): (Node, i32, u16) = plumbed(test_roots()?)?
+                bid(0, "$port $name")
+                bid(1000, "")
+                let f: Far = far(admitted(mut n, listener)?, if name.is_empty() { 0 } else { own_for(name, LATE_S)? })
+                for _ in 0..3000 {
+                    if f.got.len() >= 1000 { break }
+                    far_turn(mut f, 7)
+                    if f.got.len() < 900 { far_turn(mut f, 4000) }
+                    crank(mut n, 1)?
+                }
+                assert f.got.len() == 1000 && is_count(f.got, 0) && losses() == 0
+                // The start of a message waits for its end.
+                far_say(mut f, b"12345678abc")?
+                crank(mut n, 30)?
+                assert brought() == b"12345678" && n.lines[0].rx.len() == 3
+                far_say(mut f, b"defgh")?
+                crank(mut n, 30)?
+                assert brought() == b"abcdefgh" && n.lines[0].rx.is_empty()
+                // The engine has no more use for it.
+                bid(1, "")
+                crank(mut n, 2)?
+                assert n.lines.is_empty() && losses() == 0
+                for _ in 0..200 { far_turn(mut f, 100) }
+                assert f.over || !f.open
+                sock_close(f.fd)
+                sock_close(listener)
+                n.kill()
+            }
+        }
+    }
+}
+
+test "a server that takes nothing holds up its stream alone, and what waits is bounded" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        for name in ["", "turn.example"] {
+            provide { Plumber } {
+                let (n, listener, port): (Node, i32, u16) = plumbed(test_roots()?)?
+                bid(0, "$port $name")
+                let f: Far = far(admitted(mut n, listener)?, if name.is_empty() { 0 } else { own_for(name, LATE_S)? })
+                for _ in 0..200 {
+                    far_turn(mut f, 4000)
+                    crank(mut n, 1)?
+                }
+                let all: u64 = 30_000_000
+                bid(all, "")
+                crank(mut n, 300)?
+                let went: u64 = Quic.held(1, 0)
+                // The rest is what the two sockets took.
+                assert went < all / 2 && n.lines[0].full && n.lines[0].wire_tx.pending() <= LINE_BATCH + 2000
+                // It sleeps until there is room.
+                crank(mut n, 1)?
+                assert !n.udp_busy && Quic.held(1, 0) == went
+                let total: u64 = 0
+                for _ in 0..100_000 {
+                    far_turn(mut f, 1 << 20)
+                    assert is_count(f.got, total)
+                    total += f.got.len()
+                    f.got.clear()
+                    if total == all { break }
+                    crank(mut n, 1)?
+                }
+                assert total == all && losses() == 0
+                sock_close(f.fd)
+                sock_close(listener)
+                n.kill()
+                assert n.lines.is_empty()
+            }
+        }
+    }
+}
+
+test "a TURN server is not talked to over TLS unless its certificate is good" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        let good: Option<WebRoots> = test_roots()?
+        // Another name, an old certificate, nobody to trust, and no name at all
+        let cases: Vec<(str, i64, Option<WebRoots>, str)> = [
+            ("other.example", LATE_S, good.clone(), "turn.example"), ("turn.example", EARLY_S + 10, good.clone(), "turn.example"),
+            ("turn.example", LATE_S, .None, "turn.example"), ("turn.example", LATE_S, good.clone(), "127.0.0.1"), ("turn.example", LATE_S, good, "not..a.name"),
+        ]
+        for one in cases {
+            provide { Plumber } {
+                let (n, listener, port): (Node, i32, u16) = plumbed(one.2)?
+                bid(0, "$port ${one.3}")
+                bid(100, "")
+                let f: Far = far(admitted(mut n, listener)?, own_for(one.0, one.1)?)
+                for _ in 0..300 {
+                    if losses() > 0 { break }
+                    far_turn(mut f, 4000)
+                    crank(mut n, 1)?
+                }
+                // Not a byte of ours has gone there.
+                assert losses() == 1 && n.lines.is_empty() && Quic.held(1, 0) == 0 && f.got.is_empty()
+                sock_close(f.fd)
+                sock_close(listener)
+                n.kill()
+            }
+        }
+    }
+}
+
+test "a stream that can't be opened or that breaks is told of once, after what it brought" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        provide { Plumber } {
+            let (n, listener, port): (Node, i32, u16) = plumbed(.None)?
+            bid(0, "$port ")
+            let f: Far = far(admitted(mut n, listener)?, 0)
+            far_say(mut f, b"goodbye!")?
+            sock_close(f.fd)
+            crank(mut n, 50)?
+            assert brought() == b"goodbye!" && losses() == 1 && n.lines.is_empty()
+            // Closing what is gone does nothing.
+            bid(1, "")
+            crank(mut n, 5)?
+            sock_close(listener)
+            bid(0, "$port ")
+            crank(mut n, 50)?
+            assert losses() == 2 && n.lines.is_empty()
+            // Not TLS at all
+            let plain: i32 = sock_listen(std.sys.SocketAddr.localhost(0), false)?
+            n.cfg.web_roots = test_roots()?
+            bid(0, "${sock_port(plain)?} turn.example")
+            let g: Far = far(admitted(mut n, plain)?, 0)
+            far_say(mut g, b"HTTP/1.1 400 Bad Request\r\n\r\n")?
+            crank(mut n, 50)?
+            assert losses() == 3 && brought().is_empty()
+            sock_close(g.fd)
+            sock_close(plain)
+            // A node that is shutting down opens none.
+            n.shutdown()
+            bid(0, "$port ")
+            for _ in 0..3 { settle(mut n) }
+            assert losses() == 4 && n.lines.is_empty()
+            n.kill()
+        }
+    }
+}

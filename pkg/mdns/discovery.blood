@@ -1,0 +1,517 @@
+/// The libp2p discovery protocol (specs/discovery/mdns.md) for one network interface.
+///
+/// Send every `Send` to 224.0.0.251:5353 or [ff02::fb]:5353 and feed every packet received there,
+/// this node's own included, to `receive`. Nothing here is authenticated: a found peer is a hint,
+/// and only dialing it proves that it is who it says.
+namespace p2p.mdns
+
+pub const SERVICE: str = "_p2p._udp.local"
+pub const META_SERVICE: str = "_services._dns-sd._udp.local"
+pub const MDNS_PORT: u16 = 5353
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MILLI: u64 = 1_000_000
+priv const FIRST_INTERVAL: u64 = 500 * MILLI
+/// RFC 6762 section 6: a record isn't multicast again within a second.
+priv const MIN_GAP: u64 = SECOND
+/// RFC 6762 section 10: the usual TTL is 75 minutes. Longer ones are cut to this.
+priv const MAX_TTL_S: u64 = 4500
+/// A and AAAA records per answer.
+priv const MAX_IPS: u64 = 4
+
+/// The service name on a private network, from the key's fingerprint in hex.
+pub fn private_service(fingerprint: str) -> str { "_p2p-${fingerprint}._udp.local" }
+
+pub struct Config {
+    pub service: str = SERVICE
+    /// Lifetime of what we send. The query interval has to be shorter, or peers forget each other.
+    pub ttl_s: u32 = 360
+    pub query_interval_ns: u64 = 300_000_000_000
+    /// Answer queries. Without it this node only listens and asks.
+    pub answer: bool = true
+    /// Send and accept loopback addresses, for tests on one machine.
+    pub loopback: bool = false
+    /// Largest packet to send: an Ethernet frame less the IPv6 and UDP headers.
+    pub max_packet: u64 = 1452
+    /// Peers remembered. A new one takes the place of the one not heard from for longest, as does
+    /// a new address of a peer.
+    pub max_peers: u64 = 1024
+    /// Addresses remembered per peer, and sent of our own.
+    pub max_addrs: u64 = 32
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Multicast this.
+    Send { bytes: Vec<u8> }
+    /// A peer, or new addresses of one. They have no trailing `/p2p/ID`.
+    Found { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
+    /// These addresses ran out or were withdrawn.
+    Expired { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
+}
+
+priv struct Seen {
+    peer: p2p.peer.PeerId
+    addrs: Vec<Heard>
+    heard_ns: u64
+}
+
+priv struct Heard {
+    addr: p2p.multi.Multiaddr
+    until_ns: u64
+    heard_ns: u64
+}
+
+/// The answers a query can call for, in the order of `Discovery.due`.
+@derive(Copy, Eq)
+priv enum Reply {
+    Peer
+    Meta
+    Srv
+    Txt
+    Ipv4
+    Ipv6
+}
+
+/// When an answer goes out next, and when it last did.
+@derive(Copy)
+priv struct Slot {
+    due_ns: u64 = std.u64.MAX
+    last_ns: Option<u64> = .None
+}
+
+pub struct Discovery {
+    priv me: p2p.peer.PeerId
+    priv cfg: Config
+    priv service: Name
+    priv meta: Name
+    /// `<peer-name>.<service-name>`
+    priv instance: Name
+    /// `<peer-name>.p2p.local`
+    priv host: Name
+    priv rng: p2p.multi.Prng
+    priv addrs: Vec<p2p.multi.Multiaddr>
+    priv now_ns: u64
+    priv ask_ns: u64
+    priv interval_ns: u64
+    priv slots: [Slot; 6]
+    priv seen: std.SecureMap<Vec<u8>, Seen>
+    /// No entry of `seen` runs out before this.
+    priv expiry_ns: u64
+    priv events: std.VecDeque<Event>
+    priv stopped: bool
+}
+
+/// A discovery for `me`. The first `tick` sends the first query.
+pub fn Discovery.new(me: p2p.peer.PeerId, move config: Config, seed: [u8; 32], now_ns: u64) -> Discovery fails { DnsError } {
+    let rng = p2p.multi.Prng.new(seed)
+    let service = Name.parse(config.service)?
+    let own = peer_name(mut rng)
+    let instance = Name { labels: [own.clone()] }
+    for l in service.labels { instance.labels.push(l.clone()) }
+    // Fails now rather than at the first answer if the service name is too long.
+    let probe: Vec<u8> = []
+    write_name(mut probe, instance)?
+    let raw: [u8; 16] = [0; 16]
+    rng.fill(mut raw)
+    Discovery {
+        me: me.clone(),
+        cfg: config,
+        service,
+        meta: Name.parse(META_SERVICE)?,
+        instance,
+        host: Name { labels: [own, b"p2p", b"local"] },
+        rng,
+        addrs: [],
+        now_ns,
+        ask_ns: now_ns,
+        interval_ns: FIRST_INTERVAL,
+        slots: [Slot {}; 6],
+        seen: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(raw)),
+        expiry_ns: std.u64.MAX,
+        events: std.VecDeque.new(),
+        stopped: false,
+    }
+}
+
+/// 32 to 63 random lower-case letters and digits, as the spec advises.
+priv fn peer_name(mut rng: p2p.multi.Prng) -> Vec<u8> {
+    let letters = b"abcdefghijklmnopqrstuvwxyz0123456789"
+    let out: Vec<u8> = []
+    for _ in 0..32 + rng.below(32) { out.push(letters[rng.below(36)]) }
+    out
+}
+
+/// The next thing to do. Drain this after every call.
+pub fn Discovery.poll(mut d: Discovery) -> Option<Event> { d.events.pop_front() }
+
+/// Sets the addresses to announce: those this node listens on at this interface. Unsuitable ones
+/// are left out.
+pub fn Discovery.set_addrs(mut d: Discovery, addrs: [p2p.multi.Multiaddr]) {
+    let id = d.me.to_bytes()
+    d.addrs = []
+    for a in addrs {
+        if d.addrs.len() >= d.cfg.max_addrs { return }
+        let (bare, named) = a.split_peer()
+        if named is .Some(n) && !std.bytes.eq(n, id) { continue }
+        if !is_local(bare, d.cfg.loopback) || for_browsers(bare) || d.addrs.contains(bare) { continue }
+        d.addrs.push(bare)
+    }
+}
+
+/// Whether an address makes sense on the local network: an IP address or a `.local` name, and no relay.
+priv fn is_local(a: p2p.multi.Multiaddr, loopback: bool) -> bool {
+    if a.has(p2p.multi.P_CIRCUIT) { return false }
+    match a.host() {
+        .Some(.Ip(ip)) => {
+            let o: Vec<u8> = match ip {
+                .V4(x) => x.octets()[..].to_vec(),
+                .V6(x) => x.octets()[..].to_vec(),
+            }
+            let zero = o.all { b => b == 0 }
+            let looped = if o.len() == 4 { o[0] == 127 } else { o[15] == 1 && o[..15].to_vec().all { b => b == 0 } }
+            !zero && (loopback || !looped)
+        },
+        .Some(.Name { name, .. }) => {
+            let raw = std.bytes.of_str(name)
+            let end = b".local"
+            if raw.len() <= end.len() { return false }
+            for i in 0..end.len() { if lower(raw[raw.len() - end.len() + i]) != end[i] { return false } }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Browsers can't use mDNS, so announcing what only they dial wastes space. go-libp2p does the same.
+priv fn for_browsers(a: p2p.multi.Multiaddr) -> bool {
+    for code in [p2p.multi.P_WS, p2p.multi.P_WSS, p2p.multi.P_WEBTRANSPORT, p2p.multi.P_WEBRTC, p2p.multi.P_WEBRTC_DIRECT, p2p.multi.P_P2P_WEBRTC_DIRECT] {
+        if a.has(code) { return true }
+    }
+    false
+}
+
+/// Takes a packet. Anything malformed or unrelated is ignored: the group is shared by every kind
+/// of device.
+pub fn Discovery.receive(mut d: Discovery, packet: [u8], now_ns: u64) {
+    d.tick(now_ns)
+    if d.stopped { return }
+    let .Some(m) = (try DnsMessage.decode(packet)).ok() else { return }
+    if m.opcode() != 0 { return }
+    if m.is_response() { take_response(mut d, m) } else { take_query(mut d, m) }
+}
+
+priv fn take_query(mut d: Discovery, m: DnsMessage) {
+    if !d.cfg.answer { return }
+    for q in m.questions {
+        if q.class != 1 && q.class != T_ANY { continue }
+        let any = q.kind == T_ANY
+        if q.name.same(d.service) {
+            if any || q.kind == T_PTR { schedule(mut d, .Peer) }
+        } else if q.name.same(d.meta) {
+            if any || q.kind == T_PTR { schedule(mut d, .Meta) }
+        } else if q.name.same(d.instance) {
+            if any || q.kind == T_SRV { schedule(mut d, .Srv) }
+            if any || q.kind == T_TXT { schedule(mut d, .Txt) }
+        } else if q.name.same(d.host) {
+            if any || q.kind == T_A { schedule(mut d, .Ipv4) }
+            if any || q.kind == T_AAAA { schedule(mut d, .Ipv6) }
+        }
+    }
+}
+
+priv fn slot_of(r: Reply) -> u64 {
+    match r {
+        .Peer => 0,
+        .Meta => 1,
+        .Srv => 2,
+        .Txt => 3,
+        .Ipv4 => 4,
+        .Ipv6 => 5,
+    }
+}
+
+/// Plans an answer. A flood of queries gets one answer a second: otherwise each small packet would
+/// make every peer on the network multicast several big ones.
+priv fn schedule(mut d: Discovery, r: Reply) {
+    let i = slot_of(r)
+    let s = d.slots[i]
+    if s.due_ns != std.u64.MAX { return }
+    // Several nodes answer these two, and spread out so as not to collide (RFC 6762 section 6).
+    let wait: u64 = if r == .Peer || r == .Meta { 20 * MILLI + d.rng.below(100 * MILLI) } else { 0 }
+    let due = d.now_ns.saturating_add(wait)
+    if s.last_ns is .Some(last) { due = std.num.max(due, last.saturating_add(MIN_GAP)) }
+    s.due_ns = due
+    d.slots[i] = s
+}
+
+/// Moves time to `now_ns`: sends queries and answers that are due, and drops expired addresses.
+pub fn Discovery.tick(mut d: Discovery, now_ns: u64) {
+    if now_ns > d.now_ns { d.now_ns = now_ns }
+    if d.stopped { return }
+    let now = d.now_ns
+    if now >= d.ask_ns { ask(mut d) }
+    for r in [Reply.Peer, Reply.Meta, Reply.Srv, Reply.Txt, Reply.Ipv4, Reply.Ipv6] {
+        let i = slot_of(r)
+        if now < d.slots[i].due_ns || d.slots[i].due_ns == std.u64.MAX { continue }
+        d.slots[i] = Slot { last_ns: .Some(now) }
+        send_reply(mut d, r, d.cfg.ttl_s)
+    }
+    if now >= d.expiry_ns { drop_expired(mut d) }
+}
+
+/// Queries go out at once, then at doubling intervals until the regular one, as in rust-libp2p.
+priv fn ask(mut d: Discovery) {
+    push_message(mut d, DnsMessage { questions: [Question { name: d.service.clone(), kind: T_PTR }] })
+    let regular = std.num.max(d.cfg.query_interval_ns, FIRST_INTERVAL)
+    let wait = std.num.min(d.interval_ns, regular)
+    d.interval_ns = wait.saturating_mul(2)
+    // Up to 100 ms more, so that peers started together drift apart.
+    d.ask_ns = d.now_ns.saturating_add(wait).saturating_add(d.rng.below(100 * MILLI))
+}
+
+/// Asks again now, and often for a while. For when the network has changed.
+pub fn Discovery.refresh(mut d: Discovery) {
+    d.interval_ns = FIRST_INTERVAL
+    d.ask_ns = d.now_ns
+}
+
+/// Tells the others that this node is leaving. Nothing more happens afterwards.
+pub fn Discovery.stop(mut d: Discovery) {
+    if d.stopped { return }
+    // Only what was announced has to be withdrawn.
+    if d.slots[0].last_ns.is_some() { send_reply(mut d, .Peer, 0) }
+    d.stopped = true
+}
+
+/// When `tick` is next needed.
+pub fn Discovery.deadline(d: Discovery) -> u64 {
+    if d.stopped { return std.u64.MAX }
+    let at = std.num.min(d.ask_ns, d.expiry_ns)
+    for i in 0..6 { at = std.num.min(at, d.slots[i].due_ns) }
+    at
+}
+
+priv fn push_message(mut d: Discovery, m: DnsMessage) {
+    // Everything we write is bounded, so this can't fail. If it did, silence is all there is to do.
+    if (try m.encode()).ok() is .Some(bytes) { d.events.push_back(.Send { bytes }) }
+}
+
+/// A record only this node has, which replaces what others had stored for its name and type.
+priv fn own_record(name: Name, move data: Data, ttl_s: u32) -> Answer {
+    Answer { name: name.clone(), data, ttl_s, flush: true }
+}
+
+priv fn srv_record(d: Discovery, ttl_s: u32) -> Answer {
+    let port: u16 = 0
+    for a in d.addrs {
+        if a.port() is .Some(p) {
+            port = p
+            break
+        }
+    }
+    own_record(d.instance, .Srv { priority: 0, weight: 0, port, target: d.host.clone() }, ttl_s)
+}
+
+priv fn ip_records(d: Discovery, v6: bool, ttl_s: u32) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    let had: Vec<std.sys.IpAddr> = []
+    for a in d.addrs {
+        if had.len() >= MAX_IPS { break }
+        let .Some(ip) = a.ip() else { continue }
+        if had.contains(ip) { continue }
+        match ip {
+            .V4(x) => {
+                if v6 { continue }
+                out.push(own_record(d.host, .A(x.octets()), ttl_s))
+            },
+            .V6(x) => {
+                if !v6 { continue }
+                out.push(own_record(d.host, .Aaaa(x.octets()), ttl_s))
+            },
+        }
+        had.push(ip)
+    }
+    out
+}
+
+/// This node's TXT strings, in as many groups as it takes for each to fit in `room` bytes.
+priv fn txt_groups(d: Discovery, room: u64) -> Vec<Vec<Vec<u8>>> {
+    let id = d.me.to_bytes()
+    let out: Vec<Vec<Vec<u8>>> = []
+    let group: Vec<Vec<u8>> = []
+    let used: u64 = 0
+    for a in d.addrs {
+        let .Some(full) = (try a.with_peer(id)).ok() else { continue }
+        let .Some(text) = dnsaddr_text(full) else { continue }
+        if !group.is_empty() && used + text.len() + 1 > room {
+            out.push(std.mem.replace(mut group, []))
+            used = 0
+        }
+        used += text.len() + 1
+        group.push(text)
+    }
+    if !group.is_empty() { out.push(group) }
+    out
+}
+
+/// Bytes a message takes, or more than any packet if it can't be written.
+priv fn size_of(m: DnsMessage) -> u64 { if (try m.encode()).ok() is .Some(b) { b.len() } else { MAX_DNS + 1 } }
+
+priv fn send_reply(mut d: Discovery, r: Reply, ttl_s: u32) {
+    // An authoritative response. mDNS responses have ID 0.
+    let m = DnsMessage { flags: 0x8400 }
+    match r {
+        .Meta => m.answers.push(Answer { name: d.meta.clone(), data: .Ptr(d.service.clone()), ttl_s }),
+        .Srv => m.answers.push(srv_record(d, ttl_s)),
+        .Ipv4 => m.answers = ip_records(d, false, ttl_s),
+        .Ipv6 => m.answers = ip_records(d, true, ttl_s),
+        .Txt => {
+            send_txt(mut d, m, true, ttl_s)
+            return
+        },
+        .Peer => {
+            if d.addrs.is_empty() { return }
+            m.answers.push(Answer { name: d.service.clone(), data: .Ptr(d.instance.clone()), ttl_s })
+            m.additionals.push(srv_record(d, ttl_s))
+            for v6 in [false, true] { for a in move ip_records(d, v6, ttl_s) { m.additionals.push(a) } }
+            send_txt(mut d, m, false, ttl_s)
+            return
+        },
+    }
+    if !m.answers.is_empty() { push_message(mut d, m) }
+}
+
+/// Sends `base` with this node's TXT record, over several packets if one is too small.
+priv fn send_txt(mut d: Discovery, base: DnsMessage, answer: bool, ttl_s: u32) {
+    let empty = own_record(d.instance, .Txt([]), ttl_s)
+    let bare = DnsMessage { answers: [empty] }
+    // The base has the header too, so this counts it twice and leaves 12 bytes over.
+    let fixed = size_of(base) + size_of(bare)
+    let groups = txt_groups(d, d.cfg.max_packet.saturating_sub(fixed))
+    let split = groups.len() > 1
+    for g in move groups {
+        let m = base.clone()
+        // Records of one name in several packets add up, so they mustn't flush each other.
+        let rec = Answer { name: d.instance.clone(), data: .Txt(g), ttl_s, flush: !split }
+        if answer { m.answers.push(rec) } else { m.additionals.push(rec) }
+        push_message(mut d, m)
+    }
+}
+
+priv fn take_response(mut d: Discovery, m: DnsMessage) {
+    // One packet can name several peers, but no more than fit in it honestly.
+    let taken: Vec<Name> = []
+    for a in m.answers {
+        if a.class != 1 || !a.name.same(d.service) { continue }
+        if a.data is .Ptr(target) {
+            if taken.any({ t => t.same(target) }) { continue }
+            if taken.len() >= MAX_PTRS { return }
+            taken.push(target.clone())
+            take_instance(mut d, m, target, a.ttl_s)
+        }
+    }
+}
+
+/// Instances read from one packet. Each costs a pass over the packet.
+priv const MAX_PTRS: u64 = 64
+
+/// Reads the TXT records of `target`, wherever they are: the spec puts them in the additional
+/// records, js-libp2p among the answers. `target` need not end in the service name, since
+/// rust-libp2p leaves that out.
+priv fn take_instance(mut d: Discovery, m: DnsMessage, target: Name, ptr_ttl_s: u32) {
+    let who: Option<p2p.peer.PeerId> = .None
+    let got: Vec<p2p.multi.Multiaddr> = []
+    let ttl = ptr_ttl_s
+    for list in [m.additionals.view_of(), m.answers.view_of()] {
+        for r in list {
+            if r.class != 1 || !r.name.same(target) { continue }
+            let .Txt(strings) = r.data else { continue }
+            ttl = std.num.min(ttl, r.ttl_s)
+            for s in strings.view_of() {
+                if got.len() >= d.cfg.max_addrs { break }
+                let .Some(addr) = parse_dnsaddr(s) else { continue }
+                let (bare, named) = addr.split_peer()
+                let .Some(raw) = named else { continue }
+                let .Some(id) = (try p2p.peer.PeerId.from_bytes(raw)).ok() else { continue }
+                // An instance is one peer. The first address says which.
+                if who is .Some(w) && w != id { continue }
+                who = .Some(id)
+                if is_local(bare, d.cfg.loopback) && !got.contains(bare) { got.push(bare) }
+            }
+        }
+    }
+    let .Some(peer) = who else { return }
+    if peer == d.me || got.is_empty() { return }
+    remember(mut d, peer, got, ttl)
+}
+
+priv fn remember(mut d: Discovery, peer: p2p.peer.PeerId, got: [p2p.multi.Multiaddr], ttl_s: u32) {
+    let key = peer.to_bytes()
+    let old = d.seen.remove(key)
+    // Zero withdraws a record. RFC 6762 section 10.1 has it linger for a second.
+    let secs = std.num.max(std.num.min(ttl_s.to_u64(), MAX_TTL_S), 1)
+    let until = d.now_ns.saturating_add(secs * SECOND)
+    if old.is_none() {
+        if ttl_s == 0 || d.cfg.max_peers == 0 { return }
+        if d.seen.len() >= d.cfg.max_peers { forget_oldest(mut d) }
+    }
+    let now = d.now_ns
+    let s: Seen = old ?? Seen { peer: peer.clone(), addrs: [], heard_ns: now }
+    s.heard_ns = now
+    let gone: Vec<p2p.multi.Multiaddr> = []
+    let fresh: Vec<p2p.multi.Multiaddr> = []
+    for a in got {
+        let at = s.addrs.find_index { x => x.addr == a }
+        if at is .Some(i) {
+            s.addrs[i].until_ns = until
+            s.addrs[i].heard_ns = now
+        } else if ttl_s > 0 && d.cfg.max_addrs > 0 {
+            if s.addrs.len() >= d.cfg.max_addrs {
+                let oldest: u64 = 0
+                for i in 1..s.addrs.len() { if s.addrs[i].heard_ns < s.addrs[oldest].heard_ns { oldest = i } }
+                if s.addrs.try_remove(oldest) is .Some(x) { gone.push(x.addr) }
+            }
+            s.addrs.push(Heard { addr: a.clone(), until_ns: until, heard_ns: now })
+            fresh.push(a.clone())
+        }
+    }
+    d.expiry_ns = std.num.min(d.expiry_ns, until)
+    d.seen.insert(key, s)
+    if !gone.is_empty() { d.events.push_back(.Expired { peer: peer.clone(), addrs: gone }) }
+    if !fresh.is_empty() { d.events.push_back(.Found { peer: peer.clone(), addrs: fresh }) }
+}
+
+priv fn forget_oldest(mut d: Discovery) {
+    let since = std.u64.MAX
+    let key: Vec<u8> = []
+    d.seen.for_each { k, s =>
+        if s.heard_ns < since {
+            since = s.heard_ns
+            key = k.clone()
+        }
+    }
+    let .Some(s) = d.seen.remove(key) else { return }
+    d.events.push_back(.Expired { peer: s.peer.clone(), addrs: [a.addr.clone() for a in s.addrs] })
+}
+
+priv fn drop_expired(mut d: Discovery) {
+    let now = d.now_ns
+    let next = std.u64.MAX
+    for k in d.seen.keys() {
+        let .Some(s) = d.seen.remove(k) else { continue }
+        let gone: Vec<p2p.multi.Multiaddr> = [a.addr.clone() for a in s.addrs if now >= a.until_ns]
+        s.addrs.retain { a => now < a.until_ns }
+        for a in s.addrs { next = std.num.min(next, a.until_ns) }
+        if !gone.is_empty() { d.events.push_back(.Expired { peer: s.peer.clone(), addrs: gone }) }
+        if !s.addrs.is_empty() { d.seen.insert(k.clone(), s) }
+    }
+    d.expiry_ns = next
+}
+
+/// Everyone known right now, with the addresses that haven't expired.
+pub fn Discovery.peers(d: Discovery) -> Vec<(p2p.peer.PeerId, Vec<p2p.multi.Multiaddr>)> {
+    let out: Vec<(p2p.peer.PeerId, Vec<p2p.multi.Multiaddr>)> = []
+    d.seen.for_each { _, s => out.push((s.peer.clone(), [a.addr.clone() for a in s.addrs])) }
+    out
+}

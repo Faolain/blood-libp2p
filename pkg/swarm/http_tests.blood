@@ -1,0 +1,533 @@
+/// HTTP between nodes over the simulated network
+namespace p2p.swarm
+
+/// What an application has seen of one request, on either side
+priv struct HttpSeen { id: HttpId, what: str, headers: Vec<(str, str)>, server: Option<p2p.peer.PeerId>, body: std.bytes.Bytes, ended: bool, writable: u64, failed: Option<p2p.http.Fault> }
+
+/// A node with an application that serves `/echo` and reads all that comes
+pub struct HttpParty { n: Node, seen: Vec<HttpSeen>, w: Watch, reads: bool }
+
+priv const HTTP_ALL: u64 = 1_000_000
+
+priv fn http_party(n: u8, move cfg: HttpConfig, on: bool) -> HttpParty needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let p = HttpParty { n: sim_node(n, Limits {})?, seen: [], w: new_watch(), reads: true }
+    if on {
+        p.n.start_http(move cfg)
+        p.n.http_serve(p2p.http.Mount { protocol: "/echo", max_body: 2_000_000 })?
+    }
+    p
+}
+
+pub fn HttpParty.at(mut p: HttpParty, id: HttpId) -> u64 {
+    if p.seen.find_index({ s => s.id == id }) is .Some(i) { return i }
+    p.seen.push(HttpSeen { id, what: "", headers: [], server: .None, body: std.bytes.Bytes.new(), ended: false, writable: 0, failed: .None })
+    p.seen.len() - 1
+}
+
+pub fn HttpParty.turn(mut p: HttpParty) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error } { p.turn_for(0)? }
+
+/// Waits for that long if there is nothing to do.
+pub fn HttpParty.turn_for(mut p: HttpParty, wait_ns: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error } {
+    for i in 0..200 {
+        let .Some(e) = p.n.poll(.Some(if i == 0 { wait_ns } else { 0 }))? else { break }
+        let .Http(h) = e else {
+            if e is .Connected(c) { p.w.conns.push(c.conn) }
+            note(mut p.w.log, e)
+            continue
+        }
+        match h {
+            .Asked { id, request } => {
+                let i: u64 = p.at(id)
+                p.seen[i].what = "${request.method} ${request.path} ${request.query}"
+                p.seen[i].headers = request.headers.clone()
+                p.seen[i].server = request.peer.clone()
+            }
+            .Answered { id, status, headers, server } => {
+                let i: u64 = p.at(id)
+                assert p.seen[i].what.is_empty()
+                p.seen[i].what = "$status"
+                p.seen[i].headers = headers.clone()
+                p.seen[i].server = server.clone()
+            }
+            .Readable(id) => if p.reads {
+                let i: u64 = p.at(id)
+                while p.n.http_read(id, mut p.seen[i].body, 10_000)? > 0 {}
+            }
+            .Ended(id) => {
+                let i: u64 = p.at(id)
+                p.seen[i].ended = true
+            }
+            .Writable(id) => {
+                let i: u64 = p.at(id)
+                p.seen[i].writable += 1
+            }
+            .Failed { id, why } => {
+                let i: u64 = p.at(id)
+                p.seen[i].failed = .Some(why)
+            }
+        }
+    }
+    assert sound(p.n) == "ok"
+}
+
+priv fn http_settle(mut a: HttpParty, mut b: HttpParty) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error } {
+    for _ in 0..60 {
+        a.turn()?
+        b.turn()?
+        std.sim.Env.advance_ns(MS)
+    }
+}
+
+priv fn http_meet(mut a: HttpParty, mut b: HttpParty) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let at: p2p.multi.Multiaddr = b.n.listen(loopback()?)?
+    a.n.dial_peer(b.n.peer_id(), [at])?
+    http_settle(mut a, mut b)?
+    assert a.w.conns.len() == 1
+}
+
+priv fn http_end(mut a: HttpParty, mut b: HttpParty) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    assert a.n.http[0].calls.is_empty() && (b.n.http.is_empty() || b.n.http[0].calls.is_empty())
+    a.n.kill()
+    b.n.kill()
+}
+
+priv fn stream_count(n: Node) -> u64 {
+    let count: u64 = 0
+    for c in n.conns { count += c.live }
+    count
+}
+
+test "large bodies go both ways at once, in one piece and piece by piece" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (a, b): (HttpParty, HttpParty) = (http_party(1, HttpConfig {}, true)?, http_party(2, HttpConfig {}, true)?)
+        http_meet(mut a, mut b)?
+        let before: u64 = stream_count(a.n) + stream_count(b.n)
+        let d: Vec<u8> = [pattern(i) for i in 0..HTTP_ALL]
+        let whole: HttpId = a.n.http_ask(b.n.peer_id(), "/echo/x?y", HttpAsk { method: "POST", body: .Whole(d.clone()) })?
+        let pieces: HttpId = b.n.http_ask(a.n.peer_id(), "/echo", HttpAsk { method: "PUT", headers: [("X-A", "b")], body: .Pieces })?
+        let (up, down): (u64, u64) = (0, 0)
+        for _ in 0..300 {
+            if up < HTTP_ALL { up += b.n.http_write(pieces, d[up..std.num.min(HTTP_ALL, up + 200_000)])? }
+            http_settle(mut a, mut b)?
+            if up == HTTP_ALL { break }
+        }
+        b.n.http_finish(pieces)?
+        http_settle(mut a, mut b)?
+        let asked_b: u64 = b.seen.find_index({ s => s.what == "POST /x y" }) ?? 99
+        let asked_a: u64 = a.seen.find_index({ s => s.what == "PUT / " }) ?? 99
+        assert asked_a != 99 && asked_b != 99
+        for _ in 0..100 { http_settle(mut a, mut b)? }
+        assert b.seen[asked_b].ended && b.seen[asked_b].body.view_of() == d && b.seen[asked_b].server == .Some(a.n.peer_id())
+        assert a.seen[asked_a].ended && a.seen[asked_a].body.view_of() == d && p2p.h1.header(a.seen[asked_a].headers, "x-a") == .Some("b")
+        assert p2p.h1.header(b.seen[asked_b].headers, "host") == .Some(b.n.peer_id().to_label())
+        // The answers
+        b.n.http_answer(b.seen[asked_b].id, 200, [("X-B", "c")], .Whole(d.clone()))?
+        a.n.http_answer(a.seen[asked_a].id, 201, [], .Pieces)?
+        for _ in 0..300 {
+            if down == HTTP_ALL { break }
+            down += a.n.http_write(a.seen[asked_a].id, d[down..std.num.min(HTTP_ALL, down + 200_000)])?
+            http_settle(mut a, mut b)?
+        }
+        a.n.http_finish(a.seen[asked_a].id)?
+        for _ in 0..100 { http_settle(mut a, mut b)? }
+        let (ra, rb): (u64, u64) = (a.at(whole), b.at(pieces))
+        assert a.seen[ra].what == "200" && a.seen[ra].ended && a.seen[ra].body.view_of() == d && a.seen[ra].server == .Some(b.n.peer_id()) && p2p.h1.header(a.seen[ra].headers, "x-b") == .Some("c") && p2p.h1.header(a.seen[ra].headers, "date").is_some()
+        assert b.seen[rb].what == "201" && b.seen[rb].ended && b.seen[rb].body.view_of() == d && b.seen[rb].writable > 0
+        assert (try a.n.http_write(whole, b"x")) is .Err(.NoStream) && (try a.n.http_cancel(whole)) is .Err(.NoStream)
+        assert stream_count(a.n) + stream_count(b.n) == before
+        http_end(mut a, mut b)
+    }
+}
+
+test "what isn't there, what isn't allowed, and what nobody serves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (a, b): (HttpParty, HttpParty) = (http_party(1, HttpConfig {}, true)?, http_party(2, HttpConfig {}, true)?)
+        assert (try a.n.http_ask(b.n.peer_id(), "/", HttpAsk {})) is .Err(.NotConnected)
+        http_meet(mut a, mut b)?
+        let peer: p2p.peer.PeerId = b.n.peer_id()
+        for t in ["", "x", "/a b", "/\r\nHost: x"] { assert (try a.n.http_ask(peer, t, HttpAsk {})) is .Err(.Http(.BadHead)) }
+        assert (try a.n.http_serve(p2p.http.Mount { protocol: "/echo" })) is .Err(.Http(.BadMount))
+        let list: HttpId = a.n.http_ask(peer, p2p.http.WELL_KNOWN, HttpAsk {})?
+        let none: HttpId = a.n.http_ask(peer, "/nothing", HttpAsk {})?
+        let dots: HttpId = a.n.http_ask(peer, "/echo/../x", HttpAsk {})?
+        let much: HttpId = a.n.http_ask(peer, "/echo/", HttpAsk { method: "PUT", body: .Sized(2_000_001) })?
+        http_settle(mut a, mut b)?
+        assert a.seen[a.at(list)].what == "200" && p2p.http.read_listing(a.seen[a.at(list)].body) == [("/echo", "/echo/")]
+        assert a.seen[a.at(none)].what == "404" && a.seen[a.at(dots)].what == "400" && a.seen[a.at(much)].what == "413"
+        for s in a.seen { assert s.ended && s.failed is .None }
+        assert b.seen.is_empty()
+        b.n.http_unserve("/echo")
+        let gone: HttpId = a.n.http_ask(peer, "/echo", HttpAsk {})?
+        http_settle(mut a, mut b)?
+        assert a.seen[a.at(gone)].failed == .Some(.Closed)
+        http_end(mut a, mut b)
+        let off: HttpParty = http_party(3, HttpConfig {}, false)?
+        assert (try off.n.http_serve(p2p.http.Mount { protocol: "/x" })) is .Err(.NoHttp) && (try off.n.http_ask(peer, "/", HttpAsk {})) is .Err(.NoHttp)
+        off.n.kill()
+    }
+}
+
+test "a login on a stream, by an old token, and after that has run out" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (a, b): (HttpParty, HttpParty) = (http_party(1, HttpConfig {}, true)?, http_party(2, HttpConfig { token_s: 60, names: ["x.test"] }, true)?)
+        http_meet(mut a, mut b)?
+        let peer: p2p.peer.PeerId = b.n.peer_id()
+        for round in 0u64..3 {
+            if round == 2 {
+                std.sim.Env.advance_ns(61_000 * MS)
+                http_settle(mut a, mut b)?
+            }
+            for host in ["", "x.test"] {
+                let id: HttpId = a.n.http_ask(peer, "/echo/$round", HttpAsk { method: "POST", host: host.clone(), body: .Whole(std.bytes.of_str("hello")), login: true })?
+                http_settle(mut a, mut b)?
+                let last: u64 = b.seen.len() - 1
+                assert b.seen[last].what == "POST /$round " && b.seen[last].ended && b.seen[last].body.view_of() == b"hello" && b.seen[last].server == .Some(a.n.peer_id())
+                b.n.http_answer(b.seen[last].id, 200, [], .Whole(std.bytes.of_str("hi")))?
+                http_settle(mut a, mut b)?
+                let i: u64 = a.at(id)
+                assert a.seen[i].what == "200" && a.seen[i].body.view_of() == b"hi" && a.seen[i].server == .Some(b.n.peer_id()) && a.seen[i].ended && a.seen[i].failed is .None
+            }
+            assert a.n.http[0].tokens.len() == 2 && b.seen.len() == 2 * (round + 1)
+        }
+        // Piece by piece it has to wait for the server's proof.
+        let id: HttpId = a.n.http_ask(peer, "/echo", HttpAsk { method: "PUT", body: .Pieces, login: true })?
+        assert (try a.n.http_write(id, b"x")) is .Err(.NotReady) && (try a.n.http_finish(id)) is .Err(.NotReady)
+        http_settle(mut a, mut b)?
+        assert a.seen[a.at(id)].writable == 1 && a.n.http_write(id, b"later")? == 5
+        a.n.http_finish(id)?
+        http_settle(mut a, mut b)?
+        assert b.seen[6].body.view_of() == b"later" && b.seen[6].ended
+        b.n.http_answer(b.seen[6].id, 204, [], .None)?
+        // A name that the server doesn't go by
+        let other: HttpId = a.n.http_ask(peer, "/echo", HttpAsk { host: "evil.test", login: true })?
+        http_settle(mut a, mut b)?
+        assert a.seen[a.at(id)].what == "204" && a.seen[a.at(other)].what == "400"
+        http_end(mut a, mut b)
+    }
+}
+
+test "one peer can't have too many requests, nor keep one forever" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (a, b): (HttpParty, HttpParty) = (http_party(1, HttpConfig { limits: p2p.http.Limits { idle_ns: std.u64.MAX, total_ns: 0 } }, true)?, http_party(2, HttpConfig { per_peer: 4 }, true)?)
+        http_meet(mut a, mut b)?
+        for _ in 0..6 { let _ = a.n.http_ask(b.n.peer_id(), "/echo", HttpAsk {})? }
+        http_settle(mut a, mut b)?
+        let failed: u64 = 0
+        for s in a.seen { if s.failed is .Some(_) { failed += 1 } }
+        assert b.seen.len() == 4 && failed == 2
+        // The application never answers.
+        for _ in 0..11 {
+            std.sim.Env.advance_ns(60_000 * MS)
+            http_settle(mut a, mut b)?
+        }
+        for s in b.seen { assert s.failed == .Some(.TimedOut) }
+        for s in a.seen { assert s.failed == .Some(.Closed) }
+        // Half a head
+        let raw: StreamId = a.n.open_stream(b.n.peer_id(), [p2p.http.PROTOCOL])?
+        http_settle(mut a, mut b)?
+        let _ = a.n.write(raw, b"GET / HTTP/1.1\r\nHost:")?
+        http_settle(mut a, mut b)?
+        assert b.n.http[0].calls.len() == 1
+        std.sim.Env.advance_ns(10_000 * MS)
+        http_settle(mut a, mut b)?
+        assert b.n.http[0].calls.is_empty() && a.w.log[a.w.log.len() - 1] == "reset" && b.seen.len() == 4
+        http_end(mut a, mut b)
+    }
+}
+
+test "both sides hear of it when the other one is gone" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (a, b): (HttpParty, HttpParty) = (http_party(1, HttpConfig {}, true)?, http_party(2, HttpConfig {}, true)?)
+        http_meet(mut a, mut b)?
+        let peer: p2p.peer.PeerId = b.n.peer_id()
+        let one: HttpId = a.n.http_ask(peer, "/echo/1", HttpAsk { method: "PUT", body: .Pieces })?
+        let two: HttpId = a.n.http_ask(peer, "/echo/2", HttpAsk {})?
+        http_settle(mut a, mut b)?
+        assert b.seen[0].what == "PUT /1 " && b.seen[1].what == "GET /2 "
+        a.n.http_cancel(one)?
+        b.n.http_answer(b.seen[1].id, 200, [], .Pieces)?
+        assert b.n.http_write(b.seen[1].id, b"abc")? == 3
+        http_settle(mut a, mut b)?
+        assert b.seen[0].failed == .Some(.Closed) && a.seen[a.at(two)].body.view_of() == b"abc"
+        // An answer that breaks off isn't an answer.
+        b.n.http_cancel(b.seen[1].id)?
+        http_settle(mut a, mut b)?
+        assert a.seen[a.at(two)].failed == .Some(.Closed) && !a.seen[a.at(two)].ended
+        let three: HttpId = a.n.http_ask(peer, "/echo/3", HttpAsk {})?
+        http_settle(mut a, mut b)?
+        a.n.disconnect(a.w.conns[0])?
+        http_settle(mut a, mut b)?
+        assert a.seen[a.at(three)].failed == .Some(.Closed) && b.seen[2].failed == .Some(.Closed)
+        http_end(mut a, mut b)
+    }
+}
+
+test "a body that nobody reads waits at the sender" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (a, b): (HttpParty, HttpParty) = (http_party(1, HttpConfig {}, true)?, http_party(2, HttpConfig {}, true)?)
+        http_meet(mut a, mut b)?
+        b.reads = false
+        let id: HttpId = a.n.http_ask(b.n.peer_id(), "/echo", HttpAsk { method: "PUT", body: .Whole([1u8; 1_000_000].to_vec()) })?
+        for _ in 0..5 { http_settle(mut a, mut b)? }
+        assert b.seen.len() == 1 && b.n.used < 300_000
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..200 {
+            while b.n.http_read(b.seen[0].id, mut got, 5000)? > 0 {}
+            http_settle(mut a, mut b)?
+            if b.seen[0].ended { break }
+        }
+        assert got.len() == 1_000_000
+        b.n.http_answer(b.seen[0].id, 200, [], .None)?
+        http_settle(mut a, mut b)?
+        assert a.seen[a.at(id)].ended
+        http_end(mut a, mut b)
+    }
+}
+
+/// A client, and a web server for `x.test` and `localhost`, over real sockets
+priv fn web_parties(cfg: HttpConfig) -> (HttpParty, HttpParty, u16) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError, tls.Error, tls.CertWriteError } {
+    let (a, b): (HttpParty, HttpParty) = (http_party(1, HttpConfig {}, true)?, http_party(2, cfg.clone(), true)?)
+    a.n.cfg.web_roots = test_roots()?
+    b.n.http_serve(p2p.http.Mount { protocol: "/private", who: .Peers })?
+    b.n.serve_wss(chain_for("localhost", LATE_S)?, tls.p256_pkcs8_pem(LEAF_KEY)?)?
+    let at: p2p.multi.Multiaddr = b.n.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/tls/http")?)?
+    // Peers would try to dial it.
+    assert b.n.addresses().is_empty()
+    (a, b, at.port() ?? 0)
+}
+
+priv fn web_turns(mut a: HttpParty, mut b: HttpParty, times: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error } {
+    for _ in 0..times {
+        a.turn_for(MS / 10)?
+        b.turn()?
+    }
+}
+
+priv fn place_at(text: str) -> p2p.http.Place { p2p.http.Place.parse(text) ?? p2p.http.Place { addr: p2p.multi.Multiaddr.empty(), target: "" } }
+
+test "the same over HTTPS, with a login where it takes one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (HttpParty, HttpParty, u16) = web_parties(HttpConfig { names: ["localhost"] })?
+        let d: Vec<u8> = [pattern(i) for i in 0..HTTP_ALL]
+        let up: HttpId = a.n.http_ask_at(place_at("/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/http-path/echo%2Fx"), HttpAsk { method: "POST", body: .Whole(d.clone()) })?
+        for _ in 0..2000 {
+            web_turns(mut a, mut b, 1)?
+            if b.seen.any({ s => s.ended }) { break }
+        }
+        assert b.seen.len() == 1 && b.seen[0].body.view_of() == d && b.seen[0].server is .None && p2p.h1.header(b.seen[0].headers, "host") == .Some("localhost:$port")
+        b.n.http_answer(b.seen[0].id, 200, [], .Whole(d.clone()))?
+        for _ in 0..2000 {
+            web_turns(mut a, mut b, 1)?
+            if a.seen.any({ s => s.ended }) { break }
+        }
+        assert a.seen[a.at(up)].body.view_of() == d && a.seen[a.at(up)].server is .None && a.seen[a.at(up)].what == "200"
+        // With the server's ID in the address, it has to prove that, and so do we.
+        for round in 1u64..=2 {
+            let private: HttpId = a.n.http_ask_at(place_at("/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/p2p/${b.n.peer_id().to_text()}/http-path/private"), HttpAsk {})?
+            for _ in 0..1000 {
+                web_turns(mut a, mut b, 1)?
+                if b.seen.len() == 1 + round { break }
+            }
+            assert b.seen.len() == 1 + round && b.seen[round].what == "GET / " && b.seen[round].server == .Some(a.n.peer_id())
+            b.n.http_answer(b.seen[round].id, 200, [], .Pieces)?
+            let _ = b.n.http_write(b.seen[round].id, b"yes")?
+            b.n.http_finish(b.seen[round].id)?
+            web_turns(mut a, mut b, 100)?
+            assert a.seen[a.at(private)].server == .Some(b.n.peer_id()) && a.seen[a.at(private)].body.view_of() == b"yes" && a.seen[a.at(private)].ended && a.n.http[0].tokens.len() == 1
+        }
+        let other: str = p2p.peer.Keypair.ed25519(test_seed(9)).peer_id().to_text()
+        let wrong: HttpId = a.n.http_ask_at(place_at("/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/p2p/$other/http-path/private"), HttpAsk {})?
+        let no: HttpId = a.n.http_ask_at(place_at("/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/http-path/private"), HttpAsk {})?
+        web_turns(mut a, mut b, 300)?
+        assert a.seen[a.at(wrong)].failed == .Some(.Unproven) && a.seen[a.at(no)].what == "401" && b.seen.len() == 3
+        assert a.n.webs.is_empty()
+        for _ in 0..3000 {
+            if b.n.webs.is_empty() { break }
+            web_turns(mut a, mut b, 1)?
+        }
+        assert b.n.webs.is_empty()
+        http_end(mut a, mut b)
+    }
+}
+
+test "what waits to be encrypted goes out too when the socket takes all that is before it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (HttpParty, HttpParty, u16) = web_parties(HttpConfig { names: ["localhost"] })?
+        let d: Vec<u8> = [pattern(i) for i in 0..150_000]
+        let id: HttpId = a.n.http_ask_at(place_at("/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/http-path/echo"), HttpAsk { method: "POST", body: .Sized(150_000) })?
+        for _ in 0..1000 {
+            web_turns(mut a, mut b, 1)?
+            if b.seen.len() == 1 { break }
+        }
+        // As if the socket had been full for a while
+        let up: u64 = 0
+        while a.n.webs[0].wire_tx.pending() < WEB_BACKLOG {
+            up += a.n.http_write(id, d[up..])?
+            SockCalls.wss_seal(a.n.webs[0].tls, a.n.webs[0].tx, mut a.n.webs[0].wire_tx.data)?
+            a.n.webs[0].tx.clear()
+        }
+        up += a.n.http_write(id, d[up..])?
+        assert up > WEB_BACKLOG && !a.n.webs[0].tx.is_empty()
+        web_turns(mut a, mut b, 300)?
+        assert b.seen[0].body.len() == up
+        a.n.http_cancel(id)?
+        web_turns(mut a, mut b, 100)?
+        assert b.seen[0].failed.is_some()
+        http_end(mut a, mut b)
+    }
+}
+
+/// Runs `a` against a web server that says yes to whatever it is asked, and answers all that it was sent.
+priv fn yes_to_all(mut a: HttpParty, listener: i32, own: u64) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, WssFault } {
+    let (f, all): (Far, str) = (far(-1, 0), "")
+    for _ in 0..600 {
+        a.turn_for(MS / 10)?
+        if f.fd < 0 {
+            if sock_accept(listener) is .Got(fd) { f = far(fd, own) }
+            continue
+        }
+        far_turn(mut f, 4096)
+        let text: str = std.text.from_utf8_lossy(f.got)
+        if !text.contains("\r\n\r\n") { continue }
+        // A body would come with the head.
+        for _ in 0..20 { far_turn(mut f, 4096) }
+        all.push(std.text.from_utf8_lossy(f.got))
+        far_say(mut f, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+        SockCalls.wss_close(f.tls, mut f.tx.data)
+        far_turn(mut f, 4096)
+        sock_close(f.fd)
+        f = far(-1, 0)
+    }
+    all
+}
+
+test "an old login doesn't prove who a web server is" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (HttpParty, HttpParty, u16) = web_parties(HttpConfig { names: ["localhost"] })?
+        let at: str = "/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http"
+        let named: str = "$at/p2p/${b.n.peer_id().to_text()}/http-path/private"
+        let first: HttpId = a.n.http_ask_at(place_at(named), HttpAsk { method: "POST", body: .Whole(b"one".to_vec()) })?
+        web_turns(mut a, mut b, 200)?
+        b.n.http_answer(b.seen[0].id, 200, [], .None)?
+        web_turns(mut a, mut b, 100)?
+        assert a.seen[a.at(first)].server == .Some(b.n.peer_id()) && a.n.http[0].tokens.len() == 1
+        // Somebody else has the name now, with a good certificate.
+        b.n.kill()
+        let own: u64 = own_for("localhost", LATE_S)?
+        let listener: i32 = sock_listen(std.sys.SocketAddr.localhost(port), false)?
+        let second: HttpId = a.n.http_ask_at(place_at(named), HttpAsk { method: "POST", body: .Whole(b"secret".to_vec()) })?
+        let sent: str = yes_to_all(mut a, listener, own)?
+        assert a.seen[a.at(second)].failed.is_some() && sent.contains("challenge-server") && !sent.contains("bearer") && !sent.contains("secret")
+        // Without the peer in the address the certificate is all there is, and we don't say more than that.
+        let any: HttpId = a.n.http_ask_at(place_at("$at/http-path/private"), HttpAsk { login: true })?
+        sent = yes_to_all(mut a, listener, own)?
+        assert sent.contains("bearer") && a.seen[a.at(any)].what == "200" && a.seen[a.at(any)].server is .None
+        sock_close(listener)
+        a.n.kill()
+    }
+}
+
+test "whoever waits for a web server hears of it when the node stops" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (HttpParty, HttpParty, u16) = web_parties(HttpConfig { names: ["localhost"] })?
+        let id: HttpId = a.n.http_ask_at(place_at("/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/http-path/echo"), HttpAsk {})?
+        web_turns(mut a, mut b, 200)?
+        assert b.seen.len() == 1
+        a.n.shutdown()
+        b.n.shutdown()
+        web_turns(mut a, mut b, 50)?
+        assert a.seen[a.at(id)].failed == .Some(.Closed) && b.seen[0].failed == .Some(.Closed)
+        http_end(mut a, mut b)
+    }
+}
+
+test "a web server that isn't who it should be isn't told anything" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (HttpParty, HttpParty, u16) = web_parties(HttpConfig {})?
+        for bad in ["/ip4/127.0.0.1/tcp/$port/http", "/ip4/127.0.0.1/tcp/$port", "/ip4/127.0.0.1/tcp/$port/tls/ws"] { assert (try a.n.http_ask_at(place_at(bad), HttpAsk {})) is .Err(.BadAddress) }
+        let name: HttpId = a.n.http_ask_at(place_at("https://127.0.0.1:$port/echo"), HttpAsk {})?
+        let gone: HttpId = a.n.http_ask_at(place_at("https://127.0.0.1:1/echo"), HttpAsk {})?
+        web_turns(mut a, mut b, 200)?
+        assert a.seen[a.at(name)].failed == .Some(.Untrusted) && a.seen[a.at(gone)].failed == .Some(.Closed)
+        a.n.cfg.web_roots = .None
+        a.n.wss_roots = 0
+        let none: HttpId = a.n.http_ask_at(place_at("https://127.0.0.1:$port/echo"), HttpAsk {})?
+        web_turns(mut a, mut b, 200)?
+        assert a.seen[a.at(none)].failed == .Some(.Untrusted) && b.seen.is_empty()
+        // We aren't called `localhost` here, so nobody can log in under that name.
+        a.n.cfg.web_roots = test_roots()?
+        let door: HttpId = a.n.http_ask_at(place_at("/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/http-path/private"), HttpAsk { login: true })?
+        web_turns(mut a, mut b, 200)?
+        assert a.seen[a.at(door)].what == "400" && b.seen.is_empty()
+        http_end(mut a, mut b)
+    }
+}
+
+test "strangers can't hold more connections than there are places, nor hold them for long" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (HttpParty, HttpParty, u16) = web_parties(HttpConfig { web: 3, limits: p2p.http.Limits { head_ns: 300 * MS } })?
+        let silent: Vec<i32> = []
+        for _ in 0..5 {
+            silent.push(match move std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))? {
+                .Connected { fd } => std.os.into_raw(move fd)
+                .InProgress { fd } => std.os.into_raw(move fd)
+            })
+        }
+        let most: u64 = 0
+        for _ in 0..50 {
+            b.turn_for(MS)?
+            most = std.num.max(most, b.n.webs.len())
+        }
+        assert most == 3
+        for _ in 0..1000 {
+            if b.n.webs.is_empty() { break }
+            b.turn_for(MS)?
+        }
+        assert b.n.webs.is_empty() && b.n.http[0].calls.is_empty() && b.seen.is_empty()
+        for fd in silent { sock_close(fd) }
+        http_end(mut a, mut b)
+    }
+}
+
+/// How a client of ours takes this answer from a server that then closes its connection, with a goodbye or without
+priv fn web_fate(text: str, goodbye: bool) -> HttpSeen needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, WssFault, tls.Error, tls.CertWriteError, tls.ServerConfigError } {
+    let own: u64 = own_for("127.0.0.1", LATE_S)?
+    let listener: i32 = sock_listen(std.sys.SocketAddr.localhost(0), false)?
+    let a: HttpParty = http_party(1, HttpConfig {}, true)?
+    a.n.cfg.web_roots = test_roots()?
+    let _ = a.n.http_ask_at(place_at("https://127.0.0.1:${sock_port(listener)?}/x"), HttpAsk {})?
+    let (f, told): (Far, bool) = (far(-1, 0), false)
+    for _ in 0..3000 {
+        a.turn_for(MS / 10)?
+        if f.fd < 0 {
+            if sock_accept(listener) is .Got(fd) { f = far(fd, own) }
+            continue
+        }
+        if !told { far_turn(mut f, 4096) }
+        if !told && std.text.from_utf8_lossy(f.got).contains("\r\n\r\n") {
+            far_say(mut f, std.bytes.of_str(text))?
+            if goodbye {
+                SockCalls.wss_close(f.tls, mut f.tx.data)
+                far_turn(mut f, 4096)
+            }
+            sock_close(f.fd)
+            told = true
+        }
+        if a.seen.any({ s => s.ended || s.failed.is_some() }) { break }
+    }
+    assert a.n.webs.len() <= 1 && told && a.seen.len() == 1
+    a.n.kill()
+    sock_close(listener)
+    let out: HttpSeen = a.seen.remove(0) catch { _ => { assert false } }
+    out
+}
+
+test "an answer over HTTPS that somebody cuts off isn't taken for a whole one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let head: str = "HTTP/1.1 200 OK\r\n"
+        for a in [("${head}\r\nabc", true, true), ("${head}\r\nabc", false, false), ("${head}Content-Length: 3\r\n\r\nabc", false, true), ("${head}Content-Length: 4\r\n\r\nabc", true, false)] {
+            let s: HttpSeen = web_fate(a.0, a.1)?
+            assert s.ended == a.2 && s.failed.is_some() != a.2 && s.body.view_of() == b"abc"
+        }
+    }
+}

@@ -1,0 +1,45 @@
+#!/bin/sh
+# Run a blood verb on some packages in a private mirror of the workspace, so a
+# half-edited sibling package cannot break the run. Mirrors only the named
+# packages and their p2p.* dependencies.
+#   tools/iso AGENT VERB pkg/NAME [pkg/NAME...] [-- extra blood args]
+set -eu
+[ $# -ge 3 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+agent=$1 verb=$2; shift 2
+case "$agent" in *[!A-Za-z0-9_-]*|'') echo "bad agent name" >&2; exit 2;; esac
+iso="${ISO_ROOT:-${TMPDIR:-/tmp}/blood-libp2p-iso}/$agent"
+mkdir -p "$iso/pkg"
+targets=''
+while [ $# -gt 0 ]; do
+  [ "$1" = -- ] && { shift; break; }
+  targets="$targets ${1%/}"; shift
+done
+todo=$targets seen=''
+while [ -n "$todo" ]; do
+  next=''
+  for p in $todo; do
+    case " $seen " in *" $p "*) continue;; esac
+    seen="$seen $p"
+    [ -f "$root/$p/package.blood" ] || { echo "no $p/package.blood" >&2; exit 2; }
+    for d in $(sed 's://.*$::' "$root/$p/package.blood" | grep -oE 'name: *"p2p\.[a-z0-9_]+"' | sed -E 's/.*"p2p\.([a-z0-9_]+)"/\1/'); do
+      [ "pkg/$d" = "$p" ] || next="$next pkg/$d"
+    done
+  done
+  todo=$next
+done
+for old in "$iso"/pkg/*; do
+  [ -d "$old" ] || continue
+  case " $seen " in *" pkg/${old##*/} "*) ;; *) rm -rf "$old";; esac
+done
+for p in $seen; do rsync -a --delete --exclude .blood "$root/$p/" "$iso/$p/"; done
+cmp -s "$root/workspace.blood" "$iso/workspace.blood" || cp "$root/workspace.blood" "$iso/workspace.blood"
+[ -z "${ISO_MIRROR_ONLY:-}" ] || { printf '%s\n' "$iso"; exit 0; }
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS="${BLOOD_JOBS:-2}"
+cd "$iso"
+sum=$(cat workspace.blood pkg/*/package.blood | cksum)
+if [ ! -f package.lock ] || [ "$sum" != "$(cat .locksum 2>/dev/null)" ]; then
+  blood pkg lock >&2; printf '%s' "$sum" > .locksum
+fi
+# shellcheck disable=SC2086
+exec blood "$verb" $targets "$@"

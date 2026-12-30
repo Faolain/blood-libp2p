@@ -1,0 +1,116 @@
+/// XSalsa20, from "Extending the Salsa20 nonce" (https://cr.yp.to/snuffle/xsalsa-20110204.pdf).
+/// `std.crypto` has only the eight-round core inside scrypt, so the cipher is written here.
+///
+/// It branches and indexes on public lengths only.
+namespace p2p.pnet
+
+@overflow(wrap) @inline(always)
+priv fn quarter(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] = x[b] ^ (x[a] + x[d]).rotate_left(7)
+    x[c] = x[c] ^ (x[b] + x[a]).rotate_left(9)
+    x[d] = x[d] ^ (x[c] + x[b]).rotate_left(13)
+    x[a] = x[a] ^ (x[d] + x[c]).rotate_left(18)
+}
+
+/// The twenty rounds, without the final addition.
+priv fn rounds(mut x: [u32; 16]) {
+    for _i in 0..10 {
+        quarter(mut x, 0, 4, 8, 12)
+        quarter(mut x, 5, 9, 13, 1)
+        quarter(mut x, 10, 14, 2, 6)
+        quarter(mut x, 15, 3, 7, 11)
+        quarter(mut x, 0, 1, 2, 3)
+        quarter(mut x, 5, 6, 7, 4)
+        quarter(mut x, 10, 11, 8, 9)
+        quarter(mut x, 15, 12, 13, 14)
+    }
+}
+
+/// Lays out "expand 32-byte k", the key and 16 bytes of input as the Salsa20 matrix.
+priv fn matrix(key: [u8; 32], input: [u8; 16], mut x: [u32; 16]) {
+    x[0] = 0x61707865
+    x[5] = 0x3320646e
+    x[10] = 0x79622d32
+    x[15] = 0x6b206574
+    for i in 0..4 {
+        x[1 + i] = std.bytes.load_u32_le(key, 4 * i)
+        x[11 + i] = std.bytes.load_u32_le(key, 16 + 4 * i)
+        x[6 + i] = std.bytes.load_u32_le(input, 4 * i)
+    }
+}
+
+/// Derives the Salsa20 key for the first 16 nonce bytes.
+priv fn hsalsa20(key: [u8; 32], input: [u8; 16], mut out: [u8; 32]) {
+    let x: [u32; 16] = [0; 16]
+    defer std.mem.volatile_zero_slice(mut x)
+    matrix(key, input, mut x)
+    rounds(mut x)
+    for i in 0..4 {
+        std.bytes.store_u32_le_slice(mut out, 4 * i, x[5 * i])
+        std.bytes.store_u32_le_slice(mut out, 16 + 4 * i, x[6 + i])
+    }
+}
+
+/// A Salsa20 or XSalsa20 keystream that carries on where the last call stopped.
+pub struct Stream {
+    priv state: [u32; 16]
+    priv block: [u8; 64]
+    /// Bytes of `block` already used; 64 means a new block is due.
+    priv used: u64
+}
+
+fn Stream.blank() -> Stream { Stream { state: [0; 16], block: [0; 64], used: 64 } }
+
+/// Plain Salsa20 with a 32-byte key and an 8-byte nonce.
+fn Stream.salsa20(key: [u8; 32], nonce: [u8; 8]) -> Stream {
+    let input: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut input, nonce)
+    let s = Stream.blank()
+    matrix(key, input, mut s.state)
+    s
+}
+
+pub fn Stream.xsalsa20(key: [u8; 32], nonce: [u8; 24]) -> Stream {
+    let subkey: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut subkey)
+    let head: [u8; 16] = [0; 16]
+    let tail: [u8; 8] = [0; 8]
+    for i in 0..16 { head[i] = nonce[i] }
+    for i in 0..8 { tail[i] = nonce[16 + i] }
+    hsalsa20(key, head, mut subkey)
+    Stream.salsa20(subkey, tail)
+}
+
+@overflow(wrap)
+priv fn next_block(mut s: Stream) {
+    let x: [u32; 16] = s.state
+    defer std.mem.volatile_zero_slice(mut x)
+    rounds(mut x)
+    for i in 0..16 { std.bytes.store_u32_le_slice(mut s.block, 4 * i, x[i] + s.state[i]) }
+    // A 64-bit block counter: 2^70 bytes, more than any connection carries.
+    s.state[8] += 1
+    if s.state[8] == 0 { s.state[9] += 1 }
+    s.used = 0
+}
+
+/// Appends `data` XORed with the next `data.len()` keystream bytes. Encrypts and decrypts.
+pub fn Stream.apply(mut s: Stream, data: [u8], mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_bytes(data)
+    let dst = out.slice_mut(start, start + data.len())
+    let at: u64 = 0
+    while at < data.len() {
+        if s.used == 64 { next_block(mut s) }
+        let n = std.num.min(64 - s.used, data.len() - at)
+        for i in 0..n { dst[at + i] = data[at + i] ^ s.block[s.used + i] }
+        s.used += n
+        at += n
+    }
+}
+
+/// Overwrites the key and any unused keystream. The stream must not be used afterwards.
+pub fn Stream.wipe(mut s: Stream) {
+    std.mem.volatile_zero_slice(mut s.state)
+    std.mem.volatile_zero(mut s.block)
+    s.used = 64
+}

@@ -1,0 +1,179 @@
+/// `/perf/1.0.0`: send some bytes, ask for some back, and time both. Spec: `perf/perf.md`.
+/// A listener does whatever work it is asked for, so offer this protocol only to peers you trust.
+namespace p2p.proto.perf
+
+pub const PROTOCOL: str = "/perf/1.0.0"
+
+/// rust-libp2p gives a run five minutes.
+pub const TIMEOUT_NS: u64 = 300_000_000_000
+
+/// Tops `tx` up to `p2p.proto.MAX_PENDING` with zeros, at most `left` of them.
+priv fn fill(mut tx: std.bytes.Bytes, left: u64) -> u64 {
+    let n: u64 = std.num.min(left, p2p.proto.MAX_PENDING.saturating_sub(tx.len()))
+    tx.resize(tx.len() + n, 0)
+    n
+}
+
+@derive(Copy, Eq, Show)
+pub struct Report {
+    pub uploaded: u64
+    pub downloaded: u64
+    /// From the start until the last byte went into `tx`, and from there to the end of the stream.
+    pub upload_ns: u64
+    pub download_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Finished(Report)
+    Failed(p2p.proto.Error)
+}
+
+/// The side that opened the stream. Call `receive` as `tx` drains: that is what sends the rest.
+pub struct Client {
+    priv upload: u64
+    priv download: u64
+    priv sent: u64 = 0
+    priv got: u64 = 0
+    priv start_ns: u64
+    priv turn_ns: u64
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+/// Uploads `upload` bytes and asks for `download` bytes back.
+pub fn Client.start(upload: u64, download: u64, mut tx: std.bytes.Bytes, now_ns: u64, timeout_ns: u64) -> Client {
+    // js-libp2p's listener reads the number from the first chunk it gets, so send it in one piece.
+    tx.push_u64_be(download)
+    let c = Client { upload, download, start_ns: now_ns, turn_ns: now_ns, link: p2p.proto.Link.within(now_ns, timeout_ns) }
+    Client.push(mut c, mut tx, now_ns)
+    c
+}
+
+priv fn Client.push(mut c: Client, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if !(c.link.next is .Open) { return }
+    c.sent += fill(mut tx, c.upload - c.sent)
+    if c.sent == c.upload {
+        c.turn_ns = now_ns
+        c.link.next = .CloseWrite
+    }
+}
+
+pub fn Client.receive(mut c: Client, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if !c.link.live() { return }
+    Client.push(mut c, mut tx, now_ns)
+    let n: u64 = rx.len()
+    rx.clear()
+    if n > c.download - c.got { return Client.fail_with(mut c, .TooLarge) }
+    c.got += n
+    if c.got == c.download && c.link.next is .CloseWrite && c.download > 0 { Client.finish(mut c, now_ns) }
+}
+
+/// Fine only when every byte came.
+pub fn Client.remote_closed(mut c: Client, now_ns: u64) {
+    if !c.link.live() { return }
+    if c.sent < c.upload || c.got < c.download { return Client.fail_with(mut c, .Closed) }
+    Client.finish(mut c, now_ns)
+}
+
+priv fn Client.finish(mut c: Client, now_ns: u64) {
+    c.link.next = .Done
+    c.events.push_back(.Finished(Report {
+        uploaded: c.sent
+        downloaded: c.got
+        upload_ns: c.turn_ns.saturating_sub(c.start_ns)
+        download_ns: now_ns.saturating_sub(c.turn_ns)
+    }))
+}
+
+pub fn Client.expired(mut c: Client, now_ns: u64) -> bool {
+    if !c.link.overdue(now_ns) { return false }
+    Client.fail_with(mut c, .TimedOut)
+    true
+}
+
+pub fn Client.deadline(c: Client) -> u64 { c.link.deadline }
+
+pub fn Client.next(c: Client) -> p2p.proto.Next { c.link.next }
+
+pub fn Client.poll(mut c: Client) -> Option<Event> { c.events.pop_front() }
+
+priv fn Client.fail_with(mut c: Client, e: p2p.proto.Error) {
+    c.link.next = .Reset
+    c.events.push_back(.Failed(e))
+}
+
+/// The side that accepted the stream. Once the dialer has closed its side, call `receive` as `tx`
+/// drains, until `next` is `Done`.
+pub struct Server {
+    priv max_download: u64
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv asked: u64 = 0
+    priv got: u64 = 0
+    priv sent: u64 = 0
+    priv sending: bool = false
+    priv start_ns: u64
+    priv turn_ns: u64
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+/// Resets the stream when it is asked for more than `max_download` bytes.
+pub fn Server.new(max_download: u64, now_ns: u64, timeout_ns: u64) -> Server {
+    Server { max_download, start_ns: now_ns, turn_ns: now_ns, link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+pub fn Server.receive(mut s: Server, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if !s.link.live() { return }
+    if s.sending {
+        rx.clear()
+        s.sent += fill(mut tx, s.asked - s.sent)
+        if s.sent == s.asked { Server.finish(mut s, now_ns) }
+        return
+    }
+    let take: u64 = std.num.min(8 - s.head.len(), rx.len())
+    if take > 0 {
+        s.head.push_bytes(rx.view_range(0, take))
+        if s.head.len() == 8 {
+            s.asked = std.bytes.load_u64_be(s.head, 0)
+            if s.asked > s.max_download { return Server.fail_with(mut s, .TooLarge) }
+        }
+    }
+    s.got = s.got.saturating_add(rx.len() - take)
+    rx.clear()
+}
+
+/// The upload is over: the download starts with the next `receive`.
+pub fn Server.remote_closed(mut s: Server, now_ns: u64) {
+    if !s.link.live() || s.sending { return }
+    if s.head.len() < 8 { return Server.fail_with(mut s, .Closed) }
+    s.sending = true
+    s.turn_ns = now_ns
+}
+
+priv fn Server.finish(mut s: Server, now_ns: u64) {
+    s.link.next = .Done
+    s.events.push_back(.Finished(Report {
+        uploaded: s.got
+        downloaded: s.sent
+        upload_ns: s.turn_ns.saturating_sub(s.start_ns)
+        download_ns: now_ns.saturating_sub(s.turn_ns)
+    }))
+}
+
+pub fn Server.expired(mut s: Server, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    Server.fail_with(mut s, .TimedOut)
+    true
+}
+
+pub fn Server.deadline(s: Server) -> u64 { s.link.deadline }
+
+pub fn Server.next(s: Server) -> p2p.proto.Next { s.link.next }
+
+pub fn Server.poll(mut s: Server) -> Option<Event> { s.events.pop_front() }
+
+priv fn Server.fail_with(mut s: Server, e: p2p.proto.Error) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}

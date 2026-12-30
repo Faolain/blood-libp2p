@@ -1,0 +1,301 @@
+/// `/libp2p/dcutr`: two peers joined by a relay agree on a moment to dial each other directly.
+/// Spec: `relay/DCUtR.md`, which calls the peer that was dialed through the relay B, and the one
+/// that dialed A. B leads.
+namespace p2p.proto.dcutr
+
+pub const PROTOCOL: str = "/libp2p/dcutr"
+
+pub const MAX_MESSAGE: u64 = 4_096
+
+/// The first try and two more.
+pub const MAX_ATTEMPTS: u64 = 3
+
+/// How long the exchange on one stream may take. go-libp2p allows a minute.
+pub const TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Addresses dialed for one peer. The specification sets no limit.
+pub const MAX_ADDRS: u64 = 16
+
+priv const CONNECT: i32 = 100
+priv const SYNC: i32 = 300
+
+/// Who acts as the dialer in the handshakes on the new connection, whoever's SYN came first.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// A
+    Dialer
+    /// B
+    Listener
+}
+
+/// Dial all of `addrs` at `at_ns`, from the port we listen on.
+@derive(Eq)
+pub struct Punch {
+    pub addrs: Vec<p2p.multi.Multiaddr>
+    pub at_ns: u64
+    pub role: Role
+    /// Measured over the relay: B's first message to the answer, or A's answer to the SYNC.
+    pub rtt_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    Stream(p2p.proto.Error)
+    /// The connection isn't relayed, or the wrong side opened the stream.
+    WrongSide
+    /// We have no address to offer.
+    NoOwnAddress
+    /// The peer offered nothing that our dial policy allows.
+    NoPeerAddress
+}
+
+pub enum Event {
+    Punch(Punch)
+    Failed(Failure)
+}
+
+priv struct Message {
+    kind: i32 = 0
+    addrs: Vec<Vec<u8>> = []
+}
+
+priv fn encode(m: Message) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_enum_i32(1, m.kind)
+    for a in m.addrs { w.present_bytes(2, a) }
+    w.finish()
+}
+
+priv fn decode(data: [u8]) -> Message fails { proto.Error } {
+    let m: Message = Message {}
+    let r = proto.Reader.new(data, p2p.proto.wire_options(MAX_MESSAGE))?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => m.kind = r.enum_i32(data, f)?
+            2 => m.addrs.push(r.bytes(data, f)?)
+            _ => {}
+        }
+    }
+    m
+}
+
+priv fn next_message(mut rx: std.bytes.Bytes) -> Option<Message> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, MAX_MESSAGE)? else { return .None }
+    .Some(decode(body) catch { proto.Error { .. } => fail .BadMessage })
+}
+
+/// Our addresses as the peer may use them: not relayed, at most `MAX_ADDRS`, and within the
+/// largest message.
+priv fn offer(own: Vec<p2p.multi.Multiaddr>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    for a in own {
+        if p2p.proto.addr.is_relayed(a) { continue }
+        let raw: Vec<u8> = a.to_bytes()
+        size += raw.len() + 3
+        if out.len() == MAX_ADDRS || size > MAX_MESSAGE - 16 { break }
+        out.push(raw)
+    }
+    out
+}
+
+/// What both sides know before they start.
+pub struct Setup {
+    pub peer: p2p.peer.PeerId
+    /// Where the peer might reach us: public addresses, as observed by others.
+    pub own_addrs: Vec<p2p.multi.Multiaddr>
+    pub policy: p2p.proto.addr.DialPolicy
+    /// The connection that carries the stream goes through a relay.
+    pub relayed: bool
+    /// We dialed that connection.
+    pub outbound: bool
+    pub timeout_ns: u64 = TIMEOUT_NS
+}
+
+priv fn wanted(s: Setup, m: Message) -> Vec<p2p.multi.Multiaddr> {
+    s.policy.pick(p2p.proto.read_addrs(m.addrs, 256), s.peer, MAX_ADDRS)
+}
+
+/// B's side of one attempt, on a new stream that B opened.
+pub struct Initiator {
+    priv setup: Setup
+    priv sent_ns: u64
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+/// Sends our CONNECT. The round trip is measured from here, so call it when `tx` can go out at once.
+pub fn Initiator.start(move setup: Setup, mut tx: std.bytes.Bytes, now_ns: u64) -> Initiator {
+    let link = p2p.proto.Link.within(now_ns, setup.timeout_ns)
+    let addrs: Vec<Vec<u8>> = offer(setup.own_addrs)
+    let s = Initiator { setup, sent_ns: now_ns, link }
+    if !s.setup.relayed || s.setup.outbound {
+        Initiator.fail_with(mut s, .WrongSide)
+    } else if addrs.is_empty() {
+        Initiator.fail_with(mut s, .NoOwnAddress)
+    } else {
+        p2p.multi.put_frame(mut tx, encode(Message { kind: CONNECT, addrs }))
+    }
+    s
+}
+
+/// On A's CONNECT, sends SYNC and sets our dial for when it should arrive: half a round trip on.
+pub fn Initiator.receive(mut s: Initiator, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if !s.link.live() { return }
+    let got: Option<Message> = next_message(mut rx) catch { e => return Initiator.fail_with(mut s, .Stream(e)) }
+    let .Some(m) = got else { return }
+    if m.kind != CONNECT { return Initiator.fail_with(mut s, .Stream(.Unexpected)) }
+    let addrs: Vec<p2p.multi.Multiaddr> = wanted(s.setup, m)
+    if addrs.is_empty() { return Initiator.fail_with(mut s, .NoPeerAddress) }
+    p2p.multi.put_frame(mut tx, encode(Message { kind: SYNC }))
+    s.link.next = .Done
+    let rtt_ns: u64 = now_ns.saturating_sub(s.sent_ns)
+    s.events.push_back(.Punch(Punch { addrs, at_ns: now_ns.saturating_add(rtt_ns / 2), role: .Listener, rtt_ns }))
+}
+
+pub fn Initiator.remote_closed(mut s: Initiator) {
+    if s.link.live() { Initiator.fail_with(mut s, .Stream(.Closed)) }
+}
+
+pub fn Initiator.expired(mut s: Initiator, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    Initiator.fail_with(mut s, .Stream(.TimedOut))
+    true
+}
+
+pub fn Initiator.deadline(s: Initiator) -> u64 { s.link.deadline }
+
+pub fn Initiator.next(s: Initiator) -> p2p.proto.Next { s.link.next }
+
+pub fn Initiator.poll(mut s: Initiator) -> Option<Event> { s.events.pop_front() }
+
+priv fn Initiator.fail_with(mut s: Initiator, e: Failure) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}
+
+/// A's side of one attempt, on a stream that B opened.
+pub struct Responder {
+    priv setup: Setup
+    /// The peer's addresses, once its CONNECT came and ours went out.
+    priv addrs: Vec<p2p.multi.Multiaddr> = []
+    priv sent_ns: u64 = 0
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+pub fn Responder.new(move setup: Setup, now_ns: u64) -> Responder {
+    let link = p2p.proto.Link.within(now_ns, setup.timeout_ns)
+    let s = Responder { setup, link }
+    if !s.setup.relayed || !s.setup.outbound {
+        Responder.fail_with(mut s, .WrongSide)
+    } else if offer(s.setup.own_addrs).is_empty() {
+        Responder.fail_with(mut s, .NoOwnAddress)
+    }
+    s
+}
+
+/// Answers CONNECT with ours; on SYNC, says to dial at once.
+pub fn Responder.receive(mut s: Responder, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now_ns: u64) {
+    while s.link.live() {
+        let got: Option<Message> = next_message(mut rx) catch { e => return Responder.fail_with(mut s, .Stream(e)) }
+        let .Some(m) = got else { return }
+        if s.addrs.is_empty() {
+            if m.kind != CONNECT { return Responder.fail_with(mut s, .Stream(.Unexpected)) }
+            s.addrs = wanted(s.setup, m)
+            if s.addrs.is_empty() { return Responder.fail_with(mut s, .NoPeerAddress) }
+            p2p.multi.put_frame(mut tx, encode(Message { kind: CONNECT, addrs: offer(s.setup.own_addrs) }))
+            s.sent_ns = now_ns
+        } else {
+            if m.kind != SYNC { return Responder.fail_with(mut s, .Stream(.Unexpected)) }
+            s.link.next = .Done
+            let addrs = std.mem.take(mut s.addrs)
+            s.events.push_back(.Punch(Punch { addrs, at_ns: now_ns, role: .Dialer, rtt_ns: now_ns.saturating_sub(s.sent_ns) }))
+        }
+    }
+}
+
+pub fn Responder.remote_closed(mut s: Responder) {
+    if s.link.live() { Responder.fail_with(mut s, .Stream(.Closed)) }
+}
+
+pub fn Responder.expired(mut s: Responder, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    Responder.fail_with(mut s, .Stream(.TimedOut))
+    true
+}
+
+pub fn Responder.deadline(s: Responder) -> u64 { s.link.deadline }
+
+pub fn Responder.next(s: Responder) -> p2p.proto.Next { s.link.next }
+
+pub fn Responder.poll(mut s: Responder) -> Option<Event> { s.events.pop_front() }
+
+priv fn Responder.fail_with(mut s: Responder, e: Failure) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}
+
+@derive(Eq)
+pub enum Step {
+    /// Dial these in the ordinary way, as the dialer; the peer looks reachable without a punch.
+    DialDirect(Vec<p2p.multi.Multiaddr>)
+    /// Open a new `PROTOCOL` stream on the relayed connection and run an `Initiator` on it. The
+    /// number of the attempt, from 1.
+    OpenStream(u64)
+    /// There is a direct connection. Move to it, and close the relayed one after a while.
+    Upgraded
+    /// Stay on the relayed connection.
+    GaveUp
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Direct, Attempt(u64), Over }
+
+/// B's plan for one relayed connection that a peer opened to us: dial directly if that could
+/// work, then up to `attempts` hole punches.
+pub struct Upgrade {
+    priv attempts: u64
+    priv phase: Phase
+    priv steps: std.VecDeque<Step> = std.VecDeque.new()
+}
+
+/// `peer_addrs` is what identify said about the peer, and `attempts` how many hole punches there may be.
+pub fn Upgrade.start(
+    peer: p2p.peer.PeerId,
+    peer_addrs: Vec<p2p.multi.Multiaddr>,
+    policy: p2p.proto.addr.DialPolicy,
+    attempts: u64,
+) -> Upgrade {
+    let direct: Vec<p2p.multi.Multiaddr> = policy.pick(peer_addrs, peer, MAX_ADDRS)
+    let u = Upgrade { attempts, phase: .Direct }
+    if direct.is_empty() { Upgrade.attempt(mut u, 1) } else { u.steps.push_back(.DialDirect(direct)) }
+    u
+}
+
+/// The step under way came to nothing: no dial succeeded, or the stream failed.
+pub fn Upgrade.failed(mut u: Upgrade) {
+    match u.phase {
+        .Direct => Upgrade.attempt(mut u, 1)
+        .Attempt(n) if n < u.attempts => Upgrade.attempt(mut u, n + 1)
+        .Attempt(_) => {
+            u.phase = .Over
+            u.steps.push_back(.GaveUp)
+        }
+        .Over => {}
+    }
+}
+
+/// A direct connection to the peer exists, whoever dialed it.
+pub fn Upgrade.connected(mut u: Upgrade) {
+    if u.phase is .Over { return }
+    u.phase = .Over
+    u.steps.push_back(.Upgraded)
+}
+
+pub fn Upgrade.poll(mut u: Upgrade) -> Option<Step> { u.steps.pop_front() }
+
+priv fn Upgrade.attempt(mut u: Upgrade, n: u64) {
+    u.phase = .Attempt(n)
+    u.steps.push_back(.OpenStream(n))
+}

@@ -1,0 +1,155 @@
+/// Peer records (RFC 0003): the addresses a peer vouches for, carried in a signed envelope.
+namespace p2p.peer
+
+pub const PEER_RECORD_DOMAIN: str = "libp2p-peer-record"
+/// The multicodec `libp2p-peer-record`, 0x0301, as the two bytes every implementation sends.
+pub const PEER_RECORD_TYPE: [u8; 2] = [0x03, 0x01]
+/// The domain and payload type RFC 0003 itself names. rust-libp2p still signs its records with them
+/// in identify and rendezvous; go-libp2p and js-libp2p use the pair above.
+pub const PEER_RECORD_RFC_DOMAIN: str = "libp2p-routing-state"
+pub const PEER_RECORD_RFC_TYPE: str = "/libp2p/routing-state-record"
+/// A record listing more addresses than this is refused.
+pub const MAX_RECORD_ADDRS: u64 = 1024
+
+@derive(Eq)
+pub struct PeerRecord {
+    pub peer: PeerId
+    /// A newer record of the same peer has a larger number.
+    pub seq: u64
+    pub addrs: Vec<p2p.multi.Multiaddr>
+}
+
+/// The protobuf message, which is an envelope's payload.
+pub fn PeerRecord.to_bytes(r: PeerRecord) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pb_put_bytes(mut out, 1, r.peer.view_bytes())
+    if r.seq != 0 {
+        out.push_byte(0x10)
+        p2p.multi.put_uvarint(mut out, r.seq)
+    }
+    for a in r.addrs {
+        let raw = a.to_bytes()
+        // An address with no components is nothing to dial, and other implementations refuse it.
+        if raw.is_empty() { continue }
+        let info = std.bytes.Bytes.with_capacity(raw.len() + 4)
+        pb_put_bytes(mut info, 1, raw)
+        pb_put_bytes(mut out, 3, info)
+    }
+    out.into_vec()
+}
+
+/// Reads the message without any proof of who wrote it. An address that does not parse is skipped,
+/// as go-libp2p does, so a peer may list protocols this build does not know.
+pub fn PeerRecord.from_bytes(src: [u8]) -> PeerRecord fails { EnvelopeError } { record_of(src, false)? }
+
+priv fn record_of(src: [u8], strict: bool) -> PeerRecord fails { EnvelopeError } {
+    record_read(src, strict) catch {
+        BadPb { .. } => { fail EnvelopeError.BadRecord }
+        KeyError.Malformed | KeyError.UnknownType | KeyError.BadKey | KeyError.Mismatch | KeyError.BadPeerId | KeyError.SignFailed => { fail EnvelopeError.BadRecord }
+    }
+}
+
+/// `strict` refuses the record for an address that does not parse, or is empty.
+priv fn record_read(src: [u8], strict: bool) -> PeerRecord fails { BadPb, KeyError } {
+    let peer: [u64; 2] = [0; 2]
+    let seq: u64 = 0
+    let addrs: Vec<p2p.multi.Multiaddr> = []
+    let listed: u64 = 0
+    let at: u64 = 0
+    while pb_next(src, mut at)? is .Some(f) {
+        match f.num {
+            1 => {
+                if !f.bytes { fail BadPb {} }
+                peer = [f.from, f.to]
+            }
+            2 => {
+                if f.bytes { fail BadPb {} }
+                seq = f.value
+            }
+            3 => {
+                if !f.bytes || listed == MAX_RECORD_ADDRS { fail BadPb {} }
+                listed += 1
+                let raw = record_addr(src[f.from..f.to])?
+                let addr = (try p2p.multi.Multiaddr.from_bytes(raw)).ok()
+                let good: bool = !raw.is_empty() && addr is .Some(_)
+                if strict && !good { fail BadPb {} }
+                if good && addr is .Some(a) { addrs.push(a.clone()) }
+            }
+            _ => {}
+        }
+    }
+    PeerRecord { peer: PeerId.from_bytes(src[peer[0]..peer[1]])?, seq, addrs }
+}
+
+/// The `multiaddr` field of an `AddressInfo`.
+priv fn record_addr(info: [u8]) -> [u8] from { info } fails { BadPb } {
+    let from: u64 = 0
+    let to: u64 = 0
+    let at: u64 = 0
+    while pb_next(info, mut at)? is .Some(f) {
+        if f.num == 1 {
+            if !f.bytes { fail BadPb {} }
+            from = f.from
+            to = f.to
+        }
+    }
+    info[from..to]
+}
+
+/// Signs the record as go-libp2p and js-libp2p do. `key` must be the key of `r.peer`.
+pub fn PeerRecord.seal(r: PeerRecord, key: Keypair) -> SignedEnvelope fails { EnvelopeError } {
+    if key.peer_id() != r.peer { fail .PeerMismatch }
+    SignedEnvelope.seal(key, PEER_RECORD_DOMAIN, PEER_RECORD_TYPE, r.to_bytes())?
+}
+
+/// Signs the record as RFC 0003 has it, which is what rust-libp2p sends and the only kind its rendezvous reads.
+pub fn PeerRecord.seal_rfc(r: PeerRecord, key: Keypair) -> SignedEnvelope fails { EnvelopeError } {
+    if key.peer_id() != r.peer { fail .PeerMismatch }
+    SignedEnvelope.seal(key, PEER_RECORD_RFC_DOMAIN, PEER_RECORD_RFC_TYPE, r.to_bytes())?
+}
+
+/// Reads a record from the bytes of an envelope: a valid signature, by the very peer it describes.
+/// The payload type is either of the two in use, and settles which domain must have been signed.
+pub fn PeerRecord.open(src: [u8]) -> PeerRecord fails { EnvelopeError } { opened(SignedEnvelope.from_bytes(src)?, false)? }
+
+/// What a sealed record says, with the `signature` that its peer's `key` should have made over `text`
+pub struct Unproven {
+    pub record: PeerRecord
+    pub key: PublicKey
+    pub text: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// The same, but the caller checks the signature.
+pub fn PeerRecord.unproven(src: [u8]) -> Unproven fails { EnvelopeError } {
+    let e = SignedEnvelope.from_bytes(src)?
+    let domain = domain_of(e)?
+    let r = record_of(e.payload, false)?
+    if e.key.peer_id() != r.peer { fail .PeerMismatch }
+    Unproven { record: r, key: e.key.clone(), text: envelope_signing_bytes(domain, e.payload_type, e.payload), signature: e.signature.clone() }
+}
+
+/// Strict: only the RFC's kind, and only if every address in it parses. For records that are passed on to others.
+pub fn PeerRecord.open_rfc(src: [u8]) -> PeerRecord fails { EnvelopeError } {
+    let e = SignedEnvelope.from_bytes(src)?
+    if !std.bytes.eq(e.payload_type, PEER_RECORD_RFC_TYPE) { fail .WrongType }
+    opened(e, true)?
+}
+
+priv fn domain_of(e: SignedEnvelope) -> str fails { EnvelopeError } {
+    if std.bytes.eq(e.payload_type, PEER_RECORD_TYPE) {
+        PEER_RECORD_DOMAIN
+    } else if std.bytes.eq(e.payload_type, PEER_RECORD_RFC_TYPE) {
+        PEER_RECORD_RFC_DOMAIN
+    } else {
+        fail EnvelopeError.WrongType
+    }
+}
+
+priv fn opened(e: SignedEnvelope, strict: bool) -> PeerRecord fails { EnvelopeError } {
+    let domain = domain_of(e)?
+    if !e.verify(domain) { fail .BadSignature }
+    let r = record_of(e.payload, strict)?
+    if e.key.peer_id() != r.peer { fail .PeerMismatch }
+    r
+}

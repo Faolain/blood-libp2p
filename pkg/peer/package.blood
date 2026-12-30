@@ -1,0 +1,10 @@
+/// `p2p.peer`: libp2p identity. Keys, peer IDs, signed envelopes and peer records.
+/// `tls` declares `.Fs` for its trust store; nothing here asks for a host service.
+Package {
+    name: "p2p.peer"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

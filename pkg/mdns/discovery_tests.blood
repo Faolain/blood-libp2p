@@ -1,0 +1,419 @@
+namespace p2p.mdns
+
+priv const START: u64 = 5_000_000_000
+
+priv fn an_id(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519([n; 32]).public_key().peer_id() }
+
+priv fn addr(text: str) -> p2p.multi.Multiaddr {
+    p2p.multi.Multiaddr.parse(text) catch { e => {
+        assert "$e" == ""
+        p2p.multi.Multiaddr.empty()
+    } }
+}
+
+priv fn a_node(n: u8, move config: Config) -> Discovery fails { DnsError } {
+    let d = Discovery.new(an_id(n), move config, [n; 32], START)?
+    d.set_addrs([addr("/ip4/192.168.0.${n}/tcp/4001"), addr("/ip6/fe80::${n}/udp/4001/quic-v1")])
+    d
+}
+
+/// The packets a node wants sent, and whether anything else came out.
+priv fn sent(mut d: Discovery) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while d.poll() is .Some(ev) { if ev is .Send { bytes } { out.push(bytes.clone()) } }
+    out
+}
+
+priv fn query_for(name: Name, kind: u16) -> Vec<u8> fails { DnsError } {
+    DnsMessage { questions: [Question { name: name.clone(), kind }] }.encode()?
+}
+
+/// Everything `d` answers to a query within two seconds.
+priv fn answers_to(mut d: Discovery, q: [u8]) -> Vec<DnsMessage> fails { DnsError } {
+    let _ = sent(mut d)
+    let now = d.now_ns
+    // Its own queries would be in the way.
+    d.ask_ns = std.u64.MAX
+    d.receive(q, now)
+    d.tick(now + 2 * SECOND)
+    let out: Vec<DnsMessage> = []
+    for b in sent(mut d) { out.push(DnsMessage.decode(b)?) }
+    out
+}
+
+test "the first tick asks, and the intervals double up to the regular one" {
+    let d = a_node(1, Config { query_interval_ns: 2 * SECOND })?
+    d.tick(START)
+    let out = sent(mut d)
+    // The question of specs/discovery/mdns.md, "Find All Peers"
+    assert out == [b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04_p2p\x04_udp\x05local\x00\x00\x0c\x00\x01"]
+    let last = START
+    for want in [500u64, 1000, 2000, 2000] {
+        let at = d.deadline()
+        assert at - last >= want * MILLI && at - last < (want + 100) * MILLI
+        d.tick(at - 1)
+        assert sent(mut d).is_empty()
+        d.tick(at)
+        assert sent(mut d).len() == 1
+        last = at
+    }
+}
+
+test "two nodes find each other, and a node ignores itself" {
+    let a = a_node(1, Config {})?
+    let b = a_node(2, Config {})?
+    a.tick(START)
+    for q in sent(mut a) {
+        a.receive(q, START)
+        b.receive(q, START)
+    }
+    let at = b.deadline()
+    assert at >= START
+    b.tick(START + 200 * MILLI)
+    a.tick(START + 200 * MILLI)
+    let packets = sent(mut b)
+    packets.append_move(sent(mut a))
+    for p in packets { a.receive(p, START + 200 * MILLI) }
+    let found: Vec<Event> = []
+    while a.poll() is .Some(ev) { if !(ev is .Send { .. }) { found.push(ev) } }
+    assert found == [.Found { peer: an_id(2), addrs: [addr("/ip4/192.168.0.2/tcp/4001"), addr("/ip6/fe80::2/udp/4001/quic-v1")] }]
+}
+
+test "the answer has the records the spec asks for" {
+    let d = a_node(1, Config {})?
+    let got = answers_to(mut d, query_for(d.service, T_PTR)?)?
+    assert got.len() == 1
+    let m = got[0].clone()
+    assert m.is_response() && m.id == 0 && m.questions.is_empty()
+    assert m.answers.len() == 1 && m.answers[0].name.to_text() == SERVICE && m.answers[0].ttl_s == 360
+    let .Ptr(target) = m.answers[0].data else { assert false; return }
+    let own: Vec<u8> = target.labels[0].clone()
+    assert own.len() >= 32 && own.len() <= 63
+    for c in own { assert c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+    assert target.to_text() == "${std.text.from_utf8_lossy(own)}._p2p._udp.local"
+    let kinds: Vec<u16> = [a.kind() for a in m.additionals]
+    assert kinds == [T_SRV, T_A, T_AAAA, T_TXT]
+    assert m.additionals[0].data is .Srv { port, target: h, .. } && port == 4001 && h.to_text() == "${std.text.from_utf8_lossy(own)}.p2p.local"
+    let .Txt(strings) = m.additionals[3].data else { assert false; return }
+    assert strings.len() == 2
+    assert std.bytes.eq(strings[0], std.bytes.of_str("dnsaddr=/ip4/192.168.0.1/tcp/4001/p2p/${an_id(1).to_text()}"))
+}
+
+test "the meta query and the individual queries are answered" {
+    let d = a_node(1, Config {})?
+    let meta = answers_to(mut d, query_for(d.meta, T_PTR)?)?
+    assert meta.len() == 1 && meta[0].answers[0].name.to_text() == META_SERVICE
+    assert meta[0].answers[0].data is .Ptr(t) && t.to_text() == SERVICE
+    for kind in [T_SRV, T_TXT] {
+        let got = answers_to(mut d, query_for(d.instance, kind)?)?
+        assert got.len() == 1 && got[0].answers.len() == 1 && got[0].answers[0].kind() == kind
+    }
+    for kind in [T_A, T_AAAA] {
+        let got = answers_to(mut d, query_for(d.host, kind)?)?
+        assert got.len() == 1 && got[0].answers.len() == 1 && got[0].answers[0].kind() == kind
+    }
+    assert answers_to(mut d, query_for(d.instance, T_ANY)?)?.len() == 2
+    // Not ours, or not a type we have
+    assert answers_to(mut d, query_for(d.service, T_A)?)?.is_empty()
+    assert answers_to(mut d, query_for(Name.parse("_http._tcp.local")?, T_PTR)?)?.is_empty()
+}
+
+test "a flood of queries gets one answer a second" {
+    let d = a_node(1, Config {})?
+    d.ask_ns = std.u64.MAX
+    let q = query_for(d.service, T_PTR)?
+    let total: u64 = 0
+    for i in 0u64..1000 {
+        d.receive(q, START + i * 5 * MILLI)
+        total += sent(mut d).len()
+    }
+    // Five seconds' worth
+    assert total >= 4 && total <= 6
+}
+
+test "a private network has its own service name" {
+    let name = private_service("45fc986bbc9388a11d939df26f730f0c")
+    let d = a_node(1, Config { service: name })?
+    d.tick(START)
+    let q = DnsMessage.decode(sent(mut d)[0])?
+    assert q.questions[0].name.to_text() == "_p2p-45fc986bbc9388a11d939df26f730f0c._udp.local"
+    assert answers_to(mut d, query_for(Name.parse(SERVICE)?, T_PTR)?)?.is_empty()
+}
+
+test "many addresses are spread over packets within the limit, and all arrive" {
+    let d = a_node(1, Config { max_packet: 700 })?
+    let addrs: Vec<p2p.multi.Multiaddr> = []
+    for i in 0u64..30 { addrs.push(addr("/ip4/10.0.0.${i + 1}/tcp/4001")) }
+    d.set_addrs(addrs)
+    let b = a_node(2, Config {})?
+    d.receive(query_for(d.service, T_PTR)?, START)
+    d.tick(START + SECOND)
+    let n: u64 = 0
+    for p in sent(mut d) {
+        assert p.len() <= 700
+        b.receive(p, START + SECOND)
+        n += 1
+    }
+    assert n > 2
+    let all = b.peers()
+    assert all.len() == 1 && all[0].1 == addrs
+}
+
+test "what is announced suits the local network" {
+    // go-libp2p p2p/discovery/mdns/mdns_test.go has the same rules in its isSuitableForMDNS cases.
+    let d = a_node(1, Config {})?
+    let other = an_id(9).to_text()
+    d.set_addrs([
+        addr("/ip4/127.0.0.1/tcp/1"), addr("/ip6/::1/tcp/1"), addr("/ip4/0.0.0.0/tcp/1"), addr("/ip6/::/tcp/1"),
+        addr("/dns4/example.com/tcp/1"), addr("/ip4/192.168.0.1/tcp/1/ws"), addr("/ip4/192.168.0.1/udp/1/webrtc-direct"),
+        addr("/ip4/192.168.0.1/udp/1/quic-v1/webtransport"), addr("/ip4/192.168.0.1/tcp/1/p2p/${other}/p2p-circuit"),
+        addr("/ip4/192.168.0.1/tcp/1/p2p/${other}"), addr("/unix/%2Ftmp%2Fx"),
+        addr("/dns4/Box.LOCAL/tcp/1"), addr("/ip4/8.8.8.8/tcp/1"),
+    ])
+    assert d.addrs == [addr("/dns4/Box.LOCAL/tcp/1"), addr("/ip4/8.8.8.8/tcp/1")]
+    let e = a_node(1, Config { loopback: true })?
+    e.set_addrs([addr("/ip4/127.0.0.1/tcp/1"), addr("/ip6/::1/tcp/1")])
+    assert e.addrs.len() == 2
+}
+
+/// A response with a PTR to `target` and TXT strings for `owner`.
+priv fn response_of(target: Name, owner: Name, strings: [str], ttl_s: u32, among_answers: bool) -> Vec<u8> fails { DnsError } {
+    let raw: Vec<Vec<u8>> = [std.bytes.of_str(s) for s in strings]
+    let m = DnsMessage { flags: 0x8400, answers: [Answer { name: Name.parse(SERVICE)?, data: .Ptr(target.clone()), ttl_s }] }
+    let txt = Answer { name: owner.clone(), data: .Txt(raw), ttl_s }
+    if among_answers { m.answers.push(txt) } else { m.additionals.push(txt) }
+    m.encode()?
+}
+
+priv fn put_label(mut out: Vec<u8>, l: [u8]) {
+    out.push(l.len().to_u8())
+    out.push_bytes(l)
+}
+
+test "a rust-libp2p response is understood" {
+    // Laid out by hand after build_query_response in rust-libp2p protocols/mdns/src/behaviour/iface/dns.rs:
+    // the PTR's target is the bare peer name, and every address has a TXT record of its own.
+    let name = b"Zz9aB8cD7eF6gH5iJ4kL3mN2oP1qR0sT"
+    let id = an_id(3).to_text()
+    let w: Vec<u8> = b"\xf8\xf8\x84\x00\x00\x00\x00\x01\x00\x00\x00\x02"
+    w.push_bytes(b"\x04_p2p\x04_udp\x05local\x00\x00\x0c\x00\x01\x00\x00\x01\x68\x00\x22")
+    put_label(mut w, name)
+    w.push(0)
+    for a in ["/ip4/1.2.3.4/tcp/5000", "/ip6/fe80::9/udp/10000"] {
+        put_label(mut w, name)
+        w.push_bytes(b"\x00\x00\x10\x80\x01\x00\x00\x01\x68")
+        let text = std.bytes.of_str("dnsaddr=$a/p2p/$id")
+        put_u16(mut w, (text.len() + 1).to_u16())
+        put_label(mut w, text)
+    }
+    let d = a_node(1, Config {})?
+    d.receive(w, START)
+    assert d.peers() == [(an_id(3), [addr("/ip4/1.2.3.4/tcp/5000"), addr("/ip6/fe80::9/udp/10000")])]
+}
+
+test "a js-libp2p response is understood" {
+    // js-libp2p packages/peer-discovery-mdns/src/query.ts gotQuery: the TXT records are answers.
+    let owner = Name.parse("abc._p2p._udp.local")?
+    let d = a_node(1, Config {})?
+    d.receive(response_of(owner, owner, ["dnsaddr=/ip4/192.168.1.143/tcp/20002/p2p/${an_id(3).to_text()}"], 120, true)?, START)
+    assert d.peers() == [(an_id(3), [addr("/ip4/192.168.1.143/tcp/20002")])]
+}
+
+test "useless and hostile responses add nobody" {
+    let d = a_node(1, Config {})?
+    let owner = Name.parse("abc._p2p._udp.local")?
+    let other = Name.parse("xyz._p2p._udp.local")?
+    let id = an_id(3).to_text()
+    let me = an_id(1).to_text()
+    // TXT of another instance
+    d.receive(response_of(owner, other, ["dnsaddr=/ip4/1.2.3.4/tcp/1/p2p/$id"], 120, false)?, START)
+    for s in ["", "dnsaddr=", "dnsaddr=/ip4/1.2.3.4/tcp/1", "/ip4/1.2.3.4/tcp/1/p2p/$id", "dnsaddr=/ip4/1.2.3.4/tcp/1/p2p/$me",
+        "dnsaddr=/ip4/127.0.0.1/tcp/1/p2p/$id", "dnsaddr=/dns4/example.com/tcp/1/p2p/$id",
+        "dnsaddr=/ip4/1.2.3.4/tcp/1/p2p/$me/p2p-circuit/p2p/$id"] {
+        d.receive(response_of(owner, owner, [s.clone()], 120, false)?, START)
+    }
+    assert d.peers().is_empty()
+    // One instance is one peer: the second ID doesn't count.
+    d.receive(response_of(owner, owner, ["dnsaddr=/ip4/1.2.3.4/tcp/1/p2p/$id", "dnsaddr=/ip4/1.2.3.5/tcp/1/p2p/${an_id(4).to_text()}"], 120, false)?, START)
+    assert d.peers() == [(an_id(3), [addr("/ip4/1.2.3.4/tcp/1")])]
+}
+
+test "addresses expire unless renewed, and a goodbye withdraws them" {
+    let d = a_node(1, Config {})?
+    let owner = Name.parse("abc._p2p._udp.local")?
+    let text = "dnsaddr=/ip4/1.2.3.4/tcp/1/p2p/${an_id(3).to_text()}"
+    let gone: Event = .Expired { peer: an_id(3), addrs: [addr("/ip4/1.2.3.4/tcp/1")] }
+    d.ask_ns = std.u64.MAX
+    d.receive(response_of(owner, owner, [text.clone()], 10, false)?, START)
+    assert d.poll().is_some()
+    d.receive(response_of(owner, owner, [text.clone()], 10, false)?, START + 5 * SECOND)
+    // Nothing new to report
+    assert d.poll().is_none()
+    d.tick(START + 14 * SECOND)
+    assert d.poll().is_none() && d.peers().len() == 1
+    assert d.deadline() == START + 15 * SECOND
+    d.tick(START + 15 * SECOND)
+    assert d.poll() == .Some(gone.clone())
+    assert d.peers().is_empty() && d.deadline() == std.u64.MAX
+    d.receive(response_of(owner, owner, [text.clone()], 0xffff_ffff, false)?, START + 20 * SECOND)
+    assert d.peers().is_empty()
+    d.receive(response_of(owner, owner, [text.clone()], 0x7fff_ffff, false)?, START + 20 * SECOND)
+    assert d.poll().is_some()
+    assert d.deadline() == START + 4520 * SECOND
+    d.receive(response_of(owner, owner, [text.clone()], 0, false)?, START + 30 * SECOND)
+    d.tick(START + 31 * SECOND)
+    assert d.poll() == .Some(gone)
+}
+
+test "stopping withdraws what was announced" {
+    let a = a_node(1, Config {})?
+    let b = a_node(2, Config {})?
+    a.receive(query_for(a.service, T_PTR)?, START)
+    a.tick(START + SECOND)
+    for p in sent(mut a) { b.receive(p, START + SECOND) }
+    assert b.peers().len() == 1
+    a.stop()
+    for p in sent(mut a) { b.receive(p, START + 2 * SECOND) }
+    b.tick(START + 4 * SECOND)
+    assert b.peers().is_empty()
+    a.tick(START + 100 * SECOND)
+    assert a.poll().is_none() && a.deadline() == std.u64.MAX
+}
+
+test "peers and their addresses are bounded" {
+    let d = a_node(1, Config { max_peers: 2, max_addrs: 3 })?
+    let owner = Name.parse("abc._p2p._udp.local")?
+    for n in 10u8..15 {
+        for i in 0u64..5 {
+            d.receive(response_of(owner, owner, ["dnsaddr=/ip4/1.2.3.${i + 1}/tcp/1/p2p/${an_id(n).to_text()}"], 120, false)?, START)
+        }
+    }
+    let all = d.peers()
+    assert all.len() == 2
+    for p in all { assert p.1.len() == 3 }
+}
+
+test "real packets with any byte changed to any value, or cut anywhere, never trap" {
+    let a = a_node(1, Config {})?
+    let b = a_node(2, Config {})?
+    b.tick(START)
+    b.receive(query_for(b.service, T_PTR)?, START)
+    b.receive(query_for(b.meta, T_PTR)?, START)
+    b.tick(START + SECOND)
+    let packets = sent(mut b)
+    assert packets.len() >= 3
+    let now = START
+    for p in packets {
+        for i in 0..p.len() {
+            a.receive(p[..i], now)
+            for by in 1u8..=255 {
+                let bad = p.clone()
+                bad[i] = bad[i] ^ by
+                now += MILLI
+                a.receive(bad, now)
+            }
+            while a.poll().is_some() {}
+        }
+    }
+    a.tick(std.u64.MAX)
+    a.receive(packets[0], std.u64.MAX)
+}
+
+priv fn fake(n: u64) -> p2p.peer.PeerId {
+    let raw: [u8; 6] = [0, 4, 90, (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()]
+    (try p2p.peer.PeerId.from_bytes(raw)).ok() ?? an_id(1)
+}
+
+/// The packet by which `peer` would announce `addrs`.
+priv fn announcement(peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>) -> Vec<u8> fails { DnsError } {
+    let inst = Name.parse("x._p2p._udp.local")?
+    let strings: Vec<Vec<u8>> = []
+    for a in addrs {
+        if (try a.with_peer(peer.to_bytes())).ok() is .Some(f) && dnsaddr_text(f) is .Some(t) { strings.push(t) }
+    }
+    let m = DnsMessage { flags: 0x8400 }
+    m.answers.push(Answer { name: Name.parse(SERVICE)?, data: .Ptr(inst.clone()), ttl_s: 4500 })
+    m.additionals.push(Answer { name: inst, data: .Txt(strings), ttl_s: 4500 })
+    m.encode()?
+}
+
+priv fn finds(mut d: Discovery, peer: p2p.peer.PeerId, a: p2p.multi.Multiaddr) -> bool {
+    for p in d.peers() { if p.0 == peer && p.1.contains(a) { return true } }
+    false
+}
+
+test "one host can't stop the discovery of all others" {
+    let d = a_node(1, Config {})?
+    for n in 0..1024u64 { d.receive(announcement(fake(n), [addr("/ip4/192.168.0.66/tcp/1")])?, START + n) }
+    let real = addr("/ip4/192.168.0.7/tcp/4001")
+    d.receive(announcement(an_id(7), [real.clone()])?, START + 3600 * SECOND)
+    assert finds(mut d, an_id(7), real)
+}
+
+test "one host can't hide a peer's real addresses" {
+    let d = a_node(1, Config {})?
+    let bogus: Vec<p2p.multi.Multiaddr> = []
+    for n in 0..32u64 { bogus.push(addr("/ip4/192.168.9.${n + 1}/tcp/1")) }
+    d.receive(announcement(an_id(7), bogus)?, START)
+    let real = addr("/ip4/192.168.0.7/tcp/4001")
+    d.receive(announcement(an_id(7), [real.clone()])?, START + 60 * SECOND)
+    assert finds(mut d, an_id(7), real)
+}
+
+/// 1490 questions, each a pointer to one name of 126 labels.
+test "only so many names are read from one packet" {
+    let p: Vec<u8> = []
+    put_u16(mut p, 0)
+    put_u16(mut p, 0)
+    put_u16(mut p, 1450)
+    for _ in 0..3 { put_u16(mut p, 0) }
+    for _ in 0..126 { p.push_bytes([1, 0x61]) }
+    p.push(0)
+    put_u16(mut p, 12)
+    put_u16(mut p, 1)
+    for _ in 0..1449 {
+        put_u16(mut p, 0xc00c)
+        put_u16(mut p, 12)
+        put_u16(mut p, 1)
+    }
+    assert p.len() <= MAX_DNS
+    let m = DnsMessage.decode(p)?
+    assert m.questions.len() == MAX_ENTRIES && m.questions[255].name.labels.len() == 126
+}
+
+/// Names that are read once, however often the packet repeats them.
+test "a packet that repeats its instance counts as one" {
+    let d = a_node(1, Config {})?
+    let m = DnsMessage { flags: 0x8400 }
+    let ptr = Answer { name: Name.parse(SERVICE)?, data: .Ptr(Name.parse("X")?), ttl_s: 4500 }
+    for _ in 0..100 { m.answers.push(ptr.clone()) }
+    m.answers.push(Answer { name: Name.parse(SERVICE)?, data: .Ptr(Name.parse("y")?), ttl_s: 4500 })
+    let list: Vec<(str, u8)> = [("x", 7), ("y", 8)]
+    for x in list {
+        let text = std.bytes.of_str("dnsaddr=/ip4/192.168.9.1/tcp/1/p2p/${an_id(x.1).to_text()}")
+        m.additionals.push(Answer { name: Name.parse(x.0)?, data: .Txt([text]), ttl_s: 4500 })
+    }
+    d.receive(m.encode()?, START)
+    // Beyond 64 instances nothing is read, so the second shows that the repeats didn't count.
+    assert d.peers().len() == 2
+}
+
+test "random packets keep every limit" {
+    let rng = p2p.multi.Prng.new([8; 32])
+    let d = a_node(1, Config { max_peers: 10, max_addrs: 5 })?
+    let now = START
+    for _ in 0..20_000u64 {
+        let list: Vec<p2p.multi.Multiaddr> = []
+        for _ in 0..rng.below(8) { list.push(addr("/ip4/192.168.${rng.below(4)}.${rng.below(250) + 1}/tcp/${rng.below(9) + 1}")) }
+        let raw = announcement(fake(rng.below(30)), list)?
+        for _ in 0..rng.below(4) { raw[rng.below(raw.len())] = rng.below(256).to_u8() }
+        now += rng.below(2 * SECOND)
+        d.receive(raw, now)
+        let n: u64 = 0
+        while d.poll().is_some() { n += 1 }
+        assert n <= 80
+        for p in d.peers() { assert p.1.len() <= 5 && !p.1.is_empty() }
+        assert d.peers().len() <= 10
+        assert d.deadline() >= now || d.expiry_ns >= now
+    }
+}

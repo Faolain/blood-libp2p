@@ -1,0 +1,345 @@
+/// Announcing many keys, and announcing one without waiting: what is known, who is told, and when.
+namespace p2p.kad
+
+priv fn content(n: u64) -> Vec<u8> { p2p.multi.Multihash.sha256(std.bytes.of_str("content $n")).to_bytes() }
+
+priv fn contents(n: u64) -> Vec<Vec<u8>> { [content(i) for i in 0..n] }
+
+/// Whether a server keeps the entry that this peer provides the key
+priv fn has_entry(d: Dht, key: [u8], who: p2p.peer.PeerId) -> bool { d.store.providers_of(key, d.now_ns).any({ c => c.peer == who }) }
+
+/// How many of the `k` nearest living servers have the entry of node `me`, in the worst case of all keys
+priv fn worst_placed(s: Sim, keys: [Vec<u8>], me: u64) -> u64 {
+    let worst: u64 = 20
+    for key in keys {
+        let have: u64 = 0
+        for p in truly_closest(s, key, 20, me) {
+            if has_entry(s.nodes[s.index.get_cloned(p.to_bytes()) ?? 0], key, s.ids[me]) { have += 1 }
+        }
+        worst = std.num.min(worst, have)
+    }
+    worst
+}
+
+/// Runs until node `i` has nothing left to announce, or for `most_ns`.
+priv fn settle_announcing(mut s: Sim, i: u64, most_ns: u64) {
+    let end = s.now_ns + most_ns
+    let _ = settle(mut s)
+    while s.nodes[i].announcing().waiting + s.nodes[i].announcing().under_way > 0 && s.now_ns < end { step_to(mut s, i, end) }
+}
+
+/// Lets time pass until something is due at node `i`, at most to `end`.
+priv fn step_to(mut s: Sim, i: u64, end: u64) {
+    let due = s.nodes[i].deadline()
+    assert due > s.now_ns
+    s.now_ns = std.num.min(due, end)
+    for d in mut s.nodes { d.tick(s.now_ns) }
+    let _ = settle(mut s)
+}
+
+priv fn random_spot(mut rng: p2p.multi.Prng) -> Spot { Spot { a: rng.next_u64(), b: 0, c: 0, d: 0 } }
+
+test "what is clear is right, whatever the searches were" {
+    let rng = seeded(3)
+    let nobody = Contact { peer: random_peer(mut rng) }
+    let all: Vec<u64> = [random_spot(mut rng).a for _ in 0..400]
+    let w = Known {}
+    let clear: u64 = 0
+    for _ in 0..60 {
+        let target = rng.next_u64()
+        let near = nearest_of(all, target, 20)
+        for a in near { note_met(mut w, first_spot(a), nobody, 100) }
+        cover(mut w, target, near[19] ^ target, 100)
+        for i in 1..w.spans.len() { assert w.spans[i - 1].to < w.spans[i].from }
+        for n in 0..30 {
+            let to = if n % 2 == 0 { rng.next_u64() } else { target ^ (rng.next_u64() >> (n + 1)) }
+            assert [w.peers[i].at.a for i in nearest_met(w, to, 20)] == nearest_of([p.at.a for p in w.peers], to, 20)
+            if look(w, to, 20) is .Clear(found) {
+                clear += 1
+                assert [w.peers[i].at.a for i in found] == nearest_of(all, to, 20)
+            }
+        }
+    }
+    assert clear > 600
+    expire_known(mut w, 100)
+    assert w.peers.is_empty() && w.spans.is_empty()
+    assert look(w, 5, 20) is .Dark
+}
+
+priv fn nearest_of(all: [u64], to: u64, n: u64) -> Vec<u64> {
+    let out = all.to_vec()
+    out.sort_by { a, b => (a ^ to).cmp(b ^ to) }
+    out.truncate(n)
+    out
+}
+
+test "spans at both ends of the key space" {
+    let w = Known {}
+    assert gap_in(w, everything()) == .Some(everything()[0])
+    add_span(mut w, Span { from: 0, to: 9 })
+    add_span(mut w, Span { from: std.u64.MAX - 4, to: std.u64.MAX })
+    assert gap_in(w, everything()) == .Some(Span { from: 10, to: std.u64.MAX - 5 })
+    add_span(mut w, Span { from: 5, to: std.u64.MAX - 2, until_ns: 7 })
+    assert w.spans == [Span { from: 0, to: 4 }, Span { from: 5, to: std.u64.MAX - 2, until_ns: 7 }, Span { from: std.u64.MAX - 1, to: std.u64.MAX }]
+    assert gap_in(w, everything()) is .None
+    // One in the middle of another
+    add_span(mut w, Span { from: 20, to: 30 })
+    assert w.spans.len() == 5 && w.spans[2] == Span { from: 20, to: 30 }
+    let every: u64 = 0
+    for b in blocks(12345, 1000) { every += b.to - b.from + 1 }
+    assert every == 1000
+}
+
+test "hundreds of keys reach exactly their nearest servers with few searches" {
+    let s = new_sim(21, 100, 80)
+    join_all(mut s, 80)
+    let keys = contents(400)
+    let before = s.requests
+    assert s.nodes[90].announce(keys)? == 400
+    assert s.nodes[90].announcing() == Announcing { keys: 400, waiting: 400 }
+    settle_announcing(mut s, 90, 60 * SECOND)
+    assert s.nodes[90].announcing() == Announcing { keys: 400, told: 400 }
+    assert s.results == [.Announced { keys: 400 }]
+    assert worst_placed(s, keys, 90) == 20
+    // Each search asks twenty.
+    assert s.requests - before < 400
+    assert s.batches < 400
+    let t = s.nodes[90].tally()
+    assert t.sent[2] == 8000 && (t.failed, t.late) == (0, 0)
+    // Known already, so nothing happens.
+    assert s.nodes[90].announce(keys)? == 0
+    let _ = settle(mut s)
+    assert s.results.len() == 1
+    // Others find us, and we ourselves without asking.
+    s.results.clear()
+    let _ = s.nodes[3].start_get_providers(keys[7], 1)?
+    let _ = s.nodes[90].start_get_providers(keys[8], 1)?
+    let _ = settle(mut s)
+    for e in s.results { if e is .Providers { providers, .. } { assert providers == [Contact { peer: s.ids[90].clone(), addrs: [addr_of(90)] }] } }
+}
+
+test "one key, and a network smaller than k" {
+    let s = new_sim(22, 100, 80)
+    join_all(mut s, 80)
+    let _ = s.nodes[4].announce(contents(1))?
+    settle_announcing(mut s, 4, 10 * SECOND)
+    assert worst_placed(s, contents(1), 4) == 20
+    let small = new_sim(23, 9, 7)
+    join_all(mut small, 7)
+    let _ = small.nodes[8].announce(contents(50))?
+    settle_announcing(mut small, 8, 10 * SECOND)
+    assert small.nodes[8].announcing().told == 50
+    for key in contents(50) { for i in 0u64..7 { assert has_entry(small.nodes[i], key, small.ids[8]) } }
+}
+
+priv fn mean_placed(s: Sim, keys: [Vec<u8>], me: u64) -> u64 {
+    let sum: u64 = 0
+    for key in keys { sum += worst_placed(s, [key.clone()], me) }
+    sum * 100 / keys.len()
+}
+
+test "the nearest living servers are told when a third has gone" {
+    let s = new_sim(24, 100, 100)
+    join_all(mut s, 100)
+    for i in 0u64..33 { s.manners[i * 3 + 1] = if i % 2 == 0 { .Dead } else { .Silent } }
+    let _ = s.nodes[0].announce(contents(200))?
+    settle_announcing(mut s, 0, 300 * SECOND)
+    assert s.nodes[0].announcing().told == 200
+    // An ordinary announcement reaches 19.2 of them here, because the tables of the others still have those that are gone.
+    assert mean_placed(s, contents(200), 0) >= 1950
+}
+
+test "a peer that dies after the search has its place taken by the next" {
+    let s = new_sim(25, 60, 60)
+    join_all(mut s, 60)
+    let _ = s.nodes[0].announce(contents(30))?
+    // They answer the searches, but take nothing.
+    for i in 1u64..6 {
+        let limits = StoreLimits { max_provider_keys: 0 }
+        s.nodes[i * 9].store = Store.new(limits, s.nodes[i * 9].map_key, s.ids[i * 9])
+    }
+    settle_announcing(mut s, 0, 300 * SECOND)
+    assert s.nodes[0].announcing().told == 30
+    for i in 1u64..6 { s.manners[i * 9] = .Dead }
+    assert worst_placed(s, contents(30), 0) == 20
+}
+
+test "keys wait while nobody answers, and are announced after that" {
+    let s = new_sim(26, 50, 50)
+    join_all(mut s, 50)
+    for i in 1u64..50 { s.manners[i] = .Dead }
+    let _ = s.nodes[0].announce(contents(40))?
+    settle_announcing(mut s, 0, 1200 * SECOND)
+    assert s.nodes[0].announcing() == Announcing { keys: 40, waiting: 40 }
+    // Not without a pause
+    assert s.requests < 20_000
+    for i in 1u64..50 { s.manners[i] = .Honest }
+    s.nodes[0].add_seed(s.ids[1], [addr_of(1)])
+    settle_announcing(mut s, 0, 1200 * SECOND)
+    assert s.nodes[0].announcing().told == 40
+    assert worst_placed(s, contents(40), 0) == 20
+}
+
+test "peers that answer every search but take nothing cost little" {
+    let s = new_sim(34, 50, 50)
+    join_all(mut s, 50)
+    for i in 1u64..50 { s.nodes[i].store = Store.new(StoreLimits { max_provider_keys: 0 }, s.nodes[i].map_key, s.ids[i]) }
+    let before = s.requests
+    let _ = s.nodes[0].announce(contents(500))?
+    settle_announcing(mut s, 0, 3600 * SECOND)
+    assert s.nodes[0].announcing() == Announcing { keys: 500, waiting: 500 }
+    assert s.requests - before < 10_000 && s.batches < 2000
+    assert s.nodes[0].announcer.known.peers.len() < 50 && s.nodes[0].announcer.failed.len() < 50
+}
+
+/// A network whose node 0 repeats its announcements every 1000 seconds
+priv fn repeating(seed: u8) -> Sim {
+    let s = new_sim(seed, 60, 60)
+    join_all(mut s, 60)
+    s.nodes[0].cfg.provide_interval_ns = 1000 * SECOND
+    s
+}
+
+test "every key comes again once in each interval, spread over it" {
+    let s = repeating(27)
+    let _ = s.nodes[0].announce(contents(300))?
+    settle_announcing(mut s, 0, 60 * SECOND)
+    assert s.nodes[0].announcing().told == 300
+    // Up to the end of a round
+    let start = 1_700_001_000 * SECOND
+    while unix_ns(s.nodes[0]) < start { step_to(mut s, 0, s.now_ns + (start - unix_ns(s.nodes[0]))) }
+    let told = s.nodes[0].announcing().told
+    let first = told
+    let (steps, busy): (u64, u64) = (0, 0)
+    for tenth in 0u64..10 {
+        let end = s.now_ns + 100 * SECOND
+        while s.now_ns < end {
+            step_to(mut s, 0, end)
+            steps += 1
+        }
+        let now = s.nodes[0].announcing().told
+        // In so small a network a search serves up to a quarter of all keys.
+        assert now - told < 120
+        if now > told { busy += 1 }
+        told = now
+    }
+    // The first keys of the round may have had their turn at its very beginning.
+    assert told - first <= 300 && told - first >= 180
+    assert busy >= 3 && steps < 100
+    let now = unix_now(s.nodes[0])
+    for a in s.nodes[0].announcements() { assert now - a.told_unix_s <= 1000 }
+}
+
+test "after a long sleep all keys come at once, but only once" {
+    let s = repeating(28)
+    let _ = s.nodes[0].announce(contents(100))?
+    settle_announcing(mut s, 0, 60 * SECOND)
+    s.now_ns += 5000 * SECOND
+    for d in mut s.nodes { d.tick(s.now_ns) }
+    settle_announcing(mut s, 0, 60 * SECOND)
+    let told = s.nodes[0].announcing().told
+    assert told >= 200 && told < 230
+}
+
+test "a restart goes on with saved keys, and only what missed its turn comes at once" {
+    let s = repeating(29)
+    let now = unix_now(s.nodes[0])
+    let saved: Vec<Announcement> = [Announcement { key: content(i), told_unix_s: if i < 100 { now - 1 } else if i < 200 { now - 500 } else { now - 1000 } } for i in 0..300]
+    assert s.nodes[0].resume_announcing(saved)? == 300
+    let waiting = s.nodes[0].announcing().waiting
+    // None of the first, half of the second and all of the third
+    assert waiting > 125 && waiting < 175
+    settle_announcing(mut s, 0, 60 * SECOND)
+    let got = s.nodes[0].announcements()
+    assert got.len() == 300
+    for a in got { assert now - std.num.min(now, a.told_unix_s) <= 500 }
+}
+
+test "announce refuses bad keys and more than the limit, and stops" {
+    let s = new_sim(30, 30, 30)
+    join_all(mut s, 30)
+    s.nodes[0].announcer.limits.keys = 10
+    assert (try s.nodes[0].announce([content(1), []])) is .Err(.BadKey)
+    assert (try s.nodes[0].announce(contents(11))) is .Err(.StoreFull)
+    assert s.nodes[0].announcing() == Announcing {}
+    assert s.nodes[0].announce(contents(10))? == 10
+    s.nodes[0].stop_announcing(contents(9))
+    settle_announcing(mut s, 0, 60 * SECOND)
+    assert s.nodes[0].announcing() == Announcing { keys: 1, told: 1 }
+    assert !has_entry(s.nodes[1], content(1), s.ids[0])
+    s.nodes[0].stop_announcing(contents(10))
+    let _ = settle(mut s)
+    assert s.nodes[0].announcing() == Announcing { told: 1 }
+}
+
+/// Searches of node 0 that show how large the network is
+priv fn look_around(mut s: Sim, n: u64) fails { StartError } {
+    for i in 0..n {
+        let _ = s.nodes[0].start_find_closest(content(900 + i))?
+        let _ = settle(mut s)
+    }
+    s.results.clear()
+}
+
+test "an estimate of the network's size" {
+    for n in [60u64, 300] {
+        let s = new_sim(31, n, n)
+        join_all(mut s, n)
+        look_around(mut s, 20)?
+        assert s.nodes[0].network_size() is .Some(size) && size > n * 2 / 3 && size < n * 3 / 2
+    }
+}
+
+test "an optimistic announcement comes back sooner, and still reaches the nearest" {
+    let s = new_sim(32, 300, 300)
+    join_all(mut s, 300)
+    look_around(mut s, 10)?
+    let (slow, fast): (u64, u64) = (0, 0)
+    for i in 0u64..12 {
+        for hasty in [false, true] {
+            s.nodes[0].cfg.optimistic_provide = hasty
+            s.results.clear()
+            let key = content(i * 2 + if hasty { 1 } else { 0 })
+            let began = s.now_ns
+            let id = s.nodes[0].start_provide(key)?
+            let took = until_result(mut s)
+            if hasty { fast += took } else { slow += took }
+            let _ = settle(mut s)
+            assert s.results.len() == 1
+            assert s.results[0] is .Provided { query, peers, .. } && query == id && peers.len() >= 15
+            assert worst_placed(s, [key], 0) == 20
+            assert s.nodes[0].hasty.is_empty() && s.nodes[0].running() == 0
+            assert s.nodes[0].tally().sent[2] >= 20 * (i * 2 + if hasty { 2 } else { 1 })
+            assert s.now_ns >= began + took
+        }
+    }
+    assert fast * 10 < slow * 8
+}
+
+/// Runs until there is a result, and gives how long that took. Only for a network where all answer.
+priv fn until_result(mut s: Sim) -> u64 {
+    let began = s.now_ns
+    pump(mut s, 0)
+    while s.results.is_empty() && !s.flying.is_empty() {
+        let next: u64 = 0
+        for i in 0..s.flying.len() { if s.flying[i].at_ns < s.flying[next].at_ns { next = i } }
+        let .Some(p) = s.flying.try_remove(next) else { break }
+        s.now_ns = p.at_ns
+        s.nodes[p.from].tick(p.at_ns)
+        s.nodes[p.to].tick(p.at_ns)
+        deliver(mut s, p)
+    }
+    s.now_ns - began
+}
+
+test "an optimistic announcement can be cancelled" {
+    let s = new_sim(33, 100, 100)
+    join_all(mut s, 100)
+    look_around(mut s, 10)?
+    s.nodes[0].cfg.optimistic_provide = true
+    let id = s.nodes[0].start_provide(content(0))?
+    let _ = until_result(mut s)
+    s.nodes[0].cancel(id)
+    assert s.nodes[0].running() == 0 && s.nodes[0].hasty.is_empty()
+    let _ = settle(mut s)
+}

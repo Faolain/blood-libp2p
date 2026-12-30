@@ -1,0 +1,41 @@
+namespace p2p.peer
+
+test "montgomery product agrees with a one-limb modulus worked by hand" {
+    let n: [u64; 1] = [0xffff_ffff_ffff_ffc5]
+    let rr: [u64; 1] = [0]
+    let t: [u64; 3] = [0; 3]
+    let inv = limb_n0inv(n[0])
+    mont_rr(mut rr, n)
+    // 2^64 mod n is 59, so 2^128 mod n is 59^2.
+    assert rr[0] == 3481
+    let a: [u64; 1] = [0]
+    let b: [u64; 1] = [0]
+    let x: [u64; 1] = [0xffff_ffff_ffff_ffc4]
+    mont_mul(mut a, x, rr, n, inv, mut t)
+    // (n - 1)^2 = 1
+    mont_mul(mut b, a, x, n, inv, mut t)
+    assert b[0] == 1
+}
+
+test "bytes and limbs round-trip at every length" {
+    let src: [u8; 19] = [0; 19]
+    for i in 0..src.len() { src[i] = (i * 13 + 7).to_u8() }
+    for len in 0..src.len() + 1 {
+        let x: [u64; 3] = [0; 3]
+        limbs_load(mut x, src[0..len])
+        let out: [u8; 19] = [0; 19]
+        limbs_store(x, mut out[0..len])
+        assert out[0..len] == src[0..len]
+    }
+}
+
+test "subtraction and addition wrap at the modulus" {
+    let n: [u64; 2] = [5, 1]
+    let x: [u64; 2] = [3, 0]
+    limbs_sub_mod(mut x, [4, 0], n)
+    assert x == [4, 1]
+    limbs_add_mod(mut x, [1, 0], n)
+    assert x == [0, 0]
+    assert limbs_less([9, 0], n) == 1 && limbs_less(n, n) == 0
+    assert limbs_zero(x) == 1 && limbs_same(n, n) == 1 && limbs_same(n, x) == 0
+}

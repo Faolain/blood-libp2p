@@ -1,0 +1,98 @@
+/// A DHT of our own: peers find each other, and records, through whoever they know.
+///
+///     blood run p2p.examples.dht.main -- serve /ip4/127.0.0.1/tcp/4001 [ADDRESS_OF_ANOTHER]
+///     blood run p2p.examples.dht.main -- put ADDRESS_OF_A_SERVER "some words"
+///     blood run p2p.examples.dht.main -- get ADDRESS_OF_A_SERVER /sha256/...
+///     blood run p2p.examples.dht.main -- find ADDRESS_OF_A_SERVER PEER_ID
+namespace p2p.examples.dht
+
+/// Peers with another name are in another DHT. That of the public one is `p2p.kad.PROTOCOL`.
+priv const PROTOCOL: str = "/guide/kad/1.0.0"
+
+@derive(Show)
+pub struct Stop { why: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// The key of a record is the hash of its value, so nobody can store a wrong one.
+priv fn key_of(value: [u8]) -> Vec<u8> { std.bytes.of_str("/sha256/${std.enc.hex_32(std.crypto.sha256(value))}") }
+priv fn is_genuine(key: [u8], value: [u8], _unix_s: u64) -> bool { std.bytes.eq(key, key_of(value)) }
+/// Of two genuine records for one key, the second is never better: they are the same.
+priv fn is_better(_key: [u8], _old: [u8], _new: [u8]) -> bool { false }
+
+/// What to ask once we know a server
+priv fn question(args: Vec<str>) -> p2p.swarm.KadQuery fails { Stop, p2p.peer.KeyError } {
+    if args.len() != 3 { fail Stop { why: "usage: dht serve ADDRESS [ADDRESS] | dht put|get|find ADDRESS WHAT" } }
+    let what: Vec<u8> = std.bytes.of_str(args[2])
+    match args[0] {
+        "put" => .Put { key: key_of(what), value: what }
+        "get" => .Get { key: what, quorum: 1 }
+        "find" => .FindPeer(p2p.peer.PeerId.parse(args[2])?)
+        _ => fail Stop { why: "put, get or find, not ${args[0]}" }
+    }
+}
+
+/// Prints how a query ended.
+priv fn tell(found: p2p.kad.Event) needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    match found {
+        .Stored { key, peers, .. } => {
+            if peers.is_empty() { fail Stop { why: "nobody took the record" } }
+            say(std.text.from_utf8_lossy(key))?
+        }
+        .Value { value: .Some(value), .. } => say(std.text.from_utf8_lossy(value))?
+        .PeerFound { addrs, .. } => {
+            if addrs.is_empty() { fail Stop { why: "nobody knows that peer" } }
+            for a in addrs { say(a.to_text())? }
+        }
+        _ => fail Stop { why: "nothing found" }
+    }
+}
+
+priv fn ask(mut n: p2p.swarm.Node, q: p2p.swarm.KadQuery) needs { p2p.swarm.NodeIo, std.sys.Stdio } fails { Stop, std.sys.IoError, p2p.swarm.Error, p2p.kad.StartError } {
+    let asked: Option<u64> = .None
+    while true {
+        match n.poll(.Some(30_000_000_000))? {
+            // Now we know whether that peer serves our DHT.
+            .Some(.Identified { .. }) => if asked is .None {
+                if n.kad_peers() == 0 { fail Stop { why: "that peer doesn't serve $PROTOCOL" } }
+                asked = .Some(n.ask_kad(q)?)
+            }
+            // The node asks questions of its own too, so the number counts.
+            .Some(.Kad(found)) => if asked == .Some(found.query()) { return tell(found)? }
+            .Some(.DialFailed { failures, .. }) => if asked is .None { fail Stop { why: "can't connect: ${[f.why for f in failures]}" } }
+            .None => fail Stop { why: "no answer" }
+            _ => {}
+        }
+    }
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error, p2p.kad.StartError } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env } fails { Stop, std.sys.IoError, std.os.Errno, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error, p2p.kad.StartError } {
+    let args = std.os.args()
+    let serving: bool = args.len() >= 2 && args[0] == "serve"
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key }, p2p.swarm.random_seed()?)?
+    let records = p2p.kad.Validator { name: "sha256", check: is_genuine, better: is_better }
+    // `true` allows private addresses, which a DHT on one machine or in one house needs. In a public one it has to be
+    // `false`, or strangers can have this node dial inside its own network.
+    n.start_kad(PROTOCOL, p2p.kad.Config { server: serving, validators: [records] }, true)?
+    if serving {
+        n.listen(p2p.multi.Multiaddr.parse(args[1])?)?
+        for a in n.addresses() { say("${a.to_text()}/p2p/${n.peer_id().to_text()}")? }
+        if args.len() > 2 { n.dial(p2p.multi.Multiaddr.parse(args[2])?)? }
+        while true { let _ = n.poll(.None)? }
+    }
+    let q = question(args)?
+    n.dial(p2p.multi.Multiaddr.parse(args[1])?)?
+    ask(mut n, q)?
+    n.stop(1_000_000_000)?
+}

@@ -1,0 +1,297 @@
+/// What the review of `p2p.swarm` found.
+namespace p2p.swarm
+
+/// Every peer has an address of its own.
+priv layer FarPeers: SockCalls {
+    fn peer(fd: i32) -> Option<std.sys.SocketAddr> { .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([9, 1, (fd / 256 % 256).to_u8(), (fd % 256).to_u8()]), 4001)) }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+}
+
+/// Node 0 with `others` that dial it, under addresses that they see it at.
+priv fn witnesses(first: u8, others: u64, mut w: Crowd, seen_at: str) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    for i in 0..others {
+        let n: Node = sim_node(first + i.to_u8(), Limits {})?
+        n.dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        w.at.push(w.at[0].clone())
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+        let k: u64 = w.nodes.len() - 1
+        // What it says in identify is where it believes that it has dialed.
+        for _ in 0..50 {
+            spin(mut w.nodes[k], mut w.seen[k])?
+            if !w.nodes[k].conns.is_empty() { break }
+            std.sim.Env.advance_ns(MS / 10)
+        }
+        w.nodes[k].conns[0].addr = p2p.multi.Multiaddr.parse(seen_at.replace("PORT", "${4001 + i}"))?
+        w.run(100)?
+    }
+}
+
+priv fn puncher() -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let n: Node = sim_node(1, Limits {})?
+    n.cfg.hole_punching = true
+    let at: p2p.multi.Multiaddr = n.listen(loopback()?)?
+    Crowd { nodes: [move n], seen: [new_watch()], at: [at] }
+}
+
+test "sixteen peers that lie about where they see us and leave don't close the list to everybody else" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, FarPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = puncher()?
+        witnesses(20, MAX_SEEN, mut w, "/ip4/9.9.9.9/tcp/PORT")?
+        assert w.nodes[0].seen.len() == MAX_SEEN
+        for i in 1..w.nodes.len() { w.nodes[i].kill() }
+        w.run(400_000)?
+        assert w.nodes[0].connection_count() == 0
+        witnesses(60, 3, mut w, "/ip4/8.8.4.4/tcp/4001")?
+        let real = p2p.multi.Multiaddr.parse("/ip4/8.8.4.4/tcp/4001")?
+        assert own_places(w.nodes[0], .None, punch_policy(w.nodes[0])).contains(real)
+    }
+}
+
+test "three peer IDs behind one IP address are one witness" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = puncher()?
+        witnesses(20, 3, mut w, "/ip4/9.9.9.9/tcp/4001")?
+        let false_one = p2p.multi.Multiaddr.parse("/ip4/9.9.9.9/tcp/4001")?
+        assert !own_places(w.nodes[0], .None, punch_policy(w.nodes[0])).contains(false_one)
+    }
+}
+
+test "a node that tests its addresses doesn't spin while it shuts down" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let g: Siege = Siege.new(Limits {})?
+        g.node.check_reach(false)
+        g.honest.handle("/any/1")?
+        g.turn(MS)?
+        let s: StreamId = g.node.open_stream(g.honest.peer_id(), ["/any/1"])?
+        let part: Vec<u8> = [1u8 for _ in 0..60_000]
+        for _ in 0..200 {
+            let _ = g.node.write(s, part)?
+            g.turn(20 * MS)?
+        }
+        // The peer reads nothing, so there is something left to say.
+        g.node.shutdown()
+        let idle: u64 = 0
+        for _ in 0..40 {
+            spin(mut g.node, mut g.wn)?
+            if g.node.connection_count() == 0 { break }
+            if wait_ns(g.node, std.u64.MAX) == .Some(0) { idle += 1 }
+            std.sim.Env.advance_ns(100 * MS)
+        }
+        assert idle == 0
+    }
+}
+
+/// A DNS server that leads from every name to two relays with names of their own.
+priv fn endless(query: [u8], width: u64) -> std.bytes.Bytes {
+    let (name, _) = get_name(query, 12) ?? ([], 12)
+    // "_dnsaddr", then a label with a number in hexadecimal
+    let own: u64 = 0
+    if name.len() > 10 {
+        for i in 0..name[9].to_u64() {
+            let b: u8 = name[10 + i]
+            own = own * 16 + if b <= '9' { b - '0' } else { b - 'a' + 10 }.to_u64()
+        }
+    }
+    let zone: Vec<Entry> = []
+    let full: str = "_dnsaddr.${label(own)}.test"
+    for k in 0..width {
+        let next: u64 = (own * 2 + k) % 1_000_003
+        zone.push(txt(full, "dnsaddr=/dnsaddr/${label(next)}.test/p2p/${nth(next).to_text()}/p2p-circuit/p2p/${nth(own).to_text()}"))
+    }
+    reply_to(query, zone, 0x8180)
+}
+
+priv fn label(n: u64) -> str {
+    let digits: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: str = ""
+    let left: u64 = n
+    loop {
+        out = "${digits[left % 16]}$out"
+        left /= 16
+        if left == 0 { return out }
+    }
+}
+
+priv fn nth(n: u64) -> p2p.peer.PeerId {
+    let seed: [u8; 32] = [7; 32]
+    std.bytes.store_u64_le_slice(mut seed, 0, n)
+    p2p.peer.Keypair.ed25519(seed).peer_id()
+}
+
+/// Dials one such name, with a server that takes its time, and runs for five minutes. A dial may take one.
+priv fn led_on(width: u64, every_ms: u64) -> (u64, u64, u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(1)
+    let server: std.sys.SocketAddr = dns_at(127, 1, 5300)
+    let fd: i32 = sock_udp(server)?
+    let a: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), dns_servers: [server] }, test_seed(51))?
+    a.dial(p2p.multi.Multiaddr.parse("/dnsaddr/1.test/p2p/${nth(1).to_text()}")?)?
+    let (asked, most): (u64, u64) = (0, 0)
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    for round in 0..3000 {
+        while a.poll(.Some(0))? is .Some(_) {}
+        for _ in 0..200 {
+            if round * 100 % every_ms != 0 { break }
+            into.clear()
+            let .Some(info) = sock_recv_from(fd, mut into, 2000) else { break }
+            asked += 1
+            let _ = sock_send_to(fd, info.addr, endless(into.view_of(), width))
+        }
+        most = std.num.max(most, a.dials.len())
+        std.sim.Env.advance_ns(100 * MS)
+    }
+    let left: u64 = a.dials.len()
+    a.kill()
+    sock_close(fd)
+    (asked, most, left)
+}
+
+test "a name that leads to relays with more names costs a bounded number of questions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (asked, most, left) = led_on(2, 100)?
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("questions $asked, dials at once $most, still under way $left") }
+        assert asked <= DNS_NAMES && most <= 64
+    }
+}
+
+test "a dial that a name leads from relay to relay ends" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (asked, most, left) = led_on(1, 400)?
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("questions $asked, dials at once $most, still under way $left") }
+        assert left == 0
+    }
+}
+
+/// Has a DHT server name `at` as the address of a peer that `who` looks for. `who` is a node of the public
+/// network: it takes no private addresses.
+priv fn told_by_dht(at: str, zone: Vec<Entry>) -> (u64, u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.kad.StartError } {
+    std.sim.Env.seed(1)
+    let server: std.sys.SocketAddr = dns_at(127, 1, 5300)
+    let fd: i32 = sock_udp(server)?
+    let inside: i32 = trap_at(7777)?
+    let a: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), dns_servers: [server] }, test_seed(51))?
+    a.start_kad(KAD_TEST, p2p.kad.Config { bootstrap_interval_ns: 0 }, false)?
+    let bad: Node = sim_node(2, Limits {})?
+    bad.handle(KAD_TEST)?
+    let place: p2p.multi.Multiaddr = bad.listen(loopback()?)?
+    a.dial_peer(bad.peer_id(), [place])?
+    let victim: p2p.peer.PeerId = nth(1)
+    let (touched, asked): (u64, u64) = (0, 0)
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    for round in 0..3000 {
+        while a.poll(.Some(0))? is .Some(_) {}
+        while bad.poll(.Some(0))? is .Some(e) {
+            if e is .Readable(id) {
+                let _ = bad.read(id, mut into, 100_000)?
+                let named = p2p.kad.WirePeer { id: victim.to_bytes(), addrs: [p2p.multi.Multiaddr.parse(at)?.to_bytes()] }
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                p2p.multi.put_frame(mut out, p2p.kad.Message { kind: .FindNode, closer: [named] }.encode())
+                let _ = bad.write(id, out)?
+            }
+        }
+        if round == 50 { let _ = a.ask_kad(.FindPeer(nth(2)))? }
+        for _ in 0..200 {
+            into.clear()
+            let .Some(info) = sock_recv_from(fd, mut into, 2000) else { break }
+            asked += 1
+            let _ = sock_send_to(fd, info.addr, if zone.is_empty() { endless(into.view_of(), 2) } else { reply_to(into.view_of(), zone, 0x8180) })
+        }
+        while sock_accept(inside) is .Got(got) {
+            touched += 1
+            sock_close(got)
+        }
+        std.sim.Env.advance_ns(if round < 100 { MS } else { 100 * MS })
+    }
+    a.kill()
+    bad.kill()
+    sock_close(fd)
+    sock_close(inside)
+    (touched, asked)
+}
+
+test "an address in the DHT doesn't make a node of the public network dial inside its own" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (plain, _) = told_by_dht("/ip4/127.0.0.1/tcp/7777", [host("x.test", [127, 0, 0, 1])])?
+        assert plain == 0
+        let (named, _) = told_by_dht("/dns4/inside.test/tcp/7777", [host("inside.test", [127, 0, 0, 1])])?
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("connections made inside: $named") }
+        assert named == 0
+    }
+}
+
+test "nor does one behind a name that leads through a relay, or one that the application takes from others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let relay: str = nth(5).to_text()
+        for at in ["/dns4/inside.test/tcp/7777/p2p/$relay/p2p-circuit", "/ip4/127.0.0.1/tcp/7777/p2p/$relay/p2p-circuit", "/dnsaddr/inside.test", "/dns4/localhost/tcp/7777"] {
+            let zone: Vec<Entry> = [host("inside.test", [127, 0, 0, 1]), txt("_dnsaddr.inside.test", "dnsaddr=/ip4/127.0.0.1/tcp/7777")]
+            assert told_by_dht(at, zone)?.0 == 0
+        }
+        std.sim.Env.seed(2)
+        let inside: i32 = trap_at(7777)?
+        let n: Node = sim_node(1, Limits {})?
+        n.dial_public(nth(1), [p2p.multi.Multiaddr.parse("/dns4/localhost/tcp/7777")?])?
+        let log: Vec<str> = []
+        for _ in 0..20 {
+            while n.poll(.Some(0))? is .Some(e) { note(mut log, e) }
+            std.sim.Env.advance_ns(100 * MS)
+        }
+        assert log == ["dial failed 1 Reason.NotPublic"] && !(sock_accept(inside) is .Got(_))
+        // What the application gives itself still counts, though both are one dial.
+        let first: DialId = n.dial_public(nth(1), [p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?])?
+        assert n.dial_peer(nth(1), [p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?])? == first
+        for _ in 0..5 {
+            while n.poll(.Some(0))? is .Some(_) {}
+            std.sim.Env.advance_ns(100 * MS)
+        }
+        assert sock_accept(inside) is .Got(_)
+        assert !(sock_accept(inside) is .Got(_))
+        n.kill()
+        sock_close(inside)
+    }
+}
+
+test "peers at one address push out only each other's places, and a relay of ours keeps its own" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, FarPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = puncher()?
+        witnesses(20, 1, mut w, "/ip4/8.8.4.4/tcp/PORT")?
+        let info = w.nodes[0].conns[0].info ?? fail Error.NotConnected
+        let relay: p2p.peer.PeerId = info.peer.clone()
+        w.nodes[0].held.push(Held { relay: relay.clone(), addrs: [], renew_at: std.u64.MAX })
+        for i in 0..200 {
+            info.peer = nth(i)
+            info.observed_addr = .Some(p2p.multi.Multiaddr.parse("/ip4/9.9.9.9/tcp/${2000 + i}")?)
+            // One host at first, then many
+            w.nodes[0].conns[0].ends_at = .Some(.V4(std.sys.Ipv4Addr.from_octets([9, 9, 7, if i < 100 { 1 } else { i.to_u8() }])))
+            note_seen(mut w.nodes[0], 0, info)
+            assert w.nodes[0].seen.len() <= (if i < 100 { 1 + NEAR_PLACES } else { MAX_SEEN })
+            assert own_places(w.nodes[0], .Some(relay.clone()), punch_policy(w.nodes[0])).contains(p2p.multi.Multiaddr.parse("/ip4/8.8.4.4/tcp/4001")?)
+        }
+        // Eight peers at one address don't fill the list of a place either.
+        for i in 0..11 {
+            info.peer = nth(300 + i)
+            info.observed_addr = .Some(p2p.multi.Multiaddr.parse("/ip4/9.9.9.9/tcp/1")?)
+            w.nodes[0].conns[0].ends_at = .Some(.V4(std.sys.Ipv4Addr.from_octets([9, 9, 6, if i < 9 { 1 } else { i.to_u8() }])))
+            note_seen(mut w.nodes[0], 0, info)
+            let sure: bool = own_places(w.nodes[0], .None, punch_policy(w.nodes[0])).contains(p2p.multi.Multiaddr.parse("/ip4/9.9.9.9/tcp/1")?)
+            assert sure == (i == 10)
+        }
+    }
+}
+
+test "an address in the DHT doesn't start dials without end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let (_, asked) = told_by_dht("/dnsaddr/1.test", [])?
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("DNS questions: $asked") }
+        assert asked <= DNS_NAMES
+    }
+}

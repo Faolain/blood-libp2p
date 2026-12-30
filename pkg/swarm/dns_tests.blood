@@ -1,0 +1,247 @@
+/// Names: DNS messages by themselves, and dials that go through a made-up server.
+namespace p2p.swarm
+
+/// One record of the made-up server.
+priv struct Entry { name: str, kind: u16, data: Vec<u8> }
+
+priv fn txt(name: str, text: str) -> Entry {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    // In strings of 100 bytes, as a long record has to be split anyway
+    let data: Vec<u8> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let len: u64 = std.num.min(100, raw.len() - at)
+        data.push(len.to_u8())
+        for k in at..at + len { data.push(raw[k]) }
+        at += len
+    }
+    Entry { name: name.clone(), kind: DNS_TXT, data }
+}
+
+priv fn host(name: str, ip: [u8; 4]) -> Entry { Entry { name: name.clone(), kind: DNS_A, data: ip.to_vec() } }
+
+priv fn alias_to(name: str, to: str) -> Entry { Entry { name: name.clone(), kind: DNS_CNAME, data: dns_name(to) ?? [] } }
+
+/// What a server says to `query`. A name without records doesn't exist.
+priv fn reply_to(query: [u8], zone: Vec<Entry>, flags: u16) -> std.bytes.Bytes {
+    let (name, end) = get_name(query, 12) ?? ([], 12)
+    let kind: u16 = get16(query, end) ?? 0
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u16 = 0
+    let owner: Vec<u8> = name
+    for e in zone {
+        let own: Vec<u8> = dns_name(e.name) ?? []
+        if own != owner || (e.kind != kind && e.kind != DNS_CNAME) { continue }
+        body.push_bytes(own)
+        for v in [e.kind, 1, 0, 60, e.data.len().to_u16()] { body.push_u16_be(v) }
+        body.push_bytes(e.data)
+        if e.kind == DNS_CNAME { owner = e.data.clone() }
+        count += 1
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(query[0..2])
+    for v in [flags, 1, count, 0, 0] { out.push_u16_be(v) }
+    out.push_bytes(query[12..end + 4])
+    out.push_bytes(body)
+    out
+}
+
+priv fn reads(raw: [u8], id: u16, name: str, kind: u16) -> str {
+    match dns_read(raw, id, dns_name(name) ?? [], kind) {
+        .Foreign => "foreign"
+        .Failed => "failed"
+        .Found { ips, texts } => "${ips.len()} ${texts.len()}"
+    }
+}
+
+test "a question and its answer through an alias" {
+    let name: Vec<u8> = (dns_name("Node.Example") ?? [])
+    let q: std.bytes.Bytes = dns_query(0x1234, name, DNS_A)
+    assert q.view_of()[0..12] == [0x12u8, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1]
+    assert q.view_of()[12..30] == b"\x04node\x07example\x00\x00\x01\x00\x01"
+    let zone: Vec<Entry> = [alias_to("node.example", "real.example"), host("real.example", [10, 0, 0, 7]), host("real.example", [10, 0, 0, 8])]
+    let r: std.bytes.Bytes = reply_to(q.view_of(), zone, 0x8180)
+    assert reads(r.view_of(), 0x1234, "node.example", DNS_A) == "2 0"
+    assert reads(r.view_of(), 0x1235, "node.example", DNS_A) == "foreign"
+    assert reads(r.view_of(), 0x1234, "other.example", DNS_A) == "foreign"
+    assert reads(r.view_of(), 0x1234, "node.example", DNS_AAAA) == "foreign"
+    // The question itself, sent back
+    assert reads(q.view_of(), 0x1234, "node.example", DNS_A) == "foreign"
+    assert reads(reply_to(q.view_of(), zone, 0x8182).view_of(), 0x1234, "node.example", DNS_A) == "failed"
+    assert reads(reply_to(q.view_of(), [], 0x8183).view_of(), 0x1234, "node.example", DNS_A) == "0 0"
+    // Cut short with nothing in it
+    assert reads(reply_to(q.view_of(), [], 0x8380).view_of(), 0x1234, "node.example", DNS_A) == "failed"
+}
+
+test "names that can't be asked for" {
+    assert dns_name("").is_none() && dns_name(".").is_none() && dns_name("a..b").is_none() && dns_name(".a").is_none()
+    let long: str = ""
+    for _ in 0..64 { long = "${long}a" }
+    assert dns_name(long).is_none() && dns_name("$long.b").is_none()
+    assert dns_name("a.b.") == dns_name("A.B")
+    let deep: str = "a"
+    for _ in 0..130 { deep = "$deep.a" }
+    assert dns_name(deep).is_none()
+}
+
+test "aliases and pointers in a circle end" {
+    let q: std.bytes.Bytes = dns_query(7, (dns_name("a.b") ?? []), DNS_A)
+    let zone: Vec<Entry> = [alias_to("a.b", "c.d"), alias_to("c.d", "a.b"), host("e.f", [1, 2, 3, 4])]
+    assert reads(reply_to(q.view_of(), zone, 0x8180).view_of(), 7, "a.b", DNS_A) == "0 0"
+    // A pointer to itself, one forward, and two that point at each other
+    assert get_name([0xc0u8, 0], 0).is_none()
+    assert get_name([0xc0u8, 2, 0], 0).is_none()
+    assert get_name([0xc0u8, 2, 0xc0, 0], 2).is_none()
+    assert get_name([1u8, 'x', 0xc0, 0], 0).is_none()
+    assert get_name([1u8, 'x', 0, 1, 'y', 0xc0, 0], 3) == .Some(([1u8, 'y', 1, 'x', 0].to_vec(), 7))
+}
+
+test "a damaged or shortened reply is never more than a failed one" {
+    let q: std.bytes.Bytes = dns_query(9, (dns_name("_dnsaddr.a.b") ?? []), DNS_TXT)
+    let zone: Vec<Entry> = [txt("_dnsaddr.a.b", "dnsaddr=/ip4/1.2.3.4/tcp/1"), alias_to("_dnsaddr.a.b", "c.d"), txt("c.d", "dnsaddr=/ip4/1.2.3.4/tcp/2")]
+    let good: Vec<u8> = reply_to(q.view_of(), zone, 0x8180).view_of().to_vec()
+    assert reads(good, 9, "_dnsaddr.a.b", DNS_TXT) == "0 1"
+    // Reaching the end without a trap is the point.
+    for len in 0..good.len() { let _ = reads(good.view_of()[0..len], 9, "_dnsaddr.a.b", DNS_TXT) }
+    for i in 0..good.len() {
+        for v in 0..256 {
+            let bad: Vec<u8> = good.clone()
+            bad[i] = v.to_u8()
+            let _ = reads(bad, 9, "_dnsaddr.a.b", DNS_TXT)
+        }
+    }
+}
+
+test "the servers of a resolv.conf" {
+    let text: str = "# nameserver 9.9.9.9\nsearch example\nnameserver 10.0.0.1\nnameserver\t::1 \nnameserver nonsense\noptions edns0\n"
+    let got: Vec<std.sys.SocketAddr> = dns_servers_of(text)
+    assert got.len() == 2 && got[0] == dns_at(10, 1, 53) && got[1].port() == 53 && !got[1].is_v4()
+}
+
+priv fn dns_at(a: u8, d: u8, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([a, 0, 0, d]), port) }
+
+/// How the made-up server behaves.
+@derive(Copy, Eq)
+priv enum Mood { Honest, Silent, Broken, Forger }
+
+pub struct FakeDns { fd: i32, zone: Vec<Entry>, mood: Mood, asked: u64 }
+
+pub fn FakeDns.run(mut f: FakeDns) needs { std.sys.Net } {
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        into.clear()
+        let .Some(info) = sock_recv_from(f.fd, mut into, 2000) else { return }
+        f.asked += 1
+        match f.mood {
+            .Silent => {}
+            .Broken => { let _ = sock_send_to(f.fd, info.addr, reply_to(into.view_of(), [], 0x8182)) }
+            .Honest => { let _ = sock_send_to(f.fd, info.addr, reply_to(into.view_of(), f.zone, 0x8180)) }
+            .Forger => {
+                // Wrong IDs and noise first, all of which lead elsewhere
+                let lie: Vec<u8> = reply_to(into.view_of(), [host("node.test", [127, 0, 0, 9])], 0x8180).view_of().to_vec()
+                lie[0] = lie[0] ^ 1
+                let _ = sock_send_to(f.fd, info.addr, std.bytes.Bytes.from_vec(lie))
+                let _ = sock_send_to(f.fd, info.addr, std.bytes.Bytes.from_vec([1u8, 2, 3].to_vec()))
+                let _ = sock_send_to(f.fd, info.addr, reply_to(into.view_of(), f.zone, 0x8180))
+            }
+        }
+    }
+}
+
+/// Dials `name` with node 1 through servers in `moods`, node 2 listening. Answers what node 1 saw
+/// and how often the servers were asked.
+priv fn through_dns(addr: str, moods: [Mood], zone: Vec<Entry>, seed: u64) -> (Vec<str>, u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(seed)
+    let b: Node = sim_node(2, Limits {})?
+    b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/4001")?)?
+    b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/4002/ws")?)?
+    let servers: Vec<FakeDns> = []
+    let at: Vec<std.sys.SocketAddr> = []
+    for i in 0..moods.len() {
+        at.push(dns_at(127, 1, 5300 + i.to_u16()))
+        servers.push(FakeDns { fd: sock_udp(at[i])?, zone: zone.clone(), mood: moods[i], asked: 0 })
+    }
+    let a: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), dns_servers: at }, test_seed(51))?
+    a.dial(p2p.multi.Multiaddr.parse(addr)?)?
+    let (wa, wb): (Watch, Watch) = (new_watch(), new_watch())
+    for _ in 0..2000 {
+        spin(mut a, mut wa)?
+        spin(mut b, mut wb)?
+        for i in 0..servers.len() { servers[i].run() }
+        std.sim.Env.advance_ns(10 * MS)
+        if [l.clone() for l in wa.log if l.starts_with("dial failed") || l.starts_with("identified")].len() > 0 { break }
+    }
+    assert a.lookups.is_empty() && a.dials.is_empty()
+    let asked: u64 = 0
+    for s in servers {
+        asked += s.asked
+        sock_close(s.fd)
+    }
+    a.kill()
+    b.kill()
+    (wa.log, asked)
+}
+
+priv fn me(n: u8) -> str { p2p.peer.Keypair.ed25519(test_seed(n)).peer_id().to_text() }
+
+test "a name leads to its host, over TCP and over a WebSocket" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let zone: Vec<Entry> = [alias_to("node.test", "host.test"), host("host.test", [127, 0, 0, 1])]
+        for addr in ["/dns4/node.test/tcp/4001", "/dns/node.test/tcp/4001", "/dns4/node.test/tcp/4002/ws", "/dns4/node.test/tcp/4001/p2p/${me(2)}"] {
+            let (log, asked) = through_dns(addr, [Mood.Forger], zone, 1)?
+            assert log[0] == "connected out" && asked == (if addr.starts_with("/dns/") { 2 } else { 1 })
+        }
+        let (log, _) = through_dns("/dns6/node.test/tcp/4001", [Mood.Honest], zone, 1)?
+        assert log == ["dial failed 1 Reason.Unresolved"]
+    }
+}
+
+test "localhost needs no server" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        assert through_dns("/dns4/LocalHost/tcp/4001", [], [], 1)?.0[0] == "connected out"
+        assert through_dns("/dns4/node.test/tcp/4001", [], [], 1)?.0 == ["dial failed 1 Reason.Unresolved"]
+    }
+}
+
+test "a dnsaddr leads through another to the peer that was asked for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let zone: Vec<Entry> = [
+            txt("_dnsaddr.boot.test", "unrelated")
+            txt("_dnsaddr.boot.test", "dnsaddr=nonsense")
+            txt("_dnsaddr.boot.test", "dnsaddr=/ip4/127.0.0.1/tcp/4001/p2p/${me(7)}")
+            txt("_dnsaddr.boot.test", "dnsaddr=/dnsaddr/two.boot.test/p2p/${me(2)}")
+            txt("_dnsaddr.two.boot.test", "dnsaddr=/dns4/node.test/tcp/4001/p2p/${me(2)}")
+            host("node.test", [127, 0, 0, 1])
+        ]
+        let (log, asked) = through_dns("/dnsaddr/boot.test/p2p/${me(2)}", [Mood.Honest], zone, 1)?
+        assert log[0] == "connected out" && asked == 3
+        // Of the addresses there, only those that end like the one dialed count.
+        let (tail, _) = through_dns("/dnsaddr/two.boot.test/tcp/4001/p2p/${me(2)}", [Mood.Honest], zone, 1)?
+        assert tail[0] == "connected out"
+        let (none, _) = through_dns("/dnsaddr/two.boot.test/tcp/4009/p2p/${me(2)}", [Mood.Honest], zone, 1)?
+        assert none == ["dial failed 1 Reason.Unresolved"]
+    }
+}
+
+test "names that lead in circles or multiply cost a bounded number of questions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let zone: Vec<Entry> = []
+        for _ in 0..8 { zone.push(txt("_dnsaddr.x.test", "dnsaddr=/dnsaddr/x.test")) }
+        let (log, asked) = through_dns("/dnsaddr/x.test", [Mood.Honest], zone, 1)?
+        assert log.len() == 1 && log[0].starts_with("dial failed") && asked <= DNS_NAMES
+    }
+}
+
+test "a server that is broken or silent is passed over" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let zone: Vec<Entry> = [host("node.test", [127, 0, 0, 1])]
+        for first in [Mood.Silent, Mood.Broken] {
+            let (log, asked) = through_dns("/dns4/node.test/tcp/4001", [first, Mood.Honest], zone, 1)?
+            assert log[0] == "connected out" && asked == 2
+            let (none, tries) = through_dns("/dns4/node.test/tcp/4001", [first, first], zone, 1)?
+            assert none == ["dial failed 1 Reason.Unresolved"] && tries == 4
+        }
+    }
+}

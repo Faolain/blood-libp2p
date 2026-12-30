@@ -1,0 +1,71 @@
+#!/bin/sh
+# Install the native libraries that Blood leaf packages link, inside the VM or on GitHub's runner (Ubuntu 24.04).
+# Run it as a user with sudo. It compiles as the unprivileged `peer` user if there is one, then copies the
+# result into /usr/local as root. With NATIVE_STAGE=DIR it keeps the built files there, and uses them the next time. The system OpenSSL 3.0 and its `openssl` command are untouched:
+# the new one has another soname (libssl.so.4), and its command is not installed.
+#
+# Checksums are the ones published with each release; the script stops if a download differs.
+set -eu
+openssl=4.1.1 ngtcp2=1.27.0 jobs=${JOBS:-2}
+openssl_sha256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+ngtcp2_sha256=47a45831928b84f6829834326820b25ecc5728a4971dd1b0cbd7dd4aed99c4d7
+[ "$(uname -s)" = Linux ] || { echo "VM only" >&2; exit 2; }
+
+# needrestart would restart services under other users of the box.
+sudo apt-get update -qq
+sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq libsecp256k1-dev pkg-config build-essential xz-utils >/dev/null
+if id peer >/dev/null 2>&1; then work=$(sudo -u peer mktemp -d /tmp/native.XXXXXX); else work=$(mktemp -d /tmp/native.XXXXXX); fi
+cat > /tmp/native-build.sh <<X
+set -eu
+cd $work
+curl -fsSLO https://github.com/openssl/openssl/releases/download/openssl-$openssl/openssl-$openssl.tar.gz
+curl -fsSLO https://github.com/ngtcp2/ngtcp2/releases/download/v$ngtcp2/ngtcp2-$ngtcp2.tar.xz
+printf '%s  %s\n' $openssl_sha256 openssl-$openssl.tar.gz $ngtcp2_sha256 ngtcp2-$ngtcp2.tar.xz | sha256sum -c
+tar -xzf openssl-$openssl.tar.gz; tar -xJf ngtcp2-$ngtcp2.tar.xz
+(cd openssl-$openssl
+ ./Configure --prefix=/usr/local --libdir=lib --openssldir=/usr/local/etc/openssl4 no-apps no-docs no-tests >/dev/null
+ nice make -s -j$jobs build_libs >/dev/null
+ make -s DESTDIR=$work/root install_runtime_libs install_dev >/dev/null)
+# ngtcp2 must see the staged OpenSSL, whose .pc files name the final prefix.
+export PKG_CONFIG_LIBDIR=$work/root/usr/local/lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=$work/root
+(cd ngtcp2-$ngtcp2
+ ./configure --prefix=/usr/local --enable-lib-only --with-openssl --disable-static LDFLAGS=-Wl,-rpath-link,$work/root/usr/local/lib >/dev/null
+ nice make -s -j$jobs >/dev/null
+ make -s DESTDIR=$work/root install >/dev/null)
+X
+built=$work/root/usr/local
+# The stage is whole only with this file in it, which is written last.
+mark=".openssl-$openssl-ngtcp2-$ngtcp2"
+if [ -n "${NATIVE_STAGE:-}" ] && [ -f "$NATIVE_STAGE/$mark" ]; then built=$NATIVE_STAGE
+elif id peer >/dev/null 2>&1; then sudo /usr/local/bin/aspeer "sh /tmp/native-build.sh"
+else sh /tmp/native-build.sh; fi
+if [ -n "${NATIVE_STAGE:-}" ] && [ "$built" != "$NATIVE_STAGE" ]; then
+  mkdir -p "$NATIVE_STAGE"
+  # What `peer` has built only root can read.
+  sudo cp -r "$built/." "$NATIVE_STAGE/"; sudo chown -R "$(id -u):$(id -g)" "$NATIVE_STAGE"; touch "$NATIVE_STAGE/$mark"
+fi
+sudo cp -r --no-preserve=ownership "$built/." /usr/local/
+sudo ldconfig
+
+# Prove that headers and libraries are found, and that they run. Ubuntu's own libssl-dev comes first
+# on the default library path, so without -L/usr/local/lib a program would load OpenSSL 3.0 and 4.1
+# at once. LIBRARY_PATH does not help: clang searches it last.
+t=$(mktemp -d); cd "$t"
+cat > t.c <<'C'
+#include <stdio.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <openssl/ssl.h>
+#include <openssl/crypto.h>
+#include <secp256k1.h>
+int main(void) {
+  secp256k1_context *c = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
+  if (ngtcp2_crypto_ossl_init() != 0 || !c) return 1;
+  printf("ngtcp2 %s, headers %s\n%s, headers %s\nsecp256k1 ok\n", ngtcp2_version(0)->version_str, NGTCP2_VERSION, OpenSSL_version(OPENSSL_VERSION), OPENSSL_VERSION_TEXT);
+  return 0;
+}
+C
+clang t.c -o t -L/usr/local/lib -lngtcp2_crypto_ossl -lngtcp2 -lssl -lcrypto -lsecp256k1
+./t; ldd ./t | grep -E 'ngtcp2|ssl|crypto|secp'
+if ldd ./t | grep -q 'libssl.so.3'; then echo "linked the system OpenSSL" >&2; exit 1; fi
+/usr/bin/openssl version

@@ -1,0 +1,106 @@
+namespace p2p.peer
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text) ?? 0
+    assert out.len() * 2 == text.len()
+    out
+}
+
+priv fn to_hex(b: [u8]) -> str {
+    let s = ""
+    std.enc.push_hex_in(mut s, b, b.len, .Lower)
+    s
+}
+
+test "secp256k1 constants are what their definitions say" {
+    let rr: [u64; 4] = [0; 4]
+    mont_rr(mut rr, SECP_N)
+    assert rr == SECP_N_RR
+    mont_rr(mut rr, SECP_P)
+    assert rr == SECP_P_RR
+    let twice: [u64; 4] = SECP_HALF_N
+    limbs_add_mod(mut twice, SECP_HALF_N, SECP_N)
+    limbs_add_mod(mut twice, [1, 0, 0, 0], SECP_N)
+    assert limbs_zero(twice) == 1
+}
+
+test "secp256k1 group law: n G is the identity, and the ladder matches repeated addition" {
+    let g = secp_generator()
+    let end = secp_point_mul(SECP_N, g)
+    assert limbs_zero(end.z) == 1
+    let sum = secp_identity()
+    for k in 1u64..20 {
+        sum = secp_point_add(sum, g)
+        let byLadder = secp_affine(secp_point_mul([k, 0, 0, 0], g))
+        let want = secp_affine(sum)
+        assert byLadder.x == want.x && byLadder.y == want.y
+    }
+    let doubled = secp_affine(secp_point_double(g))
+    let added = secp_affine(secp_point_add(g, g))
+    assert doubled.x == added.x && doubled.y == added.y
+}
+
+test "secp256k1 public keys: compressed and uncompressed agree, others are refused" {
+    let packed = hex(SPEC_SECP_PUB)[4..].to_vec()
+    let .Some(point) = secp_point_read(packed) else { fail KeyError.BadKey }
+    let .Some(again) = secp_point_read(point) else { fail KeyError.BadKey }
+    assert point == again
+    // go-libp2p reads the uncompressed form too, and both name the compressed one.
+    assert PublicKey.from_data(.Secp256k1, point)? == PublicKey.from_data(.Secp256k1, packed)?
+    let off = point
+    off[64] = off[64] ^ 1
+    assert secp_point_read(off).is_none()
+    let hybrid = point
+    hybrid[0] = 6 | (point[64] & 1)
+    assert secp_point_read(hybrid).is_none()
+    // x = 5 is on no point, x = p is out of range, and an x of zero has no root of 7.
+    let x: [u8; 33] = [0; 33]
+    x[0] = 2
+    assert secp_point_read(x).is_none()
+    x[32] = 5
+    assert secp_point_read(x).is_none()
+    limbs_store(SECP_P, mut x[1..33])
+    assert secp_point_read(x).is_none()
+    x[32] += 1
+    // p + 1 names the same field element as 1, which is on the curve.
+    assert secp_point_read(x).is_none()
+    x = [0; 33]
+    x[0] = 2
+    x[32] = 1
+    assert secp_point_read(x).is_some()
+}
+
+test "secp256k1 signatures: high s, zero, out-of-range and loose DER are refused" {
+    let point = hex(GO_SECP_PUB)
+    let key = PublicKey.from_proto(point)?
+    let r: [u64; 4] = [0; 4]
+    let s: [u64; 4] = [0; 4]
+    let sig = hex(GO_SECP_SIG)
+    let read = (try ecdsa_sig_read(sig, 32, mut r, mut s)).is_ok()
+    assert read && ecdsa_sig_write(r, s) == sig
+    let high: [u64; 4] = [0; 4]
+    limbs_sub_mod(mut high, s, SECP_N)
+    assert !key.verify("Libp2p is the _best_!", ecdsa_sig_write(r, high))
+    assert !key.verify("Libp2p is the _best_!", ecdsa_sig_write([0u64; 4], s))
+    assert !key.verify("Libp2p is the _best_!", ecdsa_sig_write(r, [0u64; 4]))
+    assert !key.verify("Libp2p is the _best_!", ecdsa_sig_write(SECP_N, s))
+    for n in 0..sig.len() { assert !key.verify("Libp2p is the _best_!", sig[0..n]) }
+    // 30 44 written with a long-form length, and a padded r.
+    let loose: Vec<u8> = [0x30, 0x81, 0x44]
+    for b in sig[2..] { loose.push(b) }
+    assert !key.verify("Libp2p is the _best_!", loose)
+    let padded: Vec<u8> = [0x30, 0x45, 0x02, 0x21, 0x00]
+    for b in sig[4..] { padded.push(b) }
+    assert !key.verify("Libp2p is the _best_!", padded)
+}
+
+test "secp256k1 scalar inverse and the x-coordinate of 2G" {
+    let three = secp_scalar_mul([3, 0, 0, 0], SECP_N_RR)
+    assert secp_scalar_mul(secp_scalar_invert(three), [3, 0, 0, 0]) == [1, 0, 0, 0]
+    // SEC 2's generator doubled, a widely published value.
+    let two = secp_affine(secp_point_double(secp_generator()))
+    let x: [u8; 32] = [0; 32]
+    limbs_store(two.x, mut x)
+    assert to_hex(x) == "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+}

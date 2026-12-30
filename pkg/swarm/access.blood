@@ -1,0 +1,352 @@
+/// Who may connect: lists of peers and IP addresses that are blocked, or allowed where nobody else is.
+///
+/// The lists hold for every transport and for both directions. Each connection is looked at as soon as something is
+/// known about it: where a client comes from before anything is read, where an address leads before it is dialed, and
+/// who the peer is once the handshake has proven it.
+namespace p2p.swarm
+
+/// A block of IP addresses, or a single one. IPv4 inside IPv6 (`::ffff:1.2.3.4`) is IPv4.
+@derive(Copy, Eq)
+pub struct Subnet {
+    priv v6: bool
+    priv bits: u8
+    /// The address from its first bit on, with zeros after `bits`
+    priv hi: u64
+    priv lo: u64
+}
+
+impl std.SipHash for Subnet {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let raw: [u8; 18] = [0; 18]
+        raw[0] = if x.v6 { 1 } else { 0 }
+        raw[1] = x.bits
+        std.bytes.store_u64_be_slice(mut raw, 2, x.hi)
+        std.bytes.store_u64_be_slice(mut raw, 10, x.lo)
+        key.hash13(raw)
+    }
+}
+
+impl std.Show for Subnet {
+    fn show(x: Self, mut s: str) { s.push(x.to_text()) }
+}
+
+/// One address
+pub fn Subnet.host(ip: std.sys.IpAddr) -> Subnet {
+    match plain_ip(ip) {
+        .V4(a) => Subnet { v6: false, bits: 32, hi: a.bits().to_u64() << 32, lo: 0 }
+        .V6(a) => {
+            let raw: [u8; 16] = a.octets()
+            Subnet { v6: true, bits: 128, hi: std.bytes.load_u64_be(raw, 0), lo: std.bytes.load_u64_be(raw, 8) }
+        }
+    }
+}
+
+/// The addresses that share their first `bits` bits with `ip`. Fails if it has fewer than that.
+pub fn Subnet.of(ip: std.sys.IpAddr, bits: u8) -> Subnet fails { Error } {
+    let host: Subnet = Subnet.host(ip)
+    // The first 96 bits of an IPv4 address inside IPv6 only say that it is one.
+    let mapped: bool = ip is .V6(_) && !host.v6
+    if bits > (if ip is .V6(_) { 128 } else { 32 }) { fail .BadAddress }
+    if mapped && bits < 96 {
+        let .V6(a) = ip else { fail .BadAddress }
+        let raw: [u8; 16] = a.octets()
+        return Subnet { v6: true, bits: 128, hi: std.bytes.load_u64_be(raw, 0), lo: std.bytes.load_u64_be(raw, 8) }.cut(bits)
+    }
+    host.cut(if mapped { bits - 96 } else { bits })
+}
+
+/// Reads `10.0.0.0/8`, `2001:db8::/32`, or a single address without `/`.
+pub fn Subnet.parse(text: str) -> Subnet fails { Error } {
+    let .Some(at) = (try text.find("/")).ok() else {
+        return Subnet.host(std.sys.IpAddr.parse(text) catch { _ => fail Error.BadAddress })
+    }
+    let ip: std.sys.IpAddr = std.sys.IpAddr.parse(text[..at].clone()) catch { _ => fail Error.BadAddress }
+    let bits: u64 = std.num.parse_u64(text[at + 1..].clone()) catch { _ => fail Error.BadAddress }
+    if bits > 128 { fail .BadAddress }
+    Subnet.of(ip, bits.to_u8())?
+}
+
+pub fn Subnet.contains(s: Subnet, ip: std.sys.IpAddr) -> bool {
+    let host: Subnet = Subnet.host(ip)
+    host.v6 == s.v6 && host.cut(s.bits) == s
+}
+
+pub fn Subnet.to_text(s: Subnet) -> str {
+    let raw: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut raw, 0, s.hi)
+    std.bytes.store_u64_be_slice(mut raw, 8, s.lo)
+    let ip: str = if s.v6 { std.sys.Ipv6Addr.from_octets(raw).text() } else { std.sys.Ipv4Addr.from_bits((s.hi >> 32).to_u32()).text() }
+    "$ip/${s.bits}"
+}
+
+priv fn Subnet.cut(s: Subnet, bits: u8) -> Subnet {
+    let first: u64 = std.num.min(bits, 64).to_u64()
+    let more: u64 = bits.to_u64() - first
+    Subnet { v6: s.v6, bits, hi: s.hi & high_bits(first), lo: s.lo & high_bits(more) }
+}
+
+/// A word whose first `count` bits are set
+priv fn high_bits(count: u64) -> u64 { if count == 0 { 0 } else { std.u64.MAX << (64 - count) } }
+
+/// Whom an entry of the lists is about
+@derive(Eq, Show)
+pub enum Who {
+    Peer(p2p.peer.PeerId)
+    Net(Subnet)
+}
+
+/// Reads a peer ID, an IP address or a subnet, as they stand in a file of rules.
+pub fn Who.parse(text: str) -> Who fails { Error } {
+    if (try p2p.peer.PeerId.parse(text)) is .Ok(peer) { return .Peer(peer) }
+    .Net(Subnet.parse(text)?)
+}
+
+/// Peers and subnets, each with a value. Finding one takes as long among a hundred thousand as among ten: there is one
+/// lookup for a peer, and for an address one for each length of prefix in use.
+pub struct Listed<V> {
+    peers: std.SecureMap<Vec<u8>, V>
+    nets: std.SecureMap<Subnet, V>
+    /// How many subnets there are of each length
+    sizes: Vec<(bool, u8, u64)>
+}
+
+pub fn Listed.new<V>(key: std.crypto.SipKey) -> Listed<V> {
+    Listed { peers: std.SecureMap.with_key(key), nets: std.SecureMap.with_key(key), sizes: [] }
+}
+
+pub fn Listed.len<V>(l: Listed<V>) -> u64 { l.peers.len() + l.nets.len() }
+
+pub fn Listed.has_peer<V>(l: Listed<V>, peer: p2p.peer.PeerId) -> bool { l.peers.index_of_slice_opt(peer.view_bytes()) is .Some(_) }
+
+pub fn Listed.has_ip<V>(l: Listed<V>, ip: std.sys.IpAddr) -> bool {
+    if l.sizes.is_empty() { return false }
+    let host: Subnet = Subnet.host(ip)
+    for (v6, bits, _) in l.sizes {
+        if v6 == host.v6 && l.nets.contains(host.cut(bits)) { return true }
+    }
+    false
+}
+
+pub fn Listed.has<V>(l: Listed<V>, who: Who) -> bool {
+    match who {
+        .Peer(peer) => l.has_peer(peer)
+        .Net(net) => l.nets.contains(net)
+    }
+}
+
+pub fn Listed.get<V: std.Clone>(l: Listed<V>, who: Who) -> Option<V> {
+    match who {
+        .Peer(peer) => l.peers.get_cloned(peer.to_bytes())
+        .Net(net) => l.nets.get_cloned(net)
+    }
+}
+
+/// False if it was there already.
+pub fn Listed.put<V>(mut l: Listed<V>, who: Who, move value: V) -> bool {
+    let fresh: bool = !l.has(who)
+    match who {
+        .Peer(peer) => l.peers.insert(peer.to_bytes(), move value)
+        .Net(net) => {
+            l.nets.insert(net, move value)
+            if fresh { l.count(net) }
+        }
+    }
+    fresh
+}
+
+pub fn Listed.count<V>(mut l: Listed<V>, net: Subnet) {
+    if l.sizes.find_index({ s => s.0 == net.v6 && s.1 == net.bits }) is .Some(i) { l.sizes[i].2 += 1 } else { l.sizes.push((net.v6, net.bits, 1)) }
+}
+
+/// False if it wasn't there.
+pub fn Listed.drop<V>(mut l: Listed<V>, who: Who) -> bool {
+    match who {
+        .Peer(peer) => l.peers.remove(peer.to_bytes()) is .Some(_)
+        .Net(net) => {
+            if !(l.nets.remove(net) is .Some(_)) { return false }
+            if l.sizes.find_index({ s => s.0 == net.v6 && s.1 == net.bits }) is .Some(i) { l.sizes[i].2 -= 1 }
+            l.sizes.retain { s => s.2 > 0 }
+            true
+        }
+    }
+}
+
+pub fn Listed.all<V>(l: Listed<V>) -> Vec<Who> {
+    let out: Vec<Who> = []
+    for raw in l.peers.keys_view() { if (try p2p.peer.PeerId.from_bytes(raw)) is .Ok(peer) { out.push(.Peer(peer)) } }
+    for net in l.nets.keys_view() { out.push(.Net(net)) }
+    out
+}
+
+priv struct Access {
+    blocked: Listed<()>
+    allowed: Listed<()>
+    /// Nobody gets in or is dialed who isn't in `allowed`.
+    only: bool
+    /// The lists have become stricter, and what is open has yet to be held against them.
+    sweep: bool
+    /// Where the last datagram came from, and whether such are dropped
+    last: Option<(std.sys.IpAddr, bool)>
+}
+
+/// The browser module leaves out these lists, the questions of judge.blood and the weights of rank.blood, which would add 33 KB to it: a page's
+/// own gater and connection manager do that. Whoever switches one on there gets a trap, not a rule without effect.
+priv fn has_lists(n: Node) -> bool { has_sockets() && !n.access.is_empty() }
+priv fn is_judged(n: Node) -> bool { has_sockets() && !n.judging.is_empty() }
+priv fn is_ranked(n: Node) -> bool { has_sockets() && !n.rank.is_empty() }
+
+priv fn access_of(mut n: Node) {
+    assert has_sockets()
+    if has_lists(n) { return }
+    let key: std.crypto.SipKey = sip_key(mut n.rng)
+    n.access.push(Access { blocked: Listed.new(key), allowed: Listed.new(key), only: false, sweep: false, last: .None })
+}
+
+priv fn rules_changed(mut n: Node, stricter: bool) {
+    n.access[0].last = .None
+    n.access[0].sweep = n.access[0].sweep || stricter
+}
+
+/// Has nothing more to do with a peer or with addresses: closes what is open, in the next [[Node.poll]], takes no
+/// connection and makes none, over whatever transport. A connection through a relay counts by its peer only,
+/// because nobody knows its address. Blocking goes before allowing. False if it was blocked already.
+///
+/// An IPv6 host usually has a whole `/64` to itself, so block that rather than a single address.
+pub fn Node.block(mut n: Node, who: Who) -> bool {
+    access_of(mut n)
+    let fresh: bool = n.access[0].blocked.put(who, ())
+    if fresh { rules_changed(mut n, true) }
+    fresh
+}
+
+/// Takes back one [[Node.block]], and nothing else: an address stays blocked as long as another entry has it. False if there was none.
+pub fn Node.unblock(mut n: Node, who: Who) -> bool {
+    if !has_lists(n) || !n.access[0].blocked.drop(who) { return false }
+    rules_changed(mut n, false)
+    keep_again(mut n)
+    true
+}
+
+/// Lets a peer in, or whoever comes from these addresses, for when [[Node.allow_only]] is on. False if that was allowed already.
+pub fn Node.allow(mut n: Node, who: Who) -> bool {
+    access_of(mut n)
+    let fresh: bool = n.access[0].allowed.put(who, ())
+    if fresh {
+        rules_changed(mut n, false)
+        keep_again(mut n)
+    }
+    fresh
+}
+
+/// Takes back one [[Node.allow]]. With [[Node.allow_only]], connections that nothing else allows are closed.
+pub fn Node.disallow(mut n: Node, who: Who) -> bool {
+    if !has_lists(n) || !n.access[0].allowed.drop(who) { return false }
+    rules_changed(mut n, n.access[0].only)
+    true
+}
+
+/// For a private service: only peers of [[Node.allow]] can connect or be dialed, and those at allowed addresses. That goes for
+/// relays and members of the DHT as well. As long as no peer is allowed by its ID, others are turned away
+/// before the handshake. What the application asks of web servers isn't affected.
+pub fn Node.allow_only(mut n: Node, on: bool) {
+    if !has_lists(n) && !on { return }
+    access_of(mut n)
+    n.access[0].only = on
+    rules_changed(mut n, on)
+}
+
+pub fn Node.blocked(n: Node) -> Vec<Who> { if !has_lists(n) { [] } else { n.access[0].blocked.all() } }
+
+pub fn Node.allowed(n: Node) -> Vec<Who> { if !has_lists(n) { [] } else { n.access[0].allowed.all() } }
+
+// What the rest of the node asks. All of it is only for when `n.access` isn't empty.
+
+/// Also if it is a way around: IPv6 addresses that a gateway turns into a blocked IPv4 address
+priv fn ip_blocked(a: Access, ip: std.sys.IpAddr) -> bool {
+    if a.blocked.has_ip(ip) { return true }
+    let .V6(v6) = ip else { return false }
+    let .Some(v4) = p2p.proto.addr.embedded_ip4(v6.octets()) else { return false }
+    a.blocked.has_ip(.V4(std.sys.Ipv4Addr.from_octets([v4[0], v4[1], v4[2], v4[3]])))
+}
+
+/// Whether the lists forbid somebody of whom this much is known. `settled` if no more will be: then who isn't allowed
+/// is out, and until then only if nothing could still allow it.
+priv fn forbids(a: Access, peer: Option<p2p.peer.PeerId>, ip: Option<std.sys.IpAddr>, settled: bool) -> bool {
+    if peer is .Some(p) && a.blocked.has_peer(p) || ip is .Some(at) && ip_blocked(a, at) { return true }
+    if !a.only || peer is .Some(p) && a.allowed.has_peer(p) || ip is .Some(at) && a.allowed.has_ip(at) { return false }
+    settled || (peer is .Some(_) || a.allowed.peers.is_empty()) && (ip is .Some(_) || a.allowed.nets.is_empty())
+}
+
+/// A client that has just come, of which there is only the address
+priv fn bars_address(n: Node, ip: Option<std.sys.IpAddr>, settled: bool) -> bool {
+    has_lists(n) && forbids(n.access[0], .None, ip, settled || ip is .None && n.access[0].allowed.peers.is_empty())
+}
+
+/// A peer that comes through a relay, or that is about to be dialed at addresses to be looked at later
+priv fn bars_peer(n: Node, peer: p2p.peer.PeerId, settled: bool) -> bool { has_lists(n) && forbids(n.access[0], .Some(peer.clone()), .None, settled) }
+
+/// Somebody whose address has been let in already
+priv fn is_blocked(n: Node, peer: Option<p2p.peer.PeerId>) -> bool { peer is .Some(p) && has_lists(n) && n.access[0].blocked.has_peer(p) }
+
+/// An address on the way of a dial. The IP address in a relayed one is the relay's, which gets a dial of its own.
+priv fn bars_target(n: Node, t: Target) -> bool {
+    if !has_lists(n) { return false }
+    let relayed: bool = p2p.proto.addr.is_relayed(t.addr)
+    forbids(n.access[0], t.expect, if relayed { .None } else { t.addr.ip() }, relayed && t.expect is .Some(_))
+}
+
+/// A connection in whatever state
+priv fn bars_conn(n: Node, c: u64) -> bool {
+    let peer: Option<p2p.peer.PeerId> = if n.conns[c].peer is .Some(p) { .Some(p.clone()) } else { n.conns[c].link.peer() }
+    let ip: Option<std.sys.IpAddr> = conn_ip(n, c)
+    forbids(n.access[0], peer, ip, peer is .Some(_))
+}
+
+/// Where the other end is, if anybody knows
+priv fn conn_ip(n: Node, c: u64) -> Option<std.sys.IpAddr> {
+    if n.conns[c].ends_at is .Some(ip) { return .Some(ip) }
+    if n.conns[c].via is .Some(_) || p2p.proto.addr.is_relayed(n.conns[c].addr) { return .None }
+    n.conns[c].addr.ip()
+}
+
+/// Whether a datagram from there is dropped before anybody looks inside
+priv fn drops(mut n: Node, from: std.sys.IpAddr) -> bool {
+    if n.access[0].last is .Some((ip, verdict)) && ip == from { return verdict }
+    let verdict: bool = bars_address(n, .Some(from), false) && !is_server(n, from)
+    n.access[0].last = .Some((from, verdict))
+    verdict
+}
+
+/// The application itself has named these for calls.
+priv fn is_server(n: Node, ip: std.sys.IpAddr) -> bool {
+    n.cfg.stun_servers.any({ s => s.ip() == ip }) || n.cfg.turn_servers.any({ s => s.addr.ip() == ip })
+}
+
+/// Whether what the engine wants to send is a call's attempt to reach a blocked address, which the peer may have named.
+/// Whatever else goes there says goodbye.
+priv fn hushes(n: Node, u: u64) -> bool {
+    let .Some(to) = n.udp[u].to else { return false }
+    n.udp[u].load > 0 && n.udp[u].out.view_of()[0] < 4 && bars_address(n, .Some(plain_ip(to.ip())), false) && !is_server(n, to.ip())
+}
+
+/// Holds all that is open against lists that have become stricter.
+priv fn sweep_access(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    if !has_lists(n) || !n.access[0].sweep { return }
+    n.access[0].sweep = false
+    for c in 0..n.conns.len() {
+        if !(n.conns[c].state is .Free) && bars_conn(n, c) { close_conn(mut n, c, .Blocked) }
+    }
+    let i: u64 = 0
+    while i < n.attempts.len() {
+        if !bars_target(n, n.attempts[i].target) {
+            i += 1
+            continue
+        }
+        let .Some(a) = drop_attempt(mut n, i) else { return }
+        sock_close(a.fd)
+        dial_failed(mut n, a.dial, a.target.addr, .Blocked)
+    }
+    if !has_sockets() { return }
+    let away: Vec<u64> = [w.id for w in n.webs if w.inbound && w.at is .Some(ip) && bars_address(n, .Some(ip), true)]
+    for id in away { if n.webs.find_index({ w => w.id == id }) is .Some(k) { lose_web(mut n, k, false) } }
+}

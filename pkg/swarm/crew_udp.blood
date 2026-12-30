@@ -1,0 +1,161 @@
+/// Several CPUs for the connections of an engine, in the same way as [[turns]] has it for TCP. The loop reads the socket, and then the
+/// engine has each connection's datagrams decrypted, and new ones encrypted, side by side. What a connection has to do is a
+/// [[QuicWork]], and the layer `p2p.engines.QuicThreads` runs those. Without it nothing here is used.
+namespace p2p.swarm
+
+/// Datagrams that came together: which of the buffers they are in, and where. Each has `size` bytes but for a shorter last one.
+@derive(Copy)
+pub struct QuicPart { pub buffer: u64, pub from: u64, pub to: u64, pub size: u64, pub remote: std.sys.SocketAddr }
+
+/// What a job has written: datagrams for one place, the first `len` bytes of `out`, and each `size` long but for a shorter last one.
+/// With those before them that it has sent itself they are `count`.
+pub struct QuicParcel { pub out: std.bytes.Bytes, pub len: u64, pub size: u64, pub to: std.sys.SocketAddr, pub sent: bool, pub count: u64 }
+
+/// A job of an engine, whose affair it is what these mean. For QUIC see `p2p.quic.Job`.
+pub struct QuicWork {
+    pub conn: u64
+    /// About how much it is, in bytes
+    pub weight: u64
+    pub at: std.ffi.MutPtr<u8>
+    pub now: u64
+    pub unix_s: u64
+    pub expect: Option<p2p.peer.PeerId>
+    pub parts: Vec<QuicPart>
+    pub local: std.sys.SocketAddr
+    pub taken: u64
+    pub opened: Option<i32>
+    pub fine: bool
+    pub code: i32
+    pub who: Option<p2p.tls.Peer>
+    pub out: std.bytes.Bytes
+    pub most: u64
+    pub cap: u64
+    pub len: u64
+    pub size: u64
+    pub to: Option<std.sys.SocketAddr>
+    pub deadline: u64
+    /// How many datagrams it has written, and whether the last of them are sent
+    pub count: u64
+    pub sent: bool
+}
+
+/// The socket for what jobs have written, and which size it cuts trains into. 0 if it doesn't yet.
+@derive(Copy)
+pub struct QuicOutlet { pub fd: i32, pub cut: u64 }
+
+/// Sends datagrams of `size` bytes each. False if the socket has no room or doesn't take them as it is.
+pub fn QuicOutlet.send(by: QuicOutlet, to: std.sys.SocketAddr, data: [u8], size: u64) -> bool needs { std.sys.Net } {
+    fits(data.len(), size, by.cut) && sock_send_to(by.fd, to, data) is .Moved(_)
+}
+
+/// Whether datagrams go through a socket that cuts trains into pieces of `cut` bytes
+priv fn fits(len: u64, size: u64, cut: u64) -> bool { len <= size && (cut == 0 || len <= cut) || size == cut }
+
+/// For each thread, how many connections may write before the first of their datagrams go out
+priv const PARCELS: u64 = 2
+
+/// Buffers to read into, and how few bytes aren't worth one of their own. Those go into the first.
+priv const MAX_TAKEN: u64 = 64
+priv const FEW_BYTES: u64 = 8192
+/// When the first has this much, the rest waits. Without that, strangers' longest datagrams would make tens of megabytes.
+priv const MAX_FIRST: u64 = 1_048_576
+
+/// [[receive_udp]] for an engine with threads: takes more at a time, so that they have something to do.
+priv fn receive_all(mut n: Node, u: u64, threads: u64) needs { std.sys.Net, SockCalls, Quic } {
+    let buffers: Vec<std.bytes.Bytes> = std.mem.take(mut n.crew.taken)
+    let parts: Vec<QuicPart> = []
+    if buffers.is_empty() { buffers.push(std.bytes.Bytes.new()) }
+    // What is short lies here, one behind the other.
+    let few: std.bytes.Bytes = std.mem.take(mut buffers[0])
+    few.clear()
+    let (k, came): (u64, u64) = (1, 0)
+    while came < UDP_BATCH * threads && k < MAX_TAKEN && few.len() < MAX_FIRST {
+        if n.udp[u].joined == 0 {
+            came += 1
+            let start: u64 = few.len()
+            let .Some(info) = sock_recv_from(n.udp[u].fd, mut few, MAX_DATAGRAM) else { break }
+            if has_lists(n) && drops(mut n, plain_ip(info.addr.ip())) {
+                few.resize(start, 0)
+                continue
+            }
+            parts.push(QuicPart { buffer: 0, from: start, to: start + info.len, size: info.len, remote: info.addr })
+            continue
+        }
+        let all: Vec<Gathered> = SockCalls.gathered(n.udp[u].fd, n.udp[u].joined, mut buffers, k)
+        let first: u64 = k
+        for i in 0..all.len() {
+            let got: Gathered = all[i]
+            came += std.num.max(got.count(), 1)
+            if got.len == 0 || has_lists(n) && drops(mut n, plain_ip(got.from.ip())) { continue }
+            if got.len < FEW_BYTES {
+                parts.push(QuicPart { buffer: 0, from: few.len(), to: few.len() + got.len, size: got.size, remote: got.from })
+                few.push_bytes(buffers[first + i].view_range(0, got.len))
+                continue
+            }
+            // Those that are kept lie together, and the next call fills the rest again.
+            if k != first + i { buffers.swap(k, first + i) }
+            parts.push(QuicPart { buffer: k, from: 0, to: got.len, size: got.size, remote: got.from })
+            k += 1
+        }
+        if all.len() < GATHERED { break }
+    }
+    buffers[0] = move few
+    if !parts.is_empty() { Quic.receive_all(n.udp[u].engine, buffers, parts, n.udp[u].local, n.now) }
+    n.crew.taken = move buffers
+}
+
+/// What [[send_udp]] does for one socket, for an engine with threads. Answers whether there may be more.
+priv fn send_all(mut n: Node, u: u64, threads: u64) -> bool needs { std.sys.Net, SockCalls, Quic } {
+    let left: u64 = UDP_BATCH * threads
+    let most: u64 = 16
+    while left > 0 {
+        if n.udp[u].to is .None && n.udp[u].later.try_pop() is .Some(p) { unpack(mut n, u, move p) }
+        if n.udp[u].to is .Some(_) {
+            if !send_train(mut n, u) { return false }
+            continue
+        }
+        let ready: Vec<QuicParcel> = Quic.transmit_all(n.udp[u].engine, PARCELS * threads, if n.udp[u].trains { most } else { 1 }, TRAIN_BYTES, QuicOutlet { fd: n.udp[u].fd, cut: n.udp[u].cut }, mut n.crew.spare, n.now)
+        if ready.is_empty() {
+            let count: u64 = load_train(mut n, u, std.num.min(most, left))
+            if n.udp[u].to is .None { return false }
+            left = left.saturating_sub(std.num.max(count, 1))
+            if has_lists(n) && hushes(n, u) { n.udp[u].to = .None }
+        } else {
+            for p in ready { left = left.saturating_sub(p.count) }
+            send_parcels(mut n, u, move ready)
+        }
+        most = std.num.min(most * 2, MAX_TRAIN)
+    }
+    true
+}
+
+/// Sends what the jobs haven't sent themselves, if it needs no other size at the socket. The rest is for [[send_train]].
+priv fn send_parcels(mut n: Node, u: u64, move ready: Vec<QuicParcel>) needs { std.sys.Net, SockCalls } {
+    let fd: i32 = n.udp[u].fd
+    for p in ready {
+        if p.sent || p.len <= p.size || p.size == n.udp[u].cut { continue }
+        if SockCalls.segment(fd, p.size) { n.udp[u].cut = p.size }
+        break
+    }
+    for p in move ready {
+        if p.sent || (QuicOutlet { fd, cut: n.udp[u].cut }).send(p.to, p.out.view_of()[0..p.len], p.size) { keep_buffer(mut n, move p) } else { n.udp[u].later.push(p) }
+    }
+}
+
+priv fn unpack(mut n: Node, u: u64, move p: QuicParcel) {
+    let QuicParcel { out, len, size, to, .. } = move p
+    n.crew.spare.push(std.mem.replace(mut n.udp[u].out, move out))
+    n.udp[u].load = len
+    n.udp[u].size = size
+    n.udp[u].to = .Some(to)
+    n.udp[u].sent = 0
+    n.udp[u].single = !n.udp[u].trains
+}
+
+/// Buffers that may wait for the next use
+priv const MAX_SPARE: u64 = 64
+
+priv fn keep_buffer(mut n: Node, move p: QuicParcel) {
+    let QuicParcel { out, .. } = move p
+    if n.crew.spare.len() < MAX_SPARE { n.crew.spare.push(out) }
+}

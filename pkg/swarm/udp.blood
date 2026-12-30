@@ -1,0 +1,548 @@
+/// The reactor's side of QUIC, WebTransport and WebRTC: UDP sockets, each with an engine behind it, and the way from the
+/// engine's events to the connection table.
+namespace p2p.swarm
+
+/// Datagrams taken from, and given to, one socket before others get their turn.
+priv const UDP_BATCH: u64 = 128
+priv const MAX_DATAGRAM: u64 = 65_535
+/// Datagrams that go out in one call, and their bytes. Linux takes 64 in one IP packet.
+priv const MAX_TRAIN: u64 = 64
+priv const TRAIN_BYTES: u64 = 64_000
+
+/// Bytes of QUIC's own datagrams that may wait in each direction of a connection, if there are any
+priv const DATAGRAM_BYTES: u64 = 262_144
+
+/// Sockets at a time that serve a single connection
+priv const MAX_OWN: u64 = 64
+
+/// What a socket is for
+@derive(Copy, Eq)
+priv enum SocketUse {
+    /// Everything: it listens, or is the one we dial from.
+    Shared
+    /// Dials that test a peer's address: a NAT must not know its port.
+    Apart
+    /// A single connection, with which it closes
+    Own
+    /// None, until its place is taken by another
+    Closed
+}
+
+priv struct UdpSocket {
+    fd: i32
+    engine: u64
+    /// Our own address as the engine knows it, the same for every datagram.
+    local: std.sys.SocketAddr
+    use: SocketUse
+    /// The addresses we listen on for QUIC, WebTransport and WebRTC. A socket without any only dials.
+    addr: Option<p2p.multi.Multiaddr>
+    session: Option<p2p.multi.Multiaddr>
+    web: Option<p2p.multi.Multiaddr>
+    /// The hash of our certificate once the engine does WebRTC
+    hash: Vec<u8>
+    /// Datagrams on their way out are its first `load` bytes, all for `to` and each of `size` bytes, except a
+    /// shorter last one. `sent` bytes of them have gone already.
+    out: std.bytes.Bytes
+    load: u64
+    to: Option<std.sys.SocketAddr>
+    size: u64
+    sent: u64
+    /// One that didn't match them and comes next
+    spare: std.bytes.Bytes
+    spare_to: Option<std.sys.SocketAddr>
+    /// More of them, only with several threads
+    later: Vec<QuicParcel>
+    /// The system can take several in one call.
+    trains: bool
+    /// It has refused these, so they go one by one.
+    single: bool
+    /// The size the socket cuts at, or 0
+    cut: u64
+    /// Datagrams come joined into this buffer of [[SockCalls.gather]], unless it is 0.
+    joined: u64
+    /// Which connection an engine's number means.
+    by_conn: Map<u64, u64>
+}
+
+priv fn engine_limits(n: Node, listening: bool) -> QuicLimits {
+    QuicLimits {
+        inbound: if listening { n.cfg.limits.inbound } else { 0 }
+        per_host: n.cfg.limits.upgrading_per_ip
+        limit_loopback: n.cfg.limits.limit_loopback
+        datagrams: if n.cfg.datagrams { DATAGRAM_BYTES } else { 0 }
+        streams: n.cfg.limits.streams
+        conn_memory: n.cfg.limits.conn_memory
+        // The rest of the memory is for what is received, and for what ngtcp2 keeps of each packet.
+        send_memory: n.cfg.limits.memory / 2
+        handshake_timeout_ns: n.cfg.stage_timeout_ns
+    }
+}
+
+/// All that a socket listens on
+priv fn bound_at(s: UdpSocket) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for at in [s.addr.clone(), s.session.clone(), s.web.clone()] { if at is .Some(a) { out.push(a.clone()) } }
+    out
+}
+
+priv fn listens_for(s: UdpSocket, kind: QuicKind) -> bool {
+    match kind {
+        .Quic => s.addr is .Some(_)
+        .WebTransport => s.session is .Some(_)
+        .WebRtc => s.web is .Some(_)
+    }
+}
+
+/// `.None` for an address that isn't for an engine.
+priv fn kind_of(addr: p2p.multi.Multiaddr) -> Option<QuicKind> {
+    match addr.transport() {
+        .QuicV1 => .Some(.Quic)
+        .WebTransport => .Some(.WebTransport)
+        .WebRtcDirect => .Some(.WebRtc)
+        _ => .None
+    }
+}
+
+/// Our address for WebTransport, or, without hashes, that of a peer that has come to us
+priv fn session_addr(at: std.sys.SocketAddr, hashes: Vec<Vec<u8>>) -> p2p.multi.Multiaddr {
+    let quic: p2p.multi.Multiaddr = quic_addr(at)
+    let out: p2p.multi.Multiaddr = quic.with(p2p.multi.P_WEBTRANSPORT, []) ?? quic
+    for h in hashes { out = out.with(p2p.multi.P_CERTHASH, h) ?? out }
+    out
+}
+
+/// What the certificates for WebTransport follow from. The key is used for nothing else under this name, so
+/// the address stays the same after a restart, and nobody learns the key from it.
+priv fn session_secret(n: Node) -> [u8; 32] {
+    let raw: Vec<u8> = n.cfg.key.to_data()
+    let out: [u8; 32] = std.crypto.hkdf_sha256_extract(std.bytes.of_str("blood-libp2p webtransport certificates"), raw)
+    raw.zeroize()
+    out
+}
+
+/// Listens for one of the three on the socket that has this port already if there is one. Answers our
+/// address, or `.None` if that can't be.
+priv fn listen_udp(mut n: Node, at: std.sys.SocketAddr, kind: QuicKind) -> Option<p2p.multi.Multiaddr> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    if n.cfg.psk is .Some(_) || (kind is .WebRtc && n.web_certificate() is .None) { return .None }
+    let shared: Option<u64> = .None
+    for u in 0..n.udp.len() { if at.port() != 0 && n.udp[u].local == at && n.udp[u].use == .Shared { shared = .Some(u) } }
+    if shared is .Some(u) { if listens_for(n.udp[u], kind) { return .None } }
+    let u: u64 = if shared is .Some(u) { u } else { open_udp(mut n, at, kind is .Quic)? }
+    let here: std.sys.SocketAddr = n.udp[u].local
+    if kind is .WebRtc {
+        let hash: Vec<u8> = web_on(mut n, u)?
+        n.udp[u].web = .Some(direct_addr(here, hash))
+        return n.udp[u].web.clone()
+    }
+    if kind is .WebTransport {
+        let hashes: Vec<Vec<u8>> = Quic.session_listen(n.udp[u].engine, session_secret(n), n.unix_s)
+        if hashes.is_empty() { return .None }
+        Quic.admit(n.udp[u].engine, n.cfg.limits.inbound)
+        n.udp[u].session = .Some(session_addr(here, hashes))
+        return n.udp[u].session.clone()
+    }
+    if shared is .Some(_) { Quic.admit(n.udp[u].engine, n.cfg.limits.inbound) }
+    n.udp[u].addr = .Some(quic_addr(here))
+    n.udp[u].addr.clone()
+}
+
+/// Opens a socket at `at` and starts an engine for it.
+priv fn open_udp(mut n: Node, at: std.sys.SocketAddr, listening: bool) -> Option<u64> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    let .Some(seed) = fresh_seed() else { return .None }
+    let fd: i32 = sock_udp(at) ?? -1
+    if fd < 0 { return .None }
+    SockCalls.widen(fd)
+    let port: u16 = sock_port(fd) ?? 0
+    let limits: QuicLimits = engine_limits(n, listening)
+    let engine: Option<u64> = if port == 0 { .None } else { Quic.start(n.cfg.key, limits, seed, n.now, n.unix_s) }
+    let .Some(e) = engine else {
+        sock_close(fd)
+        return .None
+    }
+    let u: u64 = n.udp.find_index({ s => s.use == .Closed }) ?? n.udp.len()
+    if (try std.sys.Poll.register(mut n.poller, fd, token(TOKEN_UDP, u), std.sys.Interest.of(.Readable))).is_err() {
+        Quic.stop(e)
+        sock_close(fd)
+        return .None
+    }
+    let addr: Option<p2p.multi.Multiaddr> = if listening { .Some(quic_addr(at.with_port(port))) } else { .None }
+    // Some systems say no, and some devices do so only when sending.
+    let trains: bool = SockCalls.segment(fd, 1200) && SockCalls.segment(fd, 0)
+    let made = UdpSocket { fd, engine: e, local: at.with_port(port), use: .Shared, addr, session: .None, web: .None, hash: [], out: std.bytes.Bytes.new(), load: 0, to: .None, size: 0, sent: 0, spare: std.bytes.Bytes.new(), spare_to: .None, later: [], trains, single: false, cut: 0, joined: SockCalls.gather(fd), by_conn: Map.new() }
+    if u == n.udp.len() { n.udp.push(made) } else { n.udp[u] = made }
+    .Some(u)
+}
+
+priv fn quic_addr(at: std.sys.SocketAddr) -> p2p.multi.Multiaddr {
+    let udp: p2p.multi.Multiaddr = p2p.multi.Multiaddr.from_ip(plain_ip(at.ip())).with_udp(at.port())
+    udp.with(p2p.multi.P_QUIC_V1, []) ?? udp
+}
+
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.octets()[0] == 127
+        .V6(a) => a == std.sys.Ipv6Addr.LOCALHOST
+    }
+}
+
+/// A socket that can reach `to`: one we listen on, so that a NAT sees the same port as for inbound
+/// connections, or else one kept for dialing. `apart` wants one that nobody has seen.
+priv fn udp_for(mut n: Node, to: std.sys.SocketAddr, apart: bool) -> Option<u64> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    let use: SocketUse = if apart { .Apart } else { .Shared }
+    for u in 0..n.udp.len() {
+        let own: std.sys.SocketAddr = n.udp[u].local
+        if own.is_v4() != to.is_v4() || n.udp[u].use != use { continue }
+        let any: bool = own.with_port(0) == wildcard(to)
+        if any || own.ip() == to.ip() || (!is_loopback(own.ip()) && !is_loopback(to.ip())) { return .Some(u) }
+    }
+    let .Some(u) = open_udp(mut n, wildcard(to), false) else { return .None }
+    n.udp[u].use = use
+    .Some(u)
+}
+
+/// A new socket for a single dial over WebRTC Direct, as long as we may have another. rust-libp2p's listener never again
+/// answers an address that it has had a connection with, however that ended, and go-libp2p's does so late.
+priv fn own_udp(mut n: Node, to: std.sys.SocketAddr) -> Option<u64> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    let own: u64 = 0
+    for s in n.udp { if s.use == .Own { own += 1 } }
+    if own >= MAX_OWN { return .None }
+    let u: u64 = open_udp(mut n, wildcard(to), false)?
+    n.udp[u].use = .Own
+    .Some(u)
+}
+
+/// Closes the sockets whose only connection is over, once its goodbye has gone out.
+priv fn close_own(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    for u in 0..n.udp.len() {
+        if n.udp[u].use != .Own || !n.udp[u].by_conn.is_empty() { continue }
+        // What came last may still have to be read.
+        if n.conns.any({ c => !(c.state is .Free) && c.quic is .Some(q) && q.socket == u }) { continue }
+        if n.udp[u].to is .Some(_) || n.udp[u].spare_to is .Some(_) || Quic.deadline(n.udp[u].engine) <= n.now { continue }
+        std.sys.Poll.deregister(mut n.poller, n.udp[u].fd) ?? ()
+        saw_engine_end(mut n, n.udp[u].engine)
+        Quic.stop(n.udp[u].engine)
+        sock_close(n.udp[u].fd)
+        SockCalls.gather_end(n.udp[u].joined)
+        n.udp[u].joined = 0
+        n.udp[u].use = .Closed
+        n.udp[u].fd = -1
+        // No engine has this number.
+        n.udp[u].engine = 0
+    }
+}
+
+priv fn wildcard(like: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if like.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+}
+
+/// Starts a connection over QUIC, WebTransport or WebRTC for a dial. Answers why if that fails at once.
+priv fn dial_quic(mut n: Node, dial: u64, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, to: std.sys.SocketAddr, apart: bool) -> Option<Reason> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    // Nobody would tell us that such datagrams go nowhere, and we would wait until the time is up.
+    if !to.is_v4() && !sock_has_route(to) { return .Some(.ConnectFailed) }
+    let kind: QuicKind = kind_of(addr) ?? .Quic
+    let own: Option<u64> = if kind is .WebRtc { own_udp(mut n, to) } else { .None }
+    let .Some(u) = (if own is .Some(_) { own } else { udp_for(mut n, to, apart) }) else { return .Some(.Unsupported) }
+    let engine: u64 = n.udp[u].engine
+    if kind is .WebRtc && web_on(mut n, u) is .None { return .Some(.Unsupported) }
+    let begun: Option<u64> = match kind {
+        .Quic => Quic.dial(engine, n.udp[u].local, to, expect, n.now)
+        .WebTransport => Quic.session_dial(engine, n.udp[u].local, addr, expect, n.now)
+        .WebRtc => Quic.web_dial(engine, n.udp[u].local, to, certhashes(addr), expect, n.now)
+    }
+    let .Some(conn) = begun else { return .Some(.ConnectFailed) }
+    let c: u64 = place(mut n, -1, .Some(QuicRef { socket: u, engine, conn, kind }), .Dialer, addr, .None, dial, .None, [0; 32], .None)
+    n.conns[c].bound = kind is .Quic && n.udp[u].addr is .Some(_)
+    n.udp[u].by_conn.insert(conn, c)
+    .None
+}
+
+/// Gives the engine what waits at a socket, up to a batch.
+priv fn receive_each(mut n: Node, u: u64) needs { std.sys.Net, Quic } {
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..UDP_BATCH {
+        into.clear()
+        let .Some(info) = sock_recv_from(n.udp[u].fd, mut into, MAX_DATAGRAM) else { return }
+        if has_lists(n) && drops(mut n, plain_ip(info.addr.ip())) { continue }
+        Quic.receive(n.udp[u].engine, into.view_of()[0..info.len], info.len, n.udp[u].local, info.addr, n.now)
+    }
+}
+
+/// The same for a socket whose datagrams come joined, so many for one call into the system.
+priv fn receive_joined(mut n: Node, u: u64) needs { SockCalls, Quic } {
+    let buffers: Vec<std.bytes.Bytes> = std.mem.take(mut n.crew.taken)
+    let taken: u64 = 0
+    while taken < UDP_BATCH {
+        let all: Vec<Gathered> = SockCalls.gathered(n.udp[u].fd, n.udp[u].joined, mut buffers, 0)
+        for i in 0..all.len() {
+            let got: Gathered = all[i]
+            taken += std.num.max(got.count(), 1)
+            if got.len == 0 || has_lists(n) && drops(mut n, plain_ip(got.from.ip())) { continue }
+            Quic.receive(n.udp[u].engine, buffers[i].view_range(0, got.len), got.size, n.udp[u].local, got.from, n.now)
+        }
+        if all.len() < GATHERED { break }
+    }
+    n.crew.taken = move buffers
+}
+
+/// Reads what has arrived. The poller reports the rest again.
+priv fn receive_udp(mut n: Node, u: u64) needs { std.sys.Net, SockCalls, Quic } {
+    if n.udp[u].use == .Closed { return }
+    let threads: u64 = if has_sockets() { Quic.threads() } else { 1 }
+    if threads > 1 { receive_all(mut n, u, threads) } else if n.udp[u].joined != 0 { receive_joined(mut n, u) } else { receive_each(mut n, u) }
+    if n.count_at == 0 { n.count_at = n.now.saturating_add(COUNT_EVERY_NS) }
+    // An acknowledgement may have made room for a stream, or finished what a closing connection had
+    // to say, and neither makes an event.
+    for c in 0..n.conns.len() {
+        if n.conns[c].quic is .Some(q) && q.socket == u && !(n.conns[c].state is .Free) {
+            if !n.conns[c].choked.is_empty() { unchoke(mut n, c) }
+            if n.conns[c].state is .Draining || !n.conns[c].waiting.is_empty() { wake(mut n, c) }
+        }
+    }
+}
+
+/// Runs the engines' timers and hands their events to the connections.
+priv fn run_engines(mut n: Node) needs { Quic } {
+    for u in 0..n.udp.len() {
+        let engine: u64 = n.udp[u].engine
+        if Quic.deadline(engine) <= n.now { Quic.tick(engine, n.now, n.unix_s) }
+        while Quic.poll(engine, n.now, n.unix_s) is .Some(e) { on_quic(mut n, u, e) }
+    }
+}
+
+priv fn on_quic(mut n: Node, u: u64, move e: QuicEvent) needs { Quic } {
+    match move e {
+        .Connected { conn, peer, inbound } => {
+            // A call that we take has its place already.
+            let known: Option<u64> = n.udp[u].by_conn.lookup(conn)
+            if inbound && !(if known is .Some(c) { admit_call(mut n, u, c, conn) } else { admit_quic(mut n, u, conn) }) {
+                if known is .Some(c) {
+                    n.conns[c].ending = .Some(.Limit)
+                    n.conns[c].drain_by = 0
+                    wake(mut n, c)
+                    return
+                }
+                saw_refused(mut n, full_name(n))
+                Quic.hang_up(n.udp[u].engine, conn, n.now)
+                return
+            }
+            let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
+            n.conns[c].peer = .Some(peer)
+            if Quic.remote(n.udp[u].engine, conn) is .Some(at) { n.conns[c].ends_at = .Some(plain_ip(at.ip())) }
+            call_through(mut n, c)
+            wake(mut n, c)
+        }
+        .Stream { conn, event } => {
+            let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
+            n.conns[c].inbox.push_back(event)
+            wake(mut n, c)
+        }
+        .Datagram { conn, bytes } => {
+            let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
+            if n.conns[c].state is .Upgrading { n.conns[c].mail.push(bytes); return }
+            let .Some(peer) = n.conns[c].peer.clone() else { return }
+            if !(n.conns[c].state is .Open) || n.conns[c].hidden { return }
+            n.conns[c].idle_since = n.now
+            n.events.push_back(.Datagram { conn: conn_id(n, c), peer, bytes })
+        }
+        .DatagramLost { conn, id } => {
+            let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
+            if n.conns[c].state is .Open { n.events.push_back(.DatagramLost { conn: conn_id(n, c), id }) }
+        }
+        .Renewed { hashes } => {
+            if n.udp[u].session is .None { return }
+            n.udp[u].session = .Some(session_addr(n.udp[u].local, hashes))
+            changed(mut n)
+            n.events.push_back(.AddressesChanged)
+        }
+        .Signal { conn } => {
+            let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
+            let on: Option<StreamId> = if n.conns[c].call is .Some(k) { .Some(k.stream) } else if n.restarts.is_empty() || !has_restarting() { .None } else { restart_stream(n, conn_id(n, c)) }
+            if on is .Some(id) && stream_at(n, id) is .Some((oc, os)) { wake_stream(mut n, oc, os) }
+        }
+        .Quiet { conn } => if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) { want_restart(mut n, c) }
+        .Restarted { conn, ok } => if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) { restarted(mut n, c, ok) }
+        .Closed { conn, fault } => {
+            let .Some(c) = n.udp[u].by_conn.lookup(conn) else { return }
+            let _ = n.udp[u].by_conn.remove(conn)
+            n.conns[c].gone = true
+            if n.conns[c].ending is .None { n.conns[c].ending = .Some(quic_reason(fault)) }
+            n.conns[c].drain_by = 0
+            wake(mut n, c)
+        }
+    }
+}
+
+/// The peer closing with code 0 is an ordinary goodbye.
+priv fn quic_reason(fault: QuicFault) -> Reason {
+    match fault {
+        .Closed { code: 0, .. } => .Remote
+        .Web(why) => .WebRtc(why)
+        .Session(why) => .WebTransport(why)
+        _ => .Quic(fault)
+    }
+}
+
+/// Gives a connection that a peer has set up its place, unless there is none for it. The engine
+/// limits those still in their handshake.
+priv fn admit_quic(mut n: Node, u: u64, conn: u64) -> bool needs { Quic } {
+    let lim: Limits = n.cfg.limits.clone()
+    if n.down || n.connection_count() >= lim.connections { return false }
+    let kind: QuicKind = Quic.kind(n.udp[u].engine, conn)
+    // An engine that does WebRTC for our own dials takes strangers too, as one for WebTransport does over QUIC.
+    if !listens_for(n.udp[u], kind) { return false }
+    let .Some(at) = Quic.remote(n.udp[u].engine, conn) else { return false }
+    let from: Option<Origin> = origin(n, plain_ip(at.ip()))
+    if !is_guest(n, .Some(at.ip())) && (n.inbound >= lim.inbound || from is .Some(o) && is_crowd(n, o)) { return false }
+    let q = QuicRef { socket: u, engine: n.udp[u].engine, conn, kind }
+    let c: u64 = place(mut n, -1, .Some(q), .Listener, match kind {
+        .Quic => quic_addr(at)
+        .WebTransport => session_addr(at, [])
+        .WebRtc => direct_addr(at, [])
+    }, .None, 0, from, [0; 32], .None)
+    n.udp[u].by_conn.insert(conn, c)
+    true
+}
+
+/// Whether a peer that has called us may stay, now that we know where it is.
+priv fn admit_call(mut n: Node, u: u64, c: u64, conn: u64) -> bool needs { Quic } {
+    let .Some(at) = Quic.remote(n.udp[u].engine, conn) else { return Quic.managed_ice() }
+    let from: Option<Origin> = origin(n, plain_ip(at.ip()))
+    if from is .Some(o) { if is_crowd(n, o) { return false } }
+    n.conns[c].origin = from
+    true
+}
+
+/// Takes the next datagram from the engine, and up to `most` with those behind it that can go in the
+/// same call. Answers how many.
+priv fn load_train(mut n: Node, u: u64, most: u64) -> u64 needs { Quic } {
+    n.udp[u].sent = 0
+    n.udp[u].load = 0
+    n.udp[u].single = !n.udp[u].trains
+    n.udp[u].to = std.mem.replace(mut n.udp[u].spare_to, .None)
+    if n.udp[u].to is .Some(_) {
+        couple(mut n, u)
+    } else if Quic.transmit_train(n.udp[u].engine, mut n.udp[u].out, if n.udp[u].trains { most } else { 1 }, TRAIN_BYTES, n.now) is .Some(t) {
+        n.udp[u].to = .Some(t.to)
+        n.udp[u].load = t.len
+        n.udp[u].size = t.size
+        if t.len > t.size { return (t.len + t.size - 1) / t.size }
+    } else {
+        n.udp[u].to = Quic.transmit(n.udp[u].engine, mut n.udp[u].out, n.now)
+        n.udp[u].load = n.udp[u].out.len()
+    }
+    let .Some(to) = n.udp[u].to else { return 0 }
+    let size: u64 = n.udp[u].load
+    n.udp[u].size = size
+    let count: u64 = 1
+    if size == 0 { return count }
+    while n.udp[u].trains && count < most && n.udp[u].load + size <= TRAIN_BYTES {
+        n.udp[u].spare.clear()
+        let .Some(next) = Quic.transmit(n.udp[u].engine, mut n.udp[u].spare, n.now) else { break }
+        let more: u64 = n.udp[u].spare.len()
+        if next != to || more > size || more == 0 {
+            n.udp[u].spare_to = .Some(next)
+            break
+        }
+        couple(mut n, u)
+        count += 1
+        if more < size { break }
+    }
+    count
+}
+
+/// Puts the spare datagram behind those on their way out.
+priv fn couple(mut n: Node, u: u64) {
+    let (at, more): (u64, u64) = (n.udp[u].load, n.udp[u].spare.len())
+    if n.udp[u].out.len() < at + more { n.udp[u].out.resize(at + more, 0) }
+    n.udp[u].out.copy_from_slice(at, n.udp[u].spare, 0, more)
+    n.udp[u].load = at + more
+}
+
+/// Sends what [[load_train]] took. False if the socket has no room, and then the rest waits.
+priv fn send_train(mut n: Node, u: u64) -> bool needs { std.sys.Net, SockCalls } {
+    let .Some(to) = n.udp[u].to else { return true }
+    let (fd, size, total): (i32, u64, u64) = (n.udp[u].fd, n.udp[u].size, n.udp[u].load)
+    loop {
+        // Setting the size is a call as well, so a new one has to save more than that.
+        let whole: bool = !n.udp[u].single && (total <= size || size == n.udp[u].cut || total > 3 * size)
+        let end: u64 = if whole { total } else { std.num.min(total, n.udp[u].sent + size) }
+        // A single datagram goes through uncut if it isn't longer than the size set last.
+        let cut: u64 = if whole && total > size { size } else if end - n.udp[u].sent <= n.udp[u].cut { n.udp[u].cut } else { 0 }
+        if cut != n.udp[u].cut {
+            if !SockCalls.segment(fd, cut) {
+                n.udp[u].trains = false
+                n.udp[u].single = true
+                if cut != 0 { continue }
+            }
+            n.udp[u].cut = cut
+        }
+        let flow: Flow = sock_send_to(fd, to, n.udp[u].out.view_of()[n.udp[u].sent..end])
+        if flow is .Blocked { return false }
+        if flow is .Failed && whole && total > size {
+            // The device can't, or its packets are too small for this size.
+            n.udp[u].single = true
+            continue
+        }
+        // Whatever else went wrong, the datagram is lost, as datagrams may be.
+        n.udp[u].sent = end
+        if end == total { break }
+    }
+    n.udp[u].to = .None
+    true
+}
+
+/// Sends what the engines have ready.
+priv fn send_udp(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    for u in 0..n.udp.len() {
+        let was_full: bool = n.udp[u].to is .Some(_)
+        let left: u64 = UDP_BATCH
+        // Trains grow, or the peer would sit idle while we collect. But each costs a call into the
+        // system, so the first isn't too short either.
+        let most: u64 = 16
+        let threads: u64 = if has_sockets() { Quic.threads() } else { 1 }
+        if threads > 1 { left = if send_all(mut n, u, threads) { 0 } else { 1 } }
+        while threads == 1 && left > 0 {
+            if n.udp[u].to is .None {
+                left = left.saturating_sub(load_train(mut n, u, std.num.min(most, left)))
+                most = std.num.min(most * 2, MAX_TRAIN)
+                if has_lists(n) && hushes(n, u) {
+                    n.udp[u].to = .None
+                    continue
+                }
+            }
+            if n.udp[u].to is .None || !send_train(mut n, u) { break }
+        }
+        n.udp_busy = n.udp_busy || left == 0
+        let full: bool = n.udp[u].to is .Some(_)
+        if full != was_full {
+            let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+            if full { want = want.with(.Writable) }
+            std.sys.Poll.modify(mut n.poller, n.udp[u].fd, token(TOKEN_UDP, u), want) ?? ()
+        }
+    }
+}
+
+/// When an engine next needs `tick`.
+priv fn engines_due(n: Node) -> u64 needs { Quic } {
+    let due: u64 = std.u64.MAX
+    for s in n.udp {
+        // An engine is due at once while it has datagrams. If the socket is full, the poller says when
+        // to go on.
+        if s.to is .None { due = std.num.min(due, Quic.deadline(s.engine)) }
+    }
+    due
+}
+
+priv fn close_udp(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    send_udp(mut n)
+    run_lines(mut n)
+    end_lines(mut n)
+    for s in n.udp {
+        if s.use == .Closed { continue }
+        std.sys.Poll.deregister(mut n.poller, s.fd) ?? ()
+        Quic.stop(s.engine)
+        sock_close(s.fd)
+        SockCalls.gather_end(s.joined)
+    }
+    n.udp = []
+}

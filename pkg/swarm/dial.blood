@@ -1,0 +1,505 @@
+/// Dialing: one `Dial` tries the addresses of a peer in order, starting the next while earlier ones
+/// are still under way, until a connection is upgraded or no address is left.
+namespace p2p.swarm
+
+priv struct Dial {
+    id: u64
+    peer: Option<p2p.peer.PeerId>
+    /// Addresses not tried yet.
+    queue: std.VecDeque<Target>
+    /// Lookups, socket attempts and upgrades under way.
+    running: u64
+    /// Names looked up so far, by the dials to its relays too
+    names: u64
+    /// When to start on the next address.
+    next_at: u64
+    deadline: u64
+    /// Only here because another dial goes through this peer, and ends when that one does
+    helps: bool
+    /// Only the DHT wants it, which then calls it off with `dropped`: the peer isn't needed any more, and nobody
+    /// is told.
+    asks: bool
+    dropped: bool
+    failures: Vec<AddrFailure>
+    /// The peer is connected through a relay, and what goes on is the attempt to call it. So there is
+    /// nothing to report if that fails.
+    reached: bool
+    /// The `/webrtc` addresses it has begun with, and whether it has left out a relayed address for one: a
+    /// call begins with the relayed connection anyway.
+    calls: Vec<p2p.multi.Multiaddr>
+    relayed_too: bool
+    /// Our own idea, and nothing for the application: tries all addresses at once.
+    quiet: bool
+    /// Who we are in the handshakes. Only hole punching makes a listener dial.
+    side: Side
+    /// It answers a peer that tests its address. It comes from a port that peer has never seen.
+    back: Option<Back>
+    /// When it began, unless it is on the node's own account, and how many addresses it has tried
+    began: u64 = std.u64.MAX
+    tries: u64 = 0
+}
+
+/// A socket whose connection isn't established yet.
+priv struct Attempt {
+    id: u64
+    fd: i32
+    dial: u64
+    target: Target
+    deadline: u64
+    /// From a port that we listen on
+    bound: bool
+}
+
+/// Where addresses to dial come from.
+@derive(Copy)
+priv struct Named {
+    /// Others named them, so they may only lead to the public internet.
+    public: bool = false
+    /// For a relay on the way of another dial: that one's place in [[Target]] and its deadline.
+    depth: u64 = 0
+    root: u64 = 0
+    until: u64 = std.u64.MAX
+    /// The DHT wants to ask the peer something.
+    asks: bool = false
+}
+
+/// The most addresses waiting in one dial.
+priv const MAX_DIAL_ADDRS: u64 = 64
+
+/// Dials one address. With a final `/p2p/ID`, only that peer is accepted.
+pub fn Node.dial(mut n: Node, addr: p2p.multi.Multiaddr) -> DialId fails { Error } {
+    let addrs: Vec<p2p.multi.Multiaddr> = [addr.clone()]
+    let .Some(raw) = addr.peer_id_bytes() else { return start_dial(mut n, .None, addrs, Named {})? }
+    let .Ok(peer) = try p2p.peer.PeerId.from_bytes(raw) else { fail .BadAddress }
+    n.dial_peer(peer, addrs)?
+}
+
+/// Dials one address although the peer may be connected or another dial to it under way. The new connection stands
+/// next to the others.
+pub fn Node.dial_anew(mut n: Node, addr: p2p.multi.Multiaddr) -> DialId fails { Error } {
+    let peer: Option<p2p.peer.PeerId> = .None
+    if addr.peer_id_bytes() is .Some(raw) {
+        let .Ok(id) = try p2p.peer.PeerId.from_bytes(raw) else { fail .BadAddress }
+        if id == n.me { fail .BadAddress }
+        peer = .Some(id)
+    }
+    start_dial(mut n, move peer, [addr.clone()], Named {})?
+}
+
+/// Sets up a connection over a socket that the application has connected itself, from now on the node's. `Connected`
+/// or `DialFailed` follows for a listener too. [[SockCalls]] isn't asked about the raw connection, only later on.
+pub fn Node.attach(mut n: Node, fd: i32, side: Side, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>) -> (DialId, ConnId) needs { std.sys.Random } fails { Error } {
+    if n.down { fail .Shutdown }
+    if has_lists(n) && forbids(n.access[0], expect, addr.ip(), expect is .Some(_)) { fail .Blocked }
+    if n.dials.len() >= n.cfg.limits.dials || n.connection_count() >= n.cfg.limits.connections { fail .Limit }
+    let .Some(seed) = fresh_seed() else { fail .Limit }
+    let id: u64 = next_id(mut n)
+    let deadline: u64 = n.now.saturating_add(n.cfg.dial_timeout_ns)
+    n.dials.push(Dial { id, peer: expect.clone(), queue: std.VecDeque.new(), running: 1, names: 0, next_at: n.now, deadline, helps: false, asks: false, dropped: false, failures: [], reached: false, calls: [], relayed_too: false, quiet: false, side, back: .None })
+    let c: u64 = place(mut n, fd, .None, side, addr, expect, id, .None, seed, .None)
+    n.conns[c].raw_approved = true
+    (DialId { raw: id }, conn_id(n, c))
+}
+
+/// Dials a peer at whichever of `addrs` answers first. A dial to the same peer that is under way
+/// takes the addresses over. `Connected` or `DialFailed` follows.
+pub fn Node.dial_peer(mut n: Node, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>) -> DialId fails { Error } { dial_from(mut n, peer, addrs, Named {})? }
+
+/// The same for addresses that others have named, such as those of a provider in the DHT or in a
+/// `GossipPeer`. Only the public internet is dialed, wherever a name or a relay may lead: otherwise anybody
+/// could make this node dial inside its own network.
+pub fn Node.dial_public(mut n: Node, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>) -> DialId fails { Error } { dial_from(mut n, peer, addrs, Named { public: true })? }
+
+priv fn dial_from(mut n: Node, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, from: Named) -> DialId fails { Error } {
+    if peer == n.me { fail .BadAddress }
+    if direct(n, peer) is .Some(_) { fail .AlreadyConnected }
+    // A connection through a relay can still give way to a direct one.
+    if !n.connections(peer).is_empty() && addrs.all({ a => a.transport() is .Circuit }) { fail .AlreadyConnected }
+    for a in addrs {
+        if !p2p.proto.addr.leads_to(a, peer) { fail .BadAddress }
+    }
+    for d in 0..n.dials.len() {
+        if !n.dials[d].quiet && n.dials[d].peer == .Some(peer.clone()) {
+            enqueue(mut n.dials[d], addrs, from)
+            let again: bool = n.dials[d].dropped
+            n.dials[d].dropped = false
+            n.dials[d].asks = n.dials[d].asks && from.asks
+            if (n.dials[d].helps || again) && from.root == 0 {
+                // Somebody wants this peer for its own sake now.
+                n.dials[d].helps = false
+                n.dials[d].deadline = n.now.saturating_add(n.cfg.dial_timeout_ns)
+            }
+            return DialId { raw: n.dials[d].id }
+        }
+    }
+    start_dial(mut n, .Some(peer.clone()), addrs, from)?
+}
+
+priv fn start_dial(mut n: Node, move peer: Option<p2p.peer.PeerId>, addrs: Vec<p2p.multi.Multiaddr>, from: Named) -> DialId fails { Error } {
+    if n.down { fail .Shutdown }
+    if addrs.is_empty() { fail .BadAddress }
+    if peer is .Some(p) && bars_peer(n, p, false) { fail .Blocked }
+    if n.dials.len() >= n.cfg.limits.dials { fail .Limit }
+    let id: u64 = next_id(mut n)
+    let deadline: u64 = std.num.min(n.now.saturating_add(n.cfg.dial_timeout_ns), from.until)
+    let d: Dial = Dial { id, peer, queue: std.VecDeque.new(), running: 0, names: 0, next_at: n.now, deadline, helps: from.root != 0, asks: from.asks, dropped: false, failures: [], reached: false, calls: [], relayed_too: false, quiet: false, side: .Dialer, back: .None, began: n.now }
+    enqueue(mut d, addrs, from)
+    n.dials.push(move d)
+    DialId { raw: id }
+}
+
+/// Adds addresses, without their peer ID.
+priv fn enqueue(mut d: Dial, addrs: Vec<p2p.multi.Multiaddr>, from: Named) {
+    for a in addrs {
+        if d.queue.len() < MAX_DIAL_ADDRS { queue_up(mut d, target_of(a, d.peer, from)) }
+    }
+}
+
+/// Puts an address behind those that are as good or better. Peers name theirs in any order, and many
+/// name more than ten, so that a good one at the end would wait for seconds.
+priv fn queue_up(mut d: Dial, move t: Target) {
+    let (own, at): (u64, u64) = (cost_of(t.addr), d.queue.len())
+    while at > 0 && d.queue.get(at - 1) is .Some(q) && cost_of(q.addr) > own { at -= 1 }
+    let after: Vec<Target> = []
+    while d.queue.len() > at { if d.queue.pop_back() is .Some(q) { after.push(q.clone()) } }
+    d.queue.push_back(move t)
+    while after.try_pop() is .Some(q) { d.queue.push_back(q) }
+}
+
+/// What a connection costs, first in round trips and then to others: a relay is a third party's.
+priv fn cost_of(addr: p2p.multi.Multiaddr) -> u64 {
+    match addr.transport() {
+        .DnsAddr => 0
+        .QuicV1 => 1
+        .Tcp => 2
+        .Ws | .Wss => 3
+        .WebTransport => 4
+        .WebRtcDirect => 5
+        .WebRtc | .Circuit => 6
+        _ => 7
+    }
+}
+
+priv fn find_dial(n: Node, id: u64) -> Option<u64> {
+    for d in 0..n.dials.len() {
+        if n.dials[d].id == id { return .Some(d) }
+    }
+    .None
+}
+
+/// Starts what is due and ends dials with nothing left to try.
+priv fn run_dials(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    drop_late_attempts(mut n)
+    run_lookups(mut n)
+    make_places(mut n)
+    let ids: Vec<u64> = [d.id for d in n.dials]
+    for id in ids { run_dial(mut n, id) }
+}
+
+priv fn run_dial(mut n: Node, id: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    while find_dial(n, id) is .Some(d) {
+        if n.dials[d].dropped { return end_dial(mut n, id) }
+        let left: bool = !n.dials[d].queue.is_empty()
+        if n.now >= n.dials[d].deadline || (!left && n.dials[d].running == 0) {
+            let .Ok(gone) = try n.dials.remove(d) else { return }
+            stop_rest(mut n, id)
+            if gone.back is .Some(b) {
+                if has_autonat() { back_done(mut n, b.ask, if was_tried(gone) { .Some(.DialError) } else { .None }) }
+                return
+            }
+            if gone.reached { return not_direct(mut n, gone.peer) }
+            if gone.quiet {
+                if has_transports() {
+                    if gone.helps { relay_unreached(mut n, gone.peer.clone()) }
+                    punch_missed(mut n, id, gone.peer)
+                }
+                return
+            }
+            saw_dialed(mut n, gone.began, gone.tries, false, false)
+            n.events.push_back(.DialFailed { dial: DialId { raw: id }, peer: gone.peer.clone(), failures: gone.failures })
+            return not_direct(mut n, gone.peer)
+        }
+        if !left || dials_held(n) || (n.dials[d].quiet && quiet_held(n)) || n.now < n.dials[d].next_at { return }
+        let .Some(target) = n.dials[d].queue.pop_front() else { return }
+        let barred: bool = bars_target(n, target)
+        let gate = if barred { 1 } else { SockCalls.dial_gate(id, target.addr, target.expect) }
+        if gate == 0 {
+            n.dials[d].queue.push_front(move target)
+            n.dials[d].next_at = n.now.saturating_add(1_000_000)
+            return
+        }
+        n.dials[d].next_at = if n.dials[d].quiet { n.now } else { n.now.saturating_add(n.cfg.dial_stagger_ns) }
+        n.dials[d].running += 1
+        n.dials[d].tries += 1
+        if barred { dial_failed(mut n, id, target.addr, .Blocked) }
+        else if gate < 0 { dial_failed(mut n, id, target.addr, .NotPublic) }
+        else if hold_dial(mut n, id, target, n.dials[d].side) { continue }
+        else if try_address(mut n, id, target) is .Some(why) { dial_failed(mut n, id, target.addr, why) }
+    }
+}
+
+/// A dial to `peer` is over without a direct connection, which others may be waiting for.
+priv fn not_direct(mut n: Node, peer: Option<p2p.peer.PeerId>) {
+    kad_unreached(mut n, peer)
+    if !n.relay_waits.is_empty() && has_transports() { relay_unreached(mut n, peer) }
+    if !n.errands.is_empty() && has_rendezvous() { errands_unreached(mut n, peer) }
+    rank_unreached(mut n, peer)
+}
+
+/// Whether a limit holds up every dial.
+priv fn dials_held(n: Node) -> bool {
+    n.attempts.len() + n.lookups.len() + dials_asked(n) >= n.cfg.limits.attempts || n.connection_count() >= n.cfg.limits.connections
+}
+
+/// How long a connection has to be idle before it may make way for a dial of ours
+priv const PLACE_IDLE_NS: u64 = 3_000_000_000
+
+/// Whether dials wait for a place among the connections. Not if connections shall never end for being idle.
+priv fn wants_places(n: Node) -> bool {
+    n.cfg.idle_timeout_ns != 0 && n.connection_count() >= n.cfg.limits.connections && n.dials.any({ d => !d.queue.is_empty() && !d.dropped && !d.quiet })
+}
+
+/// Closes the connections that have been idle longest, down to seven eighths of the limit, when dials wait for a
+/// place. A search in the DHT leaves twenty connections behind, and there is no other end to them for minutes, so
+/// a busy node would come to a standstill. Peers that connect to us can't push others out like that.
+priv fn make_places(mut n: Node) {
+    if !wants_places(n) { return }
+    let spare: u64 = std.num.max(n.cfg.limits.connections / 8, 1)
+    let idle: Vec<((i64, u64), u64)> = []
+    let mesh: Set<p2p.peer.PeerId> = if !is_ranked(n) { Set.new() } else { mesh_of(n) }
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Draining { spare = spare.saturating_sub(1) }
+        if !(n.conns[c].state is .Open) || n.conns[c].live > 0 || n.conns[c].ending is .Some(_) || is_kept(n, c) { continue }
+        if n.now >= n.conns[c].idle_since.saturating_add(PLACE_IDLE_NS) { idle.push(((idle_weight(n, c, mesh), n.conns[c].idle_since), c)) }
+    }
+    idle.sort()
+    for i in 0..std.num.min(spare, idle.len()) { start_drain(mut n, idle[i].1, .Idle) }
+}
+
+/// The application may have said who matters more. Otherwise it is only time that counts.
+priv fn idle_weight(n: Node, c: u64, mesh: Set<p2p.peer.PeerId>) -> i64 {
+    if is_ranked(n) && n.conns[c].peer.clone() is .Some(peer) { tag_weight(n, peer) + own_weight(n, peer, mesh) } else { 0 }
+}
+
+/// Dials for the sake of others may take a quarter of the places, so that they can't crowd out those of
+/// the application.
+priv fn quiet_full(n: Node) -> bool {
+    let count: u64 = 0
+    for d in n.dials { if d.quiet { count += 1 } }
+    count >= quarter(n.cfg.limits.dials)
+}
+
+/// The same for what they have under way.
+priv fn quiet_held(n: Node) -> bool {
+    let count: u64 = 0
+    for d in n.dials { if d.quiet { count += d.running } }
+    count >= quarter(n.cfg.limits.attempts)
+}
+
+/// Of a single place, nothing.
+priv fn quarter(all: u64) -> u64 { if all < 2 { 0 } else { std.num.max(all / 4, 1) } }
+
+/// Starts connecting. Answers why if that fails at once.
+priv fn try_address(mut n: Node, dial: u64, t: Target) -> Option<Reason> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    let addr: p2p.multi.Multiaddr = t.addr.clone()
+    let more: bool = has_transports()
+    let relayed: bool = p2p.proto.addr.is_relayed(addr)
+    if relayed && !more { return .Some(.Unsupported) }
+    if more && addr.transport() is .WebRtc {
+        if find_dial(n, dial) is .Some(d) { n.dials[d].calls.push(addr.clone()) }
+        return dial_call(mut n, dial, t)
+    }
+    if more && relayed {
+        if find_dial(n, dial) is .Some(d) && n.cfg.psk is .None && n.web_certificate() is .Some(_) {
+            let call: p2p.multi.Multiaddr = call_addr(addr)
+            let covered: bool = n.dials[d].calls.contains(call)
+            for i in 0..n.dials[d].queue.len() { if n.dials[d].queue.get(i) is .Some(q) && q.addr == call { covered = true } }
+            if covered {
+                n.dials[d].relayed_too = true
+                n.dials[d].running -= 1
+                n.dials[d].next_at = n.now
+                return .None
+            }
+        }
+        return dial_relayed(mut n, dial, t)
+    }
+    let leads_on: bool = addr.transport() is .DnsAddr
+    let quic: bool = more && addr.transport() is .QuicV1 | .WebRtcDirect | .WebTransport
+    if quic && n.cfg.psk is .Some(_) { return .Some(.Unsupported) }
+    if !leads_on && !quic && !(addr.transport() is .Tcp | .Ws | .Wss) { return .Some(.Unsupported) }
+    if addr.transport() is .Ws | .Wss && SockCalls.websocket(addr, t.public) is .Some(fd) {
+        if fd < 0 { return .Some(.ConnectFailed) }
+        let upgraded = Target { web: .None, secure: .None, ..t.clone() }
+        return await_socket(mut n, dial, fd, upgraded, false)
+    }
+    if addr.host() is .Some(.Name { kind, name }) { return start_lookup(mut n, dial, t, name, kind) }
+    let .Some(at) = addr.socket_addr() else { return .Some(.Unresolved) }
+    // Whatever led here, a name or a relay's address among them.
+    if t.public && !p2p.proto.addr.is_public_ip(at.ip()) { return .Some(.NotPublic) }
+    let .Some(d) = find_dial(n, dial) else { return .None }
+    let (side, apart): (Side, bool) = (n.dials[d].side, n.dials[d].back is .Some(_))
+    if quic {
+        if side is .Dialer { return dial_quic(mut n, dial, addr, t.expect, at, apart) }
+        // The peer dials, and we only open the way for it.
+        let .Some(u) = udp_for(mut n, at, false) else { return .Some(.Unsupported) }
+        Quic.punch(n.udp[u].engine, n.udp[u].local, at, n.now)
+        return .None
+    }
+    if !apart && is_punching(n) && listening_port(n, addr, at) is .Some(own) {
+        if (try sock_dial_from(own, at)) is .Ok(got) {
+            if got.1 {
+                connected(mut n, dial, got.0, t, true)
+                return .None
+            }
+            return await_socket(mut n, dial, got.0, t, true)
+        }
+    }
+    let start = std.sys.Net.connect_start(at) catch { std.sys.IoError { .. } => return .Some(.ConnectFailed) }
+    match move start {
+        .Connected { fd } => {
+            connected(mut n, dial, std.os.into_raw(move fd), t, false)
+            .None
+        }
+        .InProgress { fd } => {
+            await_socket(mut n, dial, std.os.into_raw(move fd), t, false)
+        }
+    }
+}
+
+/// Waits for a socket to connect. Answers why if that fails at once.
+priv fn await_socket(mut n: Node, dial: u64, fd: i32, t: Target, bound: bool) -> Option<Reason> needs { std.sys.Net, std.sys.Poll } {
+    let id: u64 = next_id(mut n)
+    if (try std.sys.Poll.register(mut n.poller, fd, token(TOKEN_ATTEMPT, id), std.sys.Interest.of(.Writable))).is_err() {
+        sock_close(fd)
+        return .Some(.ConnectFailed)
+    }
+    n.attempts.push(Attempt { id, fd, dial, target: t.clone(), deadline: n.now.saturating_add(n.cfg.connect_timeout_ns), bound })
+    .None
+}
+
+/// The socket of attempt `id` can be written to, so the attempt has succeeded or failed.
+priv fn on_attempt(mut n: Node, id: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let .Some(i) = find_attempt(n, id) else { return }
+    let .Some(a) = drop_attempt(mut n, i) else { return }
+    if sock_connected(a.fd) {
+        connected(mut n, a.dial, a.fd, a.target, a.bound)
+    } else {
+        sock_close(a.fd)
+        dial_failed(mut n, a.dial, a.target.addr, .ConnectFailed)
+    }
+}
+
+priv fn find_attempt(n: Node, id: u64) -> Option<u64> {
+    for i in 0..n.attempts.len() {
+        if n.attempts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes an attempt off the list and out of the poller. Its socket is still open.
+priv fn drop_attempt(mut n: Node, i: u64) -> Option<Attempt> needs { std.sys.Poll } {
+    let .Ok(a) = try n.attempts.remove(i) else { return .None }
+    std.sys.Poll.deregister(mut n.poller, a.fd) ?? ()
+    .Some(a)
+}
+
+priv fn connected(mut n: Node, dial: u64, fd: i32, t: Target, bound: bool) needs { std.sys.Net, std.sys.Random, SockCalls } {
+    let .Some(d) = find_dial(n, dial) else {
+        sock_close(fd)
+        return
+    }
+    let .Some(seed) = fresh_seed() else {
+        sock_close(fd)
+        dial_failed(mut n, dial, t.addr, .ConnectFailed)
+        return
+    }
+    let c: u64 = place(mut n, fd, .None, n.dials[d].side, t.addr, t.expect, dial, .None, seed, t.web)
+    n.conns[c].bound = bound
+    if t.secure.is_some() && wss_begin(mut n, c, t.secure) is .Some(why) { n.conns[c].ending = .Some(.Wss(why)) }
+}
+
+priv fn drop_late_attempts(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < n.attempts.len() {
+        if n.now < n.attempts[i].deadline {
+            i += 1
+            continue
+        }
+        let .Some(a) = drop_attempt(mut n, i) else { return }
+        sock_close(a.fd)
+        dial_failed(mut n, a.dial, a.target.addr, .ConnectTimedOut)
+    }
+}
+
+/// One address is out. The next starts without waiting for its turn.
+priv fn dial_failed(mut n: Node, id: u64, addr: p2p.multi.Multiaddr, why: Reason) {
+    let .Some(d) = find_dial(n, id) else { return }
+    n.dials[d].running -= 1
+    n.dials[d].next_at = n.now
+    n.dials[d].failures.push(AddrFailure { addr: addr.clone(), why })
+    saw_dial_error(mut n, addr, why)
+}
+
+/// A dial has got through to the peer over a relay. If it can also call the peer, it goes on with that alone.
+priv fn dial_reached(mut n: Node, id: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    let .Some(d) = find_dial(n, id) else { return }
+    let left: std.VecDeque<Target> = std.VecDeque.new()
+    while n.dials[d].queue.pop_front() is .Some(t) { if t.addr.transport() is .WebRtc { left.push_back(t.clone()) } }
+    if left.is_empty() && n.dials[d].calls.is_empty() {
+        let peer: Option<p2p.peer.PeerId> = n.dials[d].peer.clone()
+        end_dial(mut n, id)
+        return not_direct(mut n, peer)
+    }
+    n.dials[d].queue = left
+    n.dials[d].reached = true
+    n.dials[d].running = n.dials[d].running.saturating_sub(1)
+    n.dials[d].next_at = n.now
+}
+
+/// Stop a pending dial, including any attempts sharing this ID. No effect after completion.
+pub fn Node.cancel_dial(mut n: Node, dial: DialId) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    end_dial(mut n, dial.raw)
+}
+
+/// Ends a dial without a report, because a connection is up or nobody wants one.
+priv fn end_dial(mut n: Node, id: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    let .Some(d) = find_dial(n, id) else { return }
+    if (try n.dials.remove(d)).is_ok() { stop_rest(mut n, id) }
+}
+
+/// Closes what a finished dial left under way.
+priv fn stop_rest(mut n: Node, id: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    stop_lookups(mut n, id)
+    forget_asked(mut n, id)
+    n.relay_waits.retain { w => w.dial != id }
+    let i: u64 = 0
+    while i < n.attempts.len() {
+        if n.attempts[i].dial != id {
+            i += 1
+            continue
+        }
+        let .Some(a) = drop_attempt(mut n, i) else { return }
+        sock_close(a.fd)
+    }
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Upgrading && n.conns[c].dial == id { close_conn(mut n, c, .Superseded) }
+    }
+}
+
+/// When `run_dials` next has something to do.
+priv fn dials_due(n: Node) -> u64 {
+    let due: u64 = std.u64.MAX
+    for a in n.attempts { due = std.num.min(due, a.deadline) }
+    for l in n.lookups { due = std.num.min(due, l.due) }
+    let (held, quiet): (bool, bool) = (dials_held(n), quiet_held(n))
+    // Some connection may have been idle for long enough by then.
+    if held && wants_places(n) { due = n.now.saturating_add(PLACE_IDLE_NS / 3) }
+    for d in n.dials {
+        due = std.num.min(due, d.deadline)
+        // A dial held up by a limit goes on when a socket event frees a place.
+        if !d.queue.is_empty() && !held && !(d.quiet && quiet) { due = std.num.min(due, d.next_at) }
+        // One dial can start or end another.
+        if d.dropped || (d.queue.is_empty() && d.running == 0) { due = n.now }
+    }
+    due
+}

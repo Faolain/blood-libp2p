@@ -1,0 +1,228 @@
+/// gossipsub 1.3: negotiation of extensions, and what a peer may get wrong about it.
+namespace p2p.gossipsub
+
+priv const PENALTY: f64 = -10.0
+
+/// Scores in which only P7 counts, and one offence already does.
+priv fn strict_scores() -> ScoreConfig { ScoreConfig { ip_colocation_factor_weight: 0.0, behaviour_penalty_weight: PENALTY } }
+
+priv fn extended_config() -> Config {
+    Config { test_extension: true, partial: .Some(PartialConfig {}), score: .Some(strict_scores()), ..test_config() }
+}
+
+priv const BOTH: Extensions = Extensions { partial: true, test_extension: true }
+
+/// One RPC on a stream of its own name and version.
+priv fn give_on(mut b: Bench, from: u64, stream: u64, protocol: Protocol, rpc: [u8]) {
+    let ok = (try b.r.receive_on(b.ids[from], (1, stream), protocol, rpc, b.now)).is_ok()
+    assert ok
+    pump(mut b)
+}
+
+priv fn rating(b: Bench, i: u64) -> f64 { b.r.peer_score(b.ids[i]) }
+
+priv fn has(b: Bench, i: u64) -> Extensions { b.r.peers.rows[peer_row(b.r, b.ids[i])].extensions }
+
+priv fn tests_shown(b: Bench) -> u64 {
+    let n: u64 = 0
+    for e in b.events { if e is .TestExtension { .. } { n += 1 } }
+    n
+}
+
+/// Raw fields for messages that our encoder wouldn't write.
+priv fn field(n: proto.FieldNumber, body: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.message(n, body)
+    w.finish()
+}
+
+test "extensions lead the first message, and only there" {
+    let b = bench(extended_config())?
+    let _ = b.r.subscribe("t", b.now)
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    pump(mut b)
+    assert b.sent.len() == 1 && b.sent[0].rpc.extensions == .Some(BOTH)
+    assert b.sent[0].rpc.subscriptions == [Subscription { subscribe: true, topic: "t" }]
+    b.sent.clear()
+    give(mut b, i, Rpc { extensions: .Some(BOTH), ..topic_rpc(["t"]) })
+    let _ = b.r.subscribe("u", b.now)
+    for _ in 0..3 { beat(mut b) }
+    b.r.repeat_topics(b.ids[i])
+    pump(mut b)
+    assert b.sent.len() > 2
+    for s in b.sent { assert s.rpc.extensions.is_none() }
+}
+
+test "a greeting too large for one message has the extensions in its first" {
+    let b = bench(extended_config())?
+    for k in 0..3000 { let _ = b.r.subscribe("a rather long name for a topic $k", b.now) }
+    let _ = join_as(mut b, .V13, .Inbound, [])
+    pump(mut b)
+    assert b.sent.len() > 1 && b.sent[0].rpc.extensions.is_some()
+    for s in b.sent[1..b.sent.len()] { assert s.rpc.extensions.is_none() }
+}
+
+test "no word of extensions before 1.3, nor without any" {
+    let b = bench(extended_config())?
+    let _ = b.r.subscribe("t", b.now)
+    b.r.set_partial("t", .Requests, b.now)?
+    let old: Vec<Protocol> = [.V12, .V11, .V10, .Floodsub]
+    for p in old { let _ = join_as(mut b, p, .Inbound, []) }
+    pump(mut b)
+    assert b.sent.len() == 4
+    for s in b.sent { assert s.rpc == topic_rpc(["t"]) }
+    let plain = bench(Config { versions: [.V13, .V12], ..test_config() })?
+    let _ = join_as(mut plain, .V13, .Inbound, [])
+    pump(mut plain)
+    assert plain.sent.is_empty()
+    let _ = plain.r.subscribe("t", plain.now)
+    pump(mut plain)
+    assert plain.sent.len() == 1 && plain.sent[0].rpc == topic_rpc(["t"])
+}
+
+test "late and repeated extensions are ignored and cost P7" {
+    let b = bench(extended_config())?
+    let late: u64 = join_as(mut b, .V13, .Inbound, [])
+    give(mut b, late, topic_rpc(["t"]))
+    assert rating(b, late) == 0.0
+    give(mut b, late, Rpc { extensions: .Some(BOTH) })
+    assert has(b, late) == Extensions {} && rating(b, late) == PENALTY
+    let twice: u64 = join_as(mut b, .V13, .Inbound, [])
+    give(mut b, twice, Rpc { extensions: .Some(Extensions { test_extension: true }) })
+    assert rating(b, twice) == 0.0
+    // Two offences count four times as much as one.
+    give(mut b, twice, Rpc { extensions: .Some(BOTH) })
+    give(mut b, twice, Rpc { extensions: .Some(Extensions {}) })
+    assert has(b, twice) == Extensions { test_extension: true } && rating(b, twice) == 4.0 * PENALTY
+}
+
+test "an empty first message still is the first" {
+    let b = bench(extended_config())?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    give(mut b, i, Rpc {})
+    give(mut b, i, Rpc { extensions: .Some(BOTH) })
+    assert has(b, i) == Extensions {} && rating(b, i) == PENALTY
+}
+
+test "before 1.3 the fields of extensions mean nothing, whatever is in them" { // rust-libp2p sends them to all
+    let old: Vec<Protocol> = [.V12, .V11, .V10, .Floodsub]
+    for p in old {
+        let b = bench(extended_config())?
+        let _ = b.r.subscribe("t", b.now)
+        let i: u64 = join_as(mut b, p, .Inbound, [])
+        for _ in 0..3 { give(mut b, i, Rpc { extensions: .Some(BOTH), partial: .Some(Partial { topic: "t", group: [1], metadata: .Some([1]) }), test_extension: true, ..topic_rpc(["t"]) }) }
+        give_on(mut b, i, 0, p, field(10, [255, 255, 255]))
+        give_on(mut b, i, 0, p, field(TEST_EXTENSION, [255, 255, 255]))
+        give_on(mut b, i, 0, p, field(3, field(6, [255, 255, 255])))
+        assert has(b, i) == Extensions {} && rating(b, i) == 0.0 && tests_shown(b) == 0
+        assert b.r.topic_peers("t") == [b.ids[i].clone()]
+        for e in b.events { assert !(e is .Partial { .. }) }
+    }
+}
+
+test "unknown extensions, and known ones in odd shapes" {
+    let b = bench(extended_config())?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    let w = proto.Writer.new()
+    // One from the experimental range, the one for SPREAD, and one with a body.
+    w.present_bool(6_492_435, true)
+    w.present_bool(7_777_777, true)
+    w.message(500, [1, 2, 3])
+    w.present_bool(10, true)
+    give(mut b, i, Rpc {})
+    give_on(mut b, i, 5, .V13, field(3, field(6, w.view_of())))
+    assert has(b, i) == Extensions { partial: true } && rating(b, i) == 0.0
+    // The same field twice in one message is one message to protobuf, and its last word counts.
+    let two: Vec<u8> = field(3, field(6, [80, 1]))
+    two.append_move(field(3, field(6, [80, 0])))
+    give_on(mut b, i, 6, .V13, two)
+    b.r.stream_closed(b.ids[i], (1, 5))
+    assert has(b, i) == Extensions {} && rating(b, i) == 0.0
+    // A string where a truth value belongs, a cut varint, a length beyond the end.
+    let bad: Vec<Vec<u8>> = [field(3, field(6, [82, 1, 65])), field(3, field(6, [80, 128])), field(3, [50, 9, 1]), field(10, [10, 200, 1]), field(TEST_EXTENSION, [])[0..3].to_vec()]
+    for x in bad { assert (try b.r.receive_on(b.ids[i], (1, 7), .V13, x, b.now)).err() == .Some(ReceiveError.Bad(RpcError.Malformed)) }
+}
+
+test "a reopened stream starts afresh, both ways" {
+    let b = bench(extended_config())?
+    let _ = b.r.subscribe("t", b.now)
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    give_on(mut b, i, 1, .V13, Rpc { extensions: .Some(BOTH) }.encode())
+    assert has(b, i) == BOTH
+    b.r.stream_closed(b.ids[i], (1, 1))
+    assert has(b, i) == Extensions {}
+    // It may name others now, and without offence.
+    give_on(mut b, i, 2, .V13, Rpc { extensions: .Some(Extensions { partial: true }) }.encode())
+    assert has(b, i) == Extensions { partial: true } && rating(b, i) == 0.0
+    forget_sent(mut b)
+    b.r.stream_reopened(b.ids[i], .V13)
+    pump(mut b)
+    assert b.sent.len() == 1 && b.sent[0].rpc == Rpc { extensions: .Some(BOTH), ..topic_rpc(["t"]) }
+    b.sent.clear()
+    b.r.stream_reopened(b.ids[i], .V11)
+    pump(mut b)
+    assert b.sent.len() == 1 && b.sent[0].rpc == topic_rpc(["t"])
+    b.r.stream_closed(b.ids[i], (1, 2))
+    assert has(b, i) == Extensions {}
+    // A stranger's streams are nobody's.
+    b.r.stream_closed(fake_id(900), (1, 1))
+    b.r.stream_reopened(fake_id(900), .V13)
+    b.r.repeat_topics(fake_id(900))
+}
+
+test "two streams at once: each has a first message, and extensions add up" {
+    let b = bench(extended_config())?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    give_on(mut b, i, 1, .V13, Rpc { extensions: .Some(Extensions { test_extension: true }) }.encode())
+    // rust-libp2p says nothing of extensions on its second.
+    give_on(mut b, i, 2, .V13, topic_rpc(["t"]).encode())
+    assert has(b, i) == Extensions { test_extension: true }
+    give_on(mut b, i, 3, .V13, Rpc { extensions: .Some(Extensions { partial: true }) }.encode())
+    assert has(b, i) == BOTH
+    b.r.stream_closed(b.ids[i], (1, 1))
+    assert has(b, i) == Extensions { partial: true } && rating(b, i) == 0.0
+}
+
+test "streams beyond count don't add up without bound" {
+    let b = bench(extended_config())?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    for k in 0u64..1000 { give_on(mut b, i, k, .V13, Rpc { extensions: .Some(BOTH) }.encode()) }
+    assert b.r.peers.rows[0].inbound.len() == MAX_INBOUND && rating(b, i) == 0.0
+}
+
+test "the test extension is shown once on a stream, when both have it" {
+    let b = bench(extended_config())?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    pump(mut b)
+    for s in b.sent { assert !s.rpc.test_extension }
+    give(mut b, i, Rpc { test_extension: true })
+    assert tests_shown(b) == 0
+    b.r.stream_closed(b.ids[i], (0, 0))
+    give(mut b, i, Rpc { extensions: .Some(BOTH) })
+    give(mut b, i, Rpc { test_extension: true })
+    assert tests_shown(b) == 1
+    let shown: u64 = 0
+    for s in b.sent { if s.rpc.test_extension { shown += 1 } }
+    assert shown == 1
+    b.sent.clear()
+    b.r.stream_reopened(b.ids[i], .V13)
+    pump(mut b)
+    assert b.sent.len() == 2 && b.sent[0].rpc.extensions == .Some(BOTH) && b.sent[1].rpc.test_extension
+    // Without the extension on our side, nothing happens.
+    let off = bench(Config { partial: .Some(PartialConfig {}), ..test_config() })?
+    let k: u64 = join_as(mut off, .V13, .Inbound, [])
+    give(mut off, k, Rpc { extensions: .Some(BOTH), test_extension: true })
+    assert tests_shown(off) == 0
+    for s in off.sent { assert !s.rpc.test_extension }
+}
+
+test "a blocked or graylisted peer's first message is still its first" {
+    let s = ScoreConfig { ip_colocation_factor_weight: 0.0, app_specific_weight: 1.0 }
+    let b = bench(Config { score: .Some(s), ..extended_config() })?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    b.r.set_app_score(b.ids[i], -1.0e6)
+    give(mut b, i, Rpc { extensions: .Some(BOTH) })
+    b.r.set_app_score(b.ids[i], 0.0)
+    give(mut b, i, topic_rpc(["t"]))
+    assert has(b, i) == BOTH && b.r.topic_peers("t") == [b.ids[i].clone()]
+}

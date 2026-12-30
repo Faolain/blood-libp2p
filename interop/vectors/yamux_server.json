@@ -1,0 +1,588 @@
+{
+ "about": "Frames sent to a server session, and what it did: the streams it read to the end, the code of the go-away it sent, whether it reset the stream, and session_closed (go and js only). The bytes are in yamux_transcripts.json. The server answers `world` on each stream that ends cleanly.",
+ "agreed_by": {
+  "bad version": {
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "data after fin": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "data beyond the receive window": {
+   "session_closed": [
+    "go",
+    "js"
+   ]
+  },
+  "data for a stream never opened": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "data with syn and fin": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ]
+  },
+  "data-syn with payload, window-fin": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "duplicate syn": {
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "even stream id from the client": {
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "go away normal": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ping during stream": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "reset": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ]
+  },
+  "stream id zero": {
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "syn grants extra window": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "unknown type": {
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "unsolicited ping reply": {
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "window overflow": {
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "window-syn, data, data-fin": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  }
+ },
+ "cases": {
+  "bad version": {
+   "input": [
+    "010100010000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": true,
+   "streams": []
+  },
+  "data after fin": {
+   "go_away": null,
+   "input": [
+    "000100010000000100000000",
+    "000000040000000100000000",
+    "00000000000000010000000568656c6c6f"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    " eof"
+   ]
+  },
+  "data beyond the receive window": {
+   "input": [
+    "000100010000000100000000",
+    "000000000000000100040001|78*262145"
+   ],
+   "session_closed": true
+  },
+  "data for a stream never opened": {
+   "go_away": null,
+   "input": [
+    "00000000000000070000000568656c6c6f",
+    "000100010000000100000000",
+    "00000000000000010000000568656c6c6f",
+    "000000040000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    "hello eof"
+   ]
+  },
+  "data with syn and fin": {
+   "go_away": null,
+   "input": [
+    "00000005000000010000000568656c6c6f"
+   ],
+   "resets_stream": false,
+   "session_closed": false
+  },
+  "data-syn with payload, window-fin": {
+   "go_away": null,
+   "input": [
+    "00000001000000010000000568656c6c6f",
+    "000100040000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    "hello eof"
+   ]
+  },
+  "duplicate syn": {
+   "input": [
+    "000100010000000100000000",
+    "000100010000000100000000"
+   ],
+   "resets_stream": false
+  },
+  "even stream id from the client": {
+   "input": [
+    "000100010000000200000000"
+   ],
+   "resets_stream": false,
+   "session_closed": true,
+   "streams": []
+  },
+  "go away normal": {
+   "go_away": null,
+   "input": [
+    "000300000000000000000000"
+   ],
+   "resets_stream": false,
+   "session_closed": true,
+   "streams": []
+  },
+  "ping during stream": {
+   "go_away": null,
+   "input": [
+    "000100010000000100000000",
+    "000200010000000001020304",
+    "00000000000000010000000568656c6c6f",
+    "000000040000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    "hello eof"
+   ]
+  },
+  "reset": {
+   "go_away": null,
+   "input": [
+    "000100010000000100000000",
+    "00000000000000010000000568656c6c6f",
+    "000100080000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false
+  },
+  "stream id zero": {
+   "input": [
+    "000000010000000000000000"
+   ],
+   "resets_stream": false,
+   "session_closed": true,
+   "streams": []
+  },
+  "syn grants extra window": {
+   "go_away": null,
+   "input": [
+    "000100010000000100040000",
+    "00000000000000010000000568656c6c6f",
+    "000000040000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    "hello eof"
+   ]
+  },
+  "unknown type": {
+   "input": [
+    "000900010000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": true,
+   "streams": []
+  },
+  "unsolicited ping reply": {
+   "input": [
+    "000200020000000000000007",
+    "000100010000000100000000",
+    "00000000000000010000000568656c6c6f",
+    "000000040000000100000000"
+   ],
+   "resets_stream": false
+  },
+  "window overflow": {
+   "input": [
+    "000100010000000100000000",
+    "0001000000000001ffffffff",
+    "00000000000000010000000568656c6c6f",
+    "000000040000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    "hello eof"
+   ]
+  },
+  "window-syn, data, data-fin": {
+   "go_away": null,
+   "input": [
+    "000100010000000100000000",
+    "00000000000000010000000568656c6c6f",
+    "000000040000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    "hello eof"
+   ]
+  }
+ },
+ "disagree": {
+  "bad version": {
+   "go_away": {
+    "go": null,
+    "js": "1",
+    "rust": null
+   }
+  },
+  "data beyond the receive window": {
+   "go_away": {
+    "go": null,
+    "js": "1",
+    "rust": "1"
+   },
+   "resets_stream": {
+    "go": false,
+    "js": true,
+    "rust": false
+   },
+   "streams": {
+    "go": [
+     " error"
+    ],
+    "js": [
+     " error"
+    ],
+    "rust": []
+   }
+  },
+  "data with syn and fin": {
+   "streams": {
+    "go": [
+     "hello eof"
+    ],
+    "js": [
+     " eof"
+    ],
+    "rust": [
+     "hello eof"
+    ]
+   }
+  },
+  "duplicate syn": {
+   "go_away": {
+    "go": null,
+    "js": null,
+    "rust": "1"
+   },
+   "session_closed": {
+    "go": true,
+    "js": false
+   },
+   "streams": {
+    "go": [],
+    "js": [],
+    "rust": [
+     " eof"
+    ]
+   }
+  },
+  "even stream id from the client": {
+   "go_away": {
+    "go": null,
+    "js": "2",
+    "rust": "1"
+   }
+  },
+  "reset": {
+   "streams": {
+    "go": [
+     " error"
+    ],
+    "js": [
+     "hello error"
+    ],
+    "rust": [
+     "hello eof"
+    ]
+   }
+  },
+  "stream id zero": {
+   "go_away": {
+    "go": null,
+    "js": "1",
+    "rust": "1"
+   }
+  },
+  "unknown type": {
+   "go_away": {
+    "go": null,
+    "js": "1",
+    "rust": null
+   }
+  },
+  "unsolicited ping reply": {
+   "go_away": {
+    "go": null,
+    "js": "1",
+    "rust": "1"
+   },
+   "session_closed": {
+    "go": false,
+    "js": true
+   },
+   "streams": {
+    "go": [
+     "hello eof"
+    ],
+    "js": [],
+    "rust": [
+     "hello eof"
+    ]
+   }
+  },
+  "window overflow": {
+   "go_away": {
+    "go": null,
+    "js": null,
+    "rust": "1"
+   }
+  }
+ },
+ "status": "disagreeing",
+ "versions": {
+  "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0",
+  "js": "libp2p 3.6.1, @libp2p/noise 17.0.15, @libp2p/tls 3.1.19, @libp2p/yamux 8.0.15, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7",
+  "rust": "libp2p 0.57.1 (crates.io)"
+ }
+}

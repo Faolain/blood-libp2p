@@ -1,0 +1,263 @@
+namespace p2p.ws
+
+/// What `c` makes of `wire`: its data, what it answers and its error.
+struct Taken { data: std.bytes.Bytes, tx: std.bytes.Bytes, why: Option<Error> }
+
+priv fn take(mut c: Channel, wire: [u8]) -> Taken {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    rx.push_bytes(wire)
+    let why = error_of(try c.open(mut rx, mut tx, mut data))
+    Taken { data, tx, why }
+}
+
+/// The same, one byte at a time.
+priv fn take_slowly(mut c: Channel, wire: [u8]) -> Taken {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    for b in wire {
+        rx.push_byte(b)
+        let why = error_of(try c.open(mut rx, mut tx, mut data))
+        if why.is_some() { return Taken { data, tx, why } }
+    }
+    Taken { data, tx, why: .None }
+}
+
+priv fn on_copy(c: Channel, wire: [u8]) -> Taken {
+    let side = c.clone()
+    take(mut side, wire)
+}
+
+priv fn copies(n: u64, b: u8) -> Vec<u8> { Vec.filled(n, b) }
+
+/// `payload` in one frame with any first byte, masked for a listener with the key of the RFC's examples.
+priv fn frame(first: u8, payload: [u8], masked: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    let bit: u8 = if masked { 0x80 } else { 0 }
+    if payload.len() < 126 {
+        out.push_byte(bit | payload.len().to_u8())
+    } else {
+        out.push_byte(bit | 126)
+        out.push_u16_be(payload.len().to_u16())
+    }
+    let key: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    if masked { out.push_bytes(key) }
+    for i in 0..payload.len() { out.push_byte(if masked { payload[i] ^ key[i % 4] } else { payload[i] }) }
+    out
+}
+
+/// The first byte of a ping.
+const PING_START: u8 = 0x89
+
+test "RFC 6455, section 5.7: the example frames, as binary messages" {
+    let (a, b) = open_pair()?
+    assert take(mut a, b"\x82\x05Hello").data.to_str()? == "Hello"
+    assert take(mut b, b"\x82\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58").data.to_str()? == "Hello"
+    assert take(mut a, b"\x02\x03Hel\x80\x02lo").data.to_str()? == "Hello"
+    let pong = take(mut a, b"\x89\x05Hello")
+    assert pong.data.is_empty()
+    assert take(mut b, pong.tx).why.is_none()
+    let answer = take(mut b, b"\x89\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")
+    assert std.slice.eq(answer.tx, b"\x8a\x05Hello")
+    let wire = std.bytes.Bytes.new()
+    b.seal(copies(256, 9), mut wire)?
+    assert std.slice.eq(wire.view_range(0, 4), b"\x82\x7e\x01\x00") && wire.len() == 4 + 256
+    wire.clear()
+    b.seal(copies(65_536, 9), mut wire)?
+    assert std.slice.eq(wire.view_range(0, 10), b"\x82\x7f\x00\x00\x00\x00\x00\x01\x00\x00") && wire.len() == 10 + 65_536
+}
+
+test "RFC 6455, section 5.7: the text examples are refused with 1003" {
+    let (a, b) = open_pair()?
+    let server = take(mut a, b"\x81\x05Hello")
+    assert server.why == .Some(Error.NotBinary) && server.data.is_empty()
+    let client = take(mut b, b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")
+    assert client.why == .Some(Error.NotBinary) && std.slice.eq(client.tx, b"\x88\x02\x03\xeb")
+    assert take(mut b, b"").why == .Some(Error.BadState)
+}
+
+test "every length around the header sizes goes both ways" {
+    let (a, b) = open_pair()?
+    for n in [0u64, 1, 2, 3, 4, 5, 125, 126, 127, 255, 256, 257, 65_535, 65_536, 65_537, 200_000] {
+        let plain: Vec<u8> = Vec.filled(n, 0)
+        for i in 0..n { plain[i] = (i % 251).to_u8() }
+        let there = std.bytes.Bytes.new()
+        let back = std.bytes.Bytes.new()
+        a.seal(plain, mut there)?
+        b.seal(plain, mut back)?
+        let at_b = take(mut b, there)
+        let at_a = take(mut a, back)
+        assert at_b.why.is_none() && at_a.why.is_none()
+        assert std.slice.eq(at_b.data, plain) && std.slice.eq(at_a.data, plain)
+        assert n > 0 || there.is_empty() && back.is_empty()
+    }
+}
+
+test "a dialer masks every frame with a new key" {
+    let (a, _) = open_pair()?
+    let wire = std.bytes.Bytes.new()
+    for _i in 0..3 { a.seal(copies(8, 0), mut wire)? }
+    // Masked zeros show the key.
+    let keys: Vec<Vec<u8>> = [std.slice.to_vec(wire.view_range(2, 6)), std.slice.to_vec(wire.view_range(16, 20)), std.slice.to_vec(wire.view_range(30, 34))]
+    assert wire.len() == 42 && keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]
+}
+
+test "the handshake and the data right behind it, split at every byte" {
+    let (a, request) = started(dialer())?
+    let (b, reply) = started(listener())?
+    let whole = request.clone()
+    let answering = b.clone()
+    let _ = answering.handshake(mut whole, mut reply)?
+    // A dialer may not send early, but whatever comes behind the request must survive.
+    let early = std.bytes.Bytes.new()
+    let (a2, b2) = open_pair()?
+    a2.seal(b"from the dialer", mut early)?
+    request.push_bytes(early)
+    b2.seal(b"from the listener", mut reply)?
+    for (side, wire, want) in [(b, request, "from the dialer"), (a, reply, "from the listener")] {
+        for cut in 0..wire.len() + 1 {
+            let c = side.clone()
+            let rx = std.bytes.Bytes.new()
+            let tx = std.bytes.Bytes.new()
+            let out = std.bytes.Bytes.new()
+            for part in [wire.view_range(0, cut), wire.view_range(cut, wire.len())] {
+                rx.push_bytes(part)
+                if c.handshake(mut rx, mut tx)? { c.open(mut rx, mut tx, mut out)? }
+            }
+            assert out.to_str()? == want && rx.is_empty()
+        }
+        let c = side.clone()
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        for byte in wire.view_of() {
+            rx.push_byte(byte)
+            if c.handshake(mut rx, mut tx)? { c.open(mut rx, mut tx, mut out)? }
+        }
+        assert out.to_str()? == want
+    }
+}
+
+test "fragments with control frames between them, whole and byte by byte" {
+    let (_, b) = open_pair()?
+    let wire = std.bytes.Bytes.new()
+    for (first, text) in [(0x02u8, "ab"), (0x89, "p1"), (0x00, ""), (0x8a, "unasked"), (0x00, "cde"), (0x89, "p2"), (0x80, "f"), (0x82, ""), (0x82, "g")] {
+        wire.push_bytes(frame(first, std.bytes.of_str(text), true))
+    }
+    let quick = on_copy(b, wire)
+    assert quick.why.is_none() && quick.data.to_str()? == "abcdefg"
+    // Only the latest ping of one call is answered.
+    assert std.slice.eq(quick.tx, b"\x8a\x02p2")
+    let slow = take_slowly(mut b, wire)
+    assert slow.why.is_none() && slow.data.to_str()? == "abcdefg" && std.slice.eq(slow.tx, b"\x8a\x02p1\x8a\x02p2")
+}
+
+test "data is passed on before its frame has ended" {
+    let (a, _) = open_pair()?
+    let first = take(mut a, b"\x82\x05He")
+    assert first.data.to_str()? == "He"
+    assert take(mut a, b"llo\x82").data.to_str()? == "llo"
+}
+
+test "fragments out of place" {
+    let (_, b) = open_pair()?
+    assert on_copy(b, frame(0x80, b"x", true)).why == .Some(Error.BadFrame)
+    assert on_copy(b, frame(0x00, b"x", true)).why == .Some(Error.BadFrame)
+    let wire = frame(0x02, b"x", true)
+    wire.push_bytes(frame(0x82, b"y", true))
+    let t = take(mut b, wire)
+    assert t.why == .Some(Error.BadFrame) && t.data.to_str()? == "x"
+    // 1002, once.
+    assert std.slice.eq(t.tx, b"\x88\x02\x03\xea")
+}
+
+test "the wrong side masking is refused" {
+    let (a, b) = open_pair()?
+    assert take(mut a, frame(0x82, b"x", true)).why == .Some(Error.BadMask)
+    assert take(mut b, frame(0x82, b"x", false)).why == .Some(Error.BadMask)
+}
+
+test "the frame limit holds for the announced length" {
+    let (a, _) = open_pair()?
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(b"\x82\x7f")
+    wire.push_u64_be(MAX_FRAME)
+    assert on_copy(a, wire).why.is_none()
+    for n in [MAX_FRAME + 1, 1 << 62, 1 << 63, std.u64.MAX] {
+        wire.truncate(2)
+        wire.push_u64_be(n)
+        let t = on_copy(a, wire)
+        assert t.why == .Some(Error.FrameTooLarge) && t.data.is_empty()
+    }
+}
+
+test "lengths not in their shortest form are refused" {
+    let (a, _) = open_pair()?
+    let wires: Vec<Vec<u8>> = [b"\x82\x7e\x00\x7d", b"\x82\x7f\x00\x00\x00\x00\x00\x00\xff\xff", b"\x89\x7e\x00\x05", b"\x89\x7f"]
+    for wire in wires {
+        assert on_copy(a, wire).why == .Some(Error.BadFrame)
+    }
+}
+
+test "control frames past the limit end the channel, and a flood below it gets one answer" {
+    let (_, b) = open_pair()?
+    let wire = std.bytes.Bytes.new()
+    for _i in 0..MAX_CONTROLS { wire.push_bytes(frame(PING_START, b"", true)) }
+    let t = on_copy(b, wire)
+    assert t.why.is_none() && std.slice.eq(t.tx, b"\x8a\x00")
+    wire.push_bytes(frame(PING_START, b"", true))
+    assert take(mut b, wire).why == .Some(Error.TooManyControls)
+}
+
+test "closing from either side" {
+    let (a, b) = open_pair()?
+    let ab = std.bytes.Bytes.new()
+    a.seal(b"last", mut ab)?
+    a.close(mut ab)
+    let sent: u64 = ab.len()
+    a.close(mut ab)
+    assert ab.len() == sent && !a.is_closed()
+    assert error_of(try a.seal(b"x", mut ab)) == .Some(Error.Closed)
+    // Data the peer had on its way still arrives.
+    let ba = std.bytes.Bytes.new()
+    b.seal(b"crossing", mut ba)?
+    // Whatever follows a Close is dropped, even nonsense.
+    ab.push_bytes(b"\xff\xff\xff")
+    let t = take(mut b, ab)
+    assert t.why.is_none() && t.data.to_str()? == "last" && b.is_closed()
+    assert std.slice.eq(t.tx, b"\x88\x02\x03\xe8")
+    assert error_of(try b.seal(b"x", mut ab)) == .Some(Error.Closed)
+    assert take(mut b, b"more").why.is_none()
+    ba.push_bytes(t.tx)
+    let end = take(mut a, ba)
+    assert end.why.is_none() && end.data.to_str()? == "crossing" && end.tx.is_empty() && a.is_closed()
+}
+
+test "a ping before a Close in the same read needs no answer" {
+    let (_, b) = open_pair()?
+    let wire = frame(PING_START, b"x", true)
+    wire.push_bytes(frame(0x88, b"", true))
+    assert std.slice.eq(take(mut b, wire).tx, b"\x88\x00")
+}
+
+/// RFC 6455, section 7.4.2 and the IANA registry: 1000-1003, 1007-1014 and 3000-4999 may be sent.
+test "every status in a Close" {
+    let (_, b) = open_pair()?
+    let allowed: u64 = 0
+    for code in 0..65_536 {
+        let c = b.clone()
+        let t = take(mut c, frame(0x88, code_bytes(code.to_u16()), true))
+        if t.why.is_none() {
+            allowed += 1
+            assert code >= 1000 && code < 5000 && c.is_closed()
+            assert std.slice.eq(t.tx.view_range(2, 4), code_bytes(code.to_u16()))
+        }
+    }
+    assert allowed == 4 + 8 + 2000
+    assert on_copy(b, frame(0x88, b"\x03", true)).why == .Some(Error.BadFrame)
+    assert on_copy(b, frame(0x88, b"\x03\xe8\xff", true)).why == .Some(Error.BadFrame)
+    assert on_copy(b, frame(0x88, b"\x03\xe8closed", true)).why.is_none()
+}

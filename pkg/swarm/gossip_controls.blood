@@ -1,0 +1,89 @@
+/// The finer controls of pubsub on the node. Most are the router's own functions, which say more.
+namespace p2p.swarm
+
+/// [[Node.publish]] with choices: [[p2p.gossipsub.PublishOptions]].
+pub fn Node.publish_with(mut n: Node, topic: str, data: [u8], options: p2p.gossipsub.PublishOptions) -> p2p.gossipsub.Published fails { Error, p2p.gossipsub.PublishError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    let done: p2p.gossipsub.Published = n.gossip[0].router.publish_with(topic, data, options, n.now)?
+    pump(mut n)
+    done
+}
+
+/// Publishes messages that belong together, each with its topic, so that all are out early on a slow line:
+/// [[p2p.gossipsub.Router.publish_batch]].
+pub fn Node.publish_batch(mut n: Node, items: [(str, Vec<u8>)], options: p2p.gossipsub.PublishOptions) -> Vec<p2p.gossipsub.Published> fails { Error, p2p.gossipsub.PublishError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    let done: Vec<p2p.gossipsub.Published> = n.gossip[0].router.publish_batch(items, options, n.now)?
+    pump(mut n)
+    done
+}
+
+/// Passes on the messages of `topic` without taking them. False if we do already.
+pub fn Node.relay_topic(mut n: Node, topic: str) -> bool fails { Error } {
+    may_join(n, topic)?
+    let fresh: bool = n.gossip[0].router.relay(topic, n.now)
+    pump(mut n)
+    fresh
+}
+
+/// False if we didn't. A subscription stays.
+pub fn Node.stop_relay(mut n: Node, topic: str) -> bool fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    let had: bool = n.gossip[0].router.stop_relay(topic, n.now)
+    pump(mut n)
+    had
+}
+
+priv fn may_join(n: Node, topic: str) fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    if !n.gossip[0].router.may_join(topic) { fail .TopicRefused }
+}
+
+/// Changes the settings of one topic from now on.
+pub fn Node.configure_topic(mut n: Node, topic: str, move config: p2p.gossipsub.TopicConfig) fails { Error, p2p.gossipsub.ConfigError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    n.gossip[0].router.configure_topic(topic, move config, n.now)?
+    pump(mut n)
+}
+
+/// Changes how a topic counts in the scores of peers. False if `score` of [[p2p.gossipsub.Config]] is off.
+pub fn Node.set_topic_score(mut n: Node, topic: str, params: p2p.gossipsub.TopicScore) -> bool fails { Error, p2p.gossipsub.ConfigError } {
+    if n.gossip.is_empty() { fail Error.NoGossip }
+    n.gossip[0].router.set_topic_score(topic, params)?
+}
+
+/// The topics that a connected peer has told us of.
+pub fn Node.topics_of(n: Node, peer: p2p.peer.PeerId) -> Vec<str> {
+    if n.gossip.is_empty() { [] } else { n.gossip[0].router.topics_of(peer) }
+}
+
+/// Passes over what `peer` sends in pubsub, and all that it wrote, for so many nanoseconds, or for good. The connection stays.
+pub fn Node.block_gossip_peer(mut n: Node, peer: p2p.peer.PeerId, time_ns: Option<u64>) fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    n.gossip[0].router.block_peer_until(peer, n.now.saturating_add(time_ns ?? std.u64.MAX))
+}
+
+pub fn Node.unblock_gossip_peer(mut n: Node, peer: p2p.peer.PeerId) fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    n.gossip[0].router.unblock_peer(peer)
+}
+
+/// Makes a direct peer of `peer`: it always gets our messages and is never in a mesh, which it must agree to by doing
+/// the same. The node stays connected to it, as [[Node.keep]] has it.
+pub fn Node.keep_gossip_peer(mut n: Node, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>) fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    n.keep(peer, addrs)?
+    n.gossip[0].router.add_explicit_peer(peer, n.now)
+    pump(mut n)
+}
+
+/// Ends that, and [[Node.keep]] for this peer. The connection stays until something else ends it.
+pub fn Node.drop_gossip_peer(mut n: Node, peer: p2p.peer.PeerId) fails { Error } {
+    if n.gossip.is_empty() { fail .NoGossip }
+    let _ = n.unkeep(peer)
+    n.gossip[0].router.remove_explicit_peer(peer)
+}
+
+/// What pubsub has done since the last call, for `trace_bytes` of [[p2p.gossipsub.Config]]: a piece of a trace file as go-libp2p-pubsub
+/// writes it. [[p2p.gossipsub.Router.take_trace]]
+pub fn Node.take_gossip_trace(mut n: Node) -> Vec<u8> { if n.gossip.is_empty() { [] } else { n.gossip[0].router.take_trace() } }

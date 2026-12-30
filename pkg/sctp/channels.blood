@@ -1,0 +1,525 @@
+/// Data channels (RFC 8831) and the messages that open them (RFC 8832), on an [[Association]].
+namespace p2p.sctp
+
+priv const PPID_CONTROL: u32 = 50
+priv const PPID_TEXT: u32 = 51
+priv const PPID_BINARY: u32 = 53
+
+priv const CHANNEL_ACK: u8 = 2
+priv const CHANNEL_OPEN: u8 = 3
+
+/// Requests of the peer to reset streams that are kept at once, and the stream numbers in all of them.
+/// The peer repeats what isn't taken.
+priv const RESETS_MAX: u64 = 64
+priv const RESET_IDS_MAX: u64 = 4096
+/// Stream numbers in one request of ours.
+priv const RESET_BATCH: u64 = 128
+
+/// How long a closed channel waits for the peer to close its direction too. RFC 8831 §6.7 wants that, but a
+/// peer may be slow, or never do it.
+priv const PATIENCE: u64 = 30_000_000_000
+
+/// How much of a label is kept.
+priv const LABEL_MAX: u64 = 32
+
+/// Answers to a request (RFC 6525 §4.4). 0 says there was nothing to do.
+priv const RESET_DONE: u32 = 1
+priv const RESET_DENIED: u32 = 2
+priv const RESET_BUSY: u32 = 4
+priv const RESET_WAIT: u32 = 6
+
+priv struct Channel {
+    /// Our number for it, or 0 for a free slot.
+    id: u64
+    stream: u16
+    inbound: bool
+    /// What the peer called it. Cut off after [[LABEL_MAX]].
+    label: Vec<u8>
+    /// The next sequence number the peer uses, once it has used one.
+    ssn: Option<u16>
+    inbox: std.VecDeque<Vec<u8>>
+    /// What the messages in `inbox` and `later` cost.
+    waiting: u64
+    /// The application is done with it.
+    released: bool
+    /// Our direction is closed, and the peer's.
+    ours_done: bool
+    peer_done: bool
+    /// What came after the peer closed its direction. It belongs to the next channel on this stream.
+    later: std.VecDeque<Message>
+}
+
+/// A request to reset streams, `last` being the last data number before it.
+priv struct ResetRequest {
+    seq: u32
+    last: u32
+    streams: Vec<u16>
+}
+
+/// A channel that only the peer still has to close, and when it is given up
+@derive(Copy)
+priv struct Stuck { slot: u64, id: u64, at: u64 }
+
+priv struct Table {
+    slots: Vec<Channel>
+    free: Vec<u64>
+    /// Our number to slot. The numbers are ours, so nobody can make them collide.
+    ids: Map<u64, u64>
+    /// Stream number to slot.
+    streams: std.SecureMap<u16, u64>
+    next_id: u64
+    /// The stream to try next for a channel of ours. The DTLS client has the even ones.
+    next_stream: u16
+    inbound: u64
+    /// Slots of channels to close once everything on them is confirmed.
+    closing: Vec<u64>
+    /// Channels that wait for the peer alone, oldest first. Some may have gone already.
+    stuck: std.VecDeque<Stuck>
+    /// Our request, until it is answered. Its streams are slots of ours still in use.
+    asked: Option<ResetRequest>
+    ask_seq: u32
+    ask_at: u64
+    /// The next request number of the peer.
+    peer_seq: u32
+    /// Its requests that wait for data sent before them, in order, and those that overtook another.
+    peer_asked: Vec<ResetRequest>
+    peer_ahead: Vec<ResetRequest>
+}
+
+priv fn table_new(hash_key: [u8; 16], first: u32) -> Table {
+    Table {
+        slots: [], free: [], ids: Map.new(), streams: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(hash_key))
+        next_id: 1, next_stream: 0, inbound: 0, closing: [], stuck: std.VecDeque.new()
+        asked: .None, ask_seq: first, ask_at: NEVER, peer_seq: 0, peer_asked: [], peer_ahead: []
+    }
+}
+
+priv fn slot_of(a: Association, id: u64) -> u64 fails { Error } { a.table.ids.lookup(id) ?? fail Error.NoChannel }
+
+priv fn slot_add(mut a: Association, stream: u16, inbound: bool) -> u64 {
+    let id = a.table.next_id
+    a.table.next_id += 1
+    let c = Channel {
+        id, stream, inbound, label: [], ssn: .None, inbox: std.VecDeque.new(), waiting: 0, released: false
+        ours_done: false, peer_done: false, later: std.VecDeque.new()
+    }
+    let slot = a.table.slots.len()
+    if (try a.table.free.pop()) is .Ok(old) {
+        slot = old
+        a.table.slots[slot] = c
+    } else {
+        a.table.slots.push(move c)
+    }
+    if inbound { a.table.inbound += 1 }
+    a.table.ids.insert(id, slot)
+    a.table.streams.insert(stream, slot)
+    lane_open(mut a.out, slot)
+    slot
+}
+
+// ---- for the application ----
+
+/// The channel on a stream both sides agreed on beforehand: nothing is announced (`negotiated: true`
+/// in the WebRTC API). Do it before [[Association.connect]].
+pub fn Association.attach(mut a: Association, stream: u16) -> u64 fails { Error } {
+    if a.phase == Phase.Ended { fail .NotOpen }
+    if stream == 65_535 || a.table.streams.contains(stream) { fail .TooManyChannels }
+    let slot = slot_add(mut a, stream, false)
+    a.table.slots[slot].id
+}
+
+/// Opens a channel with an empty label, as the libp2p spec has it. Messages may follow at once.
+pub fn Association.open(mut a: Association, now: u64) -> u64 fails { Error } { a.open_labelled(b"", now)? }
+
+/// The same with a label. A long one is cut off.
+pub fn Association.open_labelled(mut a: Association, label: [u8], now: u64) -> u64 fails { Error } {
+    clock(mut a, now)
+    if a.phase != Phase.Open || a.leaving { fail .NotOpen }
+    let .Some(stream) = free_stream(mut a) else { fail .TooManyChannels }
+    let slot = slot_add(mut a, stream, false)
+    let n = std.num.min(label.len(), LABEL_MAX)
+    // Type 0 is reliable and ordered; 256 is normal priority; the protocol is empty.
+    let open: Vec<u8> = [CHANNEL_OPEN, 0, 1, 0, 0, 0, 0, 0, 0, n.to_u8(), 0, 0]
+    open.push_bytes(label[..n])
+    outbound_queue(mut a.out, slot, stream, PPID_CONTROL, open)
+    flush(mut a)
+    a.table.slots[slot].id
+}
+
+/// The next unused stream number of our parity. Stream 0 is left alone: libp2p's handshake was there.
+priv fn free_stream(mut a: Association) -> Option<u16> {
+    let least: u16 = if a.client { 2 } else { 1 }
+    // 65535 isn't a stream number, and the peer may allow fewer.
+    let limit = std.num.min(a.peer.streams, 65_535)
+    let s = std.num.max(a.table.next_stream, least)
+    for _ in 0u64..32_768 {
+        if s >= limit { s = least }
+        if s >= limit { return .None }
+        if !a.table.streams.contains(s) {
+            a.table.next_stream = if s < 65_533 { s + 2 } else { least }
+            return .Some(s)
+        }
+        s = if s < 65_533 { s + 2 } else { least }
+    }
+    .None
+}
+
+/// What the peer called a channel it opened. libp2p's streams have empty labels.
+pub fn Association.label(a: Association, id: u64) -> Vec<u8> {
+    let .Some(slot) = a.table.ids.lookup(id) else { return [] }
+    a.table.slots[slot].label.clone()
+}
+
+/// Queues one binary message, whatever [[Association.held]] says.
+pub fn Association.send(mut a: Association, id: u64, data: [u8], now: u64) fails { Error } {
+    clock(mut a, now)
+    if a.phase != Phase.Open || a.leaving { fail .NotOpen }
+    if data.is_empty() { fail .Empty }
+    let slot = slot_of(a, id)?
+    let stream = a.table.slots[slot].stream
+    outbound_queue(mut a.out, slot, stream, PPID_BINARY, data)
+    flush(mut a)
+}
+
+/// Bytes sent on the channel and not confirmed yet. 0 for a channel that is gone.
+pub fn Association.buffered(a: Association, id: u64) -> u64 {
+    if a.phase == Phase.Ended { return 0 }
+    if a.table.ids.lookup(id) is .Some(slot) { a.out.lanes[slot].buffered } else { 0 }
+}
+
+/// What the messages waiting in a channel count against the window.
+pub fn Association.unread(a: Association, id: u64) -> u64 {
+    if a.table.ids.lookup(id) is .Some(slot) { a.table.slots[slot].waiting } else { 0 }
+}
+
+/// The next message. It keeps counting against the window until [[Association.release]].
+pub fn Association.recv(mut a: Association, id: u64) -> Option<Vec<u8>> {
+    let slot = a.table.ids.lookup(id)?
+    let m = a.table.slots[slot].inbox.pop_front()?
+    a.table.slots[slot].waiting -= cost(m.len())
+    .Some(m)
+}
+
+/// The application is done with a message of `len` bytes from [[Association.recv]]: the peer may send
+/// as much again.
+pub fn Association.release(mut a: Association, len: u64, now: u64) {
+    clock(mut a, now)
+    inbound_release(mut a.inbound, cost(len))
+    report_room(mut a)
+}
+
+/// Drops the messages of a channel that no part of has been sent yet.
+pub fn Association.discard(mut a: Association, id: u64) {
+    if a.phase == Phase.Ended { return }
+    if a.table.ids.lookup(id) is .Some(slot) { outbound_discard(mut a.out, slot) }
+}
+
+/// Closes a channel once everything sent on it has arrived. Unread messages are dropped, and `id` is no
+/// longer valid.
+pub fn Association.close(mut a: Association, id: u64, now: u64) {
+    clock(mut a, now)
+    let .Some(slot) = a.table.ids.remove(id) else { return }
+    a.table.slots[slot].released = true
+    a.table.slots[slot].inbox.clear()
+    // Only `later` still counts.
+    let kept: u64 = 0
+    for i in 0..a.table.slots[slot].later.len() {
+        if a.table.slots[slot].later.get(i) is .Some(m) { kept += cost(m.data.len()) }
+    }
+    let freed = a.table.slots[slot].waiting - kept
+    a.table.slots[slot].waiting = kept
+    inbound_release(mut a.inbound, freed)
+    if a.phase == Phase.Ended { return }
+    a.table.closing.push(slot)
+    report_room(mut a)
+    flush(mut a)
+}
+
+// ---- messages ----
+
+/// Hands a message to its channel. False if the peer broke the protocol.
+priv fn on_message(mut a: Association, move m: Message) -> bool {
+    let size = cost(m.data.len())
+    let found = a.table.streams.get_cloned(m.stream)
+    if found is .Some(slot) && a.table.slots[slot].peer_done {
+        a.table.slots[slot].waiting += size
+        a.table.slots[slot].later.push_back(move m)
+        return true
+    }
+    if m.ppid == PPID_CONTROL {
+        inbound_release(mut a.inbound, size)
+        let opens = !m.data.is_empty() && m.data[0] == CHANNEL_OPEN
+        if found is .Some(slot) {
+            if !in_turn(mut a, slot, m) { return false }
+            // A channel can't be opened twice, so it is to be closed (RFC 8832 §6).
+            if opens && !a.table.slots[slot].released {
+                let id = a.table.slots[slot].id
+                a.events.push_back(.Closed(id))
+            }
+            return true
+        }
+        if opens { accept(mut a, m) }
+        return true
+    }
+    let .Some(slot) = found else {
+        // Data for a channel nobody opened
+        inbound_release(mut a.inbound, size)
+        refuse(mut a, m.stream)
+        return true
+    }
+    if !in_turn(mut a, slot, m) { return false }
+    // The last are formats that aren't in use.
+    if a.table.slots[slot].released || (m.ppid != PPID_BINARY && m.ppid != PPID_TEXT) {
+        inbound_release(mut a.inbound, size)
+        return true
+    }
+    let id = a.table.slots[slot].id
+    let quiet = a.table.slots[slot].inbox.is_empty()
+    a.table.slots[slot].waiting += size
+    a.table.slots[slot].inbox.push_back(m.data)
+    if quiet { a.events.push_back(.Readable(id)) }
+    true
+}
+
+/// Checks a message's place in its stream. Since all data is taken in the order it was numbered in, a
+/// wrong one means that the peer's bytes would come out in the wrong order.
+priv fn in_turn(mut a: Association, slot: u64, m: Message) -> bool {
+    if !m.ordered { return true }
+    if (a.table.slots[slot].ssn ?? m.ssn) != m.ssn { return false }
+    a.table.slots[slot].ssn = .Some(ssn_next(m.ssn))
+    true
+}
+
+/// Whether an opening message makes sense, on a stream of the peer's.
+priv fn is_opening(a: Association, m: Message) -> bool {
+    if m.data.len() < 12 || (m.stream % 2 == 0) == a.client || m.data[1] & 0x7f > 2 { return false }
+    12 + std.bytes.load_u16_be(m.data, 8).to_u64() + std.bytes.load_u16_be(m.data, 10).to_u64() <= m.data.len()
+}
+
+/// Whether the peer may have one more slot. With as many again still closing as may be open, it has to wait,
+/// and what it sends goes unanswered.
+priv fn has_place(a: Association, stream: u16) -> bool {
+    stream != 65_535 && a.table.streams.len() < 65_535 && a.table.inbound < 2 * a.cfg.max_inbound
+}
+
+/// Closes a channel that was never open (RFC 8832 §6): the peer learns it from the reset, without an ACK.
+priv fn refuse(mut a: Association, stream: u16) {
+    if !has_place(a, stream) { return }
+    let slot = slot_add(mut a, stream, true)
+    let id = a.table.slots[slot].id
+    let t = a.clock
+    a.close(id, t)
+}
+
+/// The peer opens a channel. Protocol and reliability don't matter to libp2p.
+priv fn accept(mut a: Association, m: Message) {
+    if !has_place(a, m.stream) { return }
+    let open: u64 = a.table.inbound - inbound_closing(a)
+    if !is_opening(a, m) || open >= a.cfg.max_inbound { return refuse(mut a, m.stream) }
+    let slot = slot_add(mut a, m.stream, true)
+    a.table.slots[slot].ssn = if m.ordered { .Some(ssn_next(m.ssn)) } else { .None }
+    let id = a.table.slots[slot].id
+    let n = std.num.min(std.bytes.load_u16_be(m.data, 8).to_u64(), LABEL_MAX)
+    a.table.slots[slot].label = m.data[12..12 + n].to_vec()
+    outbound_queue(mut a.out, slot, m.stream, PPID_CONTROL, [CHANNEL_ACK])
+    a.events.push_back(.Opened(id))
+}
+
+/// How many of the peer's channels the application is already done with.
+priv fn inbound_closing(a: Association) -> u64 {
+    let n: u64 = 0
+    for c in a.table.slots { if c.id != 0 && c.inbound && c.released { n += 1 } }
+    n
+}
+
+// ---- closing: stream resets (RFC 6525, RFC 8831 §6.7) ----
+
+/// Asks the peer to reset the streams of closed channels that have nothing left to deliver. One request
+/// at a time.
+priv fn begin_reset(mut a: Association) {
+    if a.table.asked.is_some() || a.table.closing.is_empty() { return }
+    let streams: Vec<u16> = []
+    let rest: Vec<u64> = []
+    for slot in std.mem.take(mut a.table.closing) {
+        if a.out.lanes[slot].buffered == 0 && streams.len() < RESET_BATCH {
+            streams.push(a.table.slots[slot].stream)
+        } else {
+            rest.push(slot)
+        }
+    }
+    a.table.closing = rest
+    if streams.is_empty() { return }
+    let seq = a.table.ask_seq
+    a.table.ask_seq = serial_add(seq, 1)
+    a.table.asked = .Some(ResetRequest { seq, last: serial_past(next_tsn(a.out), 1), streams })
+    ask_reset(mut a)
+}
+
+priv fn ask_reset(mut a: Association) {
+    let .Some(r) = a.table.asked else {
+        a.table.ask_at = NEVER
+        return
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(r.seq)
+    body.push_u32_be(serial_past(a.table.peer_seq, 1))
+    body.push_u32_be(r.last)
+    for s in r.streams { body.push_u16_be(s) }
+    let whole = std.bytes.Bytes.new()
+    push_param(mut whole, PARAM_RESET_OUT, body)
+    answer(mut a, RECONFIG, 0, whole)
+    a.table.ask_at = a.clock + a.out.rto
+}
+
+priv fn on_reconfig(mut a: Association, b: [u8]) {
+    let at: u64 = 0
+    while param_at(b, at) is .Some(p) {
+        at = p.next
+        let v = b[p.from..p.to]
+        if p.kind == PARAM_RESET_OUT {
+            if v.len() >= 12 { on_reset_request(mut a, v) }
+        } else if p.kind == PARAM_RESET_ANSWER {
+            if v.len() >= 8 { on_reset_answer(mut a, std.bytes.load_u32_be(v, 0), std.bytes.load_u32_be(v, 4)) }
+        } else if v.len() >= 4 {
+            // A kind of request we don't support. Unanswered, the peer would repeat it.
+            answer_reset(mut a, std.bytes.load_u32_be(v, 0), RESET_DENIED)
+        }
+    }
+}
+
+/// Takes a request in its turn. pion doesn't wait for one answer before it sends the next request, and
+/// repeats them in any order, so those that come early are kept.
+priv fn on_reset_request(mut a: Association, v: [u8]) {
+    let seq = std.bytes.load_u32_be(v, 0)
+    if serial_after(a.table.peer_seq, seq) {
+        // Asked again because our answer was lost.
+        let waits = a.table.peer_asked.find_index({ r => r.seq == seq }).is_some()
+        answer_reset(mut a, seq, if waits { RESET_WAIT } else { RESET_DONE })
+        return
+    }
+    let n = (v.len() - 12) / 2
+    let kept: u64 = 0
+    for r in a.table.peer_ahead { kept += r.streams.len() }
+    for r in a.table.peer_asked { kept += r.streams.len() }
+    let count = a.table.peer_ahead.len() + a.table.peer_asked.len()
+    if serial_past(seq, a.table.peer_seq).to_u64() + count >= RESETS_MAX || kept + n > RESET_IDS_MAX { return }
+    if a.table.peer_ahead.find_index({ r => r.seq == seq }).is_some() { return }
+    let streams: Vec<u16> = []
+    for i in 0..n { streams.push(std.bytes.load_u16_be(v, 12 + 2 * i)) }
+    a.table.peer_ahead.push(ResetRequest { seq, last: std.bytes.load_u32_be(v, 8), streams })
+    let from = a.table.peer_seq
+    while a.table.peer_ahead.find_index({ r => r.seq == a.table.peer_seq }) is .Some(i) {
+        let taken = try a.table.peer_ahead.remove(i)
+        let .Ok(r) = move taken else { break }
+        a.table.peer_seq = serial_add(a.table.peer_seq, 1)
+        a.table.peer_asked.push(move r)
+    }
+    finish_peer_resets(mut a)
+    if a.phase == Phase.Ended { return }
+    let waiting: Vec<u32> = []
+    for r in a.table.peer_asked { if !serial_after(from, r.seq) { waiting.push(r.seq) } }
+    for s in waiting { answer_reset(mut a, s, RESET_WAIT) }
+}
+
+priv fn answer_reset(mut a: Association, seq: u32, result: u32) {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(seq)
+    body.push_u32_be(result)
+    let whole = std.bytes.Bytes.new()
+    push_param(mut whole, PARAM_RESET_ANSWER, body)
+    answer(mut a, RECONFIG, 0, whole)
+}
+
+/// Carries out the peer's requests for which all data has come, in order: one that waits holds up the rest.
+/// This runs with every fragment, so it only looks at the first.
+priv fn finish_peer_resets(mut a: Association) {
+    while !a.table.peer_asked.is_empty() && !serial_after(a.table.peer_asked[0].last, a.inbound.cum) {
+        let taken = try a.table.peer_asked.remove(0)
+        let .Ok(r) = move taken else { return }
+        answer_reset(mut a, r.seq, RESET_DONE)
+        for s in r.streams { if a.table.streams.get_cloned(s) is .Some(slot) {
+            peer_closed(mut a, slot)
+            if a.phase == Phase.Ended { return }
+        } }
+        if !r.streams.is_empty() { continue }
+        // No streams at all means every one of them.
+        for slot in 0..a.table.slots.len() { if a.table.slots[slot].id != 0 {
+            peer_closed(mut a, slot)
+            if a.phase == Phase.Ended { return }
+        } }
+    }
+}
+
+/// The peer has closed its direction of a channel.
+priv fn peer_closed(mut a: Association, slot: u64) {
+    if a.table.slots[slot].peer_done { return }
+    a.table.slots[slot].peer_done = true
+    if a.table.slots[slot].ours_done { return leave(mut a, slot) }
+    if a.table.slots[slot].released { return }
+    let id = a.table.slots[slot].id
+    a.events.push_back(.Closed(id))
+}
+
+priv fn on_reset_answer(mut a: Association, seq: u32, result: u32) {
+    let .Some(r) = a.table.asked else { return }
+    if r.seq != seq { return }
+    // Still at it: we ask again when the timer goes off. That counts against the peer only if nothing is on
+    // its way that it could be waiting for.
+    if result == RESET_WAIT || result == RESET_BUSY {
+        if serial_after(r.last, a.out.cum) { a.errors = std.u32.saturating_sub(a.errors, 1) }
+        return
+    }
+    a.errors = 0
+    let streams = r.streams.clone()
+    a.table.asked = .None
+    a.table.ask_at = NEVER
+    // A peer that refuses can't be made to, so that ends it as well.
+    for s in streams {
+        let .Some(slot) = a.table.streams.get_cloned(s) else { continue }
+        a.table.slots[slot].ours_done = true
+        if !a.table.slots[slot].peer_done {
+            let id = a.table.slots[slot].id
+            a.table.stuck.push_back(Stuck { slot, id, at: a.clock + PATIENCE })
+            continue
+        }
+        leave(mut a, slot)
+        if a.phase == Phase.Ended { return }
+    }
+    // Those that have gone are kept only behind an older one that hasn't.
+    if a.table.stuck.len() > 2 * a.table.slots.len() + 64 {
+        let live = std.VecDeque.new<Stuck>()
+        while a.table.stuck.pop_front() is .Some(s) { if a.table.slots[s.slot].id == s.id { live.push_back(s) } }
+        a.table.stuck = live
+    }
+}
+
+/// Frees channels for which the peer has had its time. Numbers go round, so theirs are not used again soon.
+priv fn free_stuck(mut a: Association) {
+    while a.table.stuck.front() is .Some(s) {
+        let gone = a.table.slots[s.slot].id != s.id
+        if !gone && a.clock < s.at { return }
+        let slot = s.slot
+        let _ = a.table.stuck.pop_front()
+        if !gone { leave(mut a, slot) }
+        if a.phase == Phase.Ended { return }
+    }
+}
+
+/// Both directions are closed: frees the stream and the slot, then takes what already came for the next
+/// channel on the stream.
+priv fn leave(mut a: Association, slot: u64) {
+    let stream = a.table.slots[slot].stream
+    let later = std.mem.replace(mut a.table.slots[slot].later, std.VecDeque.new<Message>())
+    if a.table.slots[slot].inbound { a.table.inbound -= 1 }
+    a.table.slots[slot].id = 0
+    a.table.slots[slot].waiting = 0
+    let _ = a.table.streams.remove(stream)
+    a.table.free.push(slot)
+    while a.table.stuck.front() is .Some(s) && a.table.slots[s.slot].id != s.id { let _ = a.table.stuck.pop_front() }
+    while later.pop_front() is .Some(m) {
+        if !on_message(mut a, move m) {
+            violate(mut a)
+            return
+        }
+    }
+}

@@ -1,0 +1,430 @@
+namespace p2p.proto.relay
+
+priv const NOW: u64 = 1_700_000_000
+
+priv fn at(text: str) -> p2p.multi.Multiaddr { (try p2p.multi.Multiaddr.parse(text)).ok() ?? p2p.multi.Multiaddr.empty() }
+
+priv fn key(n: u8) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([n; 32]) }
+
+priv fn id(n: u8) -> p2p.peer.PeerId { key(n).peer_id() }
+
+priv fn relay_with(move config: Config) -> Relay {
+    Relay.new(key(9), [at("/ip4/9.9.9.9/tcp/4001"), at("/ip4/10.0.0.9/tcp/4001")], config)
+}
+
+priv fn buf() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+priv fn sealed_by(n: u8, v: Voucher) -> Vec<u8> { (try v.seal(key(n))).ok() ?? [] }
+
+/// What peer `n`, connected from `from`, gets for a reservation.
+priv fn ask(mut r: Relay, n: u8, from: str, unix_s: u64) -> Option<ReserveEvent> {
+    let up = buf()
+    let down = buf()
+    let c = Reserve.start(id(n), id(9), mut up, 0, CLIENT_TIMEOUT_NS)
+    let h = Hop.new(r, id(n), at(from), 0)
+    h.receive(mut r, mut up, mut down, 1, unix_s)
+    c.receive(mut down, mut up, 2, unix_s)
+    c.poll()
+}
+
+// Field numbers from relay/circuit-v2.md, written out by hand.
+test "hop and stop messages on the wire" {
+    let hop = Message {
+        kind: HOP_STATUS
+        peer: .Some([7])
+        reservation: .Some(ReservationInfo { expire_s: 300, addrs: [[8]], voucher: .Some([9]) })
+        limit: .Some(Limit { duration_s: 120, data: 131_072 })
+        status: .Some(100)
+    }
+    let raw: Vec<u8> = [0x08, 2, 0x12, 3, 0x0a, 1, 7, 0x1a, 9, 0x08, 0xac, 2, 0x12, 1, 8, 0x1a, 1, 9, 0x22, 6, 0x08, 120, 0x10, 0x80, 0x80, 8, 0x28, 100]
+    assert hop.encode_hop() == raw
+    let .Ok(hop2) = try Message.decode_hop(raw) else { fail p2p.proto.Error.BadMessage }
+    assert hop2 == hop
+    let stop = Message { kind: STOP_CONNECT, peer: .Some([7]), limit: .Some(Limit { duration_s: 1, data: 2 }), status: .Some(100) }
+    let raw2: Vec<u8> = [0x08, 0, 0x12, 3, 0x0a, 1, 7, 0x1a, 4, 0x08, 1, 0x10, 2, 0x20, 100]
+    assert stop.encode_stop() == raw2
+    let .Ok(stop2) = try Message.decode_stop(raw2) else { fail p2p.proto.Error.BadMessage }
+    assert stop2 == stop
+}
+
+test "a voucher proves the relay's word and nobody else's" {
+    let v = Voucher { relay: id(9), peer: id(1), expire_s: NOW }
+    let sealed: Vec<u8> = sealed_by(9, v)
+    let .Ok(back) = try Voucher.open(sealed) else { fail p2p.proto.Error.BadMessage }
+    assert back == v
+    // Signed by another relay.
+    assert (try Voucher.open(sealed_by(8, v))) is .Err(_)
+    let .Ok(env) = try p2p.peer.SignedEnvelope.from_bytes(sealed) else { fail p2p.proto.Error.BadMessage }
+    assert env.payload_type == [3, 2] && env.verify("libp2p-relay-rsvp")
+    for i in 0..sealed.len() {
+        let bad: Vec<u8> = sealed.clone()
+        bad[i] = bad[i] ^ 0x40
+        assert (try Voucher.open(bad)) is .Err(_)
+    }
+}
+
+test "a reservation gives the peer its relayed addresses" {
+    let r = relay_with(Config {})
+    let .Some(.Reserved(got)) = ask(mut r, 1, "/ip4/1.1.1.1/tcp/50", NOW) else { fail p2p.proto.Error.BadMessage }
+    assert got.expire_s == NOW + 3_600 && got.renew_s == NOW + 2_700 && got.voucher.is_some()
+    assert got.limit == .Some(Limit { duration_s: 120, data: 131_072 })
+    // The private address stays home.
+    assert got.addrs == [at("/ip4/9.9.9.9/tcp/4001/p2p/${id(9).to_text()}/p2p-circuit/p2p/${id(1).to_text()}")]
+    assert r.has_slot(id(1), NOW) && !r.has_slot(id(1), NOW + 3_600)
+    r.disconnected(id(1))
+    assert !r.has_slot(id(1), NOW)
+}
+
+test "reservations are limited" {
+    let r = relay_with(Config { max_reservations: 3, max_reservations_per_ip: 2 })
+    assert ask(mut r, 1, "/ip4/1.1.1.1/tcp/1", NOW) is .Some(.Reserved(_))
+    assert ask(mut r, 2, "/ip4/1.1.1.1/tcp/2", NOW) is .Some(.Reserved(_))
+    // Two at one address.
+    assert ask(mut r, 3, "/ip4/1.1.1.1/tcp/3", NOW) is .Some(.Refused(.ReservationRefused))
+    // Renewing is no new slot.
+    assert ask(mut r, 1, "/ip4/1.1.1.1/tcp/1", NOW + 9) is .Some(.Reserved(_))
+    assert ask(mut r, 3, "/ip4/2.2.2.2/tcp/3", NOW) is .Some(.Reserved(_))
+    // Three in all.
+    assert ask(mut r, 4, "/ip4/3.3.3.3/tcp/3", NOW) is .Some(.Refused(.ReservationRefused))
+    // The others expired.
+    assert ask(mut r, 4, "/ip4/3.3.3.3/tcp/3", NOW + 9_999) is .Some(.Reserved(_))
+    let relayed: str = "/ip4/3.3.3.3/tcp/3/p2p/${id(8).to_text()}/p2p-circuit"
+    assert ask(mut r, 5, relayed, NOW + 9_999) is .Some(.Refused(.PermissionDenied))
+    let v6 = relay_with(Config { max_reservations_per_ip: 1 })
+    assert ask(mut v6, 1, "/ip6/2607:1:2:3::1/tcp/1", NOW) is .Some(.Reserved(_))
+    // One /64.
+    assert ask(mut v6, 2, "/ip6/2607:1:2:3:ffff::2/tcp/1", NOW) is .Some(.Refused(.ReservationRefused))
+    let closed = relay_with(Config { members: [id(1)] })
+    assert ask(mut closed, 1, "/ip4/1.1.1.1/tcp/1", NOW) is .Some(.Reserved(_))
+    assert ask(mut closed, 2, "/ip4/1.1.1.1/tcp/1", NOW) is .Some(.Refused(.PermissionDenied))
+}
+
+priv fn reserve_answer(move info: ReservationInfo) -> Option<ReserveEvent> {
+    let up = buf()
+    let down = buf()
+    let c = Reserve.start(id(1), id(9), mut up, 0, CLIENT_TIMEOUT_NS)
+    let m = Message { kind: HOP_STATUS, status: .Some(100), reservation: .Some(info) }
+    p2p.multi.put_frame(mut down, m.encode_hop())
+    c.receive(mut down, mut up, 1, NOW)
+    c.poll()
+}
+
+test "a client checks what the relay says" {
+    let other: Vec<u8> = sealed_by(9, Voucher { relay: id(9), peer: id(2), expire_s: NOW + 9 })
+    // Already over.
+    assert reserve_answer(ReservationInfo { expire_s: NOW }) is .Some(.Failed(.BadMessage))
+    assert reserve_answer(ReservationInfo { expire_s: NOW + 9, voucher: .Some(other) }) is .Some(.Failed(.BadMessage))
+    // rust-libp2p sends no voucher. An address may lack the relay's ID, but not name another peer.
+    let plain: Vec<Vec<u8>> = [at("/ip4/9.9.9.9/tcp/1").to_bytes(), at("/ip4/9.9.9.9/tcp/2/p2p/${id(8).to_text()}").to_bytes(), [0xff]]
+    let .Some(.Reserved(got)) = reserve_answer(ReservationInfo { expire_s: NOW + 9, addrs: plain }) else { fail p2p.proto.Error.BadMessage }
+    assert got.addrs == [at("/ip4/9.9.9.9/tcp/1/p2p/${id(9).to_text()}/p2p-circuit/p2p/${id(1).to_text()}")]
+}
+
+test "two peers connect through the relay, whatever the split" {
+    // Bytes of the dialer's handshake may already sit behind its CONNECT.
+    for cut in 0..60 {
+        let r = relay_with(Config {})
+        assert ask(mut r, 2, "/ip4/2.2.2.2/tcp/2", NOW) is .Some(.Reserved(_))
+        let hop_up = buf()
+        let hop_down = buf()
+        let stop_up = buf()
+        let stop_down = buf()
+        let c = Connect.start(id(2), mut hop_up, 0, CLIENT_TIMEOUT_NS)
+        hop_up.push_bytes("early")
+        let h = Hop.new(r, id(1), at("/ip4/1.1.1.1/tcp/1"), 0)
+        let part = buf()
+        let n: u64 = std.num.min(cut, hop_up.len())
+        part.push_bytes(hop_up.view_range(0, n))
+        h.receive(mut r, mut part, mut hop_down, 1, NOW)
+        part.push_bytes(hop_up.view_range(n, hop_up.len()))
+        h.receive(mut r, mut part, mut hop_down, 2, NOW)
+        let .Some(.Connect { id: circuit, to }) = h.poll() else { fail p2p.proto.Error.BadMessage }
+        assert to == id(2) && r.circuits() == 1 && hop_down.is_empty()
+
+        let s = Stop.start(r, id(1), mut stop_down, 3)
+        let a = Accept.new(3, CLIENT_TIMEOUT_NS)
+        a.receive(mut stop_down, mut stop_up, 4)
+        let .Some(.Incoming { from, limit }) = a.poll() else { fail p2p.proto.Error.BadMessage }
+        assert from == id(1) && limit == .Some(Limit { duration_s: 120, data: 131_072 })
+        assert a.accept(mut stop_up) && a.next() is .Raw
+        s.receive(mut stop_up, mut stop_down, 5)
+        assert s.poll() is .Some(.Accepted) && s.next() is .Raw
+        let .Some(pipe) = h.accept(r, mut hop_down, 6) else { fail p2p.proto.Error.BadMessage }
+        assert pipe.id == circuit && h.next() is .Raw
+
+        c.receive(mut hop_down, mut hop_up, 7)
+        assert c.poll() is .Some(.Connected(.Some(_))) && c.next() is .Raw
+        pipe.forward(.Hop, mut part, mut stop_down)
+        assert std.bytes.eq(stop_down, "early")
+        stop_up.push_bytes("answer")
+        pipe.forward(.Stop, mut stop_up, mut hop_down)
+        assert std.bytes.eq(hop_down, "answer") && pipe.passed[index_of(.Hop)] == 5 && pipe.passed[index_of(.Stop)] == 6
+        pipe.remote_closed(.Hop)
+        assert pipe.poll() == .Some(.CloseWrite(.Stop)) && pipe.poll() == .None
+        pipe.remote_closed(.Stop)
+        assert pipe.poll() == .Some(.CloseWrite(.Hop)) && pipe.poll() == .Some(.Finished)
+        r.release(circuit)
+        assert r.circuits() == 0
+    }
+}
+
+priv fn connect_status(mut r: Relay, from: u8, remote: str, to: u8) -> Option<ConnectEvent> {
+    let up = buf()
+    let down = buf()
+    let c = Connect.start(id(to), mut up, 0, CLIENT_TIMEOUT_NS)
+    let h = Hop.new(r, id(from), at(remote), 0)
+    h.receive(mut r, mut up, mut down, 1, NOW)
+    c.receive(mut down, mut up, 2)
+    c.poll()
+}
+
+test "a relay refuses what it can't or won't do" {
+    let r = relay_with(Config { max_circuits_per_peer: 1 })
+    assert connect_status(mut r, 1, "/ip4/1.1.1.1/tcp/1", 2) is .Some(.Refused(.NoReservation))
+    assert ask(mut r, 2, "/ip4/2.2.2.2/tcp/2", NOW) is .Some(.Reserved(_))
+    let relayed: str = "/ip4/1.1.1.1/tcp/1/p2p/${id(8).to_text()}/p2p-circuit"
+    assert connect_status(mut r, 1, relayed, 2) is .Some(.Refused(.PermissionDenied))
+    // Pending.
+    assert connect_status(mut r, 1, "/ip4/1.1.1.1/tcp/1", 2) is .None
+    assert connect_status(mut r, 3, "/ip4/3.3.3.3/tcp/1", 2) is .Some(.Refused(.ResourceLimitExceeded))
+}
+
+test "a target that refuses frees the circuit" {
+    let r = relay_with(Config {})
+    assert ask(mut r, 2, "/ip4/2.2.2.2/tcp/2", NOW) is .Some(.Reserved(_))
+    let up = buf()
+    let down = buf()
+    let c = Connect.start(id(2), mut up, 0, CLIENT_TIMEOUT_NS)
+    let h = Hop.new(r, id(1), at("/ip4/1.1.1.1/tcp/1"), 0)
+    h.receive(mut r, mut up, mut down, 1, NOW)
+    let to = buf()
+    let back = buf()
+    let s = Stop.start(r, id(1), mut to, 1)
+    let a = Accept.new(1, CLIENT_TIMEOUT_NS)
+    a.receive(mut to, mut back, 1)
+    a.refuse(.PermissionDenied, mut back)
+    s.receive(mut back, mut to, 1)
+    assert s.poll() is .Some(.Refused(.PermissionDenied)) && s.next() is .Done
+    h.refuse(mut r, .ConnectionFailed, mut down)
+    assert r.circuits() == 0 && h.next() is .Done && h.accept(r, mut down, 2) is .None
+    c.receive(mut down, mut up, 2)
+    assert c.poll() is .Some(.Refused(.ConnectionFailed)) && c.next() is .Done
+}
+
+priv fn hop_answer(raw: [u8]) -> Option<i32> {
+    let r = relay_with(Config {})
+    let up = buf()
+    let down = buf()
+    p2p.multi.put_frame(mut up, raw)
+    let h = Hop.new(r, id(1), at("/ip4/1.1.1.1/tcp/1"), 0)
+    h.receive(mut r, mut up, mut down, 1, NOW)
+    let .Ok(.Some(body)) = try p2p.multi.take_frame(mut down, MAX_MESSAGE) else { return .None }
+    let .Ok(m) = try Message.decode_hop(body) else { return .None }
+    m.status
+}
+
+test "malformed and unexpected requests get their status" {
+    assert hop_answer([0xff]) == .Some(400)
+    // CONNECT without a peer.
+    assert hop_answer([0x08, 1]) == .Some(400)
+    // CONNECT to something that is no peer ID.
+    assert hop_answer([0x08, 1, 0x12, 3, 0x0a, 1, 7]) == .Some(400)
+    assert hop_answer([0x08, 2]) == .Some(401) && hop_answer([0x08, 77]) == .Some(401)
+    let up = buf()
+    let down = buf()
+    p2p.multi.put_frame(mut up, [0x08, 1])
+    let a = Accept.new(0, 9)
+    a.receive(mut up, mut down, 1)
+    let want: Vec<u8> = [5, 0x08, 1, 0x20, 0x91, 3]
+    assert std.bytes.eq(down, want) && a.poll() is .Some(.Failed(.Unexpected))
+}
+
+priv fn joined(limit: Limit) -> Circuit fails { p2p.proto.Error } {
+    let r = relay_with(Config { limit })
+    let up = buf()
+    let down = buf()
+    assert ask(mut r, 2, "/ip4/2.2.2.2/tcp/2", NOW) is .Some(.Reserved(_))
+    let h = Hop.new(r, id(1), at("/ip4/1.1.1.1/tcp/1"), 0)
+    let _c = Connect.start(id(2), mut up, 0, CLIENT_TIMEOUT_NS)
+    h.receive(mut r, mut up, mut down, 0, NOW)
+    if move h.accept(r, mut down, 0) is .Some(c) { c } else { fail p2p.proto.Error.BadMessage }
+}
+
+test "a circuit ends exactly at its limits" {
+    let c = joined(Limit { duration_s: 2, data: 10 })?
+    let rx = buf()
+    let tx = buf()
+    rx.push_bytes("0123456789")
+    c.forward(.Hop, mut rx, mut tx)
+    // The limit itself is allowed.
+    assert tx.len() == 10 && c.poll() == .None
+    let back = buf()
+    let out = buf()
+    back.push_bytes("0123456789")
+    c.forward(.Stop, mut back, mut out)
+    // Each direction has its own.
+    assert out.len() == 10 && c.poll() == .None
+    rx.push_bytes("x")
+    c.forward(.Hop, mut rx, mut tx)
+    assert tx.len() == 10 && c.poll() == .Some(.LimitReached) && !c.expired(std.u64.MAX - 1)
+    let d = joined(Limit { duration_s: 2 })?
+    assert d.deadline() == 2 * p2p.proto.SECOND_NS && !d.expired(d.deadline() - 1) && d.expired(d.deadline())
+    assert d.poll() == .Some(.LimitReached) && d.poll() == .None
+    assert joined(Limit {})?.deadline() == p2p.proto.NEVER
+}
+
+test "a slow reader holds the sender back, and the close waits for the last byte" {
+    let c = joined(Limit {})?
+    let rx = buf()
+    let tx = buf()
+    rx.resize(p2p.proto.MAX_PENDING + 5, 1)
+    c.forward(.Hop, mut rx, mut tx)
+    assert tx.len() == p2p.proto.MAX_PENDING && rx.len() == 5
+    c.remote_closed(.Hop)
+    assert c.poll() == .None
+    tx.clear()
+    c.forward(.Hop, mut rx, mut tx)
+    assert tx.len() == 5 && c.poll() == .Some(.CloseWrite(.Stop))
+}
+
+test "silence and early ends fail, and free what was held" {
+    let r = relay_with(Config {})
+    assert ask(mut r, 2, "/ip4/2.2.2.2/tcp/2", NOW) is .Some(.Reserved(_))
+    let up = buf()
+    let down = buf()
+    let c = Connect.start(id(2), mut up, 0, 10)
+    assert !c.expired(9) && c.expired(10) && c.poll() is .Some(.Failed(.TimedOut))
+    let h = Hop.new(r, id(1), at("/ip4/1.1.1.1/tcp/1"), 0)
+    h.receive(mut r, mut up, mut down, 1, NOW)
+    assert h.poll() is .Some(.Connect { .. }) && r.circuits() == 1
+    assert h.expired(h.deadline()) && h.poll() is .Some(.Failed(.TimedOut)) && h.next() is .Reset
+    h.abandon(mut r)
+    assert r.circuits() == 0
+    let e = Reserve.start(id(1), id(9), mut up, 0, 10)
+    e.remote_closed()
+    assert e.poll() is .Some(.Failed(.Closed))
+    let s = Stop.start(r, id(1), mut up, 0)
+    s.remote_closed()
+    assert s.poll() is .Some(.Failed(.Closed))
+    let a = Accept.new(0, 10)
+    assert a.expired(10) && !a.accept(mut up)
+}
+
+test "damaged messages never trap" {
+    let voucher: Vec<u8> = sealed_by(9, Voucher { relay: id(9), peer: id(1), expire_s: NOW })
+    let info = ReservationInfo { expire_s: NOW, addrs: [at("/ip4/1.1.1.1/tcp/1").to_bytes()], voucher: .Some(voucher.clone()) }
+    let m = Message { kind: HOP_STATUS, peer: .Some(id(1).to_bytes()), status: .Some(100), limit: .Some(Limit { duration_s: 9, data: 9 }), reservation: .Some(info) }
+    let rng = p2p.multi.Prng.new([3; 32])
+    let refused: u64 = 0
+    for good in [m.encode_hop(), voucher] {
+        for _ in 0..300 {
+            let raw: Vec<u8> = good.clone()
+            for _ in 0..3 { raw[rng.below(good.len())] = rng.below(256).to_u8() }
+            raw.truncate(rng.below(good.len() + 1))
+            if (try Message.decode_hop(raw)) is .Err(_) { refused += 1 }
+            if (try Message.decode_stop(raw)) is .Err(_) { refused += 1 }
+            if (try Voucher.open(raw)) is .Err(_) { refused += 1 }
+        }
+    }
+    assert refused > 0
+}
+
+// The relay signs this payload, so a hostile relay chooses every byte of it.
+test "no signed voucher traps, whatever its payload" {
+    let good: Vec<u8> = Voucher { relay: id(9), peer: id(1), expire_s: std.u64.MAX }.payload()
+    let refused: u64 = 0
+    for i in 0..good.len() {
+        let cut: Option<Voucher> = try read_voucher(good.view_of()[0..i])
+        if cut is .None { refused += 1 }
+        for x in 1u64..256 {
+            let raw: Vec<u8> = good.clone()
+            raw[i] = raw[i] ^ x.to_u8()
+            let got: Option<Voucher> = try read_voucher(raw)
+            if got is .None { refused += 1 }
+        }
+    }
+    assert refused > good.len()
+}
+
+/// Random peers reserve, connect, accept, refuse, send, close and vanish. The books must balance,
+/// no circuit may pass more than its limit, and what comes out is what went in.
+test "random relay traffic" {
+    let rng = p2p.multi.Prng.new([5; 32])
+    let cfg = Config { max_reservations: 4, max_circuits: 6, max_circuits_per_peer: 3, limit: Limit { duration_s: 20, data: 5000 }, allow_private: true }
+    let r = Relay.new(p2p.peer.Keypair.ed25519([99; 32]), [traffic_addr("/ip4/10.0.0.1/tcp/1")], move cfg)
+    let live: Vec<u64> = []
+    let done: u64 = 0
+    for step in 0..6000u64 {
+        let unix_s: u64 = 1_700_000_000 + step
+        let now: u64 = step * 1_000_000_000
+        let who = traffic_id(rng.below(8).to_u8() + 1)
+        let to = traffic_id(rng.below(8).to_u8() + 1)
+        let h = Hop.new(r, who, traffic_addr("/ip4/10.0.0.${rng.below(8) + 1}/tcp/9"), now)
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let reserve_it = rng.below(3) == 0
+        let m = if reserve_it { Message { kind: HOP_RESERVE } } else { Message { kind: HOP_CONNECT, peer: .Some(to.to_bytes()) } }
+        p2p.multi.put_frame(mut rx, m.encode_hop())
+        if rng.below(10) == 0 { rx.push_bytes(rng.next_seed()) }
+        h.receive(mut r, mut rx, mut tx, now, unix_s)
+        while h.poll() is .Some(ev) {
+            if ev is .Connect { id, .. } {
+                match rng.below(4) {
+                    0 => h.refuse(mut r, .ConnectionFailed, mut tx),
+                    1 => h.abandon(mut r),
+                    _ => {
+                        let .Some(c) = h.accept(r, mut tx, now) else { assert false; return }
+                        live.push(id)
+                        done += run_circuit(move c, mut rng, now)
+                    },
+                }
+            }
+        }
+        if rng.below(3) == 0 && !live.is_empty() && live.try_remove(rng.below(live.len())) is .Some(id) { r.release(id) }
+        if rng.below(20) == 0 { r.disconnected(who) }
+        assert r.circuits() == live.len() && live.len() <= 6
+        assert r.slots.len() <= 4
+        for p in 1u8..=8 { assert load_of(r, traffic_id(p)) <= 3 }
+    }
+    assert done > 100_000
+}
+
+priv fn run_circuit(move c: Circuit, mut rng: p2p.multi.Prng, now: u64) -> u64 {
+    let total: u64 = 0
+    let passed: [u64; 2] = [0; 2]
+    let over = false
+    for turn in 0..60u64 {
+        let side: Side = if rng.below(2) == 0 { .Hop } else { .Stop }
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        for _ in 0..rng.below(400) { rx.push_bytes([rng.below(256).to_u8()]) }
+        let want: Vec<u8> = rx.view_range(0, rx.len()).to_vec()
+        c.forward(side, mut rx, mut tx)
+        let got: Vec<u8> = tx.view_range(0, tx.len()).to_vec()
+        assert got == want.slice(0, got.len())
+        assert got.is_empty() || !over
+        passed[index_of(side)] += got.len()
+        total += got.len()
+        assert passed[0] <= 5000 && passed[1] <= 5000
+        if rng.below(40) == 0 && rx.is_empty() { c.remote_closed(side) }
+        let _ = c.expired(now + turn * 400_000_000)
+        while c.poll() is .Some(ev) { if ev is .Finished | .LimitReached { over = true } }
+    }
+    assert over || c.deadline() > now
+    total
+}
+
+priv fn traffic_id(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519([n; 32]).peer_id() }
+
+priv fn traffic_addr(text: str) -> p2p.multi.Multiaddr { (try p2p.multi.Multiaddr.parse(text)).ok() ?? p2p.multi.Multiaddr.empty() }
+
+test "one peer or one network can't take all the circuits of another peer" {
+    let r = Relay.new(p2p.peer.Keypair.ed25519([99; 32]), [], Config {})
+    let target = traffic_id(1)
+    r.slots.push(Slot { peer: target.clone(), net: [], expire_s: 100 })
+    let here = traffic_addr("/ip4/1.1.1.1/tcp/9")
+    for i in 0..5 { assert (admit(mut r, traffic_id(2), here, target, 0) is .Ok(_)) == (i < 4) }
+    for i in 0..5u8 { assert (admit(mut r, traffic_id(3 + i), here, target, 0) is .Ok(_)) == (i < 4) }
+    assert admit(mut r, traffic_id(20), traffic_addr("/ip4/1.1.1.2/tcp/9"), target, 0) is .Ok(_)
+    assert admit(mut r, traffic_id(2), here, traffic_id(50), 0) == .Err(.NoReservation)
+}

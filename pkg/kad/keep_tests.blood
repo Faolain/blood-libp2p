@@ -1,0 +1,430 @@
+/// Giving out what a node has, and taking it back.
+namespace p2p.kad
+
+priv const WALL: u64 = 1_700_000_000
+priv const HOUR: u64 = 3_600_000_000_000
+
+priv fn keeping() -> Config { Config { keep_changes: true, bootstrap_interval_ns: 0, validators: [counter_validator()] } }
+
+/// Everything `d` gives out in one pass, a few bytes at a time
+priv fn all_of(d: Dht, unix_s: u64) -> Vec<Change> {
+    let (p, out): (Pass, Vec<Change>) = (Pass {}, [])
+    let rounds: u64 = 0
+    while !p.over() {
+        out.append_move(d.entries(mut p, 50, unix_s))
+        rounds += 1
+        assert rounds < 10_000
+    }
+    out
+}
+
+/// A storage: the last value of each key
+priv fn store_in(mut m: Map<Vec<u8>, Vec<u8>>, all: Vec<Change>) {
+    for c in all {
+        if c.value is .Some(v) { m.insert(c.key.clone(), v.clone()) } else { let _ = m.remove(c.key) }
+    }
+}
+
+priv fn taken_back(mut d: Dht, m: Map<Vec<u8>, Vec<u8>>, unix_s: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..m.len() { if d.restore(m.keys_view()[i], m.values_view()[i], unix_s) { n += 1 } }
+    n
+}
+
+priv fn again_as(d: Dht, move cfg: Config, now_ns: u64, unix_s: u64) -> Dht { Dht.new(d.me, move cfg, [9; 32], now_ns, unix_s) }
+
+test "a node that starts again has what it had, for as long as was left" {
+    let rng = seeded(41)
+    let (me, one, two) = (random_peer(mut rng), random_peer(mut rng), random_peer(mut rng))
+    let d = Dht.new(me, keeping(), [1; 32], 5 * HOUR, WALL)
+    d.set_addrs([addr_of(1)])
+    d.store.put(one, b"/n/theirs", [7], d.now_ns, WALL)?
+    keep_record(mut d, me, b"/n/ours", [8])?
+    d.store.add_provider(b"early", Contact { peer: one.clone(), addrs: [addr_of(2)] }, d.now_ns)?
+    let _ = d.start_provide(b"our content")?
+    d.peer_identified(two, [addr_of(3), must_addr("/ip4/10.0.0.9/tcp/1/p2p/${one.to_text()}/p2p-circuit")], true, near_by())
+    // 47 hours later there is one more.
+    d.now_ns += 47 * HOUR
+    let later = WALL + 47 * 3600
+    d.store.add_provider(b"late", Contact { peer: two.clone(), addrs: [addr_of(3)] }, d.now_ns)?
+    let kept: Map<Vec<u8>, Vec<u8>> = Map.new()
+    store_in(mut kept, all_of(d, later))
+    // The peer's address, its two provider entries' and so on: six in all, and the monotonic clock begins anew.
+    assert kept.len() == 6
+    let e = again_as(d, keeping(), 3, later + 600)
+    assert taken_back(mut e, kept, later + 600) == 6
+    assert e.held(b"/n/theirs") == .Some([7]) && e.held(b"/n/ours") == .Some([8])
+    assert e.store.get(b"/n/theirs", 3) is .Some(h) && h.1 == WALL
+    assert owner_of(e.store, b"/n/theirs") == .Some(one.clone()) && owner_of(e.store, b"/n/ours") == .Some(me.clone())
+    assert e.store.providers_of(b"early", 3) == [Contact { peer: one.clone() }]
+    assert e.store.providers_of(b"late", 3) == [Contact { peer: two.clone(), addrs: [addr_of(3)] }]
+    // Its addresses have 20 minutes left of their 30.
+    assert e.store.providers_of(b"late", 21 * HOUR / 60) == [Contact { peer: two.clone() }]
+    assert e.store.providers_of(b"our content", 3).len() == 1
+    // The hour is over, less ten minutes.
+    assert e.store.get(b"/n/theirs", 49 * HOUR / 60).is_some() && e.store.get(b"/n/theirs", 51 * HOUR / 60).is_none()
+    assert e.store.providers_of(b"early", 49 * HOUR / 60).len() == 1 && e.store.providers_of(b"early", 51 * HOUR / 60).is_empty()
+    assert e.store.providers_of(b"late", 47 * HOUR).len() == 1
+    // Announced 47 hours ago, so it's overdue.
+    assert e.announced.len() == 1 && e.announced[0].next_ns == 3
+    assert e.keep.old == [Contact { peer: two.clone(), addrs: [addr_of(3)] }] && e.table_len() == 0
+    // Two days on nothing of the others is left.
+    let f = again_as(d, keeping(), 0, later + 172_800)
+    assert taken_back(mut f, kept, later + 172_800) == 2 && f.store.record_count() == 0 && f.store.provider_key_count() == 1
+}
+
+test "a wrong clock gives nothing more than its full time" {
+    let d = a_pair(keeping())
+    let them = d.them.clone()
+    d.d.store.put(them, b"/n/a", [1], 0, WALL)?
+    d.d.store.add_provider(b"c", Contact { peer: them.clone(), addrs: [addr_of(2)] }, 0)?
+    let kept: Map<Vec<u8>, Vec<u8>> = Map.new()
+    store_in(mut kept, all_of(d.d, WALL))
+    let e = again_as(d.d, keeping(), 0, 5)
+    assert taken_back(mut e, kept, 5) == 2
+    assert e.store.get(b"/n/a", 48 * HOUR - 1) is .Some(h) && h.1 == 5
+    assert e.store.get(b"/n/a", 48 * HOUR).is_none() && e.store.providers_of(b"c", 48 * HOUR).is_empty()
+    assert e.store.providers_of(b"c", HOUR / 2 - 1)[0].addrs.len() == 1 && e.store.providers_of(b"c", HOUR / 2)[0].addrs.is_empty()
+}
+
+test "all changes, and a pass begun at any time with those that follow, lead to the same" {
+    for seed in 0u8..6 {
+        let rng = seeded(seed + 100)
+        let cfg = keeping()
+        cfg.store = StoreLimits { max_records: 12, max_provider_keys: 12, max_providers: 3, max_peer_records: 5, max_peer_provider_keys: 6, record_ttl_ns: 90 * SECOND, provider_ttl_ns: 90 * SECOND, provider_addrs_ns: 30 * SECOND, sweep_ns: 5 * SECOND }
+        let again = cfg.clone()
+        let d = Dht.new(random_peer(mut rng), move cfg, [1; 32], 0, WALL)
+        d.set_addrs([addr_of(1)])
+        let crowd = some_contacts(mut rng, 8)
+        let (kept, late): (Map<Vec<u8>, Vec<u8>>, Map<Vec<u8>, Vec<u8>>) = (Map.new(), Map.new())
+        let p = Pass {}
+        for step in 0u64..900 {
+            let unix_s = WALL + d.now_ns / SECOND
+            let who = crowd[rng.below(8)].clone()
+            let key = std.bytes.of_str("/n/${rng.below(30)}")
+            match rng.below(12) {
+                x if x < 4 => { let _ = try keep_record(mut d, who.peer, key, [rng.below(150).to_u8()]) }
+                x if x < 8 => { let _ = try d.store.add_provider(key, who, d.now_ns) }
+                8 => { let _ = try d.start_provide(key) }
+                9 => d.stop_providing(key)
+                10 => d.tick(d.now_ns + rng.below(4) * SECOND)
+                _ => {
+                    let got = d.changes(rng.below(600), unix_s)
+                    assert !got.lost
+                    store_in(mut kept, got.list)
+                    store_in(mut late, got.list)
+                    if step > 300 && !p.over() { store_in(mut late, d.entries(mut p, 100, unix_s)) }
+                }
+            }
+            while d.poll().is_some() {}
+        }
+        assert p.over()
+        let unix_s = WALL + d.now_ns / SECOND
+        let rest = d.changes(std.u64.MAX, unix_s)
+        assert !rest.more
+        store_in(mut kept, rest.list)
+        store_in(mut late, rest.list)
+        // One that is over still takes room until it is swept out.
+        d.store.expire(d.now_ns)
+        for i in 0u64..2 {
+            let m = if i == 0 { kept.clone() } else { late.clone() }
+            let e = Dht.new(d.me, again.clone(), [2; 32], d.now_ns, unix_s)
+            let _ = taken_back(mut e, m, unix_s)
+            for i in 0u64..30 {
+                let key = std.bytes.of_str("/n/$i")
+                assert e.held(key) == d.held(key)
+                let (a, b) = (e.store.providers_of(key, d.now_ns), d.store.providers_of(key, d.now_ns))
+                // Our own begin anew.
+                a.retain { x => x.peer != d.me }
+                b.retain { x => x.peer != d.me }
+                assert a.len() == b.len() && a.all({ x => b.any({ y => y.peer == x.peer }) })
+            }
+            assert e.announced.len() == d.announced.len()
+            assert e.store.record_shelf.bytes == d.store.record_shelf.bytes
+        }
+    }
+}
+
+test "what a node loses track of it says once" {
+    let d = a_pair(keeping())
+    let them = Contact { peer: d.them.clone(), addrs: [addr_of(2)] }
+    d.d.store.limits.max_provider_keys = 100_000
+    d.d.store.provider_shelf.max_keys = 100_000
+    d.d.store.provider_shelf.share = Share { entries: 100_000, bytes: 100_000_000 }
+    for i in 0..MAX_MARKS + 1 { d.d.store.add_provider(std.bytes.of_str("$i"), them, 0)? }
+    d.d.set_addrs([addr_of(1)])
+    let _ = d.d.start_provide(b"ours")?
+    assert d.d.store.notes.marks.len() == MAX_MARKS + 1
+    let first = d.d.changes(1000, WALL)
+    assert first.lost && first.more && first.list.len() < 20
+    let n = first.list.len()
+    loop {
+        let c = d.d.changes(1_000_000, WALL)
+        assert !c.lost
+        n += c.list.len()
+        if !c.more { break }
+    }
+    assert n == MAX_MARKS + 1
+}
+
+test "a node that keeps no changes notes none" {
+    let p = a_pair(Config { validators: [counter_validator()] })
+    p.d.store.put(p.them, b"/n/a", [1], 0, WALL)?
+    assert p.d.store.notes.marks.is_empty()
+    let c = p.d.changes(1000, WALL)
+    assert c.list.is_empty() && !c.more && !c.lost
+}
+
+test "what comes back is judged as if a peer had sent it" {
+    let rng = seeded(43)
+    let (me, them) = (random_peer(mut rng), random_peer(mut rng))
+    let writer = Dht.new(me, Config { keep_changes: true, allow_unvalidated: true }, [1; 32], 0, WALL)
+    writer.store.put(them, b"/n/good", [1], 0, WALL)?
+    writer.store.put(them, b"/n/bad", [250], 0, WALL)?
+    writer.store.put(them, b"/x/unknown", [1], 0, WALL)?
+    writer.store.add_provider(b"a", Contact { peer: them.clone(), addrs: [addr_of(1)] }, 0)?
+    writer.store.add_provider(b"b", Contact { peer: them.clone(), addrs: [addr_of(1), must_addr("/ip4/8.8.8.8/tcp/1")] }, 0)?
+    writer.peer_identified(them, [addr_of(1)], true, near_by())
+    let kept: Map<Vec<u8>, Vec<u8>> = Map.new()
+    store_in(mut kept, all_of(writer, WALL))
+    assert kept.len() == 6
+    let cfg = keeping()
+    cfg.public_only = true
+    let d = Dht.new(me, move cfg, [2; 32], 0, WALL)
+    // One record is good, and one provider has an address on the internet.
+    assert taken_back(mut d, kept, WALL) == 2
+    assert d.held(b"/n/good").is_some() && d.store.record_count() == 1
+    assert d.store.providers_of(b"b", 0) == [Contact { peer: them.clone(), addrs: [must_addr("/ip4/8.8.8.8/tcp/1")] }] && d.store.provider_key_count() == 1
+    assert d.keep.old.is_empty()
+    // What it has by now is better, or as good.
+    assert taken_back(mut d, kept, WALL) == 0
+    d.store.put(them, b"/n/good", [9], 0, WALL)?
+    assert taken_back(mut d, kept, WALL) == 0 && d.held(b"/n/good") == .Some([9])
+    // A record doesn't pass for another key's, and nobody says from outside what we provide.
+    let entry = record_entry(writer.store, spot_of(writer.store, b"/n/good"))
+    let moved = entry.clone()
+    moved[2] ^= 1
+    assert !d.restore(moved, kept.lookup(entry) ?? [], WALL)
+    let own = provider_entry(d.store, spot_of(d.store, b"b"), me.view_bytes())
+    assert !d.restore(own, kept.lookup(provider_entry(d.store, spot_of(d.store, b"b"), them.view_bytes())) ?? [], WALL)
+}
+
+test "a storage made by somebody else fills no more than its share" {
+    let rng = seeded(44)
+    let me = random_peer(mut rng)
+    let source = Dht.new(me, keeping(), [1; 32], 0, WALL)
+    source.store.limits.max_bytes = 1 << 40
+    source.store.record_shelf.max_keys = 100_000
+    source.store.record_shelf.share = Share { entries: 100_000, bytes: 1 << 40 }
+    let them = random_peer(mut rng)
+    for i in 0u64..300 { source.store.put(them, std.bytes.of_str("/n/$i"), [1], 0, WALL)? }
+    // These claim to be our own, which others' limits don't touch.
+    for i in 300u64..900 { source.store.put(me, std.bytes.of_str("/n/$i"), [1], 0, WALL)? }
+    source.set_addrs([addr_of(1)])
+    for i in 0u64..600 {
+        let own = source.start_provide(std.bytes.of_str("$i"))?
+        source.cancel(own)
+    }
+    for i in 0u64..700 { source.keep.saved.insert(random_peer(mut rng).to_bytes(), peer_value(Contact { peer: them.clone(), addrs: [addr_of(i)] })) }
+    let kept: Map<Vec<u8>, Vec<u8>> = Map.new()
+    store_in(mut kept, all_of(source, WALL))
+    assert kept.len() == 300 + 600 + 600 + 700
+    let cfg = keeping()
+    cfg.store.max_bytes = 100_000
+    let d = Dht.new(me, move cfg, [2; 32], 0, WALL)
+    let _ = taken_back(mut d, kept, WALL)
+    let ours: u64 = 0
+    for i in 0u64..900 { if owner_of(d.store, std.bytes.of_str("/n/$i")) == .Some(me.clone()) { ours += 1 } }
+    assert d.store.record_count() - ours == 128
+    assert ours + d.announced.len() < 100_000 / OVERHEAD && ours + d.announced.len() > 300
+    assert d.keep.old.len() == MAX_OLD
+}
+
+test "entries with any byte changed, or cut anywhere, never trap" {
+    let p = a_pair(keeping())
+    let them = p.them.clone()
+    p.d.set_addrs([addr_of(1)])
+    p.d.store.put(them, b"/n/a", [1], 0, WALL)?
+    p.d.store.add_provider(b"c", Contact { peer: them.clone(), addrs: [addr_of(2)] }, 0)?
+    let _ = p.d.start_provide(b"ours")?
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let all = all_of(p.d, WALL)
+    assert all.len() == 4
+    let tried: u64 = 0
+    for c in all {
+        let raw = c.value ?? []
+        for in_key in [false, true] {
+            let from = if in_key { c.key.clone() } else { raw.clone() }
+            for i in 0..from.len() + 1 {
+                for x in [0u8, 1, 0x7f, 0x80, 0xff] {
+                    // The last one of them cuts.
+                    let bent = from.clone()
+                    if i < bent.len() { if x == 0xff { bent.truncate(i) } else { bent[i] ^= x } } else { bent.push(x) }
+                    let d = again_as(p.d, keeping(), 0, WALL)
+                    let _ = if in_key { d.restore(bent, raw, WALL) } else { d.restore(c.key, bent, WALL) }
+                    d.tick(SECOND)
+                    while d.poll().is_some() {}
+                    let _ = all_of(d, WALL)
+                    tried += 1
+                }
+            }
+        }
+    }
+    let rng = seeded(45)
+    let d = again_as(p.d, keeping(), 0, WALL)
+    for _ in 0u64..20_000 {
+        let key: Vec<u8> = [VERSION, [RECORD, PROVIDER, PROVIDED, PEER][rng.below(4)]]
+        for _ in 0..rng.below(90) { key.push(rng.below(256).to_u8()) }
+        let value: Vec<u8> = [rng.below(256).to_u8() for _ in 0..rng.below(60)]
+        let _ = d.restore(key, value, WALL)
+    }
+    assert tried > 1000
+}
+
+test "the peers of the last run are asked first, and come into the table only when they answer" {
+    let p = a_pair(keeping())
+    let rng = seeded(46)
+    let old = some_contacts(mut rng, 3)
+    for c in old { assert p.d.restore(peer_entry(c.peer.view_bytes()), peer_value(c), WALL) }
+    assert p.d.table_len() == 0 && p.d.deadline() == 0
+    p.d.tick(1)
+    let asked: Vec<p2p.peer.PeerId> = []
+    let query: u64 = 0
+    while next_request(mut p.d) is .Some(r) {
+        asked.push(r.1.clone())
+        query = r.0
+    }
+    assert asked.len() == 3 && old.all({ c => asked.contains(c.peer) })
+    // A search that comes meanwhile begins with them.
+    let q = p.d.start_find_closest(b"x")?
+    assert next_request(mut p.d) is .Some(r) && r.0 == q
+    p.d.cancel(q)
+    // Nobody answers: this node may be cut off.
+    for c in old { p.d.failed(query, c.peer) }
+    assert p.d.running() == 0 && p.d.keep.old.len() == 3
+    let _ = p.d.start_bootstrap()
+    let request = next_request(mut p.d)
+    assert request is .Some(r) && old.any({ c => c.peer == r.1 })
+    let .Some((q2, first, _)) = request else { return }
+    p.d.peer_identified(first, [addr_of(7)], true, near_by())
+    p.d.response(q2, first, Message { kind: .FindNode }.encode())
+    assert p.d.table_len() == 1
+    for c in old { p.d.failed(q2, c.peer) }
+    while next_request(mut p.d) is .Some(r) {
+        if r.1 == first { p.d.response(r.0, first, Message { kind: .FindNode }.encode()) } else { p.d.failed(r.0, r.1) }
+    }
+    assert p.d.keep.old.is_empty()
+}
+
+test "a table that shrinks doesn't take its peers out of the storage before it has grown again" {
+    let p = a_pair(keeping())
+    let rng = seeded(47)
+    let crowd = some_contacts(mut rng, 10)
+    for c in crowd { p.d.peer_identified(c.peer, c.addrs, true, near_by()) }
+    assert p.d.changes(std.u64.MAX, WALL).list.is_empty()
+    p.d.tick(TABLE_FIRST_NS)
+    assert p.d.changes(std.u64.MAX, WALL).list.len() == 10
+    for c in crowd[0..6] { p.d.peer_identified(c.peer, c.addrs, false, near_by()) }
+    p.d.settle_table()
+    assert p.d.changes(std.u64.MAX, WALL).list.is_empty() && p.d.keep.saved.len() == 10
+    p.d.peer_identified(crowd[0].peer, crowd[0].addrs, true, near_by())
+    p.d.settle_table()
+    let c = p.d.changes(std.u64.MAX, WALL).list
+    assert c.len() == 5 && c.all({ x => x.value.is_none() }) && p.d.keep.saved.len() == 5
+}
+
+test "overdue announcements of the last run wait for a table" {
+    let p = a_pair(keeping())
+    let old = Dht.new(p.d.me, keeping(), [1; 32], 0, WALL)
+    old.set_addrs([addr_of(1)])
+    let _ = old.start_provide(b"a")?
+    let kept: Map<Vec<u8>, Vec<u8>> = Map.new()
+    store_in(mut kept, all_of(old, WALL))
+    let late = WALL + 90_000
+    p.d.start_unix_s = late
+    p.d.set_addrs([addr_of(1)])
+    assert taken_back(mut p.d, kept, late) == 1
+    p.d.tick(1)
+    assert p.d.running() == 0 && p.d.deadline() == HOLD_NS
+    p.d.peer_identified(p.them, [addr_of(2)], true, near_by())
+    p.d.tick(2)
+    assert p.d.running() == 0
+    p.d.tick(HOLD_NS)
+    assert next_request(mut p.d) is .Some(r) && r.1 == p.them
+    assert p.d.announced[0].next_ns == HOLD_NS + p.d.cfg.provide_interval_ns
+}
+
+test "a DHT of the local network takes only what is near" {
+    let near: Scope = .Lan { nets: [Subnet { ip: ip_at("203.0.114.7:1"), prefix: 24 }, Subnet { ip: ip_at("[2606:4700::1]:1"), prefix: 64 }, Subnet { ip: ip_at("8.8.8.8:1"), prefix: 0 }], loopback: false }
+    let id = random_peer(mut seeded(48)).to_bytes()
+    for good in ["/ip4/192.168.0.1/tcp/1", "/ip4/10.1.1.1/udp/1/quic-v1", "/ip4/172.31.0.1/tcp/1", "/ip4/169.254.3.4/tcp/1", "/ip4/100.64.0.1/tcp/1", "/ip6/fd00::1/tcp/1",
+        "/ip4/203.0.114.200/tcp/1", "/ip6/2606:4700::ffff/tcp/1", "/ip6/::ffff:10.0.0.1/tcp/1"] {
+        assert clean_addr(must_addr(good).to_bytes(), id, near).is_some()
+    }
+    for bad in ["/ip4/8.8.8.8/tcp/1", "/ip4/127.0.0.1/tcp/1", "/ip6/::1/tcp/1", "/ip6/::ffff:127.0.0.1/tcp/1", "/ip6/fe80::1/tcp/1", "/ip4/0.0.0.0/tcp/1", "/ip4/203.0.115.200/tcp/1", "/ip6/2606:4700:0:1::1/tcp/1",
+        "/dns4/router.local/tcp/80", "/ip4/224.0.0.1/tcp/1", "/ip4/172.32.0.1/tcp/1", "/ip4/10.0.0.1/tcp/1/p2p/12D3KooWGzxzKZYveHXtpG6AsrUJBcWxHBFS2HsEoGTxrMLvKXtf/p2p-circuit"] {
+        assert clean_addr(must_addr(bad).to_bytes(), id, near).is_none()
+    }
+    assert clean_addr(must_addr("/ip4/127.0.0.1/tcp/1").to_bytes(), id, .Lan { nets: [], loopback: true }).is_some()
+    let d = Dht.new(random_peer(mut seeded(49)), Config { lan_only: true }, [1; 32], 0, WALL)
+    d.set_addrs([addr_of(1), must_addr("/ip4/8.8.4.4/tcp/1"), must_addr("/ip4/8.8.8.8/tcp/1")])
+    assert d.addrs == [addr_of(1)] && !d.covers(ip_at("8.8.4.4:1"))
+    d.set_nets([Subnet { ip: ip_at("8.8.8.8:1"), prefix: 24 }])
+    d.set_addrs([addr_of(1), must_addr("/ip4/8.8.4.4/tcp/1"), must_addr("/ip4/8.8.8.8/tcp/1")])
+    assert d.addrs == [addr_of(1), must_addr("/ip4/8.8.8.8/tcp/1")] && d.covers(ip_at("8.8.8.1:1")) && d.covers(ip_at("127.0.0.1:1"))
+    // Twenty machines behind one router aren't one owner of many.
+    let rng = seeded(50)
+    for i in 0u64..20 { d.peer_identified(random_peer(mut rng), [must_addr("/ip4/8.8.8.$i/tcp/1")], true, .Some(ip_at("8.8.8.$i:1"))) }
+    assert d.table_len() >= 18
+}
+
+test "a peer that is left out is neither asked nor taken in, even if others name it" {
+    let p = a_pair(keeping())
+    let rng = seeded(51)
+    let all = some_contacts(mut rng, 2)
+    let (first, out) = (all[0].peer.clone(), all[1].peer.clone())
+    p.d.peer_identified(first, [addr_of(1)], true, near_by())
+    p.d.peer_identified(out, [addr_of(2)], true, near_by())
+    assert p.d.table_len() == 2
+    p.d.leave_out(out)
+    assert p.d.table_len() == 1
+    let q = p.d.start_find_closest(b"x")?
+    // The one that answers knows it without an address.
+    let answer = Message { kind: .FindNode, closer: [wire_peer(Contact { peer: out.clone(), addrs: [] }, .Connected)] }.encode()
+    while next_request(mut p.d) is .Some(r) {
+        assert r.1 == first
+        p.d.response(r.0, first, answer)
+    }
+    assert p.d.running() == 0 && p.d.table_len() == 1 && q > 0
+}
+
+test "keys announced together are kept as well, and wait for a table after a restart" {
+    let rng = seeded(43)
+    let d = Dht.new(random_peer(mut rng), keeping(), [1; 32], 0, WALL)
+    d.set_addrs([addr_of(1)])
+    assert d.announce([content(1), content(2)])? == 2
+    assert d.changes(10_000, WALL).list.len() == 2
+    d.stop_announcing([content(2), content(3)])
+    let gone = d.changes(10_000, WALL).list
+    assert gone == [Change { key: own_entry(ANNOUNCED, content(2)), value: .None }]
+    let kept: Map<Vec<u8>, Vec<u8>> = Map.new()
+    store_in(mut kept, all_of(d, WALL))
+    assert kept.len() == 1
+    // A wrong clock said that this one was announced in the future.
+    kept.insert(own_entry(ANNOUNCED, content(4)), number(2 * WALL))
+    let e = again_as(d, keeping(), 0, WALL + 10)
+    e.set_addrs([addr_of(1)])
+    assert taken_back(mut e, kept, WALL + 10) == 2 && taken_back(mut e, kept, WALL + 10) == 0
+    let had = e.announcements()
+    assert had.len() == 2 && had.contains(Announcement { key: content(1) }) && had.contains(Announcement { key: content(4), told_unix_s: WALL + 10 })
+    assert e.announcing().waiting == 1 && e.changes(10_000, WALL + 10).list.is_empty()
+    assert !e.restore(own_entry(ANNOUNCED, []), number(1), WALL) && !e.restore(own_entry(ANNOUNCED, content(5)), [], WALL)
+    // One peer isn't a network yet.
+    e.peer_identified(random_peer(mut rng), [addr_of(3)], true, near_by())
+    e.tick(SECOND)
+    while e.poll().is_some() {}
+    assert e.announcer.searches.is_empty()
+    e.tick(HOLD_NS + 2 * SECOND)
+    while e.poll().is_some() {}
+    assert e.announcer.searches.len() == 1
+}

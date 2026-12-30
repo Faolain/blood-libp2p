@@ -1,0 +1,153 @@
+/// IPNS records, as an application adds them to the DHT.
+///
+/// IPNS belongs to IPFS, not to libp2p, so `p2p.kad` has no rules for `/ipns/`. This is what a program that
+/// wants them gives to `p2p.kad.Config.validators`. It follows
+/// https://specs.ipfs.tech/ipns/ipns-record/, "Record Verification", and reads records only.
+namespace p2p.pubdht
+
+/// The most bytes a record may have
+priv const MAX_IPNS: u64 = 10_240
+
+/// The signed part of a record
+@derive(Eq, Show)
+pub struct IpnsRecord {
+    /// What the name points to, such as `/ipfs/CID`
+    pub value: Vec<u8>
+    pub sequence: u64
+    pub expires: Moment
+}
+
+/// A time of any four-digit year. Some records end thousands of years from now, which `std.time.Timestamp` can't say.
+@derive(Copy, Eq, Ord, Show)
+pub struct Moment {
+    /// Unix time, and the nanoseconds after it
+    pub seconds: i64
+    pub nanos: i64
+}
+
+/// The calendar repeats itself after so many years, and so many seconds.
+priv const CYCLE_YEARS: u64 = 400
+priv const CYCLE_SECONDS: i64 = 12_622_780_800
+
+pub fn Moment.parse(text: str) -> Option<Moment> {
+    if text.len() < 5 { return .None }
+    let year: u64 = 0
+    for i in 0..4 {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        year = year * 10 + (c - '0').to_u64()
+    }
+    // The same day in the 400 years from 1700, all of which a `Timestamp` can say
+    let cycles: i64 = (year / CYCLE_YEARS).to_i64() - 4
+    let near: u64 = 1600 + year % CYCLE_YEARS
+    if near < 1700 {
+        near += CYCLE_YEARS
+        cycles -= 1
+    }
+    let ns: i64 = (try std.time.parse_rfc3339("$near${text[4..]}")).ok()?.ns
+    let seconds = ns / 1_000_000_000
+    if seconds * 1_000_000_000 > ns { seconds -= 1 }
+    .Some(Moment { seconds: seconds + cycles * CYCLE_SECONDS, nanos: ns - seconds * 1_000_000_000 })
+}
+
+/// The fields of the outer Protobuf message
+priv struct Envelope {
+    value: Vec<u8> = []
+    signature_v1: Vec<u8> = []
+    validity_type: i32 = 0
+    validity: Vec<u8> = []
+    sequence: u64 = 0
+    ttl: u64 = 0
+    key: Vec<u8> = []
+    signature: Vec<u8> = []
+    data: Vec<u8> = []
+}
+
+priv fn read_envelope(raw: [u8]) -> Envelope fails { proto.Error } {
+    let r = proto.Reader.new(raw, proto.Options { max_message_bytes: MAX_IPNS, max_depth: 1, max_fields: 1000, discard_unknown: true })?
+    let e = Envelope {}
+    while r.next(raw)? is .Some(f) {
+        match f.number() {
+            1 => e.value = r.bytes(raw, f)?
+            2 => e.signature_v1 = r.bytes(raw, f)?
+            3 => e.validity_type = r.enum_i32(raw, f)?
+            4 => e.validity = r.bytes(raw, f)?
+            5 => e.sequence = r.uint64(raw, f)?
+            6 => e.ttl = r.uint64(raw, f)?
+            7 => e.key = r.bytes(raw, f)?
+            8 => e.signature = r.bytes(raw, f)?
+            9 => e.data = r.bytes(raw, f)?
+            _ => {}
+        }
+    }
+    e
+}
+
+priv fn bytes_field(doc: cbor.Doc, data: [u8], name: str) -> Option<Vec<u8>> {
+    let b = doc.as_bytes(doc.get_text(doc.root(), data, name)?, data)?
+    .Some(b.to_vec())
+}
+
+priv fn number_field(doc: cbor.Doc, data: [u8], name: str) -> Option<u64> { doc.as_u64(doc.get_text(doc.root(), data, name)?) }
+
+/// The signed fields. Older records repeat them outside, and then both have to agree.
+priv fn read_data(e: Envelope) -> Option<IpnsRecord> {
+    let doc = (try cbor.Doc.parse_with(e.data, cbor.Options { max_bytes: MAX_IPNS, max_depth: 16, reject_duplicate_keys: true })).ok()?
+    let value = bytes_field(doc, e.data, "Value")?
+    let validity = bytes_field(doc, e.data, "Validity")?
+    let kind = number_field(doc, e.data, "ValidityType")?
+    let sequence = number_field(doc, e.data, "Sequence")?
+    let ttl = number_field(doc, e.data, "TTL")
+    // The only kind there is: valid until a time
+    if kind != 0 { return .None }
+    if !e.signature_v1.is_empty() || !e.value.is_empty() {
+        if e.value != value || e.validity != validity || e.validity_type != 0 || e.sequence != sequence || ttl != .Some(e.ttl) { return .None }
+    }
+    let expires = Moment.parse((try std.text.from_utf8(validity)).ok()?)?
+    .Some(IpnsRecord { value, sequence, expires })
+}
+
+/// The key that `name`, the bytes of a peer ID, stands for: in the name itself, or in the record.
+priv fn key_for(name: [u8], e: Envelope) -> Option<p2p.peer.PublicKey> {
+    let id = (try p2p.peer.PeerId.from_bytes(name)).ok()?
+    if e.key.is_empty() { return id.public_key() }
+    let k = (try p2p.peer.PublicKey.from_proto(e.key)).ok()?
+    if k.peer_id() == id { .Some(k) } else { .None }
+}
+
+/// Reads the record for the routing key `/ipns/<peer ID bytes>`, if its signature is good. It may have expired.
+pub fn IpnsRecord.open(key: [u8], raw: [u8]) -> Option<IpnsRecord> {
+    let prefix: [u8] = b"/ipns/"
+    if key.len() <= prefix.len() || !std.bytes.eq(key[..prefix.len()], prefix) || raw.len() > MAX_IPNS { return .None }
+    let e = (try read_envelope(raw)).ok()?
+    if e.signature.is_empty() || e.data.is_empty() { return .None }
+    let k = key_for(key[prefix.len()..], e)?
+    let signed: Vec<u8> = b"ipns-signature:"
+    signed.push_bytes(e.data)
+    if !k.verify(signed, e.signature) { return .None }
+    read_data(e)
+}
+
+/// The routing key of a name, which is a peer ID
+pub fn ipns_key(name: p2p.peer.PeerId) -> Vec<u8> {
+    let out: Vec<u8> = b"/ipns/"
+    out.push_bytes(name.to_bytes())
+    out
+}
+
+priv fn check_ipns(key: [u8], value: [u8], unix_s: u64) -> bool {
+    let .Some(r) = IpnsRecord.open(key, value) else { return false }
+    r.expires.seconds >= 0 && r.expires.seconds.to_u64() >= unix_s
+}
+
+/// The higher sequence number wins, then the later end, then the greater bytes, as in go.
+priv fn better_ipns(key: [u8], old: [u8], new: [u8]) -> bool {
+    let .Some(b) = IpnsRecord.open(key, new) else { return false }
+    let .Some(a) = IpnsRecord.open(key, old) else { return true }
+    if a.sequence != b.sequence { return b.sequence > a.sequence }
+    if a.expires != b.expires { return b.expires > a.expires }
+    std.bytes.cmp(new, old) is .Greater
+}
+
+/// The rules for `/ipns/` records
+pub fn ipns_validator() -> p2p.kad.Validator { p2p.kad.Validator { name: "ipns", check: check_ipns, better: better_ipns } }

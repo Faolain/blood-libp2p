@@ -1,0 +1,17 @@
+/// What the router has counted, for a program with metrics of its own. [[Node.metrics]] is the ready-made way.
+namespace p2p.swarm
+
+pub struct GossipCounts {
+    pub all: p2p.gossipsub.Tally
+    pub topics: Vec<p2p.gossipsub.TopicState>
+    /// Of all connected peers, lowest first. Empty without scoring.
+    pub scores: Vec<f64>
+}
+
+/// From now on counts up to `most` topics that we subscribe to one by one.
+pub fn Node.count_gossip(mut n: Node, most: u64) { if !n.gossip.is_empty() { n.gossip[0].router.count_topics([], most) } }
+
+pub fn Node.gossip_counts(n: Node) -> Option<GossipCounts> {
+    if n.gossip.is_empty() { return .None }
+    .Some(GossipCounts { all: n.gossip[0].router.tally(), topics: n.gossip[0].router.topic_states(), scores: n.gossip[0].router.scores() })
+}

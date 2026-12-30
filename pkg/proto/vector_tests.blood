@@ -1,0 +1,111 @@
+/// Identify and circuit relay messages as go-libp2p and js-libp2p encode them, from
+/// interop/vectors/messages.json. rust-libp2p keeps its encoders private, so it isn't there.
+namespace p2p.proto.vectors
+
+/// The Ed25519 key of specs/peer-ids/peer-ids.md: seed, public key message and peer ID.
+priv const SEED: str = "7e0830617c4a7de83925dfb2694556b12936c477a0e1feb2e148ec9da60fee7d"
+priv const KEY: str = "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+priv const ID: str = "0024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+
+/// A peer record for the three addresses in `addrs`, sealed by that key.
+priv const RECORD: str = "0a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203011a6d0a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1080e2cfaa061a0a0a08047f000001060fa11a190a17290000000000000000000000000000000191020fa1cd031a160a14360b6578616d706c652e636f6d0601bbc003dd032a4033a4d64b24e3861039f946dccdccf0d3ca9c050a5da454b230ad43b067a714874b6012ac45a43899940e53190f864ef81f7ffc90789568a1d0b4f837aa7d9b0e"
+
+/// A voucher whose relay and peer are both that key, until 1800000000.
+priv const VOUCHER: str = "0a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203021a560a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e12260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1880a4a7da062a400e0150c02db93d3dd3a9a6a9780dd74dd8adfd24837c9262d756fd853b66f98a4a0623c0d05026031fd4143ad9ef0898c5f43b776429735f10fbd9ce43bd2d0c"
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn spec_key() -> p2p.peer.Keypair {
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut seed, unhex(SEED))
+    p2p.peer.Keypair.ed25519(seed)
+}
+
+priv fn raw_addr(text: str) -> Vec<u8> fails { p2p.multi.AddrError } { p2p.multi.Multiaddr.parse(text)?.to_bytes() }
+
+test "vectors: a whole identify message" {
+    let addrs: Vec<Vec<u8>> = [
+        raw_addr("/ip4/127.0.0.1/tcp/4001")?
+        raw_addr("/ip6/::1/udp/4001/quic-v1")?
+        raw_addr("/dns4/example.com/tcp/443/tls/ws")?
+    ]
+    let m = p2p.proto.identify.Message {
+        public_key: .Some(unhex(KEY))
+        listen_addrs: addrs.clone()
+        protocols: ["/ipfs/id/1.0.0", "/ipfs/ping/1.0.0"]
+        observed_addr: .Some(raw_addr("/ip4/1.2.3.4/tcp/5678")?)
+        protocol_version: .Some("interop/1.0.0")
+        agent_version: .Some("interop-vectors")
+        signed_peer_record: .Some(unhex(RECORD))
+    }
+    let key = "0a24$KEY"
+    let listen = "1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd03"
+    let protocols = "1a0e2f697066732f69642f312e302e301a102f697066732f70696e672f312e302e30"
+    let observed = "2208040102030406162e"
+    let versions = "2a0d696e7465726f702f312e302e30320f696e7465726f702d766563746f7273"
+    let record = "42db01$RECORD"
+    // go and we write the fields in the order of their numbers, js in its own. Protobuf allows both.
+    let go = "$key$listen$protocols$observed$versions$record"
+    let js = "$versions$key$listen$observed$protocols$record"
+    assert std.enc.hex_str(m.encode()) == go
+    for wire in [go, js] {
+        let got = p2p.proto.identify.Message {}
+        got.merge(unhex(wire))?
+        assert got == m
+        let info = got.check(spec_key().peer_id())?
+        assert info.certified && info.seq == 1_700_000_000
+        assert [a.to_bytes() for a in info.listen_addrs] == addrs
+    }
+}
+
+test "vectors: an identify message with protocols only" {
+    let raw = "1a102f697066732f70696e672f312e302e30"
+    let m = p2p.proto.identify.Message { protocols: ["/ipfs/ping/1.0.0"] }
+    assert std.enc.hex_str(m.encode()) == raw
+    let got = p2p.proto.identify.Message {}
+    got.merge(unhex(raw))?
+    assert got == m
+}
+
+priv fn check_hop(raw: str, m: p2p.proto.relay.Message) fails { p2p.proto.Error } {
+    assert p2p.proto.relay.Message.decode_hop(unhex(raw))? == m
+    assert std.enc.hex_str(m.encode_hop()) == raw
+}
+
+test "vectors: relay hop messages" {
+    let limit = p2p.proto.relay.Limit { duration_s: 120, data: 131_072 }
+    check_hop("0800", p2p.proto.relay.Message { kind: p2p.proto.relay.HOP_RESERVE })?
+    check_hop("080228c801", p2p.proto.relay.Message { kind: p2p.proto.relay.HOP_STATUS, status: .Some(200) })?
+    let info = p2p.proto.relay.ReservationInfo { expire_s: 1_800_000_000, addrs: [raw_addr("/ip4/127.0.0.1/tcp/4001")?], voucher: .Some(unhex(VOUCHER)) }
+    check_hop("08021ad7010880a4a7da061208047f000001060fa11ac401${VOUCHER}22060878108080082864", p2p.proto.relay.Message {
+        kind: p2p.proto.relay.HOP_STATUS
+        reservation: .Some(info)
+        limit: .Some(limit)
+        status: .Some(100)
+    })?
+    let connect = p2p.proto.relay.Message { kind: p2p.proto.relay.HOP_CONNECT, peer: .Some(unhex(ID)) }
+    // The address go and js put in the Peer message is optional; we neither use nor send one.
+    assert p2p.proto.relay.Message.decode_hop(unhex("080112320a26${ID}1208047f000001060fa1"))? == connect
+    assert std.enc.hex_str(connect.encode_hop()) == "080112280a26$ID"
+}
+
+test "vectors: relay stop messages" {
+    let connect = p2p.proto.relay.Message {
+        kind: p2p.proto.relay.STOP_CONNECT
+        peer: .Some(unhex(ID))
+        limit: .Some(p2p.proto.relay.Limit { duration_s: 120, data: 131_072 })
+    }
+    assert p2p.proto.relay.Message.decode_stop(unhex("080012320a26${ID}1208047f000001060fa11a06087810808008"))? == connect
+    assert std.enc.hex_str(connect.encode_stop()) == "080012280a26${ID}1a06087810808008"
+    let ok = p2p.proto.relay.Message { kind: p2p.proto.relay.STOP_STATUS, status: .Some(100) }
+    assert p2p.proto.relay.Message.decode_stop(unhex("08012064"))? == ok
+    assert std.enc.hex_str(ok.encode_stop()) == "08012064"
+}
+
+test "vectors: a reservation voucher" {
+    let key = spec_key()
+    assert std.enc.hex_str(key.public_key().to_proto()) == KEY && std.enc.hex_str(key.peer_id().to_bytes()) == ID
+    let v = p2p.proto.relay.Voucher { relay: key.peer_id(), peer: key.peer_id(), expire_s: 1_800_000_000 }
+    assert std.enc.hex_str(v.seal(key)?) == VOUCHER
+    assert p2p.proto.relay.Voucher.open(unhex(VOUCHER))? == v
+}

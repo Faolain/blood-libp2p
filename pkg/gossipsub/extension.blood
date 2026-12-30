@@ -1,0 +1,82 @@
+/// gossipsub 1.3: what a peer says about itself in the first message on a stream, and the test extension.
+namespace p2p.gossipsub
+
+/// Streams of one peer that are told apart. A peer has one, and more for a moment when it reconnects.
+priv const MAX_INBOUND: u64 = 16
+
+/// A stream that has had its first message, by the caller's name for it, and the extensions in that.
+@derive(Copy)
+priv struct Inbound {
+    stream: (u64, u64)
+    extensions: Extensions
+}
+
+priv fn Extensions.any(e: Extensions) -> bool { e.partial || e.test_extension }
+
+priv fn our_extensions(r: Router) -> Extensions { Extensions { partial: r.cfg.partial.is_some(), test_extension: r.cfg.test_extension } }
+
+/// Puts our extensions in the first message on a new stream. Without any we may leave them out.
+priv fn introduce(mut r: Router, i: u64) {
+    r.peers.rows[i].test_sent = false
+    let mine: Extensions = our_extensions(r)
+    if r.peers.rows[i].protocol != .V13 || !mine.any() { return }
+    r.peers.rows[i].out.extensions = .Some(mine)
+    show_test(mut r, i)
+}
+
+/// The peer closed a stream to us, or it was lost. What was said on it no longer holds.
+pub fn Router.stream_closed(mut r: Router, peer: p2p.peer.PeerId, stream: (u64, u64)) {
+    let i: u64 = peer_row(r, peer)
+    if i == NONE { return }
+    r.peers.rows[i].inbound.retain { x => x.stream != stream }
+    add_up(mut r, i)
+}
+
+/// rust-libp2p with two connections to us sends on two streams, but introduces itself on one. So the
+/// extensions of a peer are those of all its streams together.
+priv fn add_up(mut r: Router, i: u64) {
+    let all = Extensions {}
+    for x in r.peers.rows[i].inbound {
+        all.partial = all.partial || x.extensions.partial
+        all.test_extension = all.test_extension || x.extensions.test_extension
+    }
+    let had: bool = r.peers.rows[i].extensions.partial
+    r.peers.rows[i].extensions = all
+    if had && !all.partial { forget_partials_of(mut r, i) }
+}
+
+priv fn has_spoken(r: Router, h: u64, stream: (u64, u64)) -> bool {
+    r.peers.rows[row(r, h)].inbound.any { x => x.stream == stream }
+}
+
+/// The first message on a stream has come.
+priv fn on_first(mut r: Router, h: u64, stream: (u64, u64), has: Extensions) {
+    let i: u64 = row(r, h)
+    if r.peers.rows[i].inbound.len() >= MAX_INBOUND { let _ = try r.peers.rows[i].inbound.remove(0) }
+    r.peers.rows[i].inbound.push(Inbound { stream, extensions: has })
+    if !has.any() { return }
+    add_up(mut r, i)
+    show_test(mut r, i)
+}
+
+/// Extensions count only in the first message on a stream, and later ones are an offence (P7).
+priv fn on_extensions(mut r: Router, h: u64, stream: (u64, u64), sent: Option<Extensions>) {
+    if !has_spoken(r, h, stream) {
+        on_first(mut r, h, stream, sent ?? Extensions {})
+    } else if sent.is_some() {
+        score_penalty(mut r.score, h, 1)
+    }
+}
+
+/// Once both sides have named the test extension, each sends its message.
+priv fn show_test(mut r: Router, i: u64) {
+    if !r.cfg.test_extension || !r.peers.rows[i].extensions.test_extension || r.peers.rows[i].test_sent || r.peers.rows[i].protocol != .V13 { return }
+    r.peers.rows[i].test_sent = true
+    r.peers.rows[i].out.extra.push(Rpc { test_extension: true }.encode())
+}
+
+priv fn on_test(mut r: Router, h: u64) {
+    let i: u64 = row(r, h)
+    if !r.cfg.test_extension || !r.peers.rows[i].extensions.test_extension { return }
+    r.events.push_back(.TestExtension { peer: r.peers.rows[i].id.clone() })
+}

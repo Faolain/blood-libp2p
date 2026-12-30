@@ -1,0 +1,528 @@
+/// HTTP for the application: handlers by path, and requests to others, each on a stream or an HTTPS connection of its own. What a
+/// request or an answer is, and who may ask for what, is for [[p2p.http]] to say. Here its bytes find their way.
+namespace p2p.swarm
+
+pub struct HttpConfig {
+    pub limits: p2p.http.Limits = p2p.http.Limits {}
+    /// Requests that are being served at once, in all and for one peer. Beyond that, streams are reset.
+    pub requests: u64 = 256
+    pub per_peer: u64 = 32
+    /// Connections to our web server at once. For one IP address, `per_peer` holds.
+    pub web: u64 = 64
+    /// How long a login over HTTP lasts, in seconds
+    pub token_s: u64 = 3600
+    /// Host names of this node. Nobody can log in under another one, or a server that somebody else runs could pass on the logins of its own
+    /// clients. `*.` stands for any one label. On streams, our peer ID is a name as well.
+    pub names: Vec<str> = []
+}
+
+/// A request of ours
+pub struct HttpAsk {
+    pub method: str = "GET"
+    /// For the `Host` header. Empty for the peer ID on a stream, and the server's name over HTTPS, with its port unless there is a login.
+    pub host: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: p2p.http.Send = .None
+    /// Prove who we are, with the login of libp2p. On a stream, both sides know that already, and only some servers want it. What is written piece
+    /// by piece has to wait for [[HttpEvent.Writable]] then.
+    pub login: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct HttpId { priv raw: u64 }
+
+pub enum HttpEvent {
+    /// A peer asks for something of [[Node.http_serve]]. Answer with [[Node.http_answer]], before or after reading the body.
+    Asked { id: HttpId, request: p2p.http.Request }
+    /// The answer to a request of ours has begun. `server` is who gave it, if that is proven.
+    Answered { id: HttpId, status: u16, headers: Vec<(str, str)>, server: Option<p2p.peer.PeerId> }
+    /// There is something for [[Node.http_read]]. Comes again when a read has emptied the buffer and more arrives.
+    Readable(HttpId)
+    /// All of the body has been read. For a request of ours, that is the end.
+    Ended(HttpId)
+    /// Writing can begin after a login, or go on after a short [[Node.http_write]].
+    Writable(HttpId)
+    /// It came to nothing.
+    Failed { id: HttpId, why: p2p.http.Fault }
+}
+
+/// Logins that we keep for the next request. The oldest goes first.
+priv const MAX_TOKENS: u64 = 64
+
+priv struct Http {
+    cfg: HttpConfig
+    site: p2p.http.Site
+    calls: Vec<HttpCall>
+    tokens: Vec<HttpToken>
+}
+
+/// A login with one server under one name
+priv struct HttpToken { place: str, host: str, header: str }
+
+/// What carries a request
+@derive(Copy, Eq)
+priv enum Carrier { None, Stream(StreamId), Web(u64) }
+
+/// A server that we ask
+priv struct WebServer { host: str, port: u16, ip: Option<std.sys.IpAddr> }
+
+priv struct HttpCall {
+    id: u64
+    over: Carrier
+    x: p2p.http.Exchange
+    /// The application knows of it.
+    known: bool
+    /// Theirs: what the login adds to the answer
+    extra: Vec<(str, str)>
+    /// Ours: whose answer it will be, once that is proven
+    server: Option<p2p.peer.PeerId>
+    /// Ours, to a web server: where it is, and who it has to be
+    web: Option<WebServer>
+    expect: Option<p2p.peer.PeerId>
+    login: Option<HttpLogin>
+}
+
+@derive(Copy, Eq)
+priv enum LoginStep {
+    /// We hope that an old login will do.
+    Token
+    /// We have said who we are, and wait for the server to do the same.
+    Hello
+    Proof
+}
+
+/// All of a request that has to be sent more than once
+priv struct HttpLogin { step: LoginStep, client: p2p.httpauth.Client, ask: HttpAsk, target: str }
+
+/// Turns HTTP on, for requests of ours and for [[Node.http_serve]].
+pub fn Node.start_http(mut n: Node, move config: HttpConfig) {
+    if !n.http.is_empty() { return }
+    // All of a head has to fit in what a stream keeps.
+    config.limits.buffer = std.num.min(config.limits.buffer, n.cfg.limits.stream_buffer)
+    config.limits.head = std.num.min(config.limits.head, n.cfg.limits.stream_buffer - std.num.min(n.cfg.limits.stream_buffer, 4))
+    let site = p2p.http.Site.new(n.cfg.key, n.rng.next_seed(), config.token_s, config.names)
+    n.http.push(Http { cfg: config, site, calls: [], tokens: [] })
+    name_site(mut n)
+}
+
+/// Serves a protocol. Others find its path in our list at `/.well-known/libp2p/protocols`.
+pub fn Node.http_serve(mut n: Node, move mount: p2p.http.Mount) fails { Error } {
+    if n.http.is_empty() { fail .NoHttp }
+    n.http[0].site.mount(move mount) catch { e => fail .Http(e) }
+    changed(mut n)
+}
+
+/// Requests that are under way go on.
+pub fn Node.http_unserve(mut n: Node, protocol: str) {
+    if n.http.is_empty() { return }
+    n.http[0].site.unmount(protocol)
+    changed(mut n)
+}
+
+priv fn is_serving(n: Node) -> bool { !n.http.is_empty() && has_http() && n.http[0].site.is_open() }
+
+/// Sends a request to a peer that we are connected to. Its answer comes as events with this ID.
+pub fn Node.http_ask(mut n: Node, peer: p2p.peer.PeerId, target: str, move ask: HttpAsk) -> HttpId fails { Error } {
+    if n.http.is_empty() { fail .NoHttp }
+    if n.connections(peer).is_empty() { fail .NotConnected }
+    if ask.host.is_empty() { ask.host = peer.to_label() }
+    begin_ask(mut n, target, move ask, .None, .Some(peer.clone()))?
+}
+
+/// Sends a request to a [[p2p.http.Place]], which can be a web server too, by HTTPS. That needs `Config.web_roots`, and `Config.dns_servers`
+/// for one with a name. If the place names its peer, the server has to prove by a login that it is that peer.
+pub fn Node.http_ask_at(mut n: Node, place: p2p.http.Place, move ask: HttpAsk) -> HttpId fails { Error } {
+    if n.http.is_empty() { fail .NoHttp }
+    if !place.is_web() {
+        let .Some(peer) = place.peer() else { fail .BadAddress }
+        return n.http_ask(peer, place.target, move ask)?
+    }
+    if !is_https(place.addr) || n.down { fail .BadAddress }
+    let (.Some(host), .Some(port)) = (place.addr.host(), place.addr.port()) else { fail .BadAddress }
+    let (name, ip): (str, Option<std.sys.IpAddr>) = match host {
+        .Ip(at) => (at.text(), .Some(at))
+        .Name { name, .. } => (name.clone(), .None)
+    }
+    if place.addr.value_of(p2p.multi.P_SNI) is .Some(raw) { name = std.text.from_utf8(raw) catch { _ => fail .BadAddress } }
+    if place.peer().is_some() { ask.login = true }
+    // Go compares the host with the name in TLS, which has no port.
+    if ask.host.is_empty() { ask.host = if ask.login || port == 443 { name.clone() } else { "$name:$port" } }
+    begin_ask(mut n, place.target, move ask, .Some(WebServer { host: name, port, ip }), place.peer())?
+}
+
+/// Whether HTTP over TLS is what the address says
+priv fn is_https(a: p2p.multi.Multiaddr) -> bool { a.transport() is .Http && (a.has(p2p.multi.P_TLS) || a.has(p2p.multi.P_HTTPS)) }
+
+priv fn begin_ask(mut n: Node, target: str, move ask: HttpAsk, web: Option<WebServer>, expect: Option<p2p.peer.PeerId>) -> HttpId fails { Error } {
+    let id: u64 = next_id(mut n)
+    let login: Option<HttpLogin> = .None
+    if ask.login { login = .Some(HttpLogin { step: .Hello, client: p2p.httpauth.Client.new(ask.host, n.rng.next_seed()), ask: ask.clone(), target: target.clone() }) }
+    // Whether all of it can be sent, before anything is.
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let x: p2p.http.Exchange = p2p.http.Exchange.ask(n.http[0].cfg.limits, ask.method, target, ask.host, ask.headers, .None, mut scratch, n.now) catch { e => fail .Http(e) }
+    let server: Option<p2p.peer.PeerId> = if web.is_some() { .None } else { expect.clone() }
+    n.http[0].calls.push(HttpCall { id, over: .None, x, known: true, extra: [], server, web: web.clone(), expect: expect.clone(), login })
+    // A body that comes piece by piece can't be sent again if an old login has run out. And whoever takes an old login from us hasn't
+    // proven anything by that, so it doesn't do for a web server that has to be a certain peer.
+    if ask.login && !(ask.body is .Sized(_) | .Pieces) && !(web.is_some() && expect.is_some()) && token_for(n, n.http[0].calls.len() - 1).is_some() { set_step(mut n, n.http[0].calls.len() - 1, .Token) }
+    let sent: bool = if ask.login { send_login(mut n, id) } else { send_ask(mut n, id, ask, target, "") }
+    if !sent {
+        n.http[0].calls.retain { c => c.id != id }
+        fail .Limit
+    }
+    HttpId { raw: id }
+}
+
+/// Answers a request. After `.Sized` or `.Pieces` the body follows with [[Node.http_write]] and [[Node.http_finish]], and otherwise that is all.
+/// What of the request hasn't been read by the end of the answer is dropped.
+pub fn Node.http_answer(mut n: Node, id: HttpId, status: u16, headers: Vec<(str, str)>, move body: p2p.http.Send) fails { Error } {
+    let k: u64 = http_known(n, id)?
+    let all: Vec<(str, str)> = n.http[0].calls[k].extra.clone()
+    if !headers.any({ h => std.text.eq_ignore_ascii_case(h.0, "date") }) { all.push(("Date", p2p.http.http_date(n.unix_s))) }
+    for h in headers { all.push((h.0.clone(), h.1.clone())) }
+    let b: Lent = take_io(mut n, k)
+    let done: Result<(), p2p.http.Error> = try n.http[0].calls[k].x.answer(status, all, move body, mut b.tx)
+    give_io(mut n, k, move b)
+    if done is .Err(e) { fail .Http(e) }
+}
+
+/// Queues as much of `data` as there is room for, and answers how much. After a short write, `Writable` says when to go on.
+pub fn Node.http_write(mut n: Node, id: HttpId, data: [u8]) -> u64 fails { Error } {
+    let k: u64 = http_known(n, id)?
+    if n.http[0].calls[k].login is .Some(l) && l.step == .Hello { fail .NotReady }
+    let b: Lent = take_io(mut n, k)
+    let done: Result<u64, p2p.http.Error> = try n.http[0].calls[k].x.write(data, mut b.tx)
+    give_io(mut n, k, move b)
+    match done {
+        .Ok(count) => count
+        .Err(e) => fail .Http(e)
+    }
+}
+
+/// The body is written.
+pub fn Node.http_finish(mut n: Node, id: HttpId) fails { Error } {
+    let k: u64 = http_known(n, id)?
+    if n.http[0].calls[k].login is .Some(l) && l.step == .Hello { fail .NotReady }
+    let b: Lent = take_io(mut n, k)
+    let done: Result<(), p2p.http.Error> = try n.http[0].calls[k].x.finish(mut b.tx)
+    give_io(mut n, k, move b)
+    if done is .Err(e) { fail .Http(e) }
+}
+
+/// Moves up to `max` bytes of the other side's body to the end of `into`, and answers how many.
+pub fn Node.http_read(mut n: Node, id: HttpId, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Error } {
+    let k: u64 = http_known(n, id)?
+    let b: Lent = take_io(mut n, k)
+    let took: u64 = n.http[0].calls[k].x.read(mut b.rx, mut b.tx, mut into, max)
+    give_io(mut n, k, move b)
+    took
+}
+
+/// Drops a request or an answer at once. The other side sees that it isn't whole.
+pub fn Node.http_cancel(mut n: Node, id: HttpId) fails { Error } {
+    let k: u64 = http_known(n, id)?
+    end_call(mut n, n.http[0].calls[k].id, true)
+}
+
+priv fn http_known(n: Node, id: HttpId) -> u64 fails { Error } {
+    let .Some(k) = http_call(n, id.raw) else { fail .NoStream }
+    if !n.http[0].calls[k].known { fail .NoStream }
+    k
+}
+
+priv fn http_call(n: Node, id: u64) -> Option<u64> { if n.http.is_empty() { .None } else { n.http[0].calls.find_index({ c => c.id == id }) } }
+
+// Carriers
+
+/// The buffers of a call while an exchange works on them, and how much there was to send before
+priv struct Lent { rx: std.bytes.Bytes, tx: std.bytes.Bytes, had: u64 }
+
+/// Give them back at once, with [[give_io]].
+priv fn take_io(mut n: Node, k: u64) -> Lent {
+    let b = Lent { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), had: 0 }
+    if n.http[0].calls[k].over is .Stream(id) && stream_at(n, id) is .Some((c, s)) {
+        b.rx = std.mem.replace(mut n.conns[c].streams[s].io.rx, std.bytes.Bytes.new())
+        b.tx = std.mem.replace(mut n.conns[c].streams[s].io.tx, std.bytes.Bytes.new())
+        b.had = b.tx.len()
+    }
+    if n.http[0].calls[k].over is .Web(id) && web_at(n, id) is .Some(w) {
+        b.rx = std.mem.replace(mut n.webs[w].rx, std.bytes.Bytes.new())
+        b.tx = std.mem.replace(mut n.webs[w].tx, std.bytes.Bytes.new())
+    }
+    b
+}
+
+priv fn give_io(mut n: Node, k: u64, move b: Lent) {
+    if n.http[0].calls[k].over is .Stream(id) && stream_at(n, id) is .Some((c, s)) {
+        n.conns[c].grown += b.tx.len().saturating_sub(b.had)
+        n.conns[c].streams[s].io.rx = b.rx
+        n.conns[c].streams[s].io.tx = b.tx
+        wake_stream(mut n, c, s)
+    } else if n.http[0].calls[k].over is .Web(id) && web_at(n, id) is .Some(w) {
+        n.webs[w].rx = b.rx
+        n.webs[w].tx = b.tx
+        n.webs[w].stirred = true
+    }
+}
+
+/// Lets go of what carries a call: in order, or with a reset.
+priv fn leave(mut n: Node, over: Carrier, broken: bool) {
+    if over is .Web(id) { return leave_web(mut n, id, broken) }
+    if over is .Stream(id) && stream_at(n, id) is .Some((c, s)) {
+        if broken {
+            reset_stream(mut n, c, s)
+            wake(mut n, c)
+        } else {
+            abandon(mut n, c, s)
+            wake_stream(mut n, c, s)
+        }
+    }
+}
+
+priv fn end_call(mut n: Node, id: u64, broken: bool) {
+    let .Some(k) = http_call(n, id) else { return }
+    let over: Carrier = n.http[0].calls[k].over
+    n.http[0].calls.retain { c => c.id != id }
+    leave(mut n, over, broken)
+}
+
+// Streams
+
+/// Takes a stream with a request. `.None` if there are too many.
+priv fn http_accept(mut n: Node, c: u64, s: u64) -> Option<Handler> {
+    let serving: u64 = 0
+    for k in n.http[0].calls { if k.x.is_server() { serving += 1 } }
+    if serving >= n.http[0].cfg.requests { return .None }
+    let over: Carrier = .Stream(stream_id(n, c, s))
+    .Some(.Http(http_admit(mut n, over)))
+}
+
+/// Waits for a request.
+priv fn http_admit(mut n: Node, over: Carrier) -> u64 {
+    let id: u64 = next_id(mut n)
+    let x = p2p.http.Exchange.serve(n.http[0].cfg.limits, n.now)
+    n.http[0].calls.push(HttpCall { id, over, x, known: false, extra: [], server: .None, web: .None, expect: .None, login: .None })
+    id
+}
+
+/// A stream of a call has something new, or its time is up.
+priv fn http_stream(mut n: Node, c: u64, s: u64, id: u64) {
+    let .Some(k) = http_call(n, id) else { return reset_stream(mut n, c, s) }
+    if n.http[0].calls[k].over != .Stream(stream_id(n, c, s)) { return abandon(mut n, c, s) }
+    let ended: bool = n.conns[c].streams[s].io.ended
+    n.http[0].calls[k].x.receive(mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx, ended, n.now)
+    http_events(mut n, id)
+    let .Some(now) = http_call(n, id) else { return }
+    if n.http[0].calls[now].over != .Stream(stream_id(n, c, s)) { return }
+    n.conns[c].streams[s].io.deadline = n.http[0].calls[now].x.deadline()
+    if n.http[0].calls[now].x.is_said() { n.conns[c].streams[s].closing = true }
+}
+
+/// The stream of a call is gone.
+priv fn http_lost(mut n: Node, id: u64, stream: StreamId) {
+    let .Some(k) = http_call(n, id) else { return }
+    if n.http[0].calls[k].over != .Stream(stream) { return }
+    n.http[0].calls[k].over = .None
+    n.http[0].calls[k].x.lost()
+    http_events(mut n, id)
+}
+
+// Web servers and their clients
+
+/// The connection of a call has something new, or its time is up.
+priv fn http_web(mut n: Node, w: u64) {
+    let (id, job): (u64, u64) = (n.webs[w].id, n.webs[w].job)
+    let .Some(k) = http_call(n, job) else { return leave_web(mut n, id, true) }
+    if n.http[0].calls[k].over != .Web(id) { return leave_web(mut n, id, true) }
+    // Anybody on the way can cut a connection.
+    if n.webs[w].over && !n.webs[w].clean { if n.webs[w].inbound { n.http[0].calls[k].x.lost() } else { n.http[0].calls[k].x.cut() } }
+    n.http[0].calls[k].x.receive(mut n.webs[w].rx, mut n.webs[w].tx, n.webs[w].over, n.now)
+    http_events(mut n, job)
+}
+
+priv fn http_due(n: Node, job: u64) -> u64 { if http_call(n, job) is .Some(k) { n.http[0].calls[k].x.deadline() } else { std.u64.MAX } }
+
+/// No server, or none that we may trust
+priv fn http_unreached(mut n: Node, job: u64, untrusted: bool) { if http_call(n, job) is .Some(k) { fail_call(mut n, k, if untrusted { .Untrusted } else { .Closed }) } }
+
+/// Has the site know all of our names: a certificate of ours from AutoTLS is good for those below our peer ID.
+priv fn name_site(mut n: Node) {
+    if n.http.is_empty() { return }
+    let names: Vec<str> = n.http[0].cfg.names.clone()
+    if !n.autotls.is_empty() { names.push(n.autotls[0].names.clone()) }
+    n.http[0].site.set_names(names)
+}
+
+// Both sides
+
+/// Works through what an exchange has to say, and ends it if it is over.
+priv fn http_events(mut n: Node, id: u64) {
+    loop {
+        let .Some(k) = http_call(n, id) else { return }
+        let .Some(e) = n.http[0].calls[k].x.poll() else { break }
+        let known: bool = n.http[0].calls[k].known
+        match move e {
+            .Asked(r) => on_asked(mut n, k, r)
+            .Answered(a) => on_answered(mut n, k, a)
+            .Readable => if known { n.events.push_back(.Http(.Readable(HttpId { raw: id }))) }
+            .Ended => if known { n.events.push_back(.Http(.Ended(HttpId { raw: id }))) }
+            .Writable => if known { n.events.push_back(.Http(.Writable(HttpId { raw: id }))) }
+            .Failed(why) => if known { n.events.push_back(.Http(.Failed { id: HttpId { raw: id }, why })) }
+        }
+    }
+    let .Some(k) = http_call(n, id) else { return }
+    let broken: bool = n.http[0].calls[k].x.is_broken()
+    if broken || n.http[0].calls[k].x.is_over() { end_call(mut n, id, broken) }
+}
+
+priv fn on_asked(mut n: Node, k: u64, r: p2p.h1.Request) {
+    let link: Option<p2p.peer.PeerId> = .None
+    if n.http[0].calls[k].over is .Stream(id) { link = n.peer_of(id.conn) }
+    let dice: [u8; 32] = n.rng.next_seed()
+    let id = HttpId { raw: n.http[0].calls[k].id }
+    let route: p2p.http.Route = n.http[0].site.route(r, link, n.unix_s, dice)
+    let b: Lent = take_io(mut n, k)
+    match move route {
+        .Reply { status, headers, body } => {
+            headers.push(("Date", p2p.http.http_date(n.unix_s)))
+            // It can't fail: nobody has answered yet, and these headers are ours.
+            n.http[0].calls[k].x.answer(status, headers, .Whole(std.bytes.of_str(body)), mut b.tx) catch { _ => {} }
+        }
+        .Hand { request, max_body, headers } => if is_blocked(n, request.peer) { n.http[0].calls[k].x.refuse(403, mut b.tx) } else if (try n.http[0].calls[k].x.admit(max_body, mut b.tx)).is_err() { n.http[0].calls[k].x.refuse(413, mut b.tx) } else {
+            n.http[0].calls[k].extra = headers
+            n.http[0].calls[k].known = true
+            n.events.push_back(.Http(.Asked { id, request }))
+        }
+    }
+    give_io(mut n, k, move b)
+}
+
+// Requests of ours
+
+/// Sends a request on a stream of its own, in place of the one before if there was one.
+priv fn send_ask(mut n: Node, id: u64, ask: HttpAsk, target: str, authorization: str) -> bool {
+    let .Some(k) = http_call(n, id) else { return false }
+    let headers: Vec<(str, str)> = ask.headers.clone()
+    if !authorization.is_empty() { headers.push(("Authorization", authorization.clone())) }
+    let old: Carrier = std.mem.replace(mut n.http[0].calls[k].over, .None)
+    leave(mut n, old, false)
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    let .Ok(x) = try p2p.http.Exchange.ask(n.http[0].cfg.limits, ask.method, target, ask.host, headers, ask.body.clone(), mut head, n.now) else { return false }
+    if n.http[0].calls[k].web.clone() is .Some(place) {
+        n.http[0].calls[k].x = x
+        n.http[0].calls[k].over = .Web(open_web(mut n, .Http, id, place.host, place.port, place.ip, move head))
+        return true
+    }
+    let .Some(peer) = n.http[0].calls[k].expect.clone() else { return false }
+    let ids: Vec<ConnId> = n.connections(peer)
+    if ids.is_empty() { return false }
+    let c: u64 = ids[0].raw & SLOT_MASK
+    let .Some(s) = start_stream(mut n, c, [p2p.http.PROTOCOL], .Http(id)) else { return false }
+    n.conns[c].streams[s].io.tx.push_bytes(head)
+    n.http[0].calls[k].x = x
+    n.http[0].calls[k].over = .Stream(stream_id(n, c, s))
+    true
+}
+
+/// Where a login of this call is good
+priv fn token_place(n: Node, k: u64) -> str {
+    if n.http[0].calls[k].web is .Some(w) { return "https://${w.host}:${w.port}" }
+    if n.http[0].calls[k].expect is .Some(p) { p.to_text() } else { "" }
+}
+
+/// An old login that may still do
+priv fn token_for(n: Node, k: u64) -> Option<HttpToken> {
+    let (.Some(l), place): (Option<HttpLogin>, str) = (n.http[0].calls[k].login.clone(), token_place(n, k)) else { return .None }
+    for t in n.http[0].tokens { if t.place == place && t.host == l.ask.host { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn forget_token(mut n: Node, place: str, host: str) { n.http[0].tokens.retain { t => t.place != place || t.host != host } }
+
+priv fn set_step(mut n: Node, k: u64, step: LoginStep) {
+    let .Some(l) = n.http[0].calls[k].login.clone() else { return }
+    l.step = step
+    n.http[0].calls[k].login = .Some(l)
+}
+
+/// Takes the next step of a login.
+priv fn send_login(mut n: Node, id: u64) -> bool {
+    let .Some(k) = http_call(n, id) else { return false }
+    let .Some(l) = n.http[0].calls[k].login.clone() else { return false }
+    if l.step == .Token && token_for(n, k) is .Some(t) {
+        return send_ask(mut n, id, l.ask, l.target, t.header)
+    }
+    // The body has to wait until we know who the server is.
+    let first: HttpAsk = l.ask.clone()
+    first.body = .None
+    send_ask(mut n, id, first, l.target, l.client.hello(n.cfg.key))
+}
+
+priv fn fail_call(mut n: Node, k: u64, why: p2p.http.Fault) {
+    let id: u64 = n.http[0].calls[k].id
+    if n.http[0].calls[k].known { n.events.push_back(.Http(.Failed { id: HttpId { raw: id }, why })) }
+    end_call(mut n, id, true)
+}
+
+priv fn on_answered(mut n: Node, k: u64, a: p2p.h1.Answer) {
+    let id: u64 = n.http[0].calls[k].id
+    if n.http[0].calls[k].login.clone() is .Some(l) {
+        match l.step {
+            .Token => if a.status == 401 {
+                let place: str = token_place(n, k)
+                forget_token(mut n, place, l.ask.host)
+                set_step(mut n, k, .Hello)
+                if !send_login(mut n, id) { fail_call(mut n, k, .Closed) }
+                return
+            }
+            .Hello => if a.status == 401 { return on_challenge(mut n, k, l, a) } else if a.status < 300 && !(l.ask.body is .None) {
+                // It took our introduction for the request, which it wasn't.
+                return fail_call(mut n, k, .Refused)
+            } else if n.http[0].calls[k].expect.is_some() && n.http[0].calls[k].server is .None { return fail_call(mut n, k, .Unproven) }
+            .Proof => {
+                if a.status == 401 { return fail_call(mut n, k, .Refused) }
+                if !logged_in(mut n, k, l, a) { return fail_call(mut n, k, .Unproven) }
+            }
+        }
+    }
+    n.events.push_back(.Http(.Answered { id: HttpId { raw: id }, status: a.status, headers: a.headers.clone(), server: n.http[0].calls[k].server.clone() }))
+}
+
+/// The server has said who it is and wants to know the same of us.
+priv fn on_challenge(mut n: Node, k: u64, l: HttpLogin, a: p2p.h1.Answer) {
+    let id: u64 = n.http[0].calls[k].id
+    let next: HttpLogin = l.clone()
+    let why: p2p.http.Fault = .Refused
+    for h in a.headers {
+        if h.0 != "www-authenticate" || !p2p.httpauth.is_ours(h.1) { continue }
+        match (try next.client.answer(n.cfg.key, h.1)) {
+            .Err(e) => why = if e == .Unproven { .Unproven } else { .Refused }
+            .Ok(proof) => {
+                let expect: Option<p2p.peer.PeerId> = n.http[0].calls[k].expect.clone()
+                if expect.is_some() && next.client.claimed() != expect { return fail_call(mut n, k, .Unproven) }
+                next.step = .Proof
+                let (ask, target): (HttpAsk, str) = (next.ask.clone(), next.target.clone())
+                let later: bool = ask.body is .Sized(_) | .Pieces
+                n.http[0].calls[k].login = .Some(next)
+                if !send_ask(mut n, id, ask, target, proof) { return fail_call(mut n, k, .Closed) }
+                if later { n.events.push_back(.Http(.Writable(HttpId { raw: id }))) }
+                return
+            }
+        }
+    }
+    fail_call(mut n, k, why)
+}
+
+/// Checks what the server still has to prove, and keeps the login for the next time.
+priv fn logged_in(mut n: Node, k: u64, l: HttpLogin, a: p2p.h1.Answer) -> bool {
+    let c: p2p.httpauth.Client = l.client.clone()
+    if (try c.finish(n.cfg.key, p2p.h1.header(a.headers, "authentication-info") ?? "")).is_err() { return false }
+    let .Some(peer) = c.server() else { return false }
+    n.http[0].calls[k].server = .Some(peer)
+    if c.token().is_empty() { return true }
+    let place: str = token_place(n, k)
+    forget_token(mut n, place, l.ask.host)
+    if n.http[0].tokens.len() == MAX_TOKENS && (try n.http[0].tokens.remove(0)).is_err() { return true }
+    n.http[0].tokens.push(HttpToken { place, host: l.ask.host.clone(), header: c.token() })
+    true
+}

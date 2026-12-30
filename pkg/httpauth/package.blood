@@ -1,0 +1,10 @@
+/// `p2p.httpauth`: proving over HTTP which peer one is (specs/http/peer-id-auth.md), both sides. No sockets, clock or randomness
+/// of its own. `.Fs` is only passed on to `tls`, which declares it for its trust store.
+Package {
+    name: "p2p.httpauth"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,73 @@
+/// Bindings to `p2p_webrtc_shim.c`. Every operation is `priv`, so other packages reach native code only
+/// through [[Endpoint]] and [[Certificate]].
+namespace p2p.webrtc
+
+priv const RC_OK: i32 = 0
+priv const RC_DATA: i32 = 1
+priv const RC_CLOSED: i32 = -2
+
+/// The most a DTLS record carries, and the least room [[Native.conn_read]] wants.
+priv const PLAIN_MAX: u64 = 16_384
+priv const CERT_MAX: u64 = 16_384
+
+/// The native library. Wire `provide { p2p.webrtc.Native }` at the program's root or in a test.
+/// `shareable`: every context and connection has one owner.
+pub shareable extern service Native {
+    priv fn cert_new(
+        from_s: i64,
+        until_s: i64,
+        mut cert: [u8],
+        mut key: [u8],
+        mut cert_len: std.ffi.CSize,
+        mut key_len: std.ffi.CSize,
+    ) -> i32 = "p2p_webrtc_cert_new"
+
+    priv fn ctx_new(
+        cert: [u8],
+        key: [u8],
+        mtu: u32,
+        resend_us: u32,
+        dtls13: i32,
+    ) -> Option<std.ffi.MutPtr<u8>> = "p2p_webrtc_ctx_new"
+
+    priv fn ctx_dtls13(ctx: std.ffi.MutPtr<u8>) -> i32 = "p2p_webrtc_ctx_dtls13"
+
+    priv fn ctx_free(ctx: std.ffi.MutPtr<u8>) = "p2p_webrtc_ctx_free"
+
+    priv fn listen(
+        ctx: std.ffi.MutPtr<u8>,
+        datagram: [u8],
+        cookie: [u8],
+        mut out: [u8],
+        mut written: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "p2p_webrtc_listen"
+
+    priv fn conn_new(ctx: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "p2p_webrtc_conn_new"
+
+    priv fn conn_role(conn: std.ffi.MutPtr<u8>, client: i32) = "p2p_webrtc_conn_role"
+
+    priv fn conn_free(conn: std.ffi.MutPtr<u8>) = "p2p_webrtc_conn_free"
+
+    priv fn conn_read(
+        conn: std.ffi.MutPtr<u8>,
+        datagram: [u8],
+        mut out: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "p2p_webrtc_conn_read"
+
+    priv fn conn_write(conn: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "p2p_webrtc_conn_write"
+
+    priv fn conn_out(conn: std.ffi.MutPtr<u8>, mut out: [u8], mut written: std.ffi.CSize) -> i32 = "p2p_webrtc_conn_out"
+
+    priv fn conn_ready(conn: std.ffi.MutPtr<u8>) -> i32 = "p2p_webrtc_conn_ready"
+
+    priv fn conn_dtls(conn: std.ffi.MutPtr<u8>, mut group: [u8], mut written: std.ffi.CSize) -> i32 = "p2p_webrtc_conn_dtls"
+
+    priv fn conn_close(conn: std.ffi.MutPtr<u8>) = "p2p_webrtc_conn_close"
+
+    priv fn conn_wait(conn: std.ffi.MutPtr<u8>) -> u64 = "p2p_webrtc_conn_wait"
+
+    priv fn conn_timeout(conn: std.ffi.MutPtr<u8>) -> i32 = "p2p_webrtc_conn_timeout"
+
+    priv fn conn_cert(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "p2p_webrtc_conn_cert"
+}

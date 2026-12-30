@@ -1,0 +1,123 @@
+namespace p2p.webtransport
+
+const NOW: u64 = 1_800_000_000
+const DAY: u64 = 86_400
+
+fn seed(n: u8) -> [u8; 32] { [n; 32] }
+
+fn verdict(der: [u8], at: u64) -> Option<Error> {
+    let r: Result<(), Error> = try check_certificate(der, at)
+    r.err()
+}
+
+test "a certificate is valid for 14 days, and signs itself" {
+    let c = certificate_from(seed(1), NOW)
+    assert verdict(c.der(), NOW - 1) is .Some(.Expired)
+    assert verdict(c.der(), NOW) is .None
+    assert verdict(c.der(), NOW + 14 * DAY) is .None
+    assert verdict(c.der(), NOW + 14 * DAY + 1) is .Some(.Expired)
+    assert c.certhash().len() == 34
+    // The signature covers the first of the three parts.
+    let top = tls.DerReader.new(c.der)
+    let r = top.enter(top.next(c.der)?)?
+    let tbs = r.next(c.der)?
+    let _ = r.next(c.der)?
+    let sig = tls.der_bits(c.der, r.next(c.der)?)?
+    let public: [u8; 65] = [0; 65]
+    tls.p256_public_into(c.scalar, mut public[..])
+    let from = tbs.whole.off.to_u64()
+    let digest = std.crypto.sha256(c.der[from..from + tbs.whole.len.to_u64()])
+    assert tls.ecdsa_p256_sign(c.scalar, digest).view_of() == c.der[sig.bytes.off.to_u64()..c.der.len()]
+}
+
+test "certificates that browsers would refuse are refused" {
+    let scalar = certificate_from(seed(1), NOW).scalar
+    assert verdict(self_signed(scalar, NOW, NOW + 14 * DAY + 1), NOW) is .Some(.BadCertificate)
+    assert verdict(self_signed(scalar, NOW, NOW - 1), NOW) is .Some(.BadCertificate)
+    // Past 2050 dates have another form.
+    let late: u64 = 2_524_608_000
+    assert verdict(self_signed(scalar, late - DAY, late + DAY), late) is .None
+    // The key's algorithm changed to one under PKCS #1
+    let der = certificate_from(seed(1), NOW).der
+    // The OID of P-256 is as long as PKCS #1's arc, so it can take the place of the key's.
+    for i in 2..der.len() - 17 {
+        if der[i..i + 7] == OID_EC_KEY[..] {
+            for k in 0..8u64 { der[i + k] = OID_PKCS1[k] }
+            der[i - 1] = 17
+            break
+        }
+    }
+    assert verdict(der, NOW) is .Some(.BadCertificate)
+    assert verdict([], NOW) is .Some(.BadCertificate)
+}
+
+test "damaged certificates never trap" {
+    let der = certificate_from(seed(1), NOW).der
+    let refused: u64 = 0
+    for i in 0..der.len() {
+        for v in [0u8, 0x7f, 0x80, 0xff] {
+            let bad = der.clone()
+            bad[i] = v
+            if verdict(bad, NOW) is .Some(_) { refused += 1 }
+        }
+        assert verdict(der[0..i], NOW) is .Some(_)
+    }
+    assert refused > 100
+}
+
+test "certificates follow from the secret and the time" {
+    let a = Certificates.new(seed(1), NOW)
+    let b = Certificates.new(seed(1), NOW + 60)
+    assert a.advertised() == b.advertised() || a.until() < NOW + 60
+    assert Certificates.new(seed(2), NOW).advertised() != a.advertised()
+    assert a.valid().len() == 3 && a.advertised().len() == 2
+}
+
+test "an address stays good over a change, and every certificate is used well within its dates" {
+    let c = Certificates.new(seed(7), NOW)
+    let now = NOW
+    let changes: u64 = 0
+    while now < NOW + 100 * DAY {
+        let address = c.advertised()
+        let before = c.current().certhash()
+        // An hour wrong either way
+        assert verdict(c.current().der(), now - 3600) is .None
+        assert verdict(c.current().der(), now + 3600) is .None
+        now += 1800
+        if c.tick(now) {
+            changes += 1
+            assert now >= c.until() - PERIOD_S && now < c.until()
+            assert address[1] == c.current().certhash() && before == c.last.certhash()
+        }
+        for h in address { assert c.valid().contains(h) }
+    }
+    assert changes == 7
+    assert !c.tick(now)
+}
+
+test "a clock that is far off does no harm" {
+    for at in [0u64, 1, std.u64.MAX, CLOCK_MAX_S] {
+        let c = Certificates.new(seed(3), at)
+        let _ = c.tick(at)
+        assert c.current().der().len > 200
+        let _ = verdict(c.current().der(), at)
+    }
+}
+
+test "addresses" {
+    let hashes = Certificates.new(seed(1), NOW).advertised()
+    let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), 4001)
+    let a = listen_address(at, hashes)?
+    assert a.to_text().starts_with("/ip4/192.0.2.1/udp/4001/quic-v1/webtransport/certhash/uEi")
+    let .Some(t) = dial_target(a) else { assert false; return }
+    assert t.remote == at && t.certhashes == hashes && t.authority == "192.0.2.1:4001" && t.name == ""
+    assert t.hashes[0].view_of() == hashes[0][2..34]
+    // Without a SHA-256 hash there is nothing to check the certificate by.
+    for text in [
+        "/ip4/1.2.3.4/udp/1/quic-v1", "/ip4/1.2.3.4/udp/1/quic-v1/webtransport", "/ip4/1.2.3.4/udp/1/quic-v1/webtransport/certhash/uEgNmb28",
+        "/dns4/x.y/udp/1/quic-v1/webtransport/certhash/uEgNmb28",
+    ] { assert dial_target(p2p.multi.Multiaddr.parse(text)?) is .None }
+    let v6 = p2p.multi.Multiaddr.parse("/ip6/::1/udp/9/quic-v1/sni/x.example/webtransport")?.with(p2p.multi.P_CERTHASH, hashes[0])?
+    let .Some(n) = dial_target(v6) else { assert false; return }
+    assert n.name == "x.example" && n.authority == "x.example:9"
+}

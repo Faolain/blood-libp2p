@@ -1,0 +1,84 @@
+/// Floods of small frames, and whole sessions with changed bytes.
+namespace p2p.yamux
+
+/// Repeats what `make` writes for i = 0, 1, … up to 256 KiB and feeds it in reads of 64 KiB, polling after each.
+priv fn flood(left: u64, make: fn(u64, mut std.bytes.Bytes)) fails { Error } {
+    let s = listener(quiet())
+    let (wire, rx) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let i: u64 = 0
+    while wire.len() < 262_144 { make(i, mut wire); i += 1 }
+    let (at, said): (u64, u64) = (0, 0)
+    while at < wire.len() {
+        let end = std.num.min(at + 65_536, wire.len())
+        rx.push_bytes(wire.view_range(at, end))
+        at = end
+        let tx = std.bytes.Bytes.new()
+        s.receive(mut rx, mut tx)?
+        said += tx.len()
+        // A note is left for each frame at most.
+        assert s.notes.len() <= 65_536 / HEADER_LEN + 1
+        while s.poll() is .Some(_) {}
+        assert s.notes.is_empty() && s.slots.len() <= s.cfg.max_inbound
+        assert_sound(s)
+    }
+    assert said <= wire.len() && s.stream_count() == left
+}
+
+test "floods of small frames leave nothing behind and get no more back" {
+    let backlog = quiet().ack_backlog
+    flood(0, { i, mut w => w.push_bytes(frame(TYPE_PING, FLAG_SYN, 0, i.to_u32())) })?
+    flood(backlog, { i, mut w => w.push_bytes(frame(TYPE_WINDOW, FLAG_SYN, (i * 2 + 1).to_u32(), 0)) })?
+    flood(0, { i, mut w =>
+        w.push_bytes(frame(TYPE_WINDOW, FLAG_SYN, (i * 2 + 1).to_u32(), 0))
+        w.push_bytes(frame(TYPE_WINDOW, FLAG_RST, (i * 2 + 1).to_u32(), 0))
+    })?
+    flood(1, { i, mut w => w.push_bytes(frame(TYPE_DATA, if i == 0 { FLAG_SYN } else { 0 }, 1, 0)) })?
+    flood(1, { i, mut w => w.push_bytes(frame(TYPE_WINDOW, if i == 0 { FLAG_SYN } else { 0 }, 1, 0)) })?
+}
+
+/// Two applications that ignore what goes wrong, over a pipe that changes some bytes.
+test "changed traffic of whole sessions never traps, breaks the accounting or leaves a deadline behind" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let cfg = Config { max_inbound: 6, ack_backlog: 5, keepalive_ns: 5_000, ping_timeout_ns: if rng.below(2) == 0 { 0 } else { 40_000 }, max_frame: 500 }
+    let ends: Vec<Session> = [Session.new(.Dialer, cfg), Session.new(.Listener, cfg)]
+    let rx: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let tx: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let live: Vec<Vec<u32>> = [[], []]
+    let now: u64 = 0
+    let rate = 20 + rng.below(400)
+    for _ in 0u64..1500 {
+        let i = rng.below(2)
+        now += rng.below(1500)
+        if (try ends[i].tick(now, mut tx[i])).is_ok() {
+            if ends[i].deadline() is .Some(d) { assert d > now }
+        }
+        let k = std.num.min(tx[1 - i].len(), 1 + rng.below(900))
+        let start = rx[i].len()
+        rx[i].push_bytes(tx[1 - i].view_range(0, k))
+        tx[1 - i].consume(k)
+        // Change a byte of a header when there is one at the front, else anywhere.
+        if k > 0 && rng.below(rate) == 0 {
+            let at = start + (if rng.below(2) == 0 { rng.below(std.num.min(k, 12)) } else { rng.below(k) })
+            rx[i].set(at, rx[i].byte(at) ^ (1u8 << rng.below(8).to_u8()))
+        }
+        let was = ends[i].dead
+        let r = try ends[i].receive(mut rx[i], mut tx[i])
+        if !ends[i].dead { assert_sound(ends[i]) }
+        assert ends[i].inbound <= 6
+        if r.is_err() && !was { assert ends[i].dead && rx[i].is_empty() }
+        while ends[i].poll() is .Some(e) { if e is .Opened(id) { live[i].push(id) } }
+        if rng.below(4) == 0 { if (try ends[i].open(mut tx[i])) is .Ok(id) { live[i].push(id) } }
+        if !live[i].is_empty() {
+            let id = live[i][rng.below(live[i].len())]
+            let into = std.bytes.Bytes.new()
+            match rng.below(12) {
+                0 => { let _ = try ends[i].reset(id, mut tx[i]) }
+                1 => { let _ = try ends[i].close_write(id, mut tx[i]) }
+                2 | 3 | 4 | 5 => { let _ = try ends[i].read(id, mut into, 1 + rng.below(3000), mut tx[i]) }
+                _ => { let _ = try ends[i].write(id, std.rand.stream_bytes(rng.next(), rng.below(2000)), mut tx[i]) }
+            }
+        }
+        if !ends[i].dead { assert_sound(ends[i]) }
+        assert ends[i].notes.len() < 2000
+    }
+}

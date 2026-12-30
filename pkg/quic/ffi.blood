@@ -1,0 +1,331 @@
+/// Bindings to `p2p_quic_shim.c`. Adapted from `ffi.blood` of Anomaly's `quic` (see the shim for the
+/// commit and `LICENSE.anomaly` for the licence). Every operation is `priv`, so other packages reach
+/// native code only through [[Endpoint]].
+namespace p2p.quic
+
+priv const RC_OK: i32 = 0
+priv const RC_INVALID_ARG: i32 = -1
+priv const RC_STREAM_NOT_FOUND: i32 = -6
+priv const RC_STREAM_LIMIT: i32 = -7
+priv const RC_STREAM_STATE: i32 = -8
+priv const RC_DRAINING: i32 = -12
+priv const RC_IDLE_CLOSE: i32 = -13
+priv const RC_HANDSHAKE_TIMEOUT: i32 = -14
+priv const RC_VERSION_NEG: i32 = -16
+priv const RC_DROP_CONN: i32 = -17
+priv const RC_DISCARD: i32 = -19
+priv const RC_RETRY: i32 = -20
+priv const RC_TOKEN: i32 = -21
+priv const RC_WOULD_BLOCK: i32 = -10
+priv const RC_INVALID_STATE: i32 = -5
+priv const RC_DATAGRAM_SIZE: i32 = -22
+
+priv const EV_CONNECTED: u32 = 1
+priv const EV_OPENED: u32 = 2
+priv const EV_READABLE: u32 = 3
+priv const EV_WRITABLE: u32 = 4
+priv const EV_RESET: u32 = 5
+priv const EV_STOP_SENDING: u32 = 6
+priv const EV_DATAGRAMS: u32 = 7
+priv const EV_DATAGRAM_LOST: u32 = 8
+
+/// The longest connection ID, and the stride of [[Native.conn_scids]].
+priv const CID_MAX: u64 = 20
+
+@derive(Copy)
+@repr(C)
+priv struct RawAddr {
+    ip: [u8; 16]
+    scope_id: u32
+    port: u16
+    /// 4 or 6.
+    family: u8
+    pad: u8
+}
+
+@repr(C)
+priv struct RawConfig {
+    max_idle_timeout_ns: u64
+    initial_max_data: u64
+    initial_max_stream_data_bidi_local: u64
+    initial_max_stream_data_bidi_remote: u64
+    initial_max_streams_bidi: u64
+    max_udp_payload_size: u64
+    keep_alive_ns: u64
+    handshake_timeout_ns: u64
+    max_window: u64
+    max_stream_window: u64
+    send_buffer: u64
+    congestion: u64
+    datagrams: u64
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawInfo {
+    smoothed_rtt_ns: u64
+    pto_ns: u64
+    streams_bidi_left: u64
+    tracked_streams: u64
+    close_code: u64
+    close_is_app: u32
+    scids_changed: u32
+    peer_cert_len: u32
+    web: u32
+    packets_sent: u64
+    bytes_sent: u64
+    packets_received: u64
+    bytes_received: u64
+    packets_lost: u64
+    bytes_lost: u64
+    unsent: u64
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawRoute {
+    dcid: [u8; 20]
+    dcid_len: u32
+    kind: u32
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawEvent {
+    kind: u32
+    extra: u32
+    stream_id: i64
+    code: u64
+}
+
+/// The native library. Wire `provide { p2p.quic.Native }` at the program's root or in a test.
+/// `shareable`: a TLS context never changes and a connection has one owner.
+pub shareable extern service Native {
+    priv fn tls_new(
+        certs: [u8],
+        key_der: [u8],
+        alpn_wire: [u8],
+        web: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "p2p_quic_tls_new"
+
+    priv fn tls_free(tls: std.ffi.MutPtr<u8>) = "p2p_quic_tls_free"
+
+    priv fn route(datagram: [u8], mut out: RawRoute) -> i32 = "p2p_quic_route"
+
+    priv fn write_version_neg(
+        datagram: [u8],
+        mut out: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "p2p_quic_write_version_neg"
+
+    priv fn initial_check(
+        secret: [u8],
+        datagram: [u8],
+        remote: RawAddr,
+        now_ns: u64,
+    ) -> i32 = "p2p_quic_initial_check"
+
+    priv fn initial_reply(
+        secret: [u8],
+        datagram: [u8],
+        remote: RawAddr,
+        close_code: u64,
+        now_ns: u64,
+        mut out: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "p2p_quic_initial_reply"
+
+    priv fn conn_client_new(
+        tls: std.ffi.MutPtr<u8>,
+        local: RawAddr,
+        remote: RawAddr,
+        cfg: RawConfig,
+        now_ns: u64,
+        web: u32,
+        name: [u8],
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "p2p_quic_conn_client_new"
+
+    priv fn conn_server_new(
+        tls: std.ffi.MutPtr<u8>,
+        web_tls: Option<std.ffi.MutPtr<u8>>,
+        secret: [u8],
+        datagram: [u8],
+        local: RawAddr,
+        remote: RawAddr,
+        cfg: RawConfig,
+        now_ns: u64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "p2p_quic_conn_server_new"
+
+    priv fn conn_free(conn: std.ffi.MutPtr<u8>) = "p2p_quic_conn_free"
+
+    priv fn alike(data: [u8], size: std.ffi.CSize) -> std.ffi.CSize = "p2p_quic_alike"
+
+    priv fn conn_read_train(
+        conn: std.ffi.MutPtr<u8>,
+        data: [u8],
+        size: std.ffi.CSize,
+        local: RawAddr,
+        remote: RawAddr,
+        now_ns: u64,
+        mut read: std.ffi.CSize,
+        mut fine: u32,
+    ) -> i32 = "p2p_quic_conn_read_train"
+
+    priv fn conn_write_pkt(
+        conn: std.ffi.MutPtr<u8>,
+        mut out: [u8],
+        now_ns: u64,
+        mut written: std.ffi.CSize,
+        mut local: RawAddr,
+        mut remote: RawAddr,
+    ) -> i32 = "p2p_quic_conn_write_pkt"
+
+    priv fn conn_write_train(
+        conn: std.ffi.MutPtr<u8>,
+        mut out: [u8],
+        first_cap: std.ffi.CSize,
+        most: std.ffi.CSize,
+        now_ns: u64,
+        mut written: std.ffi.CSize,
+        mut size: std.ffi.CSize,
+        mut local: RawAddr,
+        mut remote: RawAddr,
+    ) -> i32 = "p2p_quic_conn_write_train"
+
+    priv fn conn_held(conn: std.ffi.MutPtr<u8>, id: i64) -> u64 = "p2p_quic_conn_held"
+
+    priv fn conn_unsent(conn: std.ffi.MutPtr<u8>) -> u64 = "p2p_quic_conn_unsent"
+
+    priv fn conn_expiry(conn: std.ffi.MutPtr<u8>) -> u64 = "p2p_quic_conn_expiry"
+
+    priv fn conn_handle_expiry(conn: std.ffi.MutPtr<u8>, now_ns: u64) -> i32 = "p2p_quic_conn_handle_expiry"
+
+    priv fn conn_close(
+        conn: std.ffi.MutPtr<u8>,
+        app_code: u64,
+        mut out: [u8],
+        now_ns: u64,
+        mut written: std.ffi.CSize,
+    ) -> i32 = "p2p_quic_conn_close"
+
+    priv fn conn_abort(
+        conn: std.ffi.MutPtr<u8>,
+        alert: u32,
+        mut out: [u8],
+        now_ns: u64,
+        mut written: std.ffi.CSize,
+        mut code: u64,
+    ) -> i32 = "p2p_quic_conn_abort"
+
+    priv fn conn_info(conn: std.ffi.MutPtr<u8>, mut out: RawInfo) = "p2p_quic_conn_info"
+
+    priv fn conn_peer_cert(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "p2p_quic_conn_peer_cert"
+
+    priv fn conn_accept_peer(conn: std.ffi.MutPtr<u8>) = "p2p_quic_conn_accept_peer"
+
+    priv fn conn_web_known(conn: std.ffi.MutPtr<u8>) = "p2p_quic_conn_web_known"
+
+    priv fn conn_path(
+        conn: std.ffi.MutPtr<u8>,
+        mut local: RawAddr,
+        mut remote: RawAddr,
+    ) -> i32 = "p2p_quic_conn_path"
+
+    priv fn conn_scids(
+        conn: std.ffi.MutPtr<u8>,
+        @ptr mut out: [u8],
+        max: std.ffi.CSize,
+        @ptr mut lens: [u8],
+    ) -> std.ffi.CSize = "p2p_quic_conn_scids"
+
+    priv fn conn_reset_tokens(conn: std.ffi.MutPtr<u8>, @ptr mut out: [u8], max: std.ffi.CSize) -> std.ffi.CSize = "p2p_quic_conn_reset_tokens"
+
+    priv fn conn_next_event(conn: std.ffi.MutPtr<u8>, mut out: RawEvent) -> i32 = "p2p_quic_conn_next_event"
+
+    priv fn stream_open(conn: std.ffi.MutPtr<u8>, uni: u32, mut stream_id: i64) -> i32 = "p2p_quic_stream_open"
+
+    // For tests
+    priv fn tls_offer(tls: std.ffi.MutPtr<u8>, rust: u32) -> i32 = "p2p_quic_tls_offer"
+    priv fn leave_error() = "p2p_quic_leave_error"
+    priv fn conn_cipher(conn: std.ffi.MutPtr<u8>) -> u32 = "p2p_quic_conn_cipher"
+
+    priv fn conn_limit_send(conn: std.ffi.MutPtr<u8>, most: u64) = "p2p_quic_conn_limit_send"
+
+    priv fn stream_write(
+        conn: std.ffi.MutPtr<u8>,
+        stream_id: i64,
+        data: [u8],
+        fin: u32,
+        mut written: std.ffi.CSize,
+    ) -> i32 = "p2p_quic_stream_write"
+
+    priv fn stream_readable(
+        conn: std.ffi.MutPtr<u8>,
+        stream_id: i64,
+        mut waiting: std.ffi.CSize,
+        mut fin: u32,
+    ) -> i32 = "p2p_quic_stream_readable"
+
+    priv fn stream_read(
+        conn: std.ffi.MutPtr<u8>,
+        stream_id: i64,
+        mut out: [u8],
+        mut taken: std.ffi.CSize,
+        mut fin: u32,
+    ) -> i32 = "p2p_quic_stream_read"
+
+    priv fn stream_reset(conn: std.ffi.MutPtr<u8>, stream_id: i64, code: u64) -> i32 = "p2p_quic_stream_reset"
+
+    priv fn datagram_room(conn: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "p2p_quic_datagram_room"
+
+    priv fn datagram_send(conn: std.ffi.MutPtr<u8>, data: [u8], mut id: u64) -> i32 = "p2p_quic_datagram_send"
+
+    priv fn datagram_waiting(conn: std.ffi.MutPtr<u8>) -> i64 = "p2p_quic_datagram_waiting"
+
+    priv fn datagram_take(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "p2p_quic_datagram_take"
+
+    priv fn datagram_dropped(conn: std.ffi.MutPtr<u8>) -> u64 = "p2p_quic_datagram_dropped"
+}
+
+priv fn raw_addr_zero() -> RawAddr { RawAddr { ip: [0; 16], scope_id: 0, port: 0, family: 0, pad: 0 } }
+
+priv fn raw_addr_of(addr: std.sys.SocketAddr) -> RawAddr {
+    match addr {
+        .V4 { ip, port } => {
+            let octets = ip.octets()
+            let raw: [u8; 16] = [0; 16]
+            for i in 0..4 { raw[i] = octets[i] }
+            RawAddr { ip: raw, scope_id: 0, port, family: 4, pad: 0 }
+        }
+        .V6 { ip, port, scope_id } => RawAddr { ip: ip.octets(), scope_id, port, family: 6, pad: 0 }
+    }
+}
+
+priv fn socket_addr_of(r: RawAddr) -> Option<std.sys.SocketAddr> {
+    if r.family == 4 {
+        let ip = std.sys.Ipv4Addr.from_octets([r.ip[0], r.ip[1], r.ip[2], r.ip[3]])
+        return .Some(std.sys.SocketAddr.v4(ip, r.port))
+    }
+    if r.family == 6 { return .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(r.ip), r.port, r.scope_id)) }
+    .None
+}
+
+priv fn raw_info(conn: std.ffi.MutPtr<u8>) -> RawInfo needs { Native } {
+    let info = RawInfo {
+        smoothed_rtt_ns: 0, pto_ns: 0, streams_bidi_left: 0, tracked_streams: 0,
+        close_code: 0, close_is_app: 0, scids_changed: 0, peer_cert_len: 0, web: 0,
+        packets_sent: 0, bytes_sent: 0, packets_received: 0, bytes_received: 0, packets_lost: 0, bytes_lost: 0, unsent: 0
+    }
+    Native.conn_info(conn, mut info)
+    info
+}
+
+priv fn native_text(buf: [u8], len: std.ffi.CSize) -> str {
+    std.text.from_utf8_lossy(buf[0..std.num.min(len.to_u64(), buf.len())])
+}

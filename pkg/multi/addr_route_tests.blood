@@ -1,0 +1,94 @@
+namespace p2p.multi
+
+priv const RELAY: str = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"
+priv const TARGET: str = "QmVT6GYwjeeAF5TR485Yc58S3xRF5EFsZ5YAF4VcP3URHt"
+
+priv fn addr(text: str) -> Multiaddr { (try Multiaddr.parse(text)).ok() ?? Multiaddr.empty() }
+
+test "route: encapsulate and decapsulate, as specs/addressing describes" {
+    let ws: Multiaddr = addr("/ip4/198.51.100.0/tcp/1234/ws")
+    assert addr("/ip4/198.51.100.0").encapsulate(addr("/tcp/42")) == addr("/ip4/198.51.100.0/tcp/42")
+    assert ws.decapsulate(addr("/ws")) == addr("/ip4/198.51.100.0/tcp/1234")
+    assert ws.decapsulate(addr("/tcp/1234/ws")) == addr("/ip4/198.51.100.0")
+    assert ws.decapsulate(addr("/tcp/1234")) == addr("/ip4/198.51.100.0")
+    assert ws.decapsulate(addr("/tcp/1")) == ws && ws.decapsulate(Multiaddr.empty()) == ws
+    assert ws.decapsulate(ws).is_empty() && ws.decapsulate(ws).to_text() == "/"
+    let twice: Multiaddr = addr("/tcp/1/ws/tcp/1/ws")
+    assert twice.decapsulate(addr("/tcp/1")) == addr("/tcp/1/ws")
+    assert twice.decapsulate_code(P_WS) == addr("/tcp/1/ws/tcp/1")
+    // The port bytes 0x0604 read as the start of "/tcp"; only whole components count.
+    assert addr("/ip4/6.0.80.1/tcp/1").decapsulate(addr("/tcp/80")) == addr("/ip4/6.0.80.1/tcp/1")
+}
+
+test "route: peers and relays" {
+    let full: Multiaddr = addr("/ip4/192.0.2.0/tcp/5002/p2p/$RELAY/p2p-circuit/p2p/$TARGET")
+    assert full.peer_id_bytes() == .Some(base58_decode(TARGET)?)
+    let .Some(c) = full.split_circuit() else { fail std.NotFound {} }
+    assert c.relay == addr("/ip4/192.0.2.0/tcp/5002/p2p/$RELAY") && c.target == addr("/p2p/$TARGET")
+    assert c.relay.peer_id_bytes() == .Some(base58_decode(RELAY)?)
+    assert addr("/ip4/1.2.3.4/tcp/1/p2p/$RELAY/p2p-circuit").peer_id_bytes().is_none()
+    let (bare, id): (Multiaddr, Option<Vec<u8>>) = c.relay.split_peer()
+    assert bare == addr("/ip4/192.0.2.0/tcp/5002") && id.is_some()
+    assert bare.with_peer(base58_decode(RELAY)?)? == c.relay
+    assert (try bare.with_peer([1, 2, 3])).is_err()
+    assert bare.split_circuit().is_none() && bare.split_peer().1.is_none()
+}
+
+test "route: host and port" {
+    let a: Multiaddr = addr("/ip6zone/eth0/ip6/fe80::1/tcp/4001/ws")
+    assert a.port() == .Some(4001)
+    assert a.ip() == .Some(.V6(std.sys.Ipv6Addr.parse("fe80::1")?))
+    assert a.value_of(P_IP6ZONE) == .Some(b"eth0"[..].to_vec())
+    let b: Multiaddr = addr("/ip4/1.2.3.4/udp/65535/quic-v1")
+    assert b.port() == .Some(65535)
+    assert b.socket_addr() == .Some(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("1.2.3.4")?), 65535))
+    let d: Multiaddr = addr("/dns4/example.com/tcp/80")
+    assert d.host() == .Some(.Name { kind: .V4, name: "example.com" }) && d.ip().is_none() && d.port() == .Some(80)
+    assert d.socket_addr().is_none()
+    assert addr("/ip4/1.2.3.4").port().is_none() && addr("/memory/1").host().is_none()
+    let ip: std.sys.IpAddr = std.sys.IpAddr.parse("::1")?
+    assert Multiaddr.from_ip(ip).with_tcp(80).to_text() == "/ip6/::1/tcp/80"
+    assert Multiaddr.from_ip(std.sys.IpAddr.parse("9.8.7.6")?).with_udp(7).with(P_QUIC_V1, [])?.to_text()
+        == "/ip4/9.8.7.6/udp/7/quic-v1"
+}
+
+test "route: transports" {
+    let want: Vec<(str, Transport)> = [
+        ("/ip4/1.2.3.4/tcp/1", .Tcp),
+        ("/ip4/1.2.3.4/tcp/1/p2p/$RELAY", .Tcp),
+        ("/ip6zone/en0/ip6/fe80::1/tcp/1", .Tcp),
+        ("/dns/x.y/tcp/1", .Tcp),
+        ("/ip4/1.2.3.4/tcp/1/ws", .Ws),
+        ("/ip4/1.2.3.4/tcp/1/wss", .Wss),
+        ("/ip4/1.2.3.4/tcp/1/tls/ws", .Wss),
+        ("/ip4/1.2.3.4/tcp/1/tls/sni/x.y/ws", .Wss),
+        ("/ip4/127.0.0.1/tcp/0/sni/localhost/tls/ws", .Wss),
+        ("/ip4/127.0.0.1/tcp/0/http", .Http),
+        ("/dns/x.y/tcp/443/tls/http/http-path/a", .Http),
+        ("/ip4/1.2.3.4/udp/1/quic", .QuicDraft),
+        ("/ip4/1.2.3.4/udp/1/quic-v1", .QuicV1),
+        ("/ip4/1.2.3.4/udp/1/quic-v1/webtransport", .WebTransport),
+        ("/ip4/1.2.3.4/udp/1/quic-v1/sni/x.y/webtransport/certhash/uEgNmb28/certhash/uEgNmb28/p2p/$RELAY", .WebTransport),
+        ("/ip4/1.2.3.4/udp/1/webrtc-direct/certhash/uEgNmb28", .WebRtcDirect),
+        ("/ip4/1.2.3.4/tcp/1/p2p/$RELAY/p2p-circuit/p2p/$TARGET", .Circuit),
+        ("/ip4/1.2.3.4/udp/1/quic-v1/p2p-circuit", .Circuit),
+        ("/ip4/1.2.3.4/tcp/1/ws/p2p/$RELAY/p2p-circuit/webrtc/p2p/$TARGET", .WebRtc),
+        ("/dnsaddr/x.y/p2p/$TARGET", .DnsAddr),
+        ("/memory/1", .Memory),
+        ("/unix/a", .Unix),
+        ("/ip4/1.2.3.4", .Unknown),
+        ("/ip4/1.2.3.4/udp/1", .Unknown),
+        ("/tcp/1", .Unknown),
+        ("/p2p/$TARGET", .Unknown),
+        ("/ip4/1.2.3.4/tcp/1/tls", .Unknown),
+        ("/ip4/1.2.3.4/tcp/1/sni/x.y/ws", .Unknown),
+        ("/ip4/1.2.3.4/tcp/1/tls/tls/ws", .Unknown),
+        ("/ip4/1.2.3.4/tcp/1/ws/ws", .Unknown),
+        ("/ip4/1.2.3.4/udp/1/ws", .Unknown),
+        ("/ip4/1.2.3.4/tcp/1/quic-v1", .Unknown),
+        ("/ip4/1.2.3.4/udp/1/quic-v1/webrtc-direct", .Unknown),
+        ("/ip4/1.2.3.4/ip4/1.2.3.4/tcp/1", .Unknown),
+    ]
+    for w in want { assert addr(w.0).transport() == w.1 }
+    assert Multiaddr.empty().transport() == .Unknown
+}

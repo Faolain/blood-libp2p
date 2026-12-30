@@ -1,0 +1,307 @@
+/// The multiaddr protocol table, and each protocol's value in text and in binary.
+namespace p2p.multi
+
+pub const P_IP4: u64 = 4
+pub const P_TCP: u64 = 6
+pub const P_DCCP: u64 = 33
+pub const P_IP6: u64 = 41
+pub const P_IP6ZONE: u64 = 42
+pub const P_IPCIDR: u64 = 43
+pub const P_DNS: u64 = 53
+pub const P_DNS4: u64 = 54
+pub const P_DNS6: u64 = 55
+pub const P_DNSADDR: u64 = 56
+pub const P_SCTP: u64 = 132
+pub const P_UDP: u64 = 273
+pub const P_P2P_WEBRTC_STAR: u64 = 275
+pub const P_P2P_WEBRTC_DIRECT: u64 = 276
+pub const P_P2P_STARDUST: u64 = 277
+pub const P_WEBRTC_DIRECT: u64 = 280
+pub const P_WEBRTC: u64 = 281
+pub const P_CIRCUIT: u64 = 290
+pub const P_UDT: u64 = 301
+pub const P_UTP: u64 = 302
+pub const P_UNIX: u64 = 400
+pub const P_P2P: u64 = 421
+pub const P_HTTPS: u64 = 443
+pub const P_ONION: u64 = 444
+pub const P_ONION3: u64 = 445
+pub const P_GARLIC64: u64 = 446
+pub const P_GARLIC32: u64 = 447
+pub const P_TLS: u64 = 448
+pub const P_SNI: u64 = 449
+pub const P_NOISE: u64 = 454
+pub const P_QUIC: u64 = 460
+pub const P_QUIC_V1: u64 = 461
+pub const P_WEBTRANSPORT: u64 = 465
+pub const P_CERTHASH: u64 = 466
+pub const P_WS: u64 = 477
+pub const P_WSS: u64 = 478
+pub const P_P2P_WEBSOCKET_STAR: u64 = 479
+pub const P_HTTP: u64 = 480
+pub const P_HTTP_PATH: u64 = 481
+pub const P_MEMORY: u64 = 777
+pub const P_ECH: u64 = 9849
+pub const P_PLAINTEXTV2: u64 = 7367777
+
+/// `Proto.size` of a value that carries its own length.
+priv const VARIABLE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The most bytes of an identity peer ID, and the longest text of any: a CID in hex, and its prefix.
+/// The same limits as `p2p.peer.PeerId`. Base58 takes quadratic time.
+const MAX_PEER_IDENTITY: u64 = 42
+const MAX_PEER_TEXT: u64 = 93
+
+/// `size` is the value's length in bytes, or `VARIABLE`.
+priv struct Proto {
+    code: u64
+    name: str
+    size: u64
+}
+
+priv const PROTOS: [Proto; 38] = [
+    Proto { code: P_IP4, name: "ip4", size: 4 },
+    Proto { code: P_TCP, name: "tcp", size: 2 },
+    Proto { code: P_UDP, name: "udp", size: 2 },
+    Proto { code: P_IP6, name: "ip6", size: 16 },
+    Proto { code: P_P2P, name: "p2p", size: VARIABLE },
+    Proto { code: P_DNS, name: "dns", size: VARIABLE },
+    Proto { code: P_DNS4, name: "dns4", size: VARIABLE },
+    Proto { code: P_DNS6, name: "dns6", size: VARIABLE },
+    Proto { code: P_DNSADDR, name: "dnsaddr", size: VARIABLE },
+    Proto { code: P_QUIC_V1, name: "quic-v1", size: 0 },
+    Proto { code: P_CIRCUIT, name: "p2p-circuit", size: 0 },
+    Proto { code: P_WS, name: "ws", size: 0 },
+    Proto { code: P_WSS, name: "wss", size: 0 },
+    Proto { code: P_TLS, name: "tls", size: 0 },
+    Proto { code: P_SNI, name: "sni", size: VARIABLE },
+    Proto { code: P_NOISE, name: "noise", size: 0 },
+    Proto { code: P_QUIC, name: "quic", size: 0 },
+    Proto { code: P_WEBTRANSPORT, name: "webtransport", size: 0 },
+    Proto { code: P_CERTHASH, name: "certhash", size: VARIABLE },
+    Proto { code: P_WEBRTC_DIRECT, name: "webrtc-direct", size: 0 },
+    Proto { code: P_WEBRTC, name: "webrtc", size: 0 },
+    Proto { code: P_IP6ZONE, name: "ip6zone", size: VARIABLE },
+    Proto { code: P_IPCIDR, name: "ipcidr", size: 1 },
+    Proto { code: P_HTTP, name: "http", size: 0 },
+    Proto { code: P_HTTP_PATH, name: "http-path", size: VARIABLE },
+    Proto { code: P_HTTPS, name: "https", size: 0 },
+    Proto { code: P_UNIX, name: "unix", size: VARIABLE },
+    Proto { code: P_MEMORY, name: "memory", size: 8 },
+    Proto { code: P_ONION, name: "onion", size: 12 },
+    Proto { code: P_ONION3, name: "onion3", size: 37 },
+    Proto { code: P_GARLIC64, name: "garlic64", size: VARIABLE },
+    Proto { code: P_GARLIC32, name: "garlic32", size: VARIABLE },
+    Proto { code: P_DCCP, name: "dccp", size: 2 },
+    Proto { code: P_SCTP, name: "sctp", size: 2 },
+    Proto { code: P_UDT, name: "udt", size: 0 },
+    Proto { code: P_UTP, name: "utp", size: 0 },
+    Proto { code: P_P2P_WEBRTC_DIRECT, name: "p2p-webrtc-direct", size: 0 },
+    Proto { code: P_PLAINTEXTV2, name: "plaintextv2", size: 0 },
+]
+
+/// Names of the past that js and rust still read, and ECH, which nobody uses yet. A dialer can't do anything with them. The
+/// build for browsers leaves them out.
+priv const RARE_PROTOS: [Proto; 4] = [
+    Proto { code: P_P2P_WEBRTC_STAR, name: "p2p-webrtc-star", size: 0 },
+    Proto { code: P_P2P_STARDUST, name: "p2p-stardust", size: 0 },
+    Proto { code: P_P2P_WEBSOCKET_STAR, name: "p2p-websocket-star", size: 0 },
+    Proto { code: P_ECH, name: "ech", size: VARIABLE },
+]
+
+priv fn proto_coded(code: u64) -> Option<Proto> {
+    for p in PROTOS {
+        if p.code == code { return .Some(p.clone()) }
+    }
+    if !has_rare() { return .None }
+    for p in RARE_PROTOS {
+        if p.code == code { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn proto_named(name: str) -> Option<Proto> {
+    if name == "ipfs" { return proto_coded(P_P2P) }
+    for p in PROTOS {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    if !has_rare() { return .None }
+    for p in RARE_PROTOS {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The wire value for `text`, or `.None` when it can't be read. `value_ok` still has to pass.
+priv fn value_of_text(code: u64, text: str) -> Option<Vec<u8>> {
+    match code {
+        P_IP4 => {
+            let .Ok(ip) = try std.sys.Ipv4Addr.parse(text) else { return .None }
+            .Some(ip.octets()[..].to_vec())
+        }
+        P_IP6 => {
+            let .Ok(ip) = try std.sys.Ipv6Addr.parse(text) else { return .None }
+            .Some(ip.octets()[..].to_vec())
+        }
+        P_TCP | P_UDP | P_DCCP | P_SCTP => decimal(text, 0xffff, 2)
+        P_IPCIDR => decimal(text, 0xff, 1)
+        P_MEMORY => decimal(text, std.u64.MAX, 8)
+        P_P2P => peer_of_text(text)
+        P_CERTHASH | P_ECH => (try multibase_decode(text)).ok()
+        P_HTTP_PATH | P_UNIX => (try std.enc.percent_decode_bytes(text)).ok()
+        P_ONION => onion_of_text(text, 16)
+        P_ONION3 => onion_of_text(text, 56)
+        P_GARLIC64 => (try std.enc.base64_decode_vec(swap_i2p(text, true)?, .Standard)).ok()
+        P_GARLIC32 => garlic32_of_text(text)
+        _ => .Some(std.bytes.of_str(text))
+    }
+}
+
+/// The text for a value `value_ok` accepted.
+priv fn text_of_value(code: u64, v: [u8]) -> str {
+    match code {
+        P_IP4 => ip4_of(v).text()
+        P_IP6 => ip6_of(v).text()
+        P_TCP | P_UDP | P_DCCP | P_SCTP | P_IPCIDR | P_MEMORY => "${number_of(v)}"
+        P_P2P => base58_encode(v)
+        P_CERTHASH | P_ECH => multibase_encode(.Base64Url, v)
+        P_HTTP_PATH | P_UNIX => {
+            let out: str = ""
+            std.enc.push_percent_bytes(mut out, v, .Component)
+            out
+        }
+        P_ONION | P_ONION3 => {
+            let host: u64 = v.len() - 2
+            "${Base.encode(.Base32, v[..host])}:${number_of(v[host..])}"
+        }
+        P_GARLIC64 => swap_i2p(std.enc.base64_str(v, .Standard), false) ?? ""
+        P_GARLIC32 => Base.encode(.Base32, v)
+        _ => std.text.from_utf8_lossy(v)
+    }
+}
+
+/// Whether a value of the right size is one its protocol allows.
+priv fn value_ok(code: u64, v: [u8]) -> bool {
+    match code {
+        P_DNS | P_DNS4 | P_DNS6 | P_DNSADDR | P_SNI | P_IP6ZONE => {
+            v.len() > 0 && !has_slash(v) && std.bytes.is_valid_utf8(v)
+        }
+        P_HTTP_PATH | P_UNIX => v.len() > 0
+        P_P2P => peer_ok(v)
+        P_CERTHASH => (try Multihash.from_bytes(v)).is_ok()
+        P_ONION | P_ONION3 => v[v.len() - 1] != 0 || v[v.len() - 2] != 0
+        // An ECHConfigList of RFC 9849: its length in two bytes, then at least one configuration
+        P_ECH => v.len() >= 6 && number_of(v[..2]) == v.len() - 2
+        P_GARLIC64 => v.len() >= 386
+        P_GARLIC32 => v.len() == 32 || v.len() >= 35
+        _ => true
+    }
+}
+
+/// A peer ID is an identity of at most 42 bytes or a full sha2-256 multihash.
+priv fn peer_ok(v: [u8]) -> bool {
+    let .Ok(h) = try Multihash.from_bytes(v) else { return false }
+    (h.code == HASH_IDENTITY && h.digest.len() <= MAX_PEER_IDENTITY) || (h.code == HASH_SHA2_256 && h.digest.len() == 32)
+}
+
+/// Bare base58btc (`Qm...`, `1...`) or a CID whose codec is libp2p-key.
+priv fn peer_of_text(text: str) -> Option<Vec<u8>> {
+    if text.len() > MAX_PEER_TEXT { return .None }
+    if text.starts_with("Qm") || text.starts_with("1") { return (try base58_decode(text)).ok() }
+    let .Ok(c) = try Cid.parse(text) else { return .None }
+    if c.codec != CODEC_LIBP2P_KEY { return .None }
+    .Some(c.hash.to_bytes())
+}
+
+/// `host:port`, the host being `chars` characters of base32.
+priv fn onion_of_text(text: str, chars: u64) -> Option<Vec<u8>> {
+    if text.len() <= chars || text.byte(chars) != ':' { return .None }
+    let .Ok(host) = try Base.decode(.Base32, text[..chars]) else { return .None }
+    let port: Vec<u8> = decimal(text[chars + 1..], 0xffff, 2)?
+    host.append_copy(port)
+    .Some(move host)
+}
+
+/// Lowercase base32. Unused bits in the last character are dropped, not refused: go-multiaddr takes
+/// such addresses and no specification forbids them.
+priv fn garlic32_of_text(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let held: u64 = 0
+    let bits: u64 = 0
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let digit: u8 = if c >= 'a' && c <= 'z' {
+            c - 'a'
+        } else if c >= '2' && c <= '7' {
+            c - '2' + 26
+        } else {
+            return .None
+        }
+        held = (held << 5) | digit.to_u64()
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push((held >> bits).to_u8())
+            held = held & ((1 << bits) - 1)
+        }
+    }
+    // Five or more bits left over mean a character that added nothing: no such length exists.
+    if bits >= 5 { return .None }
+    .Some(move out)
+}
+
+/// Decimal digits up to `max`, as `width` big-endian bytes.
+priv fn decimal(text: str, max: u64, width: u64) -> Option<Vec<u8>> {
+    if text.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let digit: u64 = (c - '0').to_u64()
+        if n > (max - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    let out: Vec<u8> = []
+    for i in 0..width { out.push(((n >> (8 * (width - 1 - i))) & 255).to_u8()) }
+    .Some(move out)
+}
+
+/// Big-endian, at most eight bytes.
+priv fn number_of(v: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in v { n = (n << 8) | b.to_u64() }
+    n
+}
+
+priv fn ip4_of(v: [u8]) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(number_of(v).to_u32()) }
+
+priv fn ip6_of(v: [u8]) -> std.sys.Ipv6Addr {
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 { raw[i] = v[i] }
+    std.sys.Ipv6Addr.from_octets(raw)
+}
+
+/// I2P writes base64's `+` and `/` as `-` and `~`. `.None` when `text` already uses the
+/// characters being written.
+priv fn swap_i2p(text: str, to_standard: bool) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if to_standard && (c == '+' || c == '/') { return .None }
+        out.push_byte(match c {
+            '-' if to_standard => '+'
+            '~' if to_standard => '/'
+            '+' => '-'
+            '/' => '~'
+            _ => c
+        })
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn has_slash(v: [u8]) -> bool {
+    for b in v {
+        if b == '/' { return true }
+    }
+    false
+}

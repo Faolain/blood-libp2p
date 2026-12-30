@@ -1,0 +1,121 @@
+/// What goes through the router, counted for whoever draws graphs of it. By topic only for topics that this node has subscribed to or
+/// named, and for no more of them than [[Router.count_topics]] allows; the others share one place.
+namespace p2p.gossipsub
+
+/// Messages of one topic. They only grow.
+@derive(Copy, Eq, Show)
+pub struct TopicTally {
+    /// Every one that came, and its payload in bytes
+    pub received: u64 = 0
+    pub received_bytes: u64 = 0
+    /// Of those: had already, broken or against the policy, turned down by the application, let go without a verdict (its own or for lack
+    /// of room), and delivered
+    pub duplicates: u64 = 0
+    pub invalid: u64 = 0
+    pub rejected: u64 = 0
+    pub ignored: u64 = 0
+    pub delivered: u64 = 0
+    pub published: u64 = 0
+    /// Peers that entered our mesh and left it
+    pub grafted: u64 = 0
+    pub pruned: u64 = 0
+}
+
+/// Entries of each control message, by the order of [[control_names]]
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub rpcs_received: u64 = 0
+    pub rpcs_sent: u64 = 0
+    /// Messages sent, forwarded ones included, and their size on the wire
+    pub sent: u64 = 0
+    pub sent_bytes: u64 = 0
+    pub control_received: [u64; 5] = [0; 5]
+    pub control_sent: [u64; 5] = [0; 5]
+}
+
+pub fn control_names() -> [str; 5] { ["ihave", "iwant", "graft", "prune", "idontwant"] }
+
+/// The first place is for all topics without one of their own.
+priv struct TopicTallies { most: u64 = 0, names: Vec<str> = [""], counts: Vec<TopicTally> = [TopicTally {}] }
+
+pub struct TopicState {
+    /// Empty for all others together
+    pub topic: str
+    pub tally: TopicTally
+    pub mesh: u64
+    /// Connected peers that are subscribed
+    pub peers: u64
+}
+
+/// From now on counts these topics apart, and besides them the ones we subscribe to until there are `most`.
+pub fn Router.count_topics(mut r: Router, names: [str], most: u64) {
+    r.by_topic.most = std.num.max(most, names.len())
+    for name in names { let _ = tally_place(mut r.by_topic, name) }
+    for t in mut r.topics { t.tally = if t.subscribed { tally_place(mut r.by_topic, t.name) } else { tally_known(r.by_topic, t.name) } }
+}
+
+pub fn Router.tally(r: Router) -> Tally { r.tally }
+
+pub fn Router.topic_states(r: Router) -> Vec<TopicState> {
+    let out: Vec<TopicState> = [TopicState { topic: r.by_topic.names[i].clone(), tally: r.by_topic.counts[i], mesh: 0, peers: 0 } for i in 0..r.by_topic.names.len()]
+    for t in r.topics {
+        if !t.subscribed { continue }
+        out[t.tally].mesh += t.mesh.len()
+        for p in r.peers.rows { if p.topics.contains(t.name) { out[t.tally].peers += 1 } }
+    }
+    out
+}
+
+/// Peers that speak pubsub with us
+pub fn Router.peer_count(r: Router) -> u64 { r.peers.keys.len() }
+
+/// The scores of all connected peers, lowest first. Empty without scoring.
+pub fn Router.scores(r: Router) -> Vec<f64> {
+    if !r.scoring { return [] }
+    let out: Vec<f64> = [live_score(r, h) for h in r.peers.keys]
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+/// Below which scores peers lose what
+pub fn Router.thresholds(r: Router) -> Thresholds { r.limits }
+
+/// 0 for one without a place of its own
+priv fn tally_known(t: TopicTallies, name: str) -> u64 {
+    for i in 1..t.names.len() { if t.names[i] == name { return i } }
+    0
+}
+
+/// The place of a topic that we care about, a new one if there is room
+priv fn tally_place(mut t: TopicTallies, name: str) -> u64 {
+    let at: u64 = tally_known(t, name)
+    if at != 0 || t.names.len() > t.most { return at }
+    t.names.push(name.clone())
+    t.counts.push(TopicTally {})
+    t.names.len() - 1
+}
+
+/// Where to count for a topic
+priv fn tally_of(r: Router, name: str) -> u64 {
+    let t: u64 = topic_row(r, name)
+    if t == NONE { tally_known(r.by_topic, name) } else { r.topics[t].tally }
+}
+
+priv fn count_rpc(mut t: Tally, m: Rpc) {
+    t.rpcs_received += 1
+    for x in m.ihave { t.control_received[0] += x.ids.len() }
+    t.control_received[1] += m.iwant.len()
+    t.control_received[2] += m.graft.len()
+    t.control_received[3] += m.prune.len()
+    t.control_received[4] += m.idontwant.len()
+}
+
+priv fn count_outbox(mut t: Tally, o: Outbox) {
+    for x in o.ihave { t.control_sent[0] += x.ids.len() }
+    t.control_sent[1] += o.iwant.len()
+    t.control_sent[2] += o.graft.len()
+    t.control_sent[3] += o.prune.len()
+    t.control_sent[4] += o.idontwant.len()
+    t.sent += o.messages.len()
+    for m in o.messages { t.sent_bytes += m.len() }
+}

@@ -1,0 +1,224 @@
+/// `homepunch`: can the networks of two people be joined directly? Each runs one command, and both get the answer.
+namespace p2p.homepunch
+
+priv const AGENT: str = "blood-homepunch"
+priv const SECOND: u64 = 1_000_000_000
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    provide { p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, p2p.engines.QuicEngines() } {
+        try {
+            if run(Args.parse(std.os.args())?)? { 0 } else { 1 }
+        } catch {
+            Stop { message } => {
+                say("$message\n")
+                2
+            }
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? () }
+
+/// Whether the answer is yes.
+priv fn run(a: Args) -> bool needs { std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    match a.task {
+        .Relay(at) => {
+            serve(at, if a.seed.is_empty() { random_seed()? } else { seed_of(a.seed)? })?
+            true
+        }
+        .Wait(r) => {
+            let mine = own_network(a, r)?
+            let t = meet(a, r)?
+            reserve(mut t.node, r.peer)?
+            say("\nThe other person runs (within 30 minutes):\n\n    homepunch call ${r.at.text()}/${r.peer.to_text()}/${t.node.peer_id().to_text()}${options(a)}\n\nWaiting ...\n")
+            let end: u64 = std.sys.Clock.now() + 1_800 * SECOND
+            while t.stream is .None {
+                if std.sys.Clock.now() >= end { fail Stop { message: "Nobody has called." } }
+                let _ = t.listen(SECOND)?
+            }
+            follow(mut t, a, r, mine)?
+        }
+        .Call { relay: r, peer } => {
+            let mine = own_network(a, r)?
+            let t = meet(a, r)?
+            t.call(r, peer)?
+            lead(mut t, a, r, mine)?
+        }
+    }
+}
+
+/// Options that both should use
+priv fn options(a: Args) -> str {
+    let out: str = if a.count == 3 { "" } else { " --count ${a.count}" }
+    if a.ways.len() != 3 { out.push(" --only ${std.text.join([w.option() for w in a.ways], ",")}") }
+    out
+}
+
+@derive(Copy)
+priv struct Networks { udp: Nat, tcp: Nat }
+
+priv fn own_network(a: Args, r: RelayAt) -> Networks needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    say("Looking at your network, which takes up to 25 seconds ...\n")
+    // The first port is for the conversation.
+    let port: u64 = if a.first_port == 0 { 0 } else { a.first_port + 1 }
+    let mine = Networks { udp: look(a, r, .Quic, port)?, tcp: look(a, r, .Tcp, port)? }
+    print_networks("  Your network", mine)
+    mine
+}
+
+priv fn print_networks(whose: str, n: Networks) needs { std.sys.Stdio } {
+    say("$whose, UDP: ${n.udp.describe()}\n$whose, TCP: ${n.tcp.describe()}\n")
+}
+
+/// What has come of one way of connecting
+priv struct Score { way: Way, tried: u64, direct: u64, ms: Vec<u64> }
+
+priv fn note(mut all: Vec<Score>, way: Way, o: Outcome) {
+    for s in mut all {
+        if s.way != way { continue }
+        // Without the relay nothing has been tried.
+        if o != .Missed(.Relay) { s.tried += 1 }
+        if o is .Direct(d) {
+            s.direct += 1
+            s.ms.push(d.after_ms)
+        }
+        return
+    }
+    all.push(Score { way, tried: 0, direct: 0, ms: [] })
+    note(mut all, way, o)
+}
+
+/// The ports of one attempt after another, if they are given
+priv fn next_port(a: Args, done: u64) -> u64 {
+    if a.first_port == 0 { 0 } else { a.first_port + 2 + done % (a.last_port - a.first_port - 1) }
+}
+
+priv fn print_trial(done: u64, way: Way, ours: bool, o: Outcome) needs { std.sys.Stdio } {
+    say("  ${done + 1}. ${way.name()}, ${if ours { "you called" } else { "they called" }}: ${o.describe()}\n")
+}
+
+/// The caller decides what is tried.
+priv fn lead(mut t: Talk, a: Args, r: RelayAt, mine: Networks) -> bool needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    t.send("hello 1 ${mine.udp.word()} ${mine.tcp.word()}")?
+    let theirs = greeting(t.next_line(SILENCE_NS)?)?
+    print_networks("  Their network", theirs)
+    say("\nTrying to connect directly ...\n")
+    let (all, done): (Vec<Score>, u64) = ([], 0)
+    for _ in 0..a.count {
+        for way in a.ways {
+            for ours in [true, false] {
+                let port: u64 = next_port(a, done)
+                let o: Outcome = if ours { ask_and_visit(mut t, a, r, way, port)? } else { host(mut t, a, r, way, port, "visit ${way.option()}")? }
+                print_trial(done, way, ours, o)
+                note(mut all, way, o)
+                done += 1
+            }
+        }
+    }
+    t.send("bye")?
+    let end: u64 = std.sys.Clock.now() + SECOND
+    while std.sys.Clock.now() < end && t.ended is .None { let _ = (try t.listen(100_000_000)).ok() }
+    print_answer(all, mine, theirs)
+}
+
+priv fn ask_and_visit(mut t: Talk, a: Args, r: RelayAt, way: Way, port: u64) -> Outcome needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    t.send("host ${way.option()}")?
+    loop {
+        let w: Vec<str> = t.next_line(SILENCE_NS)?.split(" ")
+        if w[0] != "ready" || w.len() != 2 { continue }
+        return visit_named(mut t, a, r, way, port, w[1])?
+    }
+}
+
+/// Visits the one of that ID and tells the other program how it went.
+priv fn visit_named(mut t: Talk, a: Args, r: RelayAt, way: Way, port: u64, id: str) -> Outcome needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    // It has none if it couldn't get to the relay, and doesn't wait for us then.
+    let .Ok(peer) = try p2p.peer.PeerId.parse(id) else { return .Missed(.Relay) }
+    let o: Outcome = visit(mut t, a, r, way, port, peer)?
+    t.send("over ${o.word()}")?
+    o
+}
+
+/// The one who waited does what the caller asks.
+priv fn follow(mut t: Talk, a: Args, r: RelayAt, mine: Networks) -> bool needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let theirs = greeting(t.next_line(SILENCE_NS)?)?
+    t.send("hello 1 ${mine.udp.word()} ${mine.tcp.word()}")?
+    print_networks("  Their network", theirs)
+    say("\nTrying to connect directly ...\n")
+    let (all, done): (Vec<Score>, u64) = ([], 0)
+    loop {
+        let w: Vec<str> = t.next_line(SILENCE_NS)?.split(" ")
+        if w[0] == "bye" { break }
+        let way: Way = if w.len() > 1 { Way.parse(w[1]) ?? { continue } } else { continue }
+        let port: u64 = next_port(a, done)
+        let ours: bool = w[0] == "visit" && w.len() == 3
+        if !ours && w[0] != "host" { continue }
+        let o: Outcome = if ours { visit_named(mut t, a, r, way, port, w[2])? } else { host(mut t, a, r, way, port, "ready")? }
+        print_trial(done, way, ours, o)
+        note(mut all, way, o)
+        done += 1
+    }
+    print_answer(all, mine, theirs)
+}
+
+priv fn greeting(line: str) -> Networks fails { Stop } {
+    let w: Vec<str> = line.split(" ")
+    if w.len() != 4 || w[0] != "hello" || w[1] != "1" { fail Stop { message: "The other program is another version of homepunch." } }
+    Networks { udp: Nat.read(w[2]), tcp: Nat.read(w[3]) }
+}
+
+priv fn print_answer(all: Vec<Score>, mine: Networks, theirs: Networks) -> bool needs { std.sys.Stdio } {
+    let direct: u64 = 0
+    for s in all { direct += s.direct }
+    say("\n${if direct > 0 { "YES: your two networks can be joined directly." } else { "NO: your two networks can't be joined directly." }}\n")
+    for s in all {
+        let ms: Vec<u64> = s.ms.clone()
+        ms.sort()
+        let usual: str = if ms.is_empty() { "" } else { ", usually after ${ms[ms.len() / 2]} ms" }
+        say("  ${s.way.name()}: ${s.direct} of ${s.tried}$usual\n")
+    }
+    print_networks("  Your network", mine)
+    print_networks("  Their network", theirs)
+    if direct == 0 && (mine.udp.ports is .Changing) && (theirs.udp.ports is .Changing) { say("  Both routers are strict, which is why. A relay has to stay in between.\n") }
+    direct > 0
+}
+
+// Nodes
+
+/// A node, or a reason in plain words
+priv fn plain_node(seed: [u8; 32], move cfg: p2p.swarm.Config) -> p2p.swarm.Node needs { std.sys.Poll, std.sys.Clock } fails { Stop } {
+    p2p.swarm.Node.new(move cfg, seed) catch { _ => fail Stop { message: "can't start a node on this machine" } }
+}
+
+/// Listens on `port`, or any, at all IPv4 addresses. Answers the port.
+priv fn listen_at(mut n: p2p.swarm.Node, way: Way, port: u64) -> u16 needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let bound = n.listen(address(std.sys.SocketAddr.unspecified(port.to_u16()), way, 0)) catch { _ => fail Stop { message: "can't use port $port" } }
+    bound.port() ?? 0
+}
+
+priv fn turn(mut n: p2p.swarm.Node, wait_ns: u64) -> Option<p2p.swarm.Event> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    n.poll(.Some(wait_ns)) catch { _ => fail Stop { message: "this machine's network calls fail" } }
+}
+
+/// Says goodbye, for at most half a second.
+priv fn leave(mut n: p2p.swarm.Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    n.shutdown()
+    let end: u64 = std.sys.Clock.now() + SECOND / 2
+    while n.is_busy() && std.sys.Clock.now() < end { let _ = turn(mut n, end.saturating_sub(std.sys.Clock.now()))? }
+    n.kill()
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Stop } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail Stop { message: "this machine gives no random numbers" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+priv fn seed_of(text: str) -> [u8; 32] fails { Stop } {
+    let raw = std.bytes.Bytes.new()
+    if (raw.push_hex_decoded(text) ?? 0) != 32 || text.len() != 64 { fail Stop { message: "--seed must be 64 hex digits" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw.byte(i) }
+    out
+}

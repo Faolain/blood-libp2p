@@ -1,0 +1,67 @@
+/// Why a libp2p TLS connection fails, and the alert each failure is answered with.
+namespace p2p.tls
+
+/// Why the peer's certificate was refused (specs/tls/tls.md, Peer Authentication).
+@derive(Copy, Eq, Show)
+pub enum CertFault {
+    /// Not canonical DER, or not the grammar of RFC 5280 §4.1.
+    BadEncoding
+    NotVersion3
+    /// The deprecated issuerUniqueID or subjectUniqueID is present.
+    UniqueId
+    UnsupportedKey
+    UnsupportedSignature
+    NotYetValid
+    Expired
+    /// The certificate's own key does not verify it.
+    BadSelfSignature
+    UnknownCriticalExtension
+    /// No libp2p Public Key Extension.
+    MissingHostKey
+    /// The extension's SignedKey or the public key in it does not parse.
+    BadHostKey
+    /// The host key did not sign this certificate's key.
+    BadHostSignature
+    /// The peer sent no certificate.
+    Absent
+    /// The peer sent more than one certificate.
+    Chain
+}
+
+/// Everything a connection can fail with.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The peer broke a rule of RFC 8446.
+    Protocol { rule: tls.Rule }
+    /// The peer's certificate was refused.
+    Certificate { fault: CertFault }
+    /// The peer proved an identity, but not the one in `Config.expect`.
+    PeerMismatch
+    /// The peer sent this fatal alert.
+    Alert { code: u8 }
+    /// This side could not do its part: the host key refused to sign, or a muxer's name does
+    /// not fit in a hello.
+    Local
+    /// `seal` or `open` before the handshake finished, or `start` twice.
+    NotReady
+    /// The connection already failed, or was closed.
+    Closed
+}
+
+/// The TLS alert that answers this failure, or `None` when there is nobody to tell.
+pub fn Error.alert(e: Error) -> Option<u8> {
+    match e {
+        .Protocol(rule) => .Some(rule.alert().code())
+        .Certificate(fault) => .Some(match fault {
+            .Absent => tls.Alert.CertificateRequired.code()
+            .NotYetValid | .Expired => tls.Alert.CertificateExpired.code()
+            .UnsupportedKey | .UnsupportedSignature | .NotVersion3 | .UnknownCriticalExtension => tls.Alert.UnsupportedCertificate.code()
+            _ => tls.Alert.BadCertificate.code()
+        })
+        .PeerMismatch => .Some(tls.Alert.BadCertificate.code())
+        .Local => .Some(tls.Alert.InternalError.code())
+        .Alert(_) | .NotReady | .Closed => .None
+    }
+}
+
+priv fn broken(rule: tls.Rule) -> Error { Error.Protocol { rule } }

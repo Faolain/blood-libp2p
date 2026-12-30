@@ -1,0 +1,221 @@
+/// Nodes with several threads, over real sockets. `interop/cores/threaded.sh` runs all the other tests with threads as well.
+namespace p2p.swarm
+
+priv struct Talker { node: Node, conn: Option<ConnId>, stream: Option<StreamId>, sent: u64, got: u64, wrong: bool, gone: bool }
+
+priv fn talker(n: u8, limits: Limits) -> Talker needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    Talker { node: sim_node(n, limits)?, conn: .None, stream: .None, sent: 0, got: 0, wrong: false, gone: false }
+}
+
+/// What dialer `who` sends at `at`
+priv fn own_byte(who: u64, at: u64) -> u8 { ((at * 31 + at / 251 + who * 7) & 255).to_u8() }
+
+/// Dials, sends `total` bytes of its pattern and checks what comes back.
+priv fn talk(mut t: Talker, who: u64, to: p2p.peer.PeerId, total: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..16 {
+        let .Some(e) = t.node.poll(.Some(0))? else { break }
+        match e {
+            .Connected(c) => t.conn = .Some(c.conn)
+            .Disconnected { .. } => t.gone = true
+            _ => {}
+        }
+    }
+    if t.gone || t.conn is .None { return }
+    if t.stream is .None { t.stream = (try t.node.open_stream(to, ["/echo/1"])).ok() }
+    let .Some(s) = t.stream else { return }
+    if t.sent < total {
+        let part: Vec<u8> = [own_byte(who, t.sent + i) for i in 0..std.num.min(20_000, total - t.sent)]
+        t.sent += t.node.write(s, part) ?? 0
+    }
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = try t.node.read(s, mut into, 1_000_000)
+    for b in into.view_of() { if b != own_byte(who, t.got) { t.wrong = true }; t.got += 1 }
+}
+
+/// A node that sends everything back
+priv fn echo(mut n: Node, mut open: Vec<StreamId>, mut back: Vec<std.bytes.Bytes>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..64 {
+        let .Some(e) = n.poll(.Some(0))? else { break }
+        if e is .StreamOpened { stream, .. } {
+            open.push(stream)
+            back.push(std.bytes.Bytes.new())
+        }
+    }
+    for i in 0..open.len() {
+        if back[i].len() < 100_000 { let _ = try n.read(open[i], mut back[i], 100_000) }
+        let took: u64 = n.write(open[i], back[i]) ?? 0
+        back[i].consume(took)
+    }
+}
+
+test "with threads every connection still gets its own bytes in order, and a liar ends alone" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, SockCalls.Threaded(4), NoQuic } {
+        let node: Node = sim_node(1, Limits {})?
+        node.handle("/echo/1")?
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let liar: Rogue = Rogue.dial(at, .Honest, 1)?
+        let all: Vec<Talker> = []
+        for i in 0..6 {
+            all.push(move talker((10 + i).to_u8(), Limits {})?)
+            all[i].node.dial_peer(node.peer_id(), [at.clone()])?
+        }
+        let (open, back): (Vec<StreamId>, Vec<std.bytes.Bytes>) = ([], [])
+        let total: u64 = 3_000_000
+        let lied: bool = false
+        // As many links have been away at once.
+        let most: u64 = 0
+        let end: u64 = std.sys.Clock.now() + 100_000_000_000
+        while all.any({ t => t.got < total && !t.gone }) && std.sys.Clock.now() < end {
+            echo(mut node, mut open, mut back)?
+            most = std.num.max(most, node.crew.blanks.len())
+            for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), total)? }
+            liar.run()
+            if liar.link.is_open() && !lied && all[0].got > 500_000 {
+                // A frame of a version that doesn't exist
+                liar.link.plain_tx.push_bytes([9u8; 64].to_vec())
+                lied = true
+            }
+        }
+        for t in all { assert t.got == total && !t.wrong && !t.gone }
+        assert most > 1 && lied && node.connection_count() == 6 && sound(node) == "ok"
+        liar.shut()
+        node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}
+
+test "threads come back for connections that were quiet and get busy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, SockCalls.Threaded(4), NoQuic } {
+        let node: Node = sim_node(1, Limits {})?
+        node.handle("/echo/1")?
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let all: Vec<Talker> = []
+        for i in 0..6 {
+            all.push(move talker((10 + i).to_u8(), Limits {})?)
+            all[i].node.dial_peer(node.peer_id(), [at.clone()])?
+        }
+        let open: Vec<StreamId> = []
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (read, quiet): (u64, bool) = (0, true)
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while (quiet || node.crew.blanks.len() < 2) && std.sys.Clock.now() < end {
+            for _ in 0..64 {
+                let .Some(e) = node.poll(.Some(0))? else { break }
+                if e is .StreamOpened { stream, .. } { open.push(stream) }
+            }
+            // It answers nothing, so the threads have nothing to send.
+            into.clear()
+            for s in open { let _ = try node.read(s, mut into, 1_000_000) }
+            read += into.len()
+            for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), if quiet { 100 } else { std.u64.MAX })? }
+            if quiet && read == 600 {
+                quiet = false
+                for c in 0..node.conns.len() { assert node.conns[c].heft < HEAVY }
+                node.crew.blanks = []
+            }
+        }
+        assert !quiet && node.crew.blanks.len() > 1
+        node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}
+
+test "limits hold with threads: one host's places, and the memory of peers that flood" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, SockCalls.Threaded(4), NoQuic } {
+        let limits = Limits { per_ip: 4, limit_loopback: true, memory: 700_000, conn_memory: 600_000 }
+        let node: Node = sim_node(1, limits)?
+        node.handle("/echo/1")?
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let all: Vec<Talker> = []
+        for i in 0..8 {
+            all.push(move talker((10 + i).to_u8(), Limits {})?)
+            all[i].node.dial_peer(node.peer_id(), [at.clone()])?
+        }
+        let lost: u64 = 0
+        let most: u64 = 0
+        let end: u64 = std.sys.Clock.now() + 3_000_000_000
+        while std.sys.Clock.now() < end {
+            // It takes streams and never reads them.
+            for _ in 0..64 {
+                let .Some(e) = node.poll(.Some(0))? else { break }
+                if e is .StreamReset(_) { lost += 1 }
+            }
+            for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), std.u64.MAX)? }
+            assert node.connection_count() <= 4 && sound(node) == "ok"
+            most = std.num.max(most, node.used)
+        }
+        assert node.connection_count() == 4 && lost > 0
+        assert most > 350_000 && most <= 700_000
+        node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}
+
+test "a node with threads stops in the middle of transfers" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, SockCalls.Threaded(4), NoQuic } {
+        let node: Node = sim_node(1, Limits {})?
+        node.handle("/echo/1")?
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let all: Vec<Talker> = []
+        for i in 0..5 {
+            all.push(move talker((10 + i).to_u8(), Limits {})?)
+            all[i].node.dial_peer(node.peer_id(), [at.clone()])?
+        }
+        let (open, back): (Vec<StreamId>, Vec<std.bytes.Bytes>) = ([], [])
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while !all.all({ t => t.got > 200_000 }) && std.sys.Clock.now() < end {
+            echo(mut node, mut open, mut back)?
+            for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), std.u64.MAX)? }
+        }
+        let start: u64 = std.sys.Clock.now()
+        node.stop(500 * MS)?
+        assert node.connection_count() == 0 && !node.is_busy() && std.sys.Clock.now() - start < 5000 * MS
+        while !all.all({ t => t.gone }) && std.sys.Clock.now() < end { for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), std.u64.MAX)? } }
+        for i in 0..all.len() {
+            assert all[i].gone && !all[i].wrong
+            all[i].node.kill()
+        }
+    }
+}
+
+test "with threads a blocked peer is out, the others go on, and every byte is counted once" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, SockCalls.Threaded(4), NoQuic } {
+        let node: Node = sim_node(1, Limits {})?
+        node.handle("/echo/1")?
+        node.start_metrics(MetricsConfig {})?
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let all: Vec<Talker> = []
+        for i in 0..5 {
+            all.push(move talker((10 + i).to_u8(), Limits {})?)
+            all[i].node.start_metrics(MetricsConfig {})?
+            all[i].node.dial_peer(node.peer_id(), [at.clone()])?
+        }
+        let (open, back): (Vec<StreamId>, Vec<std.bytes.Bytes>) = ([], [])
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        let quiet: u64 = 0
+        while quiet < 200 && std.sys.Clock.now() < end {
+            echo(mut node, mut open, mut back)?
+            for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), 1_000_000)? }
+            quiet = if all.all({ t => t.got == 1_000_000 }) { quiet + 1 } else { 0 }
+        }
+        let theirs: [u64; 2] = [0; 2]
+        for t in all { for way in 0..2 { theirs[1 - way] += t.node.stats[0].wire[way] } }
+        assert quiet == 200 && node.crew.blanks.len() > 1 && node.stats[0].wire == theirs
+        node.block(.Peer(all[0].node.peer_id()))
+        while !(all[0].gone && all.all({ t => t.gone || t.got > 2_000_000 })) && std.sys.Clock.now() < end {
+            echo(mut node, mut open, mut back)?
+            for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), std.u64.MAX)? }
+        }
+        assert all[0].gone && node.connection_count() == 4 && all[0].got < 2_000_000
+        for i in 1..5 { assert !all[i].gone && !all[i].wrong && all[i].got > 2_000_000 }
+        // It comes back and gets no further, while the others keep the threads busy.
+        all[0].node.dial_peer(node.peer_id(), [at.clone()])?
+        for _ in 0..500 {
+            echo(mut node, mut open, mut back)?
+            for i in 0..all.len() { talk(mut all[i], i, node.peer_id(), std.u64.MAX)? }
+            assert node.connection_count() <= 5 && node.connections(all[0].node.peer_id()).is_empty()
+        }
+        node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}

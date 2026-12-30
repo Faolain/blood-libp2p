@@ -1,0 +1,189 @@
+/// Configuration, events and failures of the QUIC transport.
+namespace p2p.quic
+
+/// The TLS application protocol of libp2p over QUIC (specs/quic/README.md).
+pub const ALPN: str = "libp2p"
+/// HTTP/3, for connections that carry WebTransport
+priv const ALPN_WEB: str = "h3"
+
+/// Limits and timers. The defaults follow go-libp2p and rust-libp2p.
+@derive(Eq, Show)
+pub struct Config {
+    /// Inbound connections, those still in their handshake included. More are refused.
+    pub max_inbound: u64 = 1024
+    /// With this many inbound handshakes unfinished, new clients must first prove their address
+    /// with a Retry round trip. 0 asks every client.
+    pub retry_after: u64 = 64
+    /// The most unfinished inbound handshakes of one IPv4 address or IPv6 /64. The first half of them
+    /// (at least one) needs no proof. After that a client has to prove its address, so that nobody can
+    /// use up the places of another host by sending in its name.
+    pub pending_per_host: u64 = 16
+    /// Whether that goes for this machine's own loopback addresses too.
+    pub limit_loopback: bool = false
+    /// Streams the peer may have open at once.
+    pub max_streams: u64 = 256
+    /// Receive windows of a stream: the first one, and the most it grows to.
+    pub stream_window: u64 = 524_288
+    pub max_stream_window: u64 = 10_485_760
+    /// The same for all streams of a connection together: the most unread data it can hold.
+    pub connection_window: u64 = 786_432
+    pub max_connection_window: u64 = 15_728_640
+    /// What one connection may hold of data sent and not yet acknowledged, beyond the 512 KiB that each
+    /// stream may hold in any case. Used only as far as the congestion window has grown.
+    pub send_buffer: u64 = 8_388_608
+    /// The same for all connections of the endpoint together, more or less. While much of it is taken each connection may
+    /// hold no more than what is left, so with a hundred that send at once each has a hundredth. But 64 KiB each of its streams
+    /// may always have, or one that the peer doesn't read would stop the others.
+    pub send_memory: u64 = 134_217_728
+    pub congestion: Congestion = .Cubic
+    /// Silence that ends a connection. The smaller of the two sides' values applies.
+    pub idle_timeout_ns: u64 = 30_000_000_000
+    /// Silence before a ping. Must be below both sides' idle timeout: rust-libp2p's is 10 s. 0 for none.
+    pub keepalive_ns: u64 = 5_000_000_000
+    pub handshake_timeout_ns: u64 = 10_000_000_000
+    /// The largest datagram to send. Path MTU discovery works up to it from 1200.
+    pub max_datagram: u64 = 1452
+    /// Bytes of DATAGRAM frames (RFC 9221) of a connection that may wait to be taken, some 24 for each frame
+    /// included, and four times as many as may wait to be sent. With 0 we announce no support for them, except on
+    /// WebTransport connections, where the peer insists on it and those that come are dropped.
+    pub datagrams: u64 = 0
+}
+
+/// What decides how fast to send.
+@derive(Eq, Show, Copy)
+pub enum Congestion {
+    /// Shares a full link fairly with other traffic. Random loss makes it slow on long links.
+    Cubic
+    /// Hardly minds random loss, but takes several times its share beside CUBIC, and loses far more packets
+    /// where queues are short.
+    Bbr
+}
+
+pub fn Config.default() -> Config { Config {} }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// A limit in [[Config]] that QUIC cannot express.
+    BadConfig
+    /// The native library refused to start, with its reason.
+    Native { detail: str }
+    /// No such connection: it ended, or never was.
+    NoConnection
+    /// The handshake is not over.
+    NotReady
+    /// No live stream has this ID: it was never opened, was reset, or has finished.
+    NoStream
+    /// `write` after `close_write`, or after the peer said it reads no more.
+    WriteClosed
+    /// The peer allows no more streams for now.
+    TooManyStreams
+    /// This side or the other takes no DATAGRAM frames.
+    NoDatagrams
+    /// The datagram is longer than [[Endpoint.datagram_room]].
+    TooLarge
+    /// A quarter of `Config.datagrams` waits to be sent already.
+    Full
+}
+
+/// Why a connection ended.
+@derive(Eq, Show)
+pub enum Reason {
+    /// The peer closed it. `app` tells an application's code from one of RFC 9000 §20.1.
+    Remote { app: bool, code: u64 }
+    /// The peer broke QUIC or TLS, and was told this code. 0x100 + n is TLS alert n.
+    Failed { code: u64 }
+    /// Nothing was heard for the idle timeout, or the handshake took too long.
+    Timeout
+    /// The peer does not speak QUIC v1.
+    Version
+    /// The peer's certificate fails the libp2p checks.
+    Certificate { fault: p2p.tls.CertFault }
+    /// The peer proved this identity, not the one that was dialed.
+    PeerMismatch { found: p2p.peer.PeerId }
+    /// The certificate of a WebTransport server isn't one of those asked for.
+    CertHash
+}
+
+/// What happened on a stream: `p2p.yamux.Event` with QUIC's 62-bit stream IDs and reset codes.
+@derive(Copy, Eq, Show)
+pub enum StreamEvent {
+    /// The peer opened a stream.
+    Opened(u64)
+    /// Data is waiting. Comes again after a `read` that took some of it but not all.
+    Readable(u64)
+    /// The send buffer has room again after a short `write`. May come without need.
+    Writable(u64)
+    /// The peer finished writing and every byte has been read: end of stream.
+    RemoteClosed(u64)
+    /// The peer reset the stream. It is gone, along with unread data.
+    Reset { id: u64, code: u64 }
+    /// The peer reads no more: `write` fails from now on. What it sent can still be read, and more
+    /// may come. go-libp2p does this whenever it closes a stream before our end of it arrived.
+    Stopped { id: u64, code: u64 }
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The handshake is over and `peer` is proven. `inbound`: it dialed us. The other side may
+    /// still refuse us, which a dialer learns from a `Closed` one round trip later.
+    Connected { conn: u64, peer: p2p.peer.PeerId, inbound: bool }
+    /// The handshake of a WebTransport connection is over, after [[Endpoint.web_dial]] or from a client
+    /// that offers HTTP/3. Streams work, but nobody has said who the peer is: only that a server we
+    /// dialed holds the certificate `cert` (DER), which is one of those asked for. Call
+    /// [[Endpoint.web_ready]] once the peer has proven its identity in the session.
+    WebConnected { conn: u64, inbound: bool, cert: Vec<u8> }
+    Stream { conn: u64, event: StreamEvent }
+    /// DATAGRAM frames have come. Take them with [[Endpoint.take_datagram]] until there are none, or this doesn't
+    /// come again.
+    Datagrams { conn: u64 }
+    /// A datagram with this number was probably lost, or the path no longer has room for it. Now and then such a
+    /// one still arrives. If thousands are lost at once, not each is told.
+    DatagramLost { conn: u64, id: u64 }
+    /// The connection is gone, with all its streams, or a dial failed. Not reported after
+    /// [[Endpoint.close]].
+    Closed { conn: u64, reason: Reason }
+    /// Somebody's handshake with us failed. Any host can cause these.
+    InboundFailed { path: Path, reason: Reason }
+}
+
+/// The two ends of a datagram: the local address it arrived on or must leave from, and the remote.
+@derive(Copy, Eq, Show)
+pub struct Path {
+    pub local: std.sys.SocketAddr
+    pub remote: std.sys.SocketAddr
+}
+
+/// Datagrams one behind the other: `len` bytes, cut at every `size`. Only the last can be shorter.
+@derive(Eq, Show)
+pub struct Train {
+    pub path: Path
+    pub len: u64
+    pub size: u64
+}
+
+/// QUIC's largest integer (RFC 9000 §16).
+priv const VARINT_MAX: u64 = 0x3fff_ffff_ffff_ffff
+
+priv fn config_raw(c: Config) -> RawConfig fails { Error } {
+    let sizes = [c.stream_window, c.max_stream_window, c.connection_window, c.max_connection_window]
+    for n in sizes { if n > VARINT_MAX { fail .BadConfig } }
+    if c.datagrams > 1 << 32 { fail .BadConfig }
+    if c.max_streams > 1 << 60 || c.max_datagram < 1200 || c.max_datagram > 65_527 { fail .BadConfig }
+    // ngtcp2 takes 0 and the maximum as "no timeout"; a half-open connection must always end.
+    if c.handshake_timeout_ns == 0 || c.handshake_timeout_ns > VARINT_MAX || c.idle_timeout_ns > VARINT_MAX { fail .BadConfig }
+    RawConfig {
+        max_idle_timeout_ns: c.idle_timeout_ns
+        initial_max_data: c.connection_window
+        initial_max_stream_data_bidi_local: c.stream_window
+        initial_max_stream_data_bidi_remote: c.stream_window
+        initial_max_streams_bidi: c.max_streams
+        max_udp_payload_size: c.max_datagram
+        keep_alive_ns: c.keepalive_ns
+        handshake_timeout_ns: c.handshake_timeout_ns
+        max_window: std.num.max(c.max_connection_window, c.connection_window)
+        max_stream_window: std.num.max(c.max_stream_window, c.stream_window)
+        send_buffer: c.send_buffer
+        congestion: match c.congestion { .Cubic => 1, .Bbr => 2 }
+        datagrams: c.datagrams
+    }
+}

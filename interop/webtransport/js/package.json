@@ -1,0 +1,12 @@
+{
+  "name": "webtransport-trial",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@libp2p/noise": "17.0.16",
+    "@libp2p/ping": "3.1.22",
+    "@libp2p/webtransport": "6.0.53",
+    "@multiformats/multiaddr": "13.0.3",
+    "libp2p": "3.6.2"
+  }
+}

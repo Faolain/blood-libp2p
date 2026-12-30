@@ -1,0 +1,135 @@
+/// gossipsub 1.3 between whole nodes: who speaks it with whom, and streams that come and go.
+namespace p2p.swarm
+
+priv fn extended() -> p2p.gossipsub.Config {
+    p2p.gossipsub.Config { partial: .Some(p2p.gossipsub.PartialConfig {}), test_extension: true, ..gossip_cfg() }
+}
+
+/// Adds a listening node that is subscribed to `t`.
+priv fn enlist(mut w: Crowd, move g: p2p.gossipsub.Config) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError, p2p.gossipsub.PartialError } {
+    let n: Node = sim_node((w.nodes.len() + 1).to_u8(), Limits {})?
+    let partial: bool = g.partial.is_some()
+    n.start_gossip(move g)?
+    if partial { n.set_partial("t", .Requests)? }
+    n.subscribe("t")?
+    w.at.push(n.listen(loopback()?)?)
+    w.nodes.push(move n)
+    w.seen.push(new_watch())
+}
+
+/// The protocols of the live pubsub streams that node `i` has.
+priv fn spoken(w: Crowd, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in w.nodes[i].conns {
+        for s in c.streams { if s.live && s.handler is .GossipIn | .GossipOut { out.push(s.protocol.clone()) } }
+    }
+    out.sort()
+    out
+}
+
+test "each pair speaks the newest version that both have, and messages pass through all" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(21)
+        let w = Crowd { nodes: [], seen: [], at: [] }
+        enlist(mut w, extended())?
+        enlist(mut w, extended())?
+        enlist(mut w, gossip_cfg())?
+        enlist(mut w, p2p.gossipsub.Config { versions: [.V13, .V11, .V10], ..gossip_cfg() })?
+        enlist(mut w, p2p.gossipsub.Config { versions: [.V10], ..gossip_cfg() })?
+        for i in 0u64..4 { w.join(i, i + 1)? }
+        w.run(3000)?
+        assert spoken(w, 0) == ["/meshsub/1.3.0", "/meshsub/1.3.0"]
+        assert spoken(w, 1) == ["/meshsub/1.2.0", "/meshsub/1.2.0", "/meshsub/1.3.0", "/meshsub/1.3.0"]
+        assert spoken(w, 2) == ["/meshsub/1.1.0", "/meshsub/1.1.0", "/meshsub/1.2.0", "/meshsub/1.2.0"]
+        assert spoken(w, 4) == ["/meshsub/1.0.0", "/meshsub/1.0.0"]
+        // Only the first two have extensions to show.
+        for i in 0u64..5 { assert w.count(i, "test extension") == (if i < 2 { 1 } else { 0 }) }
+        w.nodes[4].publish("t", b"up")?
+        w.run(2000)?
+        // Node 1 can send parts, so node 1 keeps the whole message from node 0, which asked for them.
+        for i in 1u64..4 { assert w.count(i, "message t up") == 1 }
+        assert w.count(0, "message t up") == 0
+        assert w.nodes[1].offer_partial("t", [1], [255, 0])? == 1
+        w.run(500)?
+        assert w.count(0, "partial t 0 2") == 1
+        let near = w.nodes[0].partial_peers("t", [1])?
+        assert near.len() == 1 && near[0].wants_parts && near[0].metadata == .Some([255, 0])
+        w.nodes[0].send_partial(near[0].peer, "t", [1], p2p.gossipsub.PartialSend { parts: .Some([1, 2, 3]) })?
+        w.run(500)?
+        assert w.count(1, "partial t 3 0") == 1
+        w.nodes[1].judge_partial(w.nodes[0].peer_id(), "t", .Accept)?
+    }
+}
+
+test "without extensions a node neither offers nor takes 1.3" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(22)
+        let w = Crowd { nodes: [], seen: [], at: [] }
+        enlist(mut w, gossip_cfg())?
+        enlist(mut w, extended())?
+        w.join(0, 1)?
+        w.run(2000)?
+        assert !inbound_protocols(w.nodes[0]).contains("/meshsub/1.3.0") && inbound_protocols(w.nodes[1]).contains("/meshsub/1.3.0")
+        assert spoken(w, 0) == ["/meshsub/1.2.0", "/meshsub/1.2.0"]
+        let _ = w.nodes[1].open_stream(w.nodes[0].peer_id(), ["/meshsub/1.3.0"])?
+        w.run(500)?
+        assert w.count(1, "stream failed") == 1 && w.talks("a")?
+        let set: Option<()> = try w.nodes[0].set_partial("t", .Requests)
+        assert set.is_none()
+    }
+}
+
+test "a stream that is lost and opened again has its extensions again, at no cost in score" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(23)
+        let w = Crowd { nodes: [], seen: [], at: [] }
+        for _ in 0..2 { enlist(mut w, p2p.gossipsub.Config { partial: .None, score: .Some(p2p.gossipsub.ScoreConfig {}), ..extended() })? }
+        w.join(0, 1)?
+        w.run(2000)?
+        assert w.count(0, "test extension") == 1 && w.count(1, "test extension") == 1
+        for round in 0u64..3 {
+            // Only what node 0 sends on is lost.
+            let out = gossip_out(w.nodes[0], w.nodes[1].peer_id()) ?? GossipOut { stream: .None, ready: false, known: false, heard: false }
+            let .Some(s) = out.stream else { assert false }
+            reset_stream(mut w.nodes[0], s.conn.raw & SLOT_MASK, s.slot.to_u64())
+            // The pause before another try doubles each time.
+            w.run(8000)?
+            assert w.count(1, "test extension") == round + 2 && w.count(0, "test extension") == 1
+            assert w.talks("r$round")?
+        }
+        assert w.nodes[1].gossip[0].router.peer_score(w.nodes[0].peer_id()) >= 0.0
+        // Then the whole connection.
+        w.nodes[0].disconnect(w.nodes[0].connections(w.nodes[1].peer_id())[0])?
+        w.run(500)?
+        w.join(1, 0)?
+        w.run(3000)?
+        assert w.count(1, "test extension") == 5 && w.count(0, "test extension") == 2 && w.talks("z")?
+        assert w.nodes[1].gossip[0].router.peer_score(w.nodes[0].peer_id()) >= 0.0
+    }
+}
+
+priv fn framed(rpcs: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for r in rpcs { p2p.multi.put_frame(mut out, r) }
+    out
+}
+
+test "junk on a 1.3 stream costs its sender the stream at most" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let v13: str = "/meshsub/1.3.0"
+        // Extensions with a string for a truth value, extensions cut short, and a partial message cut short
+        assert spoil_as(v13, extended(), framed([[26, 5, 50, 3, 82, 1, 65]]), 31)?
+        assert spoil_as(v13, extended(), framed([[26, 2, 50, 9]]), 32)?
+        assert spoil_as(v13, extended(), framed([[82, 9, 10, 1, 116]]), 33)?
+        // Without the extensions the same bytes are unknown fields to a 1.2 stream.
+        assert !spoil_as("/meshsub/1.2.0", extended(), framed([[26, 5, 50, 3, 82, 1, 65]]), 34)?
+        // Wrong in what it says, not in how: repeated extensions, unknown ones, and partial messages by the thousand
+        let ext = p2p.gossipsub.Rpc { extensions: .Some(p2p.gossipsub.Extensions { partial: true, test_extension: true }), test_extension: true }.encode()
+        let many: Vec<Vec<u8>> = [ext.clone(), ext.clone(), ext, [26, 7, 50, 5, 184, 137, 211, 9, 1]]
+        for i in 0u64..3000 {
+            let group: Vec<u8> = [(i / 256).to_u8(), (i % 256).to_u8()]
+            many.push(p2p.gossipsub.Rpc { partial: .Some(p2p.gossipsub.Partial { topic: "t", group, parts: .Some([1]), metadata: .Some([1]) }) }.encode())
+        }
+        assert !spoil_as(v13, extended(), framed(many), 35)?
+    }
+}

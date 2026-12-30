@@ -1,0 +1,121 @@
+/// The multibase encodings that hardly anybody uses: base2, base8, base10, z-base-32, base58flickr and base256emoji.
+/// The build for browsers leaves them out.
+namespace p2p.multi
+
+priv const BASE2: [u8; 2] = b"01"
+priv const BASE8: [u8; 8] = b"01234567"
+priv const BASE10: [u8; 10] = b"0123456789"
+priv const BASE32Z: [u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769"
+priv const BASE58_FLICKR: [u8; 58] = b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
+/// The character of each byte value, from multibase's rfcs/Base256Emoji.md
+priv const EMOJI: [u32; 256] = [
+    0x1f680, 0x1fa90, 0x2604, 0x1f6f0, 0x1f30c, 0x1f311, 0x1f312, 0x1f313, 0x1f314, 0x1f315, 0x1f316, 0x1f317,
+    0x1f318, 0x1f30d, 0x1f30f, 0x1f30e, 0x1f409, 0x2600, 0x1f4bb, 0x1f5a5, 0x1f4be, 0x1f4bf, 0x1f602, 0x2764,
+    0x1f60d, 0x1f923, 0x1f60a, 0x1f64f, 0x1f495, 0x1f62d, 0x1f618, 0x1f44d, 0x1f605, 0x1f44f, 0x1f601, 0x1f525,
+    0x1f970, 0x1f494, 0x1f496, 0x1f499, 0x1f622, 0x1f914, 0x1f606, 0x1f644, 0x1f4aa, 0x1f609, 0x263a, 0x1f44c,
+    0x1f917, 0x1f49c, 0x1f614, 0x1f60e, 0x1f607, 0x1f339, 0x1f926, 0x1f389, 0x1f49e, 0x270c, 0x2728, 0x1f937,
+    0x1f631, 0x1f60c, 0x1f338, 0x1f64c, 0x1f60b, 0x1f497, 0x1f49a, 0x1f60f, 0x1f49b, 0x1f642, 0x1f493, 0x1f929,
+    0x1f604, 0x1f600, 0x1f5a4, 0x1f603, 0x1f4af, 0x1f648, 0x1f447, 0x1f3b6, 0x1f612, 0x1f92d, 0x2763, 0x1f61c,
+    0x1f48b, 0x1f440, 0x1f62a, 0x1f611, 0x1f4a5, 0x1f64b, 0x1f61e, 0x1f629, 0x1f621, 0x1f92a, 0x1f44a, 0x1f973,
+    0x1f625, 0x1f924, 0x1f449, 0x1f483, 0x1f633, 0x270b, 0x1f61a, 0x1f61d, 0x1f634, 0x1f31f, 0x1f62c, 0x1f643,
+    0x1f340, 0x1f337, 0x1f63b, 0x1f613, 0x2b50, 0x2705, 0x1f97a, 0x1f308, 0x1f608, 0x1f918, 0x1f4a6, 0x2714,
+    0x1f623, 0x1f3c3, 0x1f490, 0x2639, 0x1f38a, 0x1f498, 0x1f620, 0x261d, 0x1f615, 0x1f33a, 0x1f382, 0x1f33b,
+    0x1f610, 0x1f595, 0x1f49d, 0x1f64a, 0x1f639, 0x1f5e3, 0x1f4ab, 0x1f480, 0x1f451, 0x1f3b5, 0x1f91e, 0x1f61b,
+    0x1f534, 0x1f624, 0x1f33c, 0x1f62b, 0x26bd, 0x1f919, 0x2615, 0x1f3c6, 0x1f92b, 0x1f448, 0x1f62e, 0x1f646,
+    0x1f37b, 0x1f343, 0x1f436, 0x1f481, 0x1f632, 0x1f33f, 0x1f9e1, 0x1f381, 0x26a1, 0x1f31e, 0x1f388, 0x274c,
+    0x270a, 0x1f44b, 0x1f630, 0x1f928, 0x1f636, 0x1f91d, 0x1f6b6, 0x1f4b0, 0x1f353, 0x1f4a2, 0x1f91f, 0x1f641,
+    0x1f6a8, 0x1f4a8, 0x1f92c, 0x2708, 0x1f380, 0x1f37a, 0x1f913, 0x1f619, 0x1f49f, 0x1f331, 0x1f616, 0x1f476,
+    0x1f974, 0x25b6, 0x27a1, 0x2753, 0x1f48e, 0x1f4b8, 0x2b07, 0x1f628, 0x1f31a, 0x1f98b, 0x1f637, 0x1f57a,
+    0x26a0, 0x1f645, 0x1f61f, 0x1f635, 0x1f44e, 0x1f932, 0x1f920, 0x1f927, 0x1f4cc, 0x1f535, 0x1f485, 0x1f9d0,
+    0x1f43e, 0x1f352, 0x1f617, 0x1f911, 0x1f30a, 0x1f92f, 0x1f437, 0x260e, 0x1f4a7, 0x1f62f, 0x1f486, 0x1f446,
+    0x1f3a4, 0x1f647, 0x1f351, 0x2744, 0x1f334, 0x1f4a3, 0x1f438, 0x1f48c, 0x1f4cd, 0x1f940, 0x1f922, 0x1f445,
+    0x1f4a1, 0x1f4a9, 0x1f450, 0x1f4f8, 0x1f47b, 0x1f910, 0x1f92e, 0x1f3bc, 0x1f975, 0x1f6a9, 0x1f34e, 0x1f34a,
+    0x1f47c, 0x1f48d, 0x1f4e3, 0x1f942,
+]
+
+priv fn has_rare() -> bool { !(std.os.target() is .Wasm) }
+
+/// A rocket, which also stands for a zero byte
+priv const EMOJI_PREFIX: u32 = 0x1f680
+
+priv fn rare_from_prefix(c: u32) -> Option<Base> {
+    match c {
+        '0' => .Some(.Base2)
+        '7' => .Some(.Base8)
+        '9' => .Some(.Base10)
+        'h' => .Some(.Base32Z)
+        'Z' => .Some(.Base58Flickr)
+        EMOJI_PREFIX => .Some(.Base256Emoji)
+        _ => .None
+    }
+}
+
+priv fn rare_encode(base: Base, src: [u8]) -> str {
+    match base {
+        .Base2 => bits_encode(src, BASE2, 1)
+        .Base8 => bits_encode(src, BASE8, 3)
+        .Base10 => radix_encode(src, BASE10)
+        .Base32Z => bits_encode(src, BASE32Z, 5)
+        .Base58Flickr => radix_encode(src, BASE58_FLICKR)
+        _ => {
+            let out: str = ""
+            for b in src { out.push_scalar(EMOJI[b.to_u64()]) }
+            out
+        }
+    }
+}
+
+priv fn rare_decode(base: Base, text: str) -> Vec<u8> fails { BaseError } {
+    match base {
+        .Base2 => bits_decode(text, BASE2, 1)?
+        .Base8 => bits_decode(text, BASE8, 3)?
+        .Base10 => radix_decode(text, BASE10)?
+        .Base32Z => bits_decode(text, BASE32Z, 5)?
+        .Base58Flickr => radix_decode(text, BASE58_FLICKR)?
+        _ => {
+            let out: Vec<u8> = []
+            for c in text.chars() {
+                let at: u64 = 0
+                while at < 256 && EMOJI[at] != c { at += 1 }
+                if at == 256 { fail .BadText }
+                out.push(at.to_u8())
+            }
+            out
+        }
+    }
+}
+
+/// `width` bits a character, the highest first, and zeros behind the last ones.
+priv fn bits_encode(src: [u8], alphabet: [u8], width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() * 8 / width + 1)
+    let (held, bits): (u64, u64) = (0, 0)
+    for b in src {
+        held = (held << 8) | b.to_u64()
+        bits += 8
+        while bits >= width {
+            bits -= width
+            out.push_byte(alphabet[held >> bits])
+            held = held & ((1 << bits) - 1)
+        }
+    }
+    if bits > 0 { out.push_byte(alphabet[held << (width - bits)]) }
+    ascii(move out)
+}
+
+/// A character that adds no byte is refused, and so are bits left over that aren't zero.
+priv fn bits_decode(text: str, alphabet: [u8], width: u64) -> Vec<u8> fails { BaseError } {
+    let out: Vec<u8> = Vec.with_capacity(text.len() * width / 8)
+    let (held, bits): (u64, u64) = (0, 0)
+    for i in 0..text.len() {
+        let .Some(digit) = digit_of(text.byte(i), alphabet) else { fail .BadText }
+        held = (held << width) | digit
+        bits += width
+        if bits >= 8 {
+            bits -= 8
+            out.push((held >> bits).to_u8())
+            held = held & ((1 << bits) - 1)
+        }
+    }
+    if bits >= width || held != 0 { fail .BadText }
+    out
+}

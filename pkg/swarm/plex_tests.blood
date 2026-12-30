@@ -1,0 +1,305 @@
+/// Nodes with mplex, and nodes without any security, in a simulated network.
+namespace p2p.swarm
+
+/// What differs from the usual
+pub struct Party {
+    muxers: Vec<str> = [p2p.yamux.PROTOCOL]
+    unread: u64 = 1_048_576
+    memory: u64 = 67_108_864
+    insecure: Option<p2p.plaintext.Insecure> = .None
+    security: Vec<str> = [p2p.noise.PROTOCOL_ID, p2p.tls.PROTOCOL]
+}
+
+priv fn only_mplex() -> Party { Party { muxers: [p2p.mplex.PROTOCOL] } }
+
+/// Two nodes that listen
+priv fn two(a: Party, b: Party) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0u64..2 {
+        let p: Party = if i == 0 { a.clone() } else { b.clone() }
+        let n: Node = sim_node((i + 1).to_u8(), Limits { conn_memory: p.memory })?
+        n.cfg.muxers = p.muxers.clone()
+        n.cfg.mplex.max_unread = p.unread
+        n.cfg.insecure = p.insecure.clone()
+        n.cfg.security = p.security.clone()
+        n.handle("/echo/1")?
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    w
+}
+
+/// "y" stands for yamux and "m" for mplex.
+priv fn muxers_named(letters: str) -> Vec<str> { [if c == 'y' { p2p.yamux.PROTOCOL.clone() } else { p2p.mplex.PROTOCOL.clone() } for c in letters.chars()] }
+
+priv fn muxer_between(first: str, second: str) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = two(Party { muxers: muxers_named(first) }, Party { muxers: muxers_named(second) })?
+    w.join(0, 1)?
+    w.run(500)?
+    if w.nodes[0].connection_count() == 0 { return w.seen[0].log[0].clone() }
+    assert w.nodes[0].conns[0].link.muxer() == w.nodes[1].conns[0].link.muxer()
+    w.nodes[0].conns[0].link.muxer()
+}
+
+test "mplex is used only when it is asked for, and yamux is better" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let (y, m): (str, str) = (p2p.yamux.PROTOCOL, p2p.mplex.PROTOCOL)
+        assert muxer_between("ym", "my")? == y && muxer_between("my", "y")? == y
+        assert muxer_between("ym", "m")? == m && muxer_between("m", "my")? == m
+        assert muxer_between("y", "m")?.starts_with("dial failed 1") && muxer_between("m", "y")?.starts_with("dial failed 1")
+        assert Config { key: test_key(1) }.muxers == muxers_named("y")
+    }
+}
+
+test "application streams over mplex carry every byte past a slow reader, and past bad sockets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        echo_run_over(p2p.mplex.PROTOCOL, 1, std.sim.NetFaults.none(), 1, 200_000, 700)?
+        echo_run_over(p2p.mplex.PROTOCOL, 2, std.sim.NetFaults.none(), 40, 20_000, 3000)?
+        for seed in 0..6 {
+            let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 5, base_delay_ns: MS / 5, max_jitter_ns: MS }
+            echo_run_over(p2p.mplex.PROTOCOL, 100 + seed, faults, 5, 15_000, 2000)?
+        }
+    }
+}
+
+test "a stream that nobody reads holds an mplex connection up for five seconds, and is reset" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = two(only_mplex(), Party { unread: 100_000, ..only_mplex() })?
+        w.join(0, 1)?
+        w.run(200)?
+        let to: p2p.peer.PeerId = w.nodes[1].peer_id()
+        let full: StreamId = w.nodes[0].open_stream(to, ["/echo/1"])?
+        let other: StreamId = w.nodes[0].open_stream(to, ["/echo/1"])?
+        w.run(200)?
+        let theirs: Vec<StreamId> = w.seen[1].streams.clone()
+        assert theirs.len() == 2
+        // The simulated socket takes any amount, but the other side stops reading it.
+        let sent: u64 = 0
+        for _ in 0..100 {
+            sent += w.nodes[0].write(full, [7u8; 20_000])?
+            w.run(10)?
+        }
+        assert sent > 1_000_000 && w.nodes[1].conns[0].link.is_held() && w.nodes[1].used < 600_000
+        // The other one waits behind it, both ways it may be: nothing gets through.
+        assert w.nodes[0].write(other, b"hello")? == 5
+        w.run(1000)?
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert w.nodes[1].read(theirs[1], mut got, 100)? == 0
+        w.run(5000)?
+        assert w.count(1, "reset") == 1 && w.count(0, "reset") == 1 && !w.nodes[1].conns[0].link.is_held()
+        assert w.nodes[1].read(theirs[1], mut got, 100)? == 5 && got.to_str()? == "hello"
+        assert w.nodes[0].connection_count() == 1 && conn_bytes(w.nodes[1], 0) < 100_000
+        // Slow is not stuck: a reader that takes some now and then keeps its stream.
+        let slow: StreamId = w.nodes[0].open_stream(to, ["/echo/1"])?
+        w.run(200)?
+        let reader: StreamId = w.seen[1].streams[2]
+        let (gave, took, held): (u64, u64, u64) = (0, 0, 0)
+        for _ in 0..60 {
+            gave += w.nodes[0].write(slow, [9u8; 60_000])?
+            w.run(500)?
+            got.clear()
+            took += w.nodes[1].read(reader, mut got, 40_000)?
+            if w.nodes[1].conns[0].link.is_held() { held += 1 }
+        }
+        assert held > 20 && took > 2_000_000 && gave > took && w.count(1, "reset") == 1
+    }
+}
+
+test "a flood over mplex stays within the connection's memory" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = two(only_mplex(), Party { memory: 1_000_000, ..only_mplex() })?
+        w.join(0, 1)?
+        w.run(200)?
+        let ids: Vec<StreamId> = []
+        for _ in 0..30 { ids.push(w.nodes[0].open_stream(w.nodes[1].peer_id(), ["/echo/1"])?) }
+        w.run(200)?
+        let most: u64 = 0
+        for _ in 0..150 {
+            for id in ids { let _ = w.nodes[0].write(id, [1u8; 30_000]) ?? 0 }
+            w.run(100)?
+            most = std.num.max(most, w.nodes[1].used)
+        }
+        // `spin` checks the counts all the while.
+        assert most > 500_000 && most <= 1_000_000 && w.count(1, "reset") > 0 && w.nodes[1].connection_count() == 1
+    }
+}
+
+test "without security a node says so, and only its like can connect" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(5)
+        let how: Option<p2p.plaintext.Insecure> = .Some(p2p.plaintext.no_encryption_no_identity())
+        let w: Crowd = two(Party { insecure: how.clone() }, Party { insecure: how.clone() })?
+        w.join(0, 1)?
+        w.run(500)?
+        for i in 0u64..2 {
+            let c: Connection = describe(w.nodes[i], 0, w.nodes[1 - i].peer_id())
+            assert c.security == "/plaintext/2.0.0" && c.muxer == p2p.yamux.PROTOCOL && !c.early_muxer
+            assert w.nodes[i].connections(w.nodes[1 - i].peer_id()).len() == 1
+        }
+        assert w.count(0, "identified blood-libp2p/0.1.0 5 true") + w.count(1, "identified blood-libp2p/0.1.0 5 true") > 0
+        let id: StreamId = w.nodes[0].open_stream(w.nodes[1].peer_id(), ["/echo/1"])?
+        w.run(100)?
+        w.nodes[0].write(id, b"for all to see")?
+        // Somebody else than expected
+        let other: Node = sim_node(9, Limits {})?
+        other.cfg.insecure = how.clone()
+        other.dial_peer(p2p.peer.Keypair.ed25519([77; 32]).peer_id(), [w.at[1].clone()])?
+        w.nodes.push(move other)
+        w.seen.push(new_watch())
+        w.run(500)?
+        assert w.seen[2].log == ["dial failed 1 Reason.Link { 0: LinkError.Plaintext { 0: Error.WrongPeer } }"]
+    }
+}
+
+test "a node that did not ask for plaintext never speaks it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(6)
+        // The other has the usual, or only the name in its list, which is no permission.
+        for other in [Party {}, Party { security: ["/plaintext/2.0.0"] }] { for turned in [false, true] {
+            let w: Crowd = if turned { two(other, unprotected())? } else { two(unprotected(), other)? }
+            w.join(0, 1)?
+            w.run(500)?
+            assert w.seen[0].log.len() == 1 && w.seen[0].log[0].starts_with("dial failed 1") && w.nodes[1].connection_count() == 0
+        } }
+    }
+}
+
+test "a private network and relayed connections refuse plaintext" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(7)
+        let how: Option<p2p.plaintext.Insecure> = .Some(p2p.plaintext.no_encryption_no_identity())
+        let n: Node = sim_node(30, Limits {})?
+        n.cfg.insecure = how.clone()
+        n.cfg.psk = .Some(p2p.pnet.Psk.new([5; 32]))
+        let refused = try { n.listen(loopback()?)?; false } catch { Error.Insecure => true, _ => false }
+        assert refused
+        let w: Crowd = relayed(0, 0)?
+        n.dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+        w.run(500)?
+        assert w.seen[3].log == ["dial failed 1 Reason.Link { 0: LinkError.Plaintext { 0: Error.PrivateNetwork } }"]
+        // Both have a secure connection to the relay, and then only plaintext for each other.
+        w.join(2, 0)?
+        w.run(300)?
+        for i in 1u64..3 { w.nodes[i].cfg.insecure = how.clone() }
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit() is .None && w.count(2, "dial failed 1 Reason.Link { 0: LinkError.Plaintext { 0: Error.Relayed } }") == 1
+    }
+}
+
+/// Real sockets, because simulated ones take any amount.
+test "what nobody reads over mplex waits at the sender" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b): (Node, Node) = (test_node(1)?, test_node(2)?)
+        a.cfg.muxers = [p2p.mplex.PROTOCOL]
+        b.cfg.muxers = [p2p.mplex.PROTOCOL]
+        b.cfg.mplex.max_unread = 100_000
+        b.handle("/both/1")?
+        let at: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0")?)?
+        a.dial_peer(b.peer_id(), [at])?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 4 true", "identified blood-libp2p/0.1.0 3 false")?
+        let id: StreamId = a.open_stream(b.peer_id(), ["/both/1"])?
+        let (sent, last): (u64, u64) = (0, 0)
+        let (at_most, since): (u64, u64) = (std.sys.Clock.now() + 3_000_000_000, std.sys.Clock.now())
+        // Until nothing has gone for half a second
+        while std.sys.Clock.now() < at_most && (sent == 0 || std.sys.Clock.now() < since + 500_000_000) {
+            while a.poll(.Some(0))? is .Some(_) {}
+            while b.poll(.Some(1_000_000))? is .Some(_) {}
+            sent += a.write(id, [7u8; 60_000])?
+            if sent > last { since = std.sys.Clock.now() }
+            last = sent
+        }
+        assert std.sys.Clock.now() < at_most && sent > 100_000 && b.conns[0].link.is_held() && b.used < 700_000
+        a.kill()
+        b.kill()
+    }
+}
+
+/// Runs both until each has the other, over a socket that is already connected.
+priv fn meet_over(fds: (i32, i32), at: p2p.multi.Multiaddr) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.r#test.Asserts } fails { std.sys.IoError, Error } {
+    let (a, b): (Node, Node) = (test_node(1)?, test_node(2)?)
+    a.attach(fds.0, .Dialer, at, .Some(b.peer_id()))?
+    b.attach(fds.1, .Listener, at, .None)?
+    let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+    assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 3 false", "identified blood-libp2p/0.1.0 3 false")?
+    a.kill()
+    b.kill()
+}
+
+test "two nodes meet in memory and over a unix socket" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let two = std.sys.Unix.pair_nonblocking()?
+        meet_over((std.os.into_raw(move two.0), std.os.into_raw(move two.1)), p2p.multi.Multiaddr.parse("/memory/1")?)?
+        let dir = std.r#test.TempDir.new_in("/tmp", "node")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("node.sock")?
+        let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+        defer std.sys.Net.close_quiet(move listener)
+        let near: i32 = std.os.into_raw(move std.sys.Unix.connect(path)?)
+        let far: i32 = std.os.into_raw(move std.sys.Unix.accept(listener)?)
+        for raw in [near, far] {
+            let fd = std.os.from_raw(raw)
+            defer { let _ = std.os.into_raw(move fd) }
+            std.sys.Net.set_nonblocking(fd, true)?
+        }
+        meet_over((near, far), p2p.multi.Multiaddr.parse("/unix/${path.replace("/", "%2F")}")?)?
+    }
+}
+
+/// Turns every connection away once it is known who is there, and lets sockets through.
+priv layer NoStrangers: SockCalls {
+    fn upgrade_gate(_id: u64, stage: u32, _addr: p2p.multi.Multiaddr, _peer: Option<p2p.peer.PeerId>) -> i32 { if stage < 2 { 1 } else { -1 } }
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+}
+
+priv fn unprotected() -> Party { Party { insecure: .Some(p2p.plaintext.no_encryption_no_identity()) } }
+
+test "block lists and the host's gate hold without security too, and over mplex" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(8)
+        for p in [unprotected(), only_mplex()] { for only in [false, true] {
+            let w: Crowd = two(p, p)?
+            if only { w.nodes[1].allow(.Peer(test_key(9).peer_id())); w.nodes[1].allow_only(true) } else { w.nodes[1].block(.Peer(w.nodes[0].peer_id())) }
+            w.join(0, 1)?
+            w.run(1000)?
+            assert w.count(1, "connected in") == 0 && w.nodes[1].connection_count() == 0 && w.nodes[0].connection_count() == 0
+        } }
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoStrangers, NoQuic } {
+        std.sim.Env.seed(9)
+        for p in [unprotected(), only_mplex()] {
+            let w: Crowd = two(p, p)?
+            w.join(0, 1)?
+            w.run(1000)?
+            assert w.count(0, "connected out") + w.count(1, "connected in") == 0 && w.nodes[1].connection_count() == 0
+        }
+    }
+}
+
+test "metrics name mplex and plaintext, and why such a link failed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(10)
+        let p: Party = Party { muxers: [p2p.mplex.PROTOCOL], ..unprotected() }
+        let w: Crowd = two(p, p)?
+        for i in 0u64..2 { w.nodes[i].start_metrics(MetricsConfig {})? }
+        w.join(0, 1)?
+        w.run(500)?
+        let labels: str = "transport=\"tcp\",security=\"/plaintext/2.0.0\",muxer=\"/mplex/6.7.0\",early_muxer=\"false\",ip_version=\"ip4\""
+        assert metric(w.nodes[0], "libp2p_swarm_connections_opened_total{dir=\"outbound\",$labels}") == 1
+        let out: StreamId = w.nodes[0].open_stream(w.nodes[1].peer_id(), ["/echo/1"])?
+        assert w.nodes[0].write(out, b"hello")? == 5
+        w.run(200)?
+        assert metric(w.nodes[1], "libp2p_protocol_bytes_total{dir=\"inbound\",protocol=\"/echo/1\"}") > 5
+        assert reason_name(.Link(.Mplex)) == "mplex" && reason_name(.Link(.Plaintext(.Relayed))) == "plaintext" && reason_name(.Link(.Plaintext(.WrongPeer))) == "wrong_peer"
+    }
+}

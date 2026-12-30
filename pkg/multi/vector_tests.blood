@@ -1,0 +1,149 @@
+/// What go-libp2p, rust-libp2p and js-libp2p made of the same addresses, from
+/// interop/vectors/multiaddr_text.json and multiaddr_bytes.json (versions are in those files).
+namespace p2p.multi
+
+priv struct Case { text: str, raw: str }
+
+test "vectors: texts that go, rust and js read alike" {
+    let cases: Vec<Case> = [
+        Case { text: "/dns/example.com/tcp/443", raw: "350b6578616d706c652e636f6d0601bb" }
+        Case { text: "/dns4/example.com/tcp/443", raw: "360b6578616d706c652e636f6d0601bb" }
+        Case { text: "/dns6/example.com/tcp/443", raw: "370b6578616d706c652e636f6d0601bb" }
+        Case { text: "/dnsaddr/bootstrap.libp2p.io", raw: "3813626f6f7473747261702e6c69627032702e696f" }
+        Case { text: "/ip4/0.0.0.0/udp/0", raw: "040000000091020000" }
+        Case { text: "/ip4/1.2.3.4/tcp/443/http", raw: "04010203040601bbe003" }
+        Case { text: "/ip4/1.2.3.4/tcp/443/https", raw: "04010203040601bbbb03" }
+        Case { text: "/ip4/1.2.3.4/tcp/443/tls/sni/example.com/ws", raw: "04010203040601bbc003c1030b6578616d706c652e636f6ddd03" }
+        Case { text: "/ip4/1.2.3.4/tcp/443/tls/ws", raw: "04010203040601bbc003dd03" }
+        Case { text: "/ip4/1.2.3.4/tcp/443/ws", raw: "04010203040601bbdd03" }
+        Case { text: "/ip4/1.2.3.4/tcp/443/wss", raw: "04010203040601bbde03" }
+        Case { text: "/ip4/1.2.3.4/udp/443/quic", raw: "0401020304910201bbcc03" }
+        Case { text: "/ip4/1.2.3.4/udp/443/quic-v1", raw: "0401020304910201bbcd03" }
+        Case { text: "/ip4/1.2.3.4/udp/9/quic-v1/webtransport", raw: "040102030491020009cd03d103" }
+        Case { text: "/ip4/1.2.3.4/udp/9/quic-v1/webtransport/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g", raw: "040102030491020009cd03d103d203221220c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2" }
+        Case { text: "/ip4/1.2.3.4/udp/9/webrtc-direct", raw: "0401020304910200099802" }
+        Case { text: "/ip4/1.2.3.4/udp/9/webrtc-direct/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g", raw: "0401020304910200099802d203221220c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2" }
+        Case { text: "/ip4/10.0.0.0/ipcidr/8", raw: "040a0000002b08" }
+        Case { text: "/ip4/127.0.0.1/tcp/4001", raw: "047f000001060fa1" }
+        Case { text: "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5", raw: "047f000001060fa1a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c" }
+        Case { text: "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit", raw: "047f000001060fa1a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5ca202" }
+        Case { text: "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit/p2p/QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE", raw: "047f000001060fa1a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5ca202a503221220ff6411214402e7c0b3dd3b1095b53b4eb2202f7fd3e84df88268a531b0a61a1d" }
+        Case { text: "/ip6/2001:db8::1/udp/4001/quic-v1", raw: "2920010db800000000000000000000000191020fa1cd03" }
+        Case { text: "/ip6/::1/tcp/4001", raw: "2900000000000000000000000000000001060fa1" }
+        Case { text: "/ip6zone/eth0/ip6/fe80::1/tcp/1", raw: "2a046574683029fe800000000000000000000000000001060001" }
+        Case { text: "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234", raw: "bd03adadec040be047f9658668b11a504f3155001f231a37f54c4476c07fb4cc139ed7e30304d2" }
+        Case { text: "/p2p-circuit", raw: "a202" }
+        Case { text: "/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5", raw: "a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c" }
+    ]
+    for c in cases {
+        let a = Multiaddr.parse(c.text)?
+        assert std.enc.hex_str(a.view_bytes()) == c.raw
+        assert a.to_text() == c.text
+        assert Multiaddr.from_bytes(hex(c.raw))? == a
+    }
+}
+
+test "vectors: texts that go, rust and js refuse" {
+    let bad: Vec<str> = [
+        "/ip4"
+        "/ip4/"
+        "/ip4/01.2.3.4"
+        "/ip4/1.2.3"
+        "/ip4/1.2.3.4/tcp"
+        "/ip4/1.2.3.4/tcp/-1"
+        "/ip4/1.2.3.4/tcp/65536"
+        "/ip4/1.2.3.4/tcp/http"
+        "/ip4/256.0.0.1"
+        "/ip6/:::1"
+        "/ip6/fe80::1%eth0"
+        "/nonsense/1"
+        "/p2p"
+        "/p2p/notapeer"
+        "ip4/127.0.0.1"
+    ]
+    for text in bad { assert addr_error(text).is_some() }
+}
+
+/// `text` reads as `raw` and is written back as `canonical`.
+priv fn check_reads(text: str, raw: str, canonical: str) fails { AddrError } {
+    let a = Multiaddr.parse(text)?
+    assert std.enc.hex_str(a.view_bytes()) == raw
+    assert a.to_text() == canonical
+    assert Multiaddr.from_bytes(hex(raw))? == a
+}
+
+test "vectors: texts with another canonical form" {
+    let id = "12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5"
+    let raw = "a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+    check_reads("/ipfs/$id", raw, "/p2p/$id")?
+    check_reads("/ip6/2001:DB8:0:0:0:0:0:1/tcp/1", "2920010db8000000000000000000000001060001", "/ip6/2001:db8::1/tcp/1")?
+    // js writes `::ffff:102:304`; go and rust the dotted form that RFC 5952 section 5 recommends.
+    check_reads("/ip6/::ffff:1.2.3.4/tcp/1", "2900000000000000000000ffff01020304060001", "/ip6/::ffff:1.2.3.4/tcp/1")?
+}
+
+test "vectors: texts the implementations disagree on" {
+    // Only js refuses a leading zero in a port.
+    check_reads("/ip4/1.2.3.4/tcp/080", "0401020304060050", "/ip4/1.2.3.4/tcp/80")?
+    // Only rust refuses a trailing slash.
+    check_reads("/ip4/127.0.0.1/tcp/4001/", "047f000001060fa1", "/ip4/127.0.0.1/tcp/4001")?
+    // js puts the digits behind a length. docs/DEVIATIONS.md, "memory (777)".
+    check_reads("/memory/1234", "890600000000000004d2", "/memory/1234")?
+    // Only js decodes the percent signs, as protocols/unix.md asks. docs/DEVIATIONS.md, "unix (400)".
+    check_reads("/unix/tmp%2Fp2p.sock", "90030c746d702f7032702e736f636b", "/unix/tmp%2Fp2p.sock")?
+    // rust refuses a CID, but peer-ids.md says both forms MUST be read. Like go, and as that
+    // document asks, we write base58; js keeps the CID.
+    check_reads(
+        "/p2p/bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe",
+        "a5032212209dff3b17d74cf4d38a50d8b6383e92d181a10395a5e73a726dcccbd21bf6f0b9",
+        "/p2p/QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N",
+    )?
+    let bad: Vec<str> = [
+        "" // js and rust: no components
+        "/" // js: no components
+        "/dns/" // rust: an empty name
+        "/dns4//tcp/1" // rust: an empty name
+        "/ip4/1.2.3.4/tcp/+80" // rust: port 80
+        "/ip4/1.2.3.4/udp/9/certhash/zzz" // js: bytes that are no multihash
+        "/ip4/127.0.0.1//tcp/4001" // js: skips the empty part
+        "/unix/a/b/c" // go: one path. docs/DEVIATIONS.md, "unix (400)"
+    ]
+    for text in bad { assert addr_error(text).is_some() }
+}
+
+test "vectors: binary addresses" {
+    let good: Vec<Case> = [
+        Case { text: "/ip4/127.0.0.1/tcp/4001", raw: "047f000001060fa1" }
+        Case { text: "/p2p-circuit", raw: "a202" }
+        Case { text: "/p2p/1g3K", raw: "a5030400020102" }
+    ]
+    for c in good {
+        let a = Multiaddr.from_bytes(hex(c.raw))?
+        assert a.to_text() == c.text
+        assert std.enc.hex_str(a.view_bytes()) == c.raw
+    }
+    // All three refuse these.
+    assert bytes_error("d20300") == .Some(AddrError.BadValue(P_CERTHASH))
+    assert bytes_error("80") == .Some(AddrError.Truncated)
+    assert bytes_error("35ffffffffffffffff7f") == .Some(AddrError.Truncated)
+    assert bytes_error("047f0000") == .Some(AddrError.Truncated)
+    assert bytes_error("84007f000001") == .Some(AddrError.BadVarint)
+    assert bytes_error("a50300") == .Some(AddrError.BadValue(P_P2P))
+    assert bytes_error("a5038000") == .Some(AddrError.BadVarint)
+    assert bytes_error("0600") == .Some(AddrError.Truncated)
+    assert bytes_error("06") == .Some(AddrError.Truncated)
+    assert bytes_error("ff7f") == .Some(AddrError.UnknownCode(16383))
+    // rust and js: no components.
+    assert bytes_error("") == .Some(AddrError.Empty)
+    // rust takes an empty name or zone, which it can't read back from its own text.
+    assert bytes_error("3500") == .Some(AddrError.BadValue(P_DNS))
+    assert bytes_error("2a00") == .Some(AddrError.BadValue(P_IP6ZONE))
+    // js reads past a length of 255 with one byte there.
+    assert bytes_error("35ff0161") == .Some(AddrError.Truncated)
+    // rust and js write `a/b`, which reads as two components.
+    assert bytes_error("3503612f62") == .Some(AddrError.BadValue(P_DNS))
+    // go and js put replacement characters in the text. docs/DEVIATIONS.md, "Stricter than go by choice".
+    assert bytes_error("3502fffe") == .Some(AddrError.BadValue(P_DNS))
+    // js doesn't look inside a peer ID.
+    assert bytes_error("a50302ffff").is_some()
+    assert bytes_error("a50303000000") == .Some(AddrError.BadValue(P_P2P))
+}

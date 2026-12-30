@@ -1,0 +1,40 @@
+/// Kademlia messages that go-libp2p-kad-dht and js-libp2p encoded alike, from
+/// interop/vectors/messages.json.
+namespace p2p.kad
+
+priv const VECTOR_ADD_PROVIDER: str = "0802120c2f696e7465726f702f6b65794a630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+priv const VECTOR_FIND_NODE_REQUEST: str = "080412260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+priv const VECTOR_FIND_NODE_RESPONSE: str = "080442630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+priv const VECTOR_GET_PROVIDERS_RESPONSE: str = "0803120c2f696e7465726f702f6b657942630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd0318014a630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+priv const VECTOR_GET_VALUE_REQUEST: str = "0801120c2f696e7465726f702f6b6579"
+priv const VECTOR_GET_VALUE_RESPONSE: str = "0801120c2f696e7465726f702f6b65791a2b0a0c2f696e7465726f702f6b6579120576616c75652a14323032362d30312d30325430333a30343a30355a42630a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11217290000000000000000000000000000000191020fa1cd031214360b6578616d706c652e636f6d0601bbc003dd031801"
+priv const VECTOR_PING: str = "0805"
+priv const VECTOR_PUT_VALUE: str = "120c2f696e7465726f702f6b65791a2b0a0c2f696e7465726f702f6b6579120576616c75652a14323032362d30312d30325430333a30343a30355a"
+
+priv fn check_message(raw: str, m: Message) fails { MessageError } {
+    assert Message.decode(std.enc.hex_decode_vec(raw) ?? [])? == m
+    assert std.enc.hex_str(m.encode()) == raw
+}
+
+test "vectors: every message kind" {
+    let id = std.enc.hex_decode_vec("0024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e")?
+    let key = b"/interop/key"[..].to_vec()
+    let peers: Vec<WirePeer> = [WirePeer {
+        id: id.clone()
+        addrs: [
+            p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/4001")?.to_bytes()
+            p2p.multi.Multiaddr.parse("/ip6/::1/udp/4001/quic-v1")?.to_bytes()
+            p2p.multi.Multiaddr.parse("/dns4/example.com/tcp/443/tls/ws")?.to_bytes()
+        ]
+        link: .Connected
+    }]
+    let record = Record { key: key.clone(), value: b"value"[..].to_vec(), time_received: "2026-01-02T03:04:05Z" }
+    check_message(VECTOR_PING, Message { kind: .Ping })?
+    check_message(VECTOR_FIND_NODE_REQUEST, Message { kind: .FindNode, key: id.clone() })?
+    check_message(VECTOR_FIND_NODE_RESPONSE, Message { kind: .FindNode, closer: peers.clone() })?
+    check_message(VECTOR_PUT_VALUE, Message { kind: .PutValue, key: key.clone(), record: .Some(record.clone()) })?
+    check_message(VECTOR_GET_VALUE_REQUEST, Message { kind: .GetValue, key: key.clone() })?
+    check_message(VECTOR_GET_VALUE_RESPONSE, Message { kind: .GetValue, key: key.clone(), record: .Some(record.clone()), closer: peers.clone() })?
+    check_message(VECTOR_ADD_PROVIDER, Message { kind: .AddProvider, key: key.clone(), providers: peers.clone() })?
+    check_message(VECTOR_GET_PROVIDERS_RESPONSE, Message { kind: .GetProviders, key: key.clone(), closer: peers.clone(), providers: peers.clone() })?
+}

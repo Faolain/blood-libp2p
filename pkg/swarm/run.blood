@@ -1,0 +1,23 @@
+/// What every program does around a node: naming the services, drawing a seed, and ending in good order.
+namespace p2p.swarm
+
+/// All that [[Node.poll]] needs, for the `needs` of an application's own functions. `main` provides the last two, with
+/// [[HostSockets]] and with `p2p.engines.QuicEngines` or [[NoQuic]].
+pub bundle NodeIo = { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic }
+
+/// 32 fresh random bytes, for [[Node.new]] or the seed of a new key
+pub fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// Ends a node in good order: sends what is queued, tells every peer, and has the router close its ports, all within
+/// `within_ns`. Events that come meanwhile are dropped. To see them, call [[Node.shutdown]] and go on polling.
+pub fn Node.stop(mut n: Node, within_ns: u64) needs { NodeIo } fails { std.sys.IoError } {
+    n.shutdown()
+    let end: u64 = std.sys.Clock.now().saturating_add(within_ns)
+    while n.is_busy() && std.sys.Clock.now() < end { let _ = n.poll(.Some(end.saturating_sub(std.sys.Clock.now())))? }
+    n.kill()
+}

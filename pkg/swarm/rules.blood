@@ -1,0 +1,118 @@
+/// How this node offers and uses the protocols that it speaks by itself: their names, limits and times.
+namespace p2p.swarm
+
+@derive(Copy, Eq, Show)
+pub enum Builtin { Identify, Push, Ping, Fetch, AutoNat, DcUtR }
+
+/// The settings of one of them. [[Node.rules]] has those in force.
+@derive(Eq)
+pub struct ProtocolRules {
+    /// What it is called on the wire
+    pub name: str
+    /// How long one exchange may take. A stream that a peer pings on stays open longer.
+    pub timeout_ns: u64
+    /// Whether peers may ask us at all. Otherwise the name isn't offered. Identify, its pushes and ping.
+    pub served: bool = true
+    /// Streams that a peer may have open to us on one connection. For fetch, [[FetchConfig]] says it, for all connections of a peer.
+    pub inbound: u64
+    /// Whether it runs on a relayed connection whose relay sets limits
+    pub limited: bool = true
+    /// Whether it runs without being asked for: identify on every new connection, a push whenever we have changed
+    pub auto: bool = true
+    /// The largest message taken. Identify, its pushes and AutoNAT 1.
+    pub max_message: u64 = 8_192
+    /// Addresses taken from a peer. Identify and its pushes.
+    pub max_addrs: u64 = p2p.proto.identify.MAX_ADDRS
+    /// Pushes to different connections under way at once, the pause between two rounds of them, and how long nothing must have
+    /// changed before one. For AutoNAT the pause is the one before it looks again at an address that it has judged.
+    pub parallel: u64 = 1024
+    pub every_ns: u64 = 1_000_000_000
+    pub settle_ns: u64 = 0
+    /// AutoNAT asks nobody while more than this share of the connections that there may be are taken, as others then can't reach us
+    /// for that reason alone.
+    pub full_percent: u64 = 100
+    /// How often DCUtR tries, the first time included
+    pub attempts: u64 = p2p.proto.dcutr.MAX_ATTEMPTS
+}
+
+/// Identify streams, and pushes, that a peer may have open on one connection.
+priv const MAX_IDENTIFY: u64 = 8
+
+priv struct Rules {
+    identify: ProtocolRules
+    push: ProtocolRules
+    ping: ProtocolRules
+    fetch: ProtocolRules
+    autonat: ProtocolRules
+    dcutr: ProtocolRules
+}
+
+priv fn first_rules(stream_timeout_ns: u64) -> Rules {
+    Rules {
+        identify: ProtocolRules { name: p2p.proto.identify.PROTOCOL.clone(), timeout_ns: stream_timeout_ns, inbound: MAX_IDENTIFY }
+        push: ProtocolRules { name: p2p.proto.identify.PUSH_PROTOCOL.clone(), timeout_ns: stream_timeout_ns, inbound: MAX_IDENTIFY }
+        ping: ProtocolRules { name: p2p.proto.ping.PROTOCOL.clone(), timeout_ns: p2p.proto.ping.TIMEOUT_NS, inbound: p2p.proto.ping.MAX_INBOUND }
+        fetch: ProtocolRules { name: p2p.proto.fetch.PROTOCOL.clone(), timeout_ns: p2p.proto.fetch.TIMEOUT_NS, inbound: 32 }
+        autonat: ProtocolRules { name: p2p.proto.autonat1.PROTOCOL.clone(), timeout_ns: p2p.proto.autonat1.TIMEOUT_NS, inbound: 32, every_ns: 600_000_000_000 }
+        dcutr: ProtocolRules { name: p2p.proto.dcutr.PROTOCOL.clone(), timeout_ns: p2p.proto.dcutr.TIMEOUT_NS, inbound: 32 }
+    }
+}
+
+pub fn Node.rules(n: Node, of: Builtin) -> ProtocolRules {
+    match of {
+        .Identify => n.rules.identify.clone()
+        .Push => n.rules.push.clone()
+        .Ping => n.rules.ping.clone()
+        .Fetch => n.rules.fetch.clone()
+        .AutoNat => n.rules.autonat.clone()
+        .DcUtR => n.rules.dcutr.clone()
+    }
+}
+
+/// Replaces the settings of one protocol. Streams that are open keep theirs, so do this before listening and dialing.
+pub fn Node.set_rules(mut n: Node, of: Builtin, move rules: ProtocolRules) fails { Error } {
+    let taken: bool = rules.name != n.rules(of).name && inbound_protocols(n).contains(rules.name)
+    if taken || !p2p.mss.valid_name(rules.name) { fail .BadProtocol }
+    if rules.timeout_ns == 0 || rules.max_message > MAX_IDENTITY || rules.max_addrs > p2p.proto.identify.MAX_ADDRS { fail .Limit }
+    match of {
+        .Identify => n.rules.identify = rules
+        .Push => n.rules.push = rules
+        .Ping => n.rules.ping = rules
+        .Fetch => n.rules.fetch = rules
+        .AutoNat => n.rules.autonat = rules
+        .DcUtR => n.rules.dcutr = rules
+    }
+    changed(mut n)
+}
+
+/// The largest message that identify may be set to take
+priv const MAX_IDENTITY: u64 = 1_048_576
+
+/// What identify says this software is, unless told otherwise
+pub const AGENT: str = "blood-libp2p/0.1.0"
+
+/// Replaces what identify tells others about the software of this node.
+pub fn Node.set_versions(mut n: Node, protocol_version: str, agent_version: str) {
+    n.cfg.protocol_version = protocol_version.clone()
+    n.cfg.agent_version = agent_version.clone()
+    changed(mut n)
+}
+
+/// The settings of the protocol with this name, if it is one of those
+priv fn rules_of(n: Node, name: str) -> Option<ProtocolRules> {
+    for of in [Builtin.Identify, .Push, .Ping, .Fetch, .AutoNat, .DcUtR] {
+        let r: ProtocolRules = n.rules(of)
+        if r.name == name { return .Some(r) }
+    }
+    .None
+}
+
+/// Whether a protocol with these settings may run on connection `c`
+priv fn rules_allow(n: Node, r: ProtocolRules, c: u64) -> bool { r.limited || !is_limited(n, c) }
+
+/// These replace what [[Config]] says, for the connections to come.
+pub fn Node.set_yamux(mut n: Node, config: p2p.yamux.Config) { n.cfg.yamux = .Some(config) }
+
+pub fn Node.set_noise(mut n: Node, move options: p2p.noise.Options) { n.cfg.noise = options }
+
+pub fn Node.set_per_relay(mut n: Node, count: u64) { n.cfg.per_relay = count }

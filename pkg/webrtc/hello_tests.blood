@@ -1,0 +1,140 @@
+namespace p2p.webrtc
+
+/// Cuts the one hello in a record into datagrams with `size` bytes of it each.
+priv fn cut(hello: [u8], size: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let parts = hello_parts(hello)
+    assert parts.len() == 1 && parts[0].len == parts[0].total
+    let whole = parts[0]
+    let from: u64 = 0
+    while from < whole.total {
+        let n = std.num.min(size, whole.total - from)
+        let d = std.bytes.Bytes.new()
+        d.push_bytes([22, 0xfe, 0xfd])
+        d.push_u64_be(whole.record + from / size)
+        d.push_u16_be((SHAKE_HEAD + n).to_u16())
+        d.push_u32_be((1 << 24) | whole.total.to_u32())
+        d.push_u16_be(whole.message)
+        d.push_byte(0)
+        d.push_u16_be(from.to_u16())
+        d.push_byte(0)
+        d.push_u16_be(n.to_u16())
+        d.push_bytes(hello[whole.at + from..whole.at + from + n])
+        out.push(d.into_vec())
+        from += n
+    }
+    out
+}
+
+/// Takes a dial in a [[cookie_world]] to its hello without a cookie, and with one.
+priv fn hellos(mut w: World) -> (Vec<u8>, Vec<u8>) needs { Native } fails { Error } {
+    let from_a = Path { local: addr_b(), remote: addr_a() }
+    let out = std.bytes.Bytes.new()
+    let _ = dial(mut w, 2)?
+    let _ = w.a.transmit(mut out)
+    w.b.receive(out, from_a, w.now)
+    while w.b.transmit(mut out) is .Some(_) { w.a.receive(out, to_b(), w.now) }
+    // The answer to b's check comes before the hello.
+    while w.a.transmit(mut out) is .Some(_) { if out.byte(0) == 22 { break } }
+    let first = out.view_of().to_vec()
+    // Its beginning is enough for an answer.
+    let front = cut(first, 60)
+    w.b.receive(front[0], from_a, w.now)
+    assert w.b.transmit(mut out).is_some() && out.len() == 60 && w.b.partials.is_empty()
+    w.a.receive(out, to_b(), w.now)
+    assert w.a.transmit(mut out).is_some()
+    (first, out.view_of().to_vec())
+}
+
+test "a hello in fragments connects, in any order and with repeats" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let rng = std.rand.seeded(seed)
+        let w = cookie_world(Config {}, seed)?
+        defer world_end(move w)
+        let (_, hello) = hellos(mut w)?
+        let from_a = Path { local: addr_b(), remote: addr_a() }
+        // The first fragment has to hold the cookie, 67 bytes in at the end.
+        let parts = cut(hello, 80 + rng.below(60))
+        w.b.receive(parts[0], from_a, w.now)
+        assert w.b.partials.len() == 1 && w.b.connection_count() == 0
+        for _ in 0..rng.below(4) { w.b.receive(parts[rng.below(parts.len() - 1)], from_a, w.now) }
+        let i = parts.len()
+        while i > 1 {
+            i -= 1
+            w.b.receive(parts[i], from_a, w.now)
+        }
+        assert w.b.partials.is_empty() && w.b.connection_count() == 1
+        // Late copies change nothing.
+        for p in parts { w.b.receive(p, from_a, w.now) }
+        pass(mut w, 500)
+        assert w.a_events.pop_front() is .Some(.Connected { .. }) && w.b_events.pop_front() is .Some(.Connected { .. })
+        assert w.b.connection_count() == 1 && w.b.partials.is_empty()
+    }
+}
+
+test "fragments from strangers leave nothing behind" {
+    provide { Native } {
+        let w = cookie_world(Config {}, 1)?
+        defer world_end(move w)
+        let (first, hello) = hellos(mut w)?
+        let out = std.bytes.Bytes.new()
+        for bytes in [first, hello] {
+            let parts = cut(bytes, 80)
+            for i in 0u64..1000 {
+                let path = Path { local: addr_b(), remote: addr((i % 250).to_u8(), (i + 5000).to_u16()) }
+                for p in parts { w.b.receive(p, path, w.now) }
+                // One cookie, in answer to the first fragment. The others go unanswered.
+                assert w.b.transmit(mut out).is_some() && out.len() < parts[0].len() && w.b.transmit(mut out).is_none()
+            }
+        }
+        assert w.b.partials.is_empty() && w.b.connection_count() == 0
+    }
+}
+
+test "hellos under way are limited, and don't stay" {
+    provide { Native, std.sys.Clock.Live } {
+        for (all, host, want) in [(100u64, 3u64, 3u64), (2, 50, 2)] {
+            let w = cookie_world(Config { max_pending: all, pending_per_host: host }, 1)?
+            defer world_end(move w)
+            let (_, hello) = hellos(mut w)?
+            for port in 0u16..6 {
+                let path = Path { local: addr_b(), remote: addr(9, 5000 + port) }
+                // Put this address's cookie in.
+                let mine = hello.clone()
+                let cookie = cookie_for(w.b.secret, address_key(path.remote))
+                let at = hello_parts(mine)[0].at + 36
+                for i in 0u64..32 { mine[at + i] = cookie[i] }
+                let parts = cut(mine, 80)
+                w.b.receive(parts[0], path, w.now)
+                w.b.receive(parts[0], path, w.now)
+            }
+            assert w.b.partials.len() == want && w.b.connection_count() == 0
+            pass(mut w, 5_100)
+            assert w.b.partials.is_empty()
+        }
+    }
+}
+
+test "damaged and made-up fragments never trap" (seed: u64) {
+    provide { Native } {
+        let rng = std.rand.seeded(seed)
+        let w = cookie_world(Config {}, seed)?
+        defer world_end(move w)
+        let (_, hello) = hellos(mut w)?
+        let from_a = Path { local: addr_b(), remote: addr_a() }
+        let parts = cut(hello, 90)
+        let out = std.bytes.Bytes.new()
+        for _ in 0u64..300 {
+            let d = parts[rng.below(parts.len())].clone()
+            // The headers only, so that the cookie often stays good.
+            for _ in 0..rng.below(4) { d[rng.below(25)] = rng.below(256).to_u8() }
+            w.b.receive(d[..rng.below(d.len()) + 1], from_a, w.now)
+            w.b.receive(d, from_a, w.now)
+            while w.b.transmit(mut out) is .Some(_) {}
+            assert w.b.partials.len() <= 1 && w.b.connection_count() <= 1
+        }
+        for _ in 0u64..300 {
+            for p in hello_parts(std.rand.stream_bytes(rng.next(), rng.below(80))) { assert p.from + p.len <= p.total }
+        }
+    }
+}

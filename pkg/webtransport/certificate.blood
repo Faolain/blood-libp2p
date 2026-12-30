@@ -1,0 +1,219 @@
+/// The certificates of a listener, which clients recognise by their hash (specs/webtransport,
+/// "Certificates"). Browsers only take such a certificate if it is valid for 14 days at most, and
+/// has no RSA key.
+namespace p2p.webtransport
+
+/// How long a certificate is valid: as long as browsers allow
+priv const VALID_S: u64 = 14 * 86_400
+/// How wrong the clock of a client may be. A certificate is used from this long after it becomes
+/// valid until this long before it expires.
+priv const SKEW_S: u64 = 3600
+/// From one certificate to the next
+priv const PERIOD_S: u64 = VALID_S - 2 * SKEW_S
+/// 2050-01-01T00:00:00Z: UTCTime ends here (RFC 5280 §4.1.2.5).
+priv const UTC_TIME_END_S: u64 = 2_524_608_000
+/// 9000-01-01T00:00:00Z: a later clock is a broken one, and years have four digits.
+priv const CLOCK_MAX_S: u64 = 221_845_392_000
+/// The largest certificate to look at
+priv const MAX_CERT: u64 = 16_384
+
+priv const SEQUENCE: u8 = 0x30
+priv const INTEGER: u8 = 0x02
+priv const BIT_STRING: u8 = 0x03
+priv const OID: u8 = 0x06
+/// ecdsa-with-SHA256
+priv const OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+priv const OID_EC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+/// Every RSA key and signature is under this arc.
+priv const OID_PKCS1: [u8; 8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]
+/// The extension keyUsage, critical, with digitalSignature: all that TLS 1.3 needs of the key
+priv const KEY_USAGE: [u8; 16] = [0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80]
+priv const OID_COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03]
+
+/// A self-signed P-256 certificate with its key
+pub struct Certificate {
+    priv der: Vec<u8>
+    priv scalar: [u8; 32]
+}
+
+/// Always makes the same certificate from the same secret and dates.
+priv fn certificate_from(secret: [u8; 32], not_before: u64) -> Certificate {
+    let label = std.bytes.Bytes.new()
+    label.push_str("p2p.webtransport certificate ")
+    label.push_u64_be(not_before)
+    let scalar = std.crypto.hmac_sha256(secret, label.view_of())
+    // A hash is out of range for a key once in 2^32 times.
+    while !tls.p256_scalar_valid(scalar) { scalar = std.crypto.hmac_sha256(secret, scalar) }
+    Certificate { der: self_signed(scalar, not_before, not_before + VALID_S), scalar }
+}
+
+/// The certificate, DER
+pub fn Certificate.der(c: Certificate) -> [u8] { c.der }
+
+/// Its private key as unencrypted PKCS#8 DER. The copy is the caller's to zero.
+pub fn Certificate.key_pkcs8(c: Certificate) -> Vec<u8> fails { Error } {
+    tls.p256_pkcs8(c.scalar) catch { _ => fail Error.BadKey }
+}
+
+/// The value of the `/certhash` in our addresses: a SHA-256 multihash
+pub fn Certificate.certhash(c: Certificate) -> Vec<u8> { p2p.multi.Multihash.sha256(c.der).to_bytes() }
+
+priv fn put(mut out: std.bytes.Bytes, tag: u8, body: [u8]) requires body.len < 0x10000 {
+    out.push_byte(tag)
+    if body.len < 0x80 {
+        out.push_byte(body.len.to_u8())
+    } else if body.len < 0x100 {
+        out.push_byte(0x81)
+        out.push_byte(body.len.to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_u16_be(body.len.to_u16())
+    }
+    out.push_bytes(body)
+}
+
+priv fn wrap(tag: u8, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put(mut out, tag, body)
+    out
+}
+
+priv fn put_two(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte('0' + (v / 10 % 10).to_u8())
+    out.push_byte('0' + (v % 10).to_u8())
+}
+
+priv fn put_time(mut out: std.bytes.Bytes, unix_s: u64) {
+    let date = std.time.civil_from_days((unix_s / 86_400).to_i64())
+    let year = date.year.to_u64()
+    let utc = unix_s < UTC_TIME_END_S
+    let text = std.bytes.Bytes.new()
+    if !utc { put_two(mut text, year / 100) }
+    for v in [year % 100, date.month.to_u64(), date.day.to_u64(), unix_s / 3600 % 24, unix_s / 60 % 60, unix_s % 60] { put_two(mut text, v) }
+    text.push_byte('Z')
+    put(mut out, if utc { 0x17 } else { 0x18 }, text.view_of())
+}
+
+priv fn self_signed(scalar: [u8; 32], not_before: u64, not_after: u64) -> Vec<u8> {
+    let algorithm = wrap(SEQUENCE, wrap(OID, OID_ECDSA_SHA256).view_of())
+    let attribute = wrap(OID, OID_COMMON_NAME)
+    put(mut attribute, 0x0c, "libp2p")
+    let name = wrap(SEQUENCE, wrap(0x31, wrap(SEQUENCE, attribute.view_of()).view_of()).view_of())
+    let validity = std.bytes.Bytes.new()
+    put_time(mut validity, not_before)
+    put_time(mut validity, not_after)
+
+    let curve = wrap(OID, OID_EC_KEY)
+    put(mut curve, OID, OID_P256)
+    let point: [u8; 66] = [0; 66]
+    tls.p256_public_into(scalar, mut point[1..66])
+    let public = wrap(SEQUENCE, curve.view_of())
+    put(mut public, BIT_STRING, point)
+
+    let tbs = wrap(tls.der_context(0, true), wrap(INTEGER, [2]).view_of())
+    // The serial number: any will do, as long as it's positive.
+    let serial = std.crypto.sha256(point)
+    serial[0] = serial[0] & 0x3f | 0x40
+    put(mut tbs, INTEGER, serial[0..16])
+    tbs.push_bytes(algorithm)
+    tbs.push_bytes(name)
+    put(mut tbs, SEQUENCE, validity.view_of())
+    tbs.push_bytes(name)
+    put(mut tbs, SEQUENCE, public.view_of())
+    // Chrome refuses a certificate without any extension, though RFC 5280 allows that.
+    put(mut tbs, tls.der_context(3, true), wrap(SEQUENCE, KEY_USAGE).view_of())
+
+    let body = wrap(SEQUENCE, tbs.view_of())
+    let signature: Vec<u8> = [0]
+    signature.push_bytes(tls.ecdsa_p256_sign(scalar, std.crypto.sha256(body.view_of())))
+    body.push_bytes(algorithm)
+    put(mut body, BIT_STRING, signature)
+    wrap(SEQUENCE, body.view_of()).into_vec()
+}
+
+// ---- rotation ----
+
+/// The certificates of a listener: the one in use, the one before and the one after it. They follow
+/// from the secret and the time, so a restart leaves our addresses good.
+pub struct Certificates {
+    priv secret: [u8; 32]
+    priv last: Certificate
+    priv current: Certificate
+    priv next: Certificate
+    /// When `next` takes over, in Unix seconds
+    priv until: u64
+}
+
+/// `secret` must stay the same over restarts, be known to nobody else, and be used for nothing else.
+pub fn Certificates.new(secret: [u8; 32], unix_s: u64) -> Certificates {
+    // Nodes don't all change certificates at the same moment.
+    let shift = std.bytes.load_u32_be(std.crypto.hmac_sha256(secret, b"p2p.webtransport shift"), 0).to_u64() % PERIOD_S
+    // A clock before 1970-03 gets no earlier certificate than one of that time.
+    let now = std.num.clamp(unix_s, 4 * PERIOD_S, CLOCK_MAX_S)
+    let used_from = (now - shift) / PERIOD_S * PERIOD_S + shift
+    let start = used_from - SKEW_S
+    Certificates {
+        secret, until: used_from + PERIOD_S
+        last: certificate_from(secret, start - PERIOD_S)
+        current: certificate_from(secret, start)
+        next: certificate_from(secret, start + PERIOD_S)
+    }
+}
+
+/// Goes on to the next certificate if it's time. True if so: then use `current` and tell others of the
+/// new addresses.
+pub fn Certificates.tick(mut c: Certificates, unix_s: u64) -> bool {
+    if unix_s < c.until || c.until >= CLOCK_MAX_S { return false }
+    let fresh = Certificates.new(c.secret, unix_s)
+    c = move fresh
+    true
+}
+
+/// When to call `tick` next, in Unix seconds
+pub fn Certificates.until(c: Certificates) -> u64 { c.until }
+
+/// The certificate to use now
+pub fn Certificates.current(c: Certificates) -> Certificate { c.current.clone() }
+
+/// What our addresses should contain: the hashes of this certificate and of the next, so that an
+/// address stays good for two weeks at least.
+pub fn Certificates.advertised(c: Certificates) -> Vec<Vec<u8>> { [c.current.certhash(), c.next.certhash()] }
+
+/// What to tell a client in the Noise handshake. It has to find there every hash of the address it
+/// used, which may still be the one before the last change.
+pub fn Certificates.valid(c: Certificates) -> Vec<Vec<u8>> { [c.last.certhash(), c.current.certhash(), c.next.certhash()] }
+
+// ---- the certificate of a server we dialed ----
+
+/// Whether a certificate that was found by its hash is also one that browsers would take. The hash
+/// itself and the server's signature are QUIC's to check.
+pub fn check_certificate(der: [u8], unix_s: u64) fails { Error } {
+    let (not_before, not_after, rsa) = try { read_certificate(der)? } catch { tls.BadDer { .. } => fail Error.BadCertificate, e => fail e }
+    if rsa || not_after < not_before || not_after - not_before > VALID_S.to_i64() { fail .BadCertificate }
+    let now = std.num.min(unix_s, CLOCK_MAX_S).to_i64()
+    if now < not_before || now > not_after { fail .Expired }
+}
+
+priv fn read_certificate(der: [u8]) -> (i64, i64, bool) fails { tls.BadDer, Error } {
+    if der.len > MAX_CERT { fail Error.BadCertificate }
+    let top = tls.DerReader.new(der)
+    let certificate = top.enter(top.expect(der, SEQUENCE)?)?
+    let r = certificate.enter(certificate.expect(der, SEQUENCE)?)?
+    // The version is missing in a certificate of version 1.
+    if r.peek(der) is .Some(tag) && tag == tls.der_context(0, true) { let _ = r.next(der)? }
+    let _serial = r.expect(der, INTEGER)?
+    let _algorithm = r.expect(der, SEQUENCE)?
+    let _issuer = r.expect(der, SEQUENCE)?
+    let times = r.enter(r.expect(der, SEQUENCE)?)?
+    let not_before = tls.der_time(der, times.next(der)?)?
+    let not_after = tls.der_time(der, times.next(der)?)?
+    let _subject = r.expect(der, SEQUENCE)?
+    let key = r.enter(r.expect(der, SEQUENCE)?)?
+    let algorithm = key.enter(key.expect(der, SEQUENCE)?)?
+    let id = algorithm.expect(der, OID)?
+    let from = id.body.off.to_u64()
+    let bytes = der[from..from + id.body.len.to_u64()]
+    let rsa = bytes.len >= OID_PKCS1.len && bytes[0..OID_PKCS1.len] == OID_PKCS1[..]
+    (not_before, not_after, rsa)
+}

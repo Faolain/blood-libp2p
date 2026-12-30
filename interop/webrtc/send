@@ -1,0 +1,11 @@
+#!/bin/bash
+# Copies this folder and the packages of the Blood peer to the VM and builds there. Arguments go to `build`.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd); vm=${BLOOD_INTEROP_VM:?name the VM}
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+export COPYFILE_DISABLE=1
+tar -C "$root" --no-xattrs --exclude .blood -czf "$t/blood.tgz" workspace.blood $(cd "$root" && ls -d pkg/{webrtc,webrtc_peer,ice,sctp,multi,noise,peer,mss,secp_native,swarm,yamux,tls,ws,pnet,gossipsub,kad,proto,mdns})
+tar -C "$here" --no-xattrs --exclude node_modules --exclude target --exclude bundle.js -czf "$t/peers.tgz" .
+cp "$here/../bench" "$here/../versions.json" "$t/"
+boat push "$vm" "$t" --to /tmp/webrtc-send >/dev/null
+"$here/../vm" sh 580 "mkdir -p /srv/interop/webrtc/blood /srv/interop/webrtc/peers && cd /srv/interop/webrtc && tar -C blood -xzf /tmp/webrtc-send/blood.tgz && tar -C peers -xzf /tmp/webrtc-send/peers.tgz && cp /tmp/webrtc-send/bench /tmp/webrtc-send/versions.json . && bash peers/build ${1:-}"

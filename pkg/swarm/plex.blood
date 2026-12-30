@@ -1,0 +1,75 @@
+/// Mplex in a [[Link]], behind the calls and events of yamux. Without windows, a stream that nobody reads holds the whole connection up for
+/// a while: see `p2p.mplex`. The owner then stops reading the socket ([[Link.is_held]]), and gives the link a turn once it goes on.
+namespace p2p.swarm
+
+/// The muxers on offer, yamux first. Browsers have nothing else.
+priv fn muxers_of(c: LinkConfig) -> Vec<str> {
+    if !has_sockets() { return [p2p.yamux.PROTOCOL] }
+    [x.clone() for x in [p2p.yamux.PROTOCOL, p2p.mplex.PROTOCOL] if c.muxers.contains(x)]
+}
+
+/// Whether the link is open and has mplex. Browsers do without. Every call on a stream asks this, so what is true of yamux comes first.
+priv fn has_plex(l: Link) -> bool { has_sockets() && l.mux.is_empty() && !l.plex.is_empty() && l.stage is .Open }
+
+/// Whether nothing more can be taken in, because a stream is full of data that nobody reads.
+pub fn Link.is_held(l: Link) -> bool { has_plex(l) && l.plex[0].is_held() }
+
+/// Whether that has just ended, so that the link has to go on with what it has.
+pub fn Link.is_released(l: Link) -> bool { has_plex(l) && l.plex[0].is_released() }
+
+priv fn plex_run(mut l: Link, now_ns: u64) fails { LinkError } {
+    try {
+        l.plex[0].tick(now_ns, mut l.plain_tx)?
+        l.plex[0].receive(mut l.plain_rx, mut l.plain_tx)?
+    } catch {
+        // Taking in and letting time pass fail for no other reason.
+        _ => { fail LinkError.Mplex }
+    }
+}
+
+priv fn plex_poll(mut l: Link) -> Option<p2p.yamux.Event> {
+    match l.plex[0].poll()? {
+        .Opened(id) => .Some(.Opened(id))
+        .Readable(id) => .Some(.Readable(id))
+        .RemoteClosed(id) => .Some(.RemoteClosed(id))
+        .Reset(id) => .Some(.Reset(id))
+    }
+}
+
+priv fn plex_open(mut l: Link) -> u32 fails { p2p.yamux.Error } { l.plex[0].open(mut l.plain_tx) catch { e => fail plex_error(e) } }
+
+priv fn plex_write(mut l: Link, id: u32, data: [u8]) -> u64 fails { p2p.yamux.Error } {
+    l.plex[0].write(id, data, mut l.plain_tx) catch { e => fail plex_error(e) }
+}
+
+priv fn plex_read(mut l: Link, id: u32, mut into: std.bytes.Bytes, max: u64) -> u64 fails { p2p.yamux.Error } {
+    l.plex[0].read(id, mut into, max) catch { e => fail plex_error(e) }
+}
+
+priv fn plex_close_write(mut l: Link, id: u32) fails { p2p.yamux.Error } { l.plex[0].close_write(id, mut l.plain_tx) catch { e => fail plex_error(e) } }
+
+priv fn plex_reset(mut l: Link, id: u32) fails { p2p.yamux.Error } { l.plex[0].reset(id, mut l.plain_tx) catch { e => fail plex_error(e) } }
+
+/// What a call on a stream can fail with, in yamux's words
+priv fn plex_error(e: p2p.mplex.Error) -> p2p.yamux.Error {
+    match e {
+        .NoStream => .NoStream
+        .WriteClosed => .WriteClosed
+        .TooManyStreams => .TooManyStreams
+        .IdsExhausted => .IdsExhausted
+        .GoingAway => .GoingAway
+        .Dead | .Protocol(_) => .Dead
+    }
+}
+
+/// What mplex may hold, within the node's limits: at most half of what a connection may, so that the session is held up long before the
+/// connection's largest stream is reset.
+priv fn mplex_config(cfg: Config) -> p2p.mplex.Config {
+    let c: p2p.mplex.Config = cfg.mplex
+    if !has_sockets() { return c }
+    c.max_inbound = std.num.min(c.max_inbound, cfg.limits.streams)
+    c.max_outbound = std.num.min(c.max_outbound, cfg.limits.streams)
+    c.max_total = std.num.min(c.max_total, cfg.limits.conn_memory / 2)
+    c.max_unread = std.num.min(c.max_unread, c.max_total)
+    c
+}

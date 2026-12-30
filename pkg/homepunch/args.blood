@@ -1,0 +1,133 @@
+/// The command line: `homepunch relay IP:PORT`, `homepunch wait RELAY` or `homepunch call CODE`, then options.
+namespace p2p.homepunch
+
+/// Where the relay is and who it is: `IP:PORT/ID`, as the relay prints it.
+@derive(Eq)
+pub struct RelayAt { pub at: std.sys.SocketAddr, pub peer: p2p.peer.PeerId }
+
+pub enum Task {
+    /// The address that others reach us at
+    Relay(std.sys.SocketAddr)
+    Wait(RelayAt)
+    Call { relay: RelayAt, peer: p2p.peer.PeerId }
+}
+
+pub struct Args {
+    pub task: Task
+    /// How often to try each way, in each direction
+    pub count: u64 = 3
+    /// Ports of ours to use, or 0 for any
+    pub first_port: u64 = 0
+    pub last_port: u64 = 0
+    pub ways: Vec<Way> = [.Quic, .Tcp, .WebRtc]
+    /// Print internet addresses. Without that they are left out, so that the output can be passed on.
+    pub addresses: bool = false
+    /// The relay's key, 64 hex digits, for one that keeps its name
+    pub seed: str = ""
+}
+
+/// How to connect.
+@derive(Copy, Eq, Show)
+pub enum Way { Quic, Tcp, WebRtc }
+
+pub fn Way.name(w: Way) -> str {
+    match w {
+        .Quic => "QUIC"
+        .Tcp => "TCP"
+        .WebRtc => "WebRTC"
+    }
+}
+
+/// The word for it in `--only` and between the two programs
+pub fn Way.option(w: Way) -> str {
+    match w {
+        .Quic => "quic"
+        .Tcp => "tcp"
+        .WebRtc => "webrtc"
+    }
+}
+
+pub fn Way.parse(text: str) -> Option<Way> {
+    for w in [Way.Quic, Way.Tcp, Way.WebRtc] { if w.option() == text { return .Some(w) } }
+    .None
+}
+
+/// Why it can't go on, in words for the person in front of it.
+pub struct Stop { pub message: str }
+
+pub const USAGE: str = "homepunch relay IP:PORT      on a machine with a public address, with TCP and UDP ports PORT to PORT+2 open
+homepunch wait RELAY         the first person; RELAY is what the relay printed
+homepunch call CODE          the second person; CODE is what the first one's program printed
+
+Options: --count N (tries of each kind, usually 3), --only quic,tcp,webrtc, --ports FIRST-LAST, --addresses 1, --seed HEX (relay)"
+
+pub fn Args.parse(argv: Vec<str>) -> Args fails { Stop } {
+    if argv.len() < 2 || argv.len() % 2 != 0 { fail Stop { message: USAGE.clone() } }
+    let what: str = argv[1].clone()
+    let task: Task = match argv[0] {
+        "relay" => .Relay(std.sys.SocketAddr.parse(what) catch { _ => fail Stop { message: "$what is not of the form IP:PORT" } })
+        "wait" => .Wait(relay_at(what)?)
+        "call" => call_of(what)?
+        _ => fail Stop { message: USAGE.clone() }
+    }
+    if task is .Relay(at) && (at.port() == 0 || at.port() > 65_533) { fail Stop { message: "the port has to be between 1 and 65533" } }
+    let a: Args = Args { task: move task }
+    let i: u64 = 2
+    while i < argv.len() {
+        let v: str = argv[i + 1].clone()
+        match argv[i] {
+            "--count" => a.count = std.num.clamp(number(v)?, 1, 200)
+            "--only" => {
+                a.ways = []
+                for w in v.split(",") { a.ways.push(Way.parse(w) ?? { fail Stop { message: "$w is none of quic, tcp and webrtc" } }) }
+            }
+            "--ports" => {
+                let two: Vec<str> = v.split("-")
+                if two.len() != 2 { fail Stop { message: "--ports needs FIRST-LAST" } }
+                a.first_port = number(two[0])?
+                a.last_port = number(two[1])?
+                if a.first_port == 0 || a.last_port > 65_535 || a.last_port < a.first_port + 3 { fail Stop { message: "--ports needs at least four ports" } }
+            }
+            "--addresses" => a.addresses = v == "1"
+            "--seed" => a.seed = v
+            _ => fail Stop { message: USAGE.clone() }
+        }
+        i += 2
+    }
+    a
+}
+
+priv fn number(v: str) -> u64 fails { Stop } {
+    std.num.parse_u64(v) catch { _ => fail Stop { message: "$v is not a number" } }
+}
+
+priv fn peer_id(text: str) -> p2p.peer.PeerId fails { Stop } {
+    p2p.peer.PeerId.parse(text) catch { _ => fail Stop { message: "this code is damaged; copy the whole line" } }
+}
+
+priv fn relay_at(text: str) -> RelayAt fails { Stop } {
+    let two: Vec<str> = text.split("/")
+    if two.len() != 2 { fail Stop { message: "the relay's name has the form IP:PORT/ID; copy the whole line" } }
+    let at = std.sys.SocketAddr.parse(two[0]) catch { _ => fail Stop { message: "${two[0]} is not of the form IP:PORT" } }
+    if at.port() == 0 || at.port() > 65_533 { fail Stop { message: "the relay's port can't be right; copy the whole line" } }
+    RelayAt { at, peer: peer_id(two[1])? }
+}
+
+priv fn call_of(text: str) -> Task fails { Stop } {
+    let three: Vec<str> = text.split("/")
+    if three.len() != 3 { fail Stop { message: "the code has the form IP:PORT/ID/ID; copy the whole line" } }
+    .Call { relay: relay_at("${three[0]}/${three[1]}")?, peer: peer_id(three[2])? }
+}
+
+/// The relay's address for one way of reaching it, `ahead` ports after its first, with its name.
+pub fn RelayAt.addr(r: RelayAt, way: Way, ahead: u16) -> p2p.multi.Multiaddr {
+    let at: p2p.multi.Multiaddr = address(r.at, way, ahead)
+    at.with(p2p.multi.P_P2P, r.peer.to_bytes()) ?? at
+}
+
+priv fn address(at: std.sys.SocketAddr, way: Way, ahead: u16) -> p2p.multi.Multiaddr {
+    let ip = p2p.multi.Multiaddr.from_ip(at.ip())
+    if way is .Tcp { return ip.with_tcp(at.port() + ahead) }
+    let udp = ip.with_udp(at.port() + ahead)
+    udp.with(p2p.multi.P_QUIC_V1, []) ?? udp
+}

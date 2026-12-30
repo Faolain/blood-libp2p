@@ -1,0 +1,98 @@
+namespace p2p.peer
+
+test "peer IDs the other implementations print for their keys" {
+    // js-libp2p packages/crypto/test/keys: ed25519.spec.ts, secp256k1.spec.ts and rsa.spec.ts.
+    assert Keypair.from_proto(hex(JS_ED_PRIV))?.peer_id().to_text() == "12D3KooWLqLxEfJ9nDdEe8Kh8PFvNPQRYDQBwyL7CMM7HhVd5LsX"
+    assert Keypair.from_proto(hex(JS_SECP_PRIV))?.peer_id().to_text() == "16Uiu2HAm5vpzEwJ41kQmnwDu9moFusdc16wV1oCUd1AHLgFgPpKY"
+}
+
+test "peer ID js-libp2p prints for an RSA key" {
+    assert Keypair.from_proto(hex(JS_RSA_ID_PRIV))?.peer_id().to_text() == "QmQgsppVMDUpe83wcAqaemKbYvHeF127gnSFQ1xFnBodVw"
+}
+
+test "peer IDs go-libp2p gives RSA keys" {
+    // js-libp2p packages/peer-id/test/fixtures/go-private-key.ts; go-libp2p core/peer/peer_test.go, hpkpMan.
+    assert Keypair.from_proto(hex(JS_GO_ID_PRIV))?.peer_id().to_text() == "QmRLoXS3E73psYaUsma1VSbboTa2J8Z9kso1tpiGLk9WQ4"
+}
+
+test "peer ID go-libp2p gives its hand-made RSA key" {
+    assert Keypair.from_proto(hex(GO_ID_PRIV))?.peer_id().to_text() == "QmcJeseojbPW9hSejUM1sQ1a2QmbrryPK4Z8pWbRUPaYEn"
+}
+
+test "the spec's example texts parse and print, in both forms" {
+    // specs/peer-ids/peer-ids.md, Decoding.
+    for text in ["QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N", "12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA"] {
+        let id = PeerId.parse(text)?
+        assert id.to_text() == text && "$id" == text
+        assert PeerId.parse(id.to_cid_text())? == id
+        assert PeerId.from_bytes(id.to_bytes())? == id
+    }
+    let cid = "bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe"
+    assert PeerId.parse(cid)?.to_cid_text() == cid
+    // Its base58 text is the spec's other sha256 example.
+    assert PeerId.parse(cid)?.to_text() == "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"
+}
+
+test "keys of at most 42 bytes are inlined and can be read back" {
+    for text in [SPEC_ED_PUB, SPEC_SECP_PUB] {
+        let key = PublicKey.from_proto(hex(text))?
+        let id = key.peer_id()
+        assert to_hex(id.to_bytes()[2..]) == text && id.view_bytes()[0] == 0
+        let .Some(back) = id.public_key() else { fail KeyError.BadKey }
+        assert back == key
+    }
+    for text in [SPEC_ECDSA_PUB, GO_RSA_PUB] {
+        let id = PublicKey.from_proto(hex(text))?.peer_id()
+        assert to_hex(id.view_bytes()[0..2]) == "1220" && id.view_bytes().len() == 34
+        assert id.public_key().is_none()
+    }
+}
+
+test "an identity ID need not hold a key" {
+    let raw: Vec<u8> = [0, 32]
+    for i in 0u64..32 { raw.push(i.to_u8()) }
+    assert PeerId.from_bytes(raw)?.public_key().is_none()
+}
+
+test "malformed peer IDs" {
+    let good = PeerId.parse("12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA")?.to_bytes()
+    for n in 0..good.len() { assert (try PeerId.from_bytes(good[0..n])) is .Err(KeyError.BadPeerId) }
+    let long = good.clone()
+    long.push(0)
+    assert (try PeerId.from_bytes(long)) is .Err(_)
+    // Identity over 42 bytes, a short sha2-256, and sha2-512.
+    let wide: Vec<u8> = [0, 43]
+    for _ in 0u64..43 { wide.push(1) }
+    assert (try PeerId.from_bytes(wide)) is .Err(_)
+    assert (try PeerId.from_bytes([0x12, 2, 1, 1])) is .Err(_)
+    wide = p2p.multi.Multihash.sha512(b"x").to_bytes()
+    assert (try PeerId.from_bytes(wide)) is .Err(_)
+    for text in ["", "1", "Qm", "Qm0", "12D3KooW", "hello", "/p2p/x", "b", "bafz"] {
+        assert (try PeerId.parse(text)) is .Err(KeyError.BadPeerId)
+    }
+    // Hex is the longest form a peer ID has.
+    let long_form = p2p.multi.multibase_encode(.Base16, p2p.multi.Cid.parse(PeerId.from_bytes(good)?.to_cid_text())?.to_bytes())
+    assert PeerId.parse(long_form)?.to_bytes() == good && long_form.len() <= MAX_ID_TEXT
+    let endless = "1"
+    for _ in 0u64..18 { endless = "$endless$endless" }
+    assert (try PeerId.parse(endless)) is .Err(KeyError.BadPeerId)
+    // A CID whose codec is not libp2p-key: raw (0x55) over the same hash.
+    let hash = p2p.multi.Multihash.sha256(b"x")
+    assert (try PeerId.parse(p2p.multi.Cid.v1(p2p.multi.CODEC_RAW, move hash).to_text())) is .Err(_)
+}
+
+test "peer IDs order and hash by their bytes" {
+    let a = PeerId.from_bytes([0, 1, 5])?
+    let b = PeerId.from_bytes([0, 1, 6])?
+    assert a < b && a != b && a.clone() == a
+    let seen: Set<PeerId> = Set.new()
+    seen.insert(a.clone())
+    assert seen.contains(a) && !seen.contains(b)
+}
+
+test "the peer that an address names" {
+    let id = PeerId.parse("12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5")?
+    assert PeerId.of_addr(p2p.multi.Multiaddr.parse("/ip4/192.0.2.1/tcp/4001/p2p/${id.to_text()}")?) == .Some(id.clone())
+    assert PeerId.of_addr(p2p.multi.Multiaddr.parse("/ip4/192.0.2.1/tcp/4001")?) is .None
+    assert PeerId.of_addr(p2p.multi.Multiaddr.parse("/ip4/192.0.2.1/tcp/4001/p2p/${id.to_text()}/p2p-circuit")?) is .None
+}

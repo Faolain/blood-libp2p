@@ -1,0 +1,310 @@
+/// Every other value at every byte of certificates and handshake messages. What these look for
+/// first is a trap: one that a peer can cause kills the whole process.
+namespace p2p.tls
+
+/// Whether bytes that lead to a signature check get all 255 other values, and not only the nine
+/// that change one bit or all of them. Parsing always gets all 255. The full sweep takes about
+/// nine minutes on four cores and needs `--timeout 900`: run it after changing `certificate.blood`.
+const T_FULL_SWEEP: bool = false
+
+fn t_in(s: std.bytes.Span, i: u64) -> bool { i >= s.off.to_u64() && i < s.off.to_u64() + s.len.to_u64() }
+
+fn t_parts(der: [u8]) -> Option<CertParts> { try { certificate_read(der)? } }
+
+/// Judges `bad`, which differs from a good certificate at byte `at`: true when any check that
+/// should notice does not. A change to the host's key or signature is judged by the host check
+/// alone, which the broken self-signature would otherwise hide. Bytes that reach no check but the
+/// hash of the self-signature are taken that far for one value.
+fn t_slips(bad: [u8], unix_s: u64, good: CertParts, at: u64, mask: u8) -> bool {
+    let .Some(c) = t_parts(bad) else { return false }
+    if !T_FULL_SWEEP && mask & (mask - 1) != 0 && mask != 0xff { return false }
+    if t_in(good.host_key, at) || t_in(good.host_signature, at) { return (try host_of(bad, c)).is_ok() }
+    if mask != 1 && t_in(good.tbs, at) && !t_in(good.spki, at) { return false }
+    (try PeerCertificate.verify(bad, unix_s)).is_ok()
+}
+
+/// All 255 other values at each byte in part `part` of `parts` of a certificate.
+fn t_flip_all(good: Vec<u8>, unix_s: u64, part: u64, parts: u64) needs { std.test.Asserts } {
+    match t_parts(good) {
+        .Some(c) => {
+            let slipped: u64 = 0
+            for i in good.len() * part / parts..good.len() * (part + 1) / parts {
+                let bad = good.clone()
+                for x in 1..256 {
+                    let wide: u64 = x
+                    let mask = wide.to_u8()
+                    bad[i] = good[i] ^ mask
+                    if t_slips(bad, unix_s, c, i, mask) { slipped += 1 }
+                }
+            }
+            assert slipped == 0
+        }
+        .None => { assert "the certificate" == "reads" }
+    }
+}
+
+const T_2021: u64 = 1_640_000_000
+
+test "every value at every byte of a P-256 certificate of an Ed25519 host, part 1 of 4" { t_flip_all(t_hex(SPEC_ED25519), T_NOW, 0, 4) }
+
+test "every value at every byte of a P-256 certificate of an Ed25519 host, part 2 of 4" { t_flip_all(t_hex(SPEC_ED25519), T_NOW, 1, 4) }
+
+test "every value at every byte of a P-256 certificate of an Ed25519 host, part 3 of 4" { t_flip_all(t_hex(SPEC_ED25519), T_NOW, 2, 4) }
+
+test "every value at every byte of a P-256 certificate of an Ed25519 host, part 4 of 4" { t_flip_all(t_hex(SPEC_ED25519), T_NOW, 3, 4) }
+
+test "every value at every byte of a P-256 certificate of an ECDSA host, part 1 of 4" { t_flip_all(t_hex(SPEC_ECDSA), T_NOW, 0, 4) }
+
+test "every value at every byte of a P-256 certificate of an ECDSA host, part 2 of 4" { t_flip_all(t_hex(SPEC_ECDSA), T_NOW, 1, 4) }
+
+test "every value at every byte of a P-256 certificate of an ECDSA host, part 3 of 4" { t_flip_all(t_hex(SPEC_ECDSA), T_NOW, 2, 4) }
+
+test "every value at every byte of a P-256 certificate of an ECDSA host, part 4 of 4" { t_flip_all(t_hex(SPEC_ECDSA), T_NOW, 3, 4) }
+
+test "every value at every byte of a P-256 certificate of a secp256k1 host, part 1 of 4" { t_flip_all(t_hex(SPEC_SECP256K1), T_NOW, 0, 4) }
+
+test "every value at every byte of a P-256 certificate of a secp256k1 host, part 2 of 4" { t_flip_all(t_hex(SPEC_SECP256K1), T_NOW, 1, 4) }
+
+test "every value at every byte of a P-256 certificate of a secp256k1 host, part 3 of 4" { t_flip_all(t_hex(SPEC_SECP256K1), T_NOW, 2, 4) }
+
+test "every value at every byte of a P-256 certificate of a secp256k1 host, part 4 of 4" { t_flip_all(t_hex(SPEC_SECP256K1), T_NOW, 3, 4) }
+
+test "every value at every byte of an Ed25519 certificate, part 1 of 4" { t_flip_all(t_hex(RUST_ED25519), T_2021, 0, 4) }
+
+test "every value at every byte of an Ed25519 certificate, part 2 of 4" { t_flip_all(t_hex(RUST_ED25519), T_2021, 1, 4) }
+
+test "every value at every byte of an Ed25519 certificate, part 3 of 4" { t_flip_all(t_hex(RUST_ED25519), T_2021, 2, 4) }
+
+test "every value at every byte of an Ed25519 certificate, part 4 of 4" { t_flip_all(t_hex(RUST_ED25519), T_2021, 3, 4) }
+
+test "every value at every byte of a P-384 certificate, part 1 of 4" { t_flip_all(t_hex(RUST_NISTP384_SHA384), T_2021, 0, 4) }
+
+test "every value at every byte of a P-384 certificate, part 2 of 4" { t_flip_all(t_hex(RUST_NISTP384_SHA384), T_2021, 1, 4) }
+
+test "every value at every byte of a P-384 certificate, part 3 of 4" { t_flip_all(t_hex(RUST_NISTP384_SHA384), T_2021, 2, 4) }
+
+test "every value at every byte of a P-384 certificate, part 4 of 4" { t_flip_all(t_hex(RUST_NISTP384_SHA384), T_2021, 3, 4) }
+
+test "every value at every byte of an RSA PKCS#1 certificate, part 1 of 4" { t_flip_all(t_hex(RUST_RSA_PKCS1_SHA256), T_2021, 0, 4) }
+
+test "every value at every byte of an RSA PKCS#1 certificate, part 2 of 4" { t_flip_all(t_hex(RUST_RSA_PKCS1_SHA256), T_2021, 1, 4) }
+
+test "every value at every byte of an RSA PKCS#1 certificate, part 3 of 4" { t_flip_all(t_hex(RUST_RSA_PKCS1_SHA256), T_2021, 2, 4) }
+
+test "every value at every byte of an RSA PKCS#1 certificate, part 4 of 4" { t_flip_all(t_hex(RUST_RSA_PKCS1_SHA256), T_2021, 3, 4) }
+
+test "every value at every byte of an RSA-PSS certificate, part 1 of 4" { t_flip_all(t_hex(RUST_RSA_PSS_SHA384), T_NOW, 0, 4) }
+
+test "every value at every byte of an RSA-PSS certificate, part 2 of 4" { t_flip_all(t_hex(RUST_RSA_PSS_SHA384), T_NOW, 1, 4) }
+
+test "every value at every byte of an RSA-PSS certificate, part 3 of 4" { t_flip_all(t_hex(RUST_RSA_PSS_SHA384), T_NOW, 2, 4) }
+
+test "every value at every byte of an RSA-PSS certificate, part 4 of 4" { t_flip_all(t_hex(RUST_RSA_PSS_SHA384), T_NOW, 3, 4) }
+
+/// A 2048-bit RSA host key from go-libp2p's test data, the same as in p2p.peer's tests.
+const T_RSA_HOST: str = "080012a909308204a50201000282010100f2b75b418c28ed7aabfe17e90dfb93c13f2ec6381d072f862fb75808b96d227eef2083d31f4a78069f85ad6a8c73896ea385a386430d1cc09a90a230f00911515c5538c4b62d897fc665df1150456aec75cdb2310c88f2079c82f56a79375c79e4f840f0eb15213f1972d6a248d684453ce5d3e3ec091f38c2f95c3ab5a1dfb603a9f955ebd9a75814ec5b725bb8882b047dbbae000ad88a5236596ad800c4ccfae3c74d69f8c665741d47972213dd4fdc83d39bab7ccce49f65e2dee7c76cd79c3500aafe7207ad41d843d89ac11e6653b872dfb2c5d790ec4eb6d954aa6e14a55463659edf0a2513c0aad9b8349f259a9b605b3d71dec43b69ee6be851a75302030100010282010053048422175ea85b9d187bf52ae331d69755d856b9170c1a4997dc749f77c4a4c605c9111d52cb5af895308b911eb393343b31836acbc159df8438f5a42475d7ee4cf7edd0a222b5a1969685c57ef8e38827a31b43be538a66ee242316f2e89e88c2a0f3c674a3ba8169d6200be9d3b41af0415964127aab5f850b16c9a9646aa2acb9cd73edb0849bee028647b576e12e84bb89c58c875c23c5256097223f9b318c3521161fc466e65889d2f154adca4cfdedd3be489fbb6f2edcfd81ac4cc3fe8d09dbf1158f0d899eeb748dfe6397133d5512c2383057f9b8b269649b0f6ebbc26d077fddb7e8e533e127b8c1cb5a80aebdded38a3f09ff065292707a768102818100f5de8fb67cbb3f5986c8aa6a9bda6abdc6cca91d09fcee82b4a4bc15b5318098db422bb496c6f468cbe2d7276599768319a1192c5e587ad117023c2fcd8f7de63b6981f019a78252a07e171dcc3a44355791f8bf468480546d18acffc3c319ab7b1dcbb37f285c08a78cdfcb2fa19ad3d1622ace31e26e79e6ad8699d85dc0ff02818100fcb7891e45b1ffa19683d2c923de218db4657dd807862f005cafa8f6287115d1fc76973e1065f5b9a80d4dc51ffa2333e0f10a4467adc0f1ec67e5c4219929697ba4d7fb16a8883e069f8d88ff47f9ec626d47b16cadab1b202f8125800abb8a1c5012ec44330734c21ee3c66d0e7e3d8c73e18644a66ec7b41d990e828ec5ad02818100e4c5f60ae2fc87f1918c5da55ce75ab2c2abe41f750fb80e3e6f99e2c8fa0aa23041ddd0e70ab098623debdc6898e6c10db3ec6c704cfbda5a026666446ae3c6ba396e022e9cc292876b4baf1a3c8d02e53c99abc0bdc17acd184cc09f32864c1cfe986fa83db1850c01f4aa66e383e0dbceefed7455305e94d99988c4de579902818100bb5a2db35da40a89f7161f8cb2a499677e97c766029dfdf65cc07598987ecdd8713c51ffd7145fc995c6d7230f03d8593ba8371e6366b32627471756023a9432f9514a3581a4cbec7fe8857b4d16453873f7e430ab0b4d50bcd9bafadc2418c8d9189c0ec0b8bbdce715137425a19b017240eeaf25f1e52af46304f776def5b902818100acd676cb9f55858e5b6175a6321b513e3dd32ec4df3482143c9f51ea03b7cf0e72791daf27bf0168502164fb629aec8ac2a4fb9ed2bb4327469fdfc93ee398d38a0288e6831d0d88045f094b1e4f0574bb04fff76d0808c9e5eecdd7692f34a646e50df16a6899fb3e06a0cc7e6bb8cb90f7c8e25266b72e3e1cc433c6b28af9"
+
+fn t_rsa_hosted() -> Vec<u8> fails { Error } {
+    let key = p2p.peer.Keypair.from_proto(t_hex(T_RSA_HOST)) catch { _ => fail Error.Local }
+    std.slice.to_vec(Identity.generate(key, t_seed(1), T_NOW)?.cert_der())
+}
+
+test "a certificate of an RSA host is accepted" {
+    assert t_verdict(t_rsa_hosted()?, T_NOW).starts_with("Qm")
+}
+
+test "every value at every byte of a P-256 certificate of an RSA host, part 1 of 4" { t_flip_all(t_rsa_hosted()?, T_NOW, 0, 4) }
+
+test "every value at every byte of a P-256 certificate of an RSA host, part 2 of 4" { t_flip_all(t_rsa_hosted()?, T_NOW, 1, 4) }
+
+test "every value at every byte of a P-256 certificate of an RSA host, part 3 of 4" { t_flip_all(t_rsa_hosted()?, T_NOW, 2, 4) }
+
+test "every value at every byte of a P-256 certificate of an RSA host, part 4 of 4" { t_flip_all(t_rsa_hosted()?, T_NOW, 3, 4) }
+
+/// All 255 other values at each byte of the AlgorithmIdentifier, in both of its copies at once.
+/// Changing one copy only is refused because they differ, before anything reads the algorithm.
+fn t_flip_algorithm(cert: str, unix_s: u64) -> u64 fails { tls.BadDer } {
+    let good = t_hex(cert)
+    let top = tls.DerReader.new(good)
+    let whole = top.expect(good, DER_SEQ)?
+    let outer = top.enter(whole)?
+    let tbs = outer.expect(good, DER_SEQ)?
+    let second = outer.expect(good, DER_SEQ)?.whole
+    let r = outer.enter(tbs)?
+    let _version = r.next(good)?
+    let _serial = r.next(good)?
+    let first = r.next(good)?.whole
+    let accepted: u64 = 0
+    for i in 0..first.len.to_u64() {
+        for x in 1..256 {
+            let mask: u64 = x
+            let bad = good.clone()
+            for at in [first.off.to_u64() + i, second.off.to_u64() + i] { bad[at] = bad[at] ^ mask.to_u8() }
+            if (try PeerCertificate.verify(bad, unix_s)).is_ok() { accepted += 1 }
+        }
+    }
+    accepted
+}
+
+test "every value at every byte of both copies of the signature algorithm" {
+    assert t_flip_algorithm(SPEC_ED25519, T_NOW)? == 0
+    assert t_flip_algorithm(RUST_ED25519, T_2021)? == 0
+    assert t_flip_algorithm(RUST_NISTP384_SHA384, T_2021)? == 0
+    assert t_flip_algorithm(RUST_RSA_PKCS1_SHA256, T_2021)? == 0
+    assert t_flip_algorithm(RUST_RSA_PSS_SHA384, T_NOW)? == 0
+}
+
+test "an ECDSA algorithm whose last arc is zero is refused, not a trap" {
+    let der = t_hex(SPEC_ED25519)
+    let hits: u64 = 0
+    for i in 0..der.len() - 8 {
+        if der.view_of()[i..i + 8].eq(OID_ECDSA_SHA256) {
+            der[i + 7] = 0
+            hits += 1
+        }
+    }
+    assert hits == 2
+    assert t_verdict(der, T_NOW) == "${CertFault.UnsupportedSignature}"
+}
+
+/// A small fixed-seed generator, enough to pick places and values.
+fn t_next(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// 2500 copies of a certificate, each changed in two to five places.
+fn t_scramble(cert: str) needs { std.test.Asserts } {
+    let state: u64 = 0x9e37_79b9_7f4a_7c15
+    let accepted: u64 = 0
+    let good = t_hex(cert)
+    for _ in 0..2500 {
+        let bad = good.clone()
+        for _ in 0..2 + t_next(mut state) % 4 {
+            let at = t_next(mut state) % bad.len()
+            bad[at] = (t_next(mut state) & 0xff).to_u8()
+        }
+        // The host check too, which a broken self-signature would hide.
+        if t_parts(bad) is .Some(c) { let _ = try host_of(bad, c) }
+        if (try PeerCertificate.verify(bad, T_NOW)).is_ok() && bad != good { accepted += 1 }
+    }
+    assert accepted == 0
+}
+
+test "several changes at once to a certificate of an Ed25519 host" { t_scramble(SPEC_ED25519) }
+
+test "several changes at once to a certificate of an ECDSA host" { t_scramble(SPEC_ECDSA) }
+
+test "several changes at once to an Ed25519 certificate" { t_scramble(RUST_ED25519) }
+
+test "several changes at once to an RSA-PSS certificate" { t_scramble(RUST_RSA_PSS_SHA384) }
+
+/// Reads a whole message of any type as the handshake would, and tells whether it was taken.
+fn t_message_ok(whole: [u8]) -> bool {
+    let body = whole[4..]
+    let r = try {
+        match whole[0] {
+            HS_CLIENT_HELLO => { let _ = read_client_hello(body)? }
+            HS_SERVER_HELLO => { let _ = read_server_hello(body)? }
+            HS_ENCRYPTED_EXTENSIONS => { let _ = read_encrypted_extensions(body)? }
+            HS_CERTIFICATE_REQUEST => { let _ = read_certificate_request(body)? }
+            HS_CERTIFICATE => { let _ = read_certificate(body)? }
+            HS_CERTIFICATE_VERIFY => { let _ = read_certificate_verify(body)? }
+            HS_NEW_SESSION_TICKET => check_ticket(body)?
+            _ => fail broken(.UnexpectedMessage)
+        }
+    }
+    r.is_ok()
+}
+
+fn t_message_all(whole: [u8]) needs { std.test.Asserts } {
+    assert t_message_ok(whole)
+    for i in 0..whole.len() {
+        let bad = std.slice.to_vec(whole)
+        for x in 1..256 {
+            let mask: u64 = x
+            bad[i] = whole[i] ^ mask.to_u8()
+            let _ = t_message_ok(bad)
+        }
+    }
+    let short: u64 = 0
+    for i in 4..whole.len() { if t_message_ok(whole[0..i]) { short += 1 } }
+    assert short == 0
+}
+
+test "every value at every byte of a ClientHello" {
+    t_message_all(write_client_hello(t_seed(1), t_seed(2), X25519, t_seed(3), ["/yamux/1.0.0", "libp2p"], "a cookie"))
+}
+
+test "every value at every byte of a ServerHello and a HelloRetryRequest" {
+    t_message_all(write_server_hello(t_seed(1), t_seed(2), .Aes128GcmSha256, X25519, t_seed(3)))
+    t_message_all(write_server_hello(RETRY_RANDOM, t_seed(2), .Aes128GcmSha256, P256, ""))
+}
+
+test "every value at every byte of the messages after the hellos" {
+    t_message_all(write_encrypted_extensions(.Some("/yamux/1.0.0")))
+    t_message_all(write_certificate_request())
+    t_message_all(write_certificate(t_hex(SPEC_ED25519)))
+    t_message_all(write_certificate_verify(t_seed(7)))
+    t_message_all(message(HS_NEW_SESSION_TICKET, [0, 0, 0, 9, 0, 0, 0, 9, 1, 7, 0, 2, 5, 5, 0, 0]))
+}
+
+test "every value at every byte of a Finished and a KeyUpdate" {
+    let p = t_plain_pair()?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    p.d.handshake(mut p.to_d, mut p.to_l)?
+    // The listener waits for Finished once the dialer's certificate is in.
+    let core = p.l.core.clone()
+    core.stage = .Finished
+    let good = message(HS_FINISHED, finished_mac(tls.HashAlg.Sha256, core.read_secret, hash_of(.Sha256, core.transcript)))
+    let took: u64 = 0
+    for i in 0..good.len() {
+        for x in 1..256 {
+            let mask: u64 = x
+            let bad = good.clone()
+            bad[i] = bad[i] ^ mask.to_u8()
+            let h = core.clone()
+            let _ = try h.receive(bad)
+            if h.is_done() { took += 1 }
+        }
+    }
+    assert took == 0
+    core.receive(good)?
+    assert core.is_done()
+    let update = message(HS_KEY_UPDATE, [0])
+    for i in 0..update.len() {
+        for x in 1..256 {
+            let mask: u64 = x
+            let bad = update.clone()
+            bad[i] = bad[i] ^ mask.to_u8()
+            let h = core.clone()
+            let _ = try h.receive(bad)
+            // The one other good value asks for an update back.
+            if h.is_done() && !h.is_mid_message() && !h.owes_update() { took += 1 }
+        }
+    }
+    assert took == 0
+}
+
+test "a retry with the largest cookie that fits is answered" {
+    // Our second hello is then longer than one record.
+    let p = t_plain_pair()?
+    let cookie: Vec<u8> = Vec.zeroed_u8(32000)
+    let ext: Vec<u8> = []
+    put_ext(mut ext, EXT_VERSIONS, [3, 4])
+    let c: Vec<u8> = []
+    put16(mut c, cookie)
+    put_ext(mut ext, EXT_COOKIE, c)
+    let body: Vec<u8> = []
+    body.push_u16_be(LEGACY_VERSION)
+    body.push_bytes(RETRY_RANDOM)
+    put8(mut body, p.d.core.session_id.clone())
+    body.push_bytes([0x13, 0x01, 0])
+    put16(mut body, ext)
+    tls.push_plain_record(tls.RecordKind.Handshake, 0x0303, message(HS_SERVER_HELLO, body), mut p.to_d)
+    p.to_l.clear()
+    assert !p.d.handshake(mut p.to_d, mut p.to_l)?
+    assert p.to_l.len() > 32000 && p.d.core.retry == .Some(X25519)
+}

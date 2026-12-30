@@ -1,0 +1,153 @@
+/// The DHT of a page. Blood has the table and leads the searches. The page (`web/kad.js`) carries the messages, keeps the
+/// records and answers others, with the parts that the application gave it.
+namespace p2p.web
+
+/// Whether the page has loaded the code for this. web/link makes it say so.
+@inline(never)
+priv fn has_dht() -> bool { true.black_box() }
+
+priv struct Kad {
+    dht: p2p.kad.Dht
+    /// Who was known when the page was last told
+    known: Vec<p2p.peer.PeerId> = []
+    version: u64 = 0
+}
+
+/// Makes a DHT and gives its number. `settings` has our ID and the namespaces that the page judges, and then the numbers below.
+priv fn dht_new(mut s: State, settings: [u8]) -> i32 needs { Host } {
+    let .Ok(text) = try std.text.from_utf8_slice(settings) else { return -1 }
+    let a: Vec<Vec<str>> = std.json.decode(text) catch { _ => { return -1 } }
+    if a.len() != 2 || a[0].is_empty() { return -1 }
+    let .Some(me) = parse_peer(std.bytes.of_str(a[0][0]), false) else { return -1 }
+    let .Some(v) = counts(std.bytes.of_str(std.json.encode(a[1]))) else { return -1 }
+    if v.len() != 5 || v[0] == 0 || v[0] > 256 || v[1] == 0 || v[1] > 64 { return -1 }
+    let seed: [u8; 32] = [0; 32]
+    if Host.random(mut seed) != 1 { return -1 }
+    let never = std.u64.MAX
+    let cfg = p2p.kad.Config {
+        server: false, k: v[0], alpha: v[1]
+        request_timeout_ns: v[2].saturating_mul(1_000_000)
+        max_depth: v[3]
+        public_only: v[4] == 1
+        outside_names: a[0][1..].to_vec()
+        correct_others: false
+        query_timeout_ns: never, bootstrap_interval_ns: 0, provide_interval_ns: 0
+        max_queries: 1024
+        store: p2p.kad.StoreLimits { sweep_ns: never }
+    }
+    let id = s.next
+    s.next += 1
+    s.dhts.insert(id, Kad { dht: p2p.kad.Dht.new(me, move cfg, seed, Host.now(), 0) })
+    id.to_i32()
+}
+
+/// Tells the page one thing: some bytes, and what they are about.
+priv fn tell(bytes: [u8], line: str) needs { Host } {
+    Host.result(bytes)
+    emit(line)
+}
+
+priv fn contacts(kind: str, query: u64, peers: Vec<p2p.kad.Contact>) needs { Host } {
+    let out: Vec<Vec<str>> = []
+    for p in peers {
+        let row: Vec<str> = [p.peer.to_text()]
+        for a in p.addrs { row.push(a.to_text()) }
+        out.push(row)
+    }
+    tell([], "$kind $query ${std.json.encode(out)}")
+}
+
+priv fn kad_event(k: Kad, e: p2p.kad.Event) needs { Host } {
+    match e {
+        .SendRequest { query, peer, addrs, bytes, .. } => {
+            let where: Vec<str> = [a.to_text() for a in addrs]
+            tell(bytes, "${if k.dht.is_ping(query) { "check" } else { "ask" }} $query $peer ${std.json.encode(where)}")
+        }
+        .Cancel { query, peer } => tell([], "drop $query $peer")
+        .Closest { query, peers, .. } => contacts("end", query, peers)
+        .Providers { query, .. } | .Value { query, .. } | .Bootstrapped { query, .. } => tell([], "end $query []")
+        .PeerFound { query, peer, addrs } => contacts("end", query, if addrs.is_empty() { [] } else { [p2p.kad.Contact { peer: peer.clone(), addrs: addrs.clone() }] })
+        // The page sees the providers in the answers, and stores and announces by itself.
+        .ProvidersFound { .. } | .Stored { .. } | .Provided { .. } | .SendBatch { .. } | .Announced { .. } => {}
+    }
+}
+
+/// Does one step for the DHT `id`. `data` has the number of a query or how much is wanted (4 bytes), the step (1), the length of the
+/// key or peer ID (4), that, and the rest. Every call ends with what the DHT wants done, who came and went, and in how many milliseconds it wants to be called again.
+// Not in its only caller, or it would stay in the main module.
+@inline(never)
+priv fn dht_call(mut s: State, id: u32, data: [u8]) -> i32 needs { Host } {
+    if data.len() < 9 { return -1 }
+    let .Some(k) = s.dhts.remove(id) else { return -1 }
+    let step = data[4]
+    if step == 9 { return 0 }
+    let end = std.bytes.load_u32_be(data, 5).to_u64() + 9
+    if end > data.len() {
+        s.dhts.insert(id, k)
+        return -1
+    }
+    let number = std.bytes.load_u32_be(data, 0)
+    let key = data[9..end]
+    let now = Host.now()
+    k.dht.tick(now)
+    let code = if step >= 10 { dht_search(mut k, step, number, key) } else { dht_step(mut k, step, number, key, data[end..]) }
+    while k.dht.poll() is .Some(e) { kad_event(k, e) }
+    let version = k.dht.known_version()
+    if version != k.version {
+        let next = k.dht.known()
+        for p in next { if !k.known.contains(p) { tell([], "add $p") } }
+        for p in k.known { if !next.contains(p) { tell([], "remove $p") } }
+        k.known = next
+        k.version = version
+    }
+    let due = k.dht.deadline()
+    tell([], "due ${if due <= now { 0 } else { std.num.min((due - now) / 1_000_000 + 1, 2_147_483_647) }}")
+    s.dhts.insert(id, k)
+    code
+}
+
+priv fn dht_step(mut k: Kad, op: u8, id: u32, peer: [u8], data: [u8]) -> i32 needs { Host } {
+    if op == 0 { return 0 }
+    if op == 3 {
+        k.dht.cancel(id.to_u64())
+        return 0
+    }
+    if op == 7 {
+        contacts("near", 0, k.dht.known_closest(peer, id.to_u64()))
+        return 0
+    }
+    let .Some(who) = parse_peer(peer, true) else { return -1 }
+    if op == 1 { k.dht.response(id.to_u64(), who, data) }
+    else if op == 2 { k.dht.failed(id.to_u64(), who) }
+    else if op == 4 { return met(mut k, who, data) }
+    else if op == 5 { k.dht.disconnected(who) }
+    else if op == 6 { k.dht.forget(who) }
+    else { return -1 }
+    0
+}
+
+/// A server is there. `data` has one address on a line, first the one that it was reached at.
+priv fn met(mut k: Kad, peer: p2p.peer.PeerId, data: [u8]) -> i32 {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { return -1 }
+    let addrs: Vec<p2p.multi.Multiaddr> = []
+    for line in text.split("\n") {
+        let .Some(addr) = parse_addr(std.bytes.of_str(line), false) else { return -1 }
+        addrs.push(move addr)
+    }
+    let seen = addrs[0].ip()
+    k.dht.peer_identified(peer, addrs[1..], true, seen)
+    // A page knows only the name in such an address, and the table counts by addresses.
+    if seen.is_none() { k.dht.add_seed(peer, addrs[1..]) }
+    0
+}
+
+priv fn dht_search(mut k: Kad, op: u8, id: u32, key: [u8]) -> i32 {
+    let started: Option<u64> = match op {
+        10 => .Some(k.dht.start_bootstrap())
+        11 => try k.dht.start_find_closest(key)
+        12 => try k.dht.start_get_value(key, std.u64.MAX)
+        13 => try k.dht.start_get_providers(key, id.to_u64())
+        _ => .None
+    }
+    if started is .Some(query) { query.to_i32() } else { -1 }
+}

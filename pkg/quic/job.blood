@@ -1,0 +1,204 @@
+/// The part of an endpoint's work that can be shared out among threads. A [[Job]] is what one connection has to do with datagrams
+/// that have come, or to send, and touches nothing but that connection. [[Endpoint.lend_reads]] and [[Endpoint.lend_writes]] hand
+/// jobs out, [[Job.run]] does one on any thread, and [[Endpoint.take_reads]] and [[Endpoint.take_writes]] see to the rest. Until all
+/// are back the endpoint must not be used: [[p2p.engines]] holds a lock and the loop waits.
+namespace p2p.quic
+
+/// What a packet of a handshake costs, as `Job.weight`
+priv const HANDSHAKE_WEIGHT: u64 = 65_536
+
+/// Datagrams that came together: which of the buffers they are in, and where. Each has `size` bytes but for a shorter last one.
+@derive(Copy)
+pub struct Part { pub buffer: u64, pub from: u64, pub to: u64, pub size: u64, pub path: Path }
+
+/// Everything is public for [[p2p.engines]] to pass it on. Leave it as it is.
+pub struct Job {
+    pub conn: u64
+    /// About how much it is, in bytes to encrypt or decrypt
+    pub weight: u64
+    pub ptr: std.ffi.MutPtr<u8>
+    pub now_ns: u64
+    pub unix_s: u64
+    pub expect: Option<p2p.peer.PeerId>
+    /// To read, and how many of them have been. What is left of one that was begun is still there.
+    pub parts: Vec<Part>
+    /// Our end, which is the same for all
+    pub local: std.sys.SocketAddr
+    pub taken: u64
+    /// The first of `parts` has opened the connection. With what [[Native.initial_check]] said of it
+    pub opened: Option<i32>
+    /// Something was read, and what came of the last
+    pub fine: bool
+    pub code: i32
+    /// Set if the certificate passed here. If it didn't, the endpoint looks at it again.
+    pub who: Option<p2p.tls.Peer>
+    /// To write: at most `most` datagrams of up to `cap` bytes, at the start of `out`. Then `len` bytes are there, each datagram of
+    /// `size`, for `path`.
+    pub out: std.bytes.Bytes
+    pub most: u64
+    pub cap: u64
+    pub len: u64
+    pub size: u64
+    pub path: Option<Path>
+    /// With nothing to send: when to look again
+    pub deadline: u64
+}
+
+/// `buffers` hold the datagrams to read.
+pub fn Job.run(mut j: Job, buffers: Vec<std.bytes.Bytes>) needs { Native } { if j.most > 0 { write_job(mut j) } else { read_job(mut j, buffers) } }
+
+priv fn part_bytes(p: Part, buffers: Vec<std.bytes.Bytes>) -> [u8] from { buffers } { buffers[p.buffer].view_range(p.from, p.to) }
+
+priv fn read_job(mut j: Job, buffers: Vec<std.bytes.Bytes>) needs { Native } {
+    while j.taken < j.parts.len() {
+        let p: Part = j.parts[j.taken]
+        let r = read_train(j.ptr, part_bytes(p, buffers), p.size, p.path, j.now_ns)
+        j.code = r.code
+        j.parts[j.taken].from = std.num.min(p.from + r.read, p.to)
+        if j.parts[j.taken].from == p.to { j.taken += 1 }
+        if r.fine { j.fine = true }
+        if j.code == RC_DISCARD && (j.fine || j.opened is .None) { continue }
+        if j.code != RC_OK { return }
+        let info: RawInfo = raw_info(j.ptr)
+        if info.peer_cert_len == 0 { continue }
+        // Nothing more is read until the certificate has passed.
+        if info.web != 0 { return }
+        let judged = try judge(j.ptr, j.expect, info.peer_cert_len.to_u64(), j.unix_s)
+        let .Ok(who) = move judged else { return }
+        j.who = .Some(who)
+        Native.conn_accept_peer(j.ptr)
+    }
+}
+
+priv fn write_job(mut j: Job) needs { Native } {
+    let n = std.ffi.CSize.from_u64(0)
+    let size = std.ffi.CSize.from_u64(0)
+    let local = raw_addr_zero()
+    let remote = raw_addr_zero()
+    j.code = Native.conn_write_train(j.ptr, mut j.out.slice_mut(0, j.out.len()), std.ffi.CSize.from_u64(j.cap), std.ffi.CSize.from_u64(j.most), j.now_ns, mut n, mut size, mut local, mut remote)
+    j.len = n.to_u64()
+    j.size = size.to_u64()
+    if j.code == RC_OK && j.len == 0 { j.deadline = Native.conn_expiry(j.ptr) }
+    if socket_addr_of(local) is .Some(l) && socket_addr_of(remote) is .Some(r) { j.path = .Some(Path { local: l, remote: r }) }
+}
+
+priv fn job_of(e: Endpoint, slot: u64, now_ns: u64) -> Job {
+    Job {
+        conn: e.links[slot].id, weight: 0, ptr: e.links[slot].ptr, now_ns, unix_s: wall(e, now_ns), expect: e.links[slot].expect.clone(), parts: [], local: e.links[slot].path.local, taken: 0, opened: .None
+        fine: false, code: RC_OK, who: .None, out: std.bytes.Bytes.new(), most: 0, cap: e.cfg.max_datagram, len: 0, size: 0, path: .None, deadline: NEVER
+    }
+}
+
+/// Shares out datagrams, which lie in `buffers`, among the connections they are for. Those of a new client open one, as in
+/// [[Endpoint.receive]]. The second list belongs to no connection that is there. No connection ends here, so every job's stays there until [[Endpoint.take_reads]].
+pub fn Endpoint.lend_reads(mut e: Endpoint, buffers: Vec<std.bytes.Bytes>, parts: Vec<Part>, now: u64) -> (Vec<Job>, Vec<Part>) needs { Native } {
+    let now_ns = clock(mut e, now)
+    let jobs: Vec<Job> = []
+    let rest: Vec<Part> = []
+    // Our own numbers, so nobody can make them collide.
+    let by: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    let left: Option<Part> = .None
+    loop {
+        if left is .None {
+            if next == parts.len() { break }
+            left = .Some(parts[next])
+            next += 1
+        }
+        let .Some(p) = left else { break }
+        let all: [u8] = part_bytes(p, buffers)
+        let size = std.num.max(std.num.min(p.size, all.len()), 1)
+        // This and those behind it for the same connection
+        let end = p.from + Native.alike(all, std.ffi.CSize.from_u64(size)).to_u64()
+        left = if end < p.to { .Some(Part { from: end, ..p }) } else { .None }
+        p.to = end
+        p.size = size
+        let datagram: [u8] = all[0..std.num.min(size, all.len())]
+        let route = RawRoute { dcid: [0; 20], dcid_len: 0, kind: 0 }
+        if datagram.len() == 0 || Native.route(datagram, mut route) != RC_OK { continue }
+        let dcid = route.dcid[0..std.num.min(route.dcid_len.to_u64(), CID_MAX)]
+        let slot: Option<u64> = .None
+        let opened: Option<i32> = .None
+        if route.kind != 2 {
+            if e.routes.index_of_slice_opt(dcid) is .Some(at) {
+                slot = e.slots.lookup(e.routes.values_view()[at])
+            } else if route.kind == 1 && opens(mut e, datagram, p.path, dcid.to_vec(), now_ns) is .Some((new, checked)) {
+                slot = .Some(new)
+                opened = .Some(checked)
+            } else if route.kind == 1 { continue }
+        }
+        let .Some(s) = slot else { rest.push(p); continue }
+        let k: u64 = by.lookup(e.links[s].id) ?? jobs.len()
+        if k == jobs.len() {
+            by.insert(e.links[s].id, k)
+            jobs.push(job_of(e, s, now_ns))
+            jobs[k].opened = opened
+        }
+        jobs[k].parts.push(p)
+        jobs[k].weight += if datagram[0] & 0x80 != 0 { HANDSHAKE_WEIGHT } else { p.to - p.from }
+    }
+    (jobs, rest)
+}
+
+/// Does what is left once all jobs have run: events, routes, connections that ended, and datagrams that no job has read.
+pub fn Endpoint.take_reads(mut e: Endpoint, jobs: Vec<Job>, rest: Vec<Part>, buffers: Vec<std.bytes.Bytes>, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    for j in jobs {
+        let .Some(slot) = e.slots.lookup(j.conn) else { continue }
+        if j.who is .Some(who) { e.links[slot].who = .Some(who.clone()) }
+        if j.opened is .Some(checked) && !j.fine {
+            let p: Part = j.parts[0]
+            opened_badly(mut e, slot, j.code, checked, buffers[p.buffer].view_range(p.to - p.size, p.to), p.path, now_ns)
+        } else {
+            if j.fine { settle(mut e, slot, now_ns) }
+            if j.opened is .Some(_) { ahead_take(mut e, j.conn, first_cid(e, j.conn), j.parts[0].path, now_ns) }
+            if j.code != RC_OK && j.code != RC_DISCARD && e.slots.lookup(j.conn) is .Some(still) { fell(mut e, still, j.code, now_ns) }
+        }
+        for i in j.taken..j.parts.len() { e.receive_train(part_bytes(j.parts[i], buffers), j.parts[i].size, j.parts[i].path, now) }
+    }
+    for p in rest { e.receive_train(part_bytes(p, buffers), p.size, p.path, now) }
+}
+
+priv fn first_cid(e: Endpoint, conn: u64) -> Vec<u8> {
+    if e.slots.lookup(conn) is .Some(slot) { e.links[slot].first_cid.clone() } else { [] }
+}
+
+/// Has the next connections in line write, up to `count` of them and each like [[Endpoint.transmit_train]]. None if something else has
+/// to go out first, or if only one waits. The jobs use the buffers in `spare`.
+pub fn Endpoint.lend_writes(mut e: Endpoint, count: u64, most: u64, room: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<Job> needs { Native } {
+    let now_ns = clock(mut e, now)
+    let jobs: Vec<Job> = []
+    if e.loose.len() > 0 || e.ready.len() < 2 { return jobs }
+    let cap: u64 = e.cfg.max_datagram
+    let share: u64 = std.num.min(std.num.max(std.num.min(most, std.num.max(most * count / e.ready.len(), TRAIN_SHARE)), 1), std.num.max(room / cap, 1))
+    while jobs.len() < count {
+        let .Some(id) = e.ready.pop_front() else { break }
+        let .Some(slot) = e.slots.lookup(id) else { continue }
+        e.links[slot].queued = false
+        let j: Job = job_of(e, slot, now_ns)
+        j.most = share
+        j.weight = std.num.min(share * cap, Native.conn_unsent(j.ptr))
+        j.out = spare.try_pop() ?? std.bytes.Bytes.new()
+        if j.out.len() < share * cap { j.out.resize(share * cap, 0) }
+        jobs.push(j)
+    }
+    jobs
+}
+
+/// Does what is left of a job that has written. Then its datagrams, if there are any, are to be sent.
+pub fn Endpoint.take_write(mut e: Endpoint, mut j: Job, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    let .Some(slot) = e.slots.lookup(j.conn) else { return }
+    if j.code != RC_OK {
+        j.len = 0
+        return fell(mut e, slot, j.code, now_ns)
+    }
+    if raw_info(j.ptr).scids_changed != 0 { routes_sync(mut e, slot) }
+    if j.len == 0 {
+        e.links[slot].deadline = j.deadline
+        return
+    }
+    // To the back of the line: connections take turns.
+    wake(mut e, slot)
+    if j.path is .None { j.path = .Some(e.links[slot].path) }
+}

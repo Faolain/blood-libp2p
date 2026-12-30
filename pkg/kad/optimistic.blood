@@ -1,0 +1,168 @@
+/// Announcing a key without waiting for the end of the search, as go-libp2p's `OptimisticProvide` does.
+///
+/// From how far the 20 nearest peers of other keys were, one can tell how large the network is, and so whether a peer that
+/// an answer names is probably among the nearest to this key. Those are told right away. `Provided` comes when three
+/// quarters of `k` have been, with the ones told by then. Unlike go's, the search goes on after that until it has found the
+/// nearest peers for certain, and tells those that are missing. So for a moment fewer have the record, but not for good, at
+/// the cost of telling a few that are not among the nearest.
+namespace p2p.kad
+
+/// How far the `k`-th nearest peer was in the last searches
+priv struct Reaches {
+    last: Vec<u64> = []
+    next: u64 = 0
+}
+
+priv const MAX_REACHES: u64 = 64
+/// go-libp2p wants as many before it believes an estimate.
+priv const MIN_REACHES: u64 = 5
+
+priv struct HastyProvide {
+    /// The number that the application knows
+    query: u64
+    key: Vec<u8>
+    /// Peers that have been written to, and those that have taken it
+    asked: Vec<p2p.peer.PeerId> = []
+    told: Vec<p2p.peer.PeerId> = []
+    /// Messages under way, by groups
+    groups: u64 = 0
+    searching: bool = true
+    reported: bool = false
+}
+
+/// Takes the measure of a search that went to its end.
+priv fn note_reach(mut d: Dht, q: Query) {
+    if !(q.goal is .Closest | .Put | .Provide { .. } | .Refresh | .Survey | .Hasty) { return }
+    let k = d.cfg.k
+    let count: u64 = 0
+    for p in q.lookup.peers {
+        if p.state != .Answered { continue }
+        count += 1
+        if count < k { continue }
+        let far = place_of_key(p.key) ^ place_of_key(q.lookup.target)
+        // Searches around ourselves find the same peers again and again.
+        if place_of_key(q.lookup.target) ^ place_of_key(Key.of(d.me.view_bytes())) <= far { return }
+        if d.reaches.last.len() < MAX_REACHES { d.reaches.last.push(far) } else { d.reaches.last[d.reaches.next] = far }
+        d.reaches.next = (d.reaches.next + 1) % MAX_REACHES
+        return
+    }
+}
+
+priv fn place_of_key(k: Key) -> u64 { std.bytes.load_u64_be(k.hash, 0) }
+
+/// How far the `k`-th nearest peer is from a key, on average
+priv fn mean_reach(d: Dht) -> Option<u64> {
+    let n = d.reaches.last.len()
+    if n < MIN_REACHES { return .None }
+    let sum: u64 = 0
+    for r in d.reaches.last { sum += r / n }
+    .Some(std.num.max(sum, 1))
+}
+
+/// About how many servers the network has, judging by the last searches. `.None` before there have been five, and in a
+/// network of fewer than `k`.
+pub fn Dht.network_size(d: Dht) -> Option<u64> {
+    let r = mean_reach(d)?
+    .Some((std.u64.MAX.to_f64() / r.to_f64() * d.cfg.k.to_f64()).to_u64())
+}
+
+/// How many peers are nearer than a place with `a` of them in front of it, on the edge of what chance allows. `z` is that
+/// edge in standard deviations. This is the quantile of a gamma distribution, by Wilson and Hilferty's formula.
+priv fn quantile(a: f64, z: f64) -> f64 {
+    let root = 1.0 - 1.0 / (9.0 * a) + z / (3.0 * a.sqrt())
+    a * root * root * root
+}
+
+/// One in ten
+priv const EDGE: f64 = 1.2816
+
+priv fn make_hasty(mut d: Dht, mut q: Query) {
+    q.goal = .Hasty
+    d.hasty.push(HastyProvide { query: q.id, key: q.key.clone() })
+}
+
+/// Tells the peers that are probably among the nearest, after another answer.
+priv fn hurry(mut d: Dht, query: u64) {
+    let .Some(h) = d.hasty.find_index({ x => x.query == query }) else { return }
+    let .Some(i) = query_at(d, query) else { return }
+    let .Some(reach) = mean_reach(d) else { return }
+    let k = d.cfg.k
+    if d.hasty[h].asked.len() >= k * 2 { return }
+    let at: Vec<u64> = []
+    let sum: f64 = 0.0
+    let target = place_of_key(d.queries[i].lookup.target)
+    for n in 0..d.queries[i].lookup.peers.len() {
+        if d.queries[i].lookup.peers[n].state == .Failed { continue }
+        at.push(n)
+        sum += (place_of_key(d.queries[i].lookup.peers[n].key) ^ target).to_f64()
+        if at.len() == k { break }
+    }
+    if at.len() < k { return }
+    // The distance that one peer has to itself, on average
+    let one = reach.to_f64() / k.to_f64()
+    let all = sum / k.to_f64() < quantile(k.to_f64() / 2.0 + 1.0, EDGE) * one
+    let near = quantile(k.to_f64(), -EDGE) * one
+    let picked: Vec<Contact> = []
+    for n in at {
+        let far = (place_of_key(d.queries[i].lookup.peers[n].key) ^ target).to_f64()
+        if (all || far <= near) && !d.hasty[h].asked.contains(d.queries[i].lookup.peers[n].peer) { picked.push(contact_of(d.queries[i].lookup, n)) }
+    }
+    tell(mut d, h, move picked)
+}
+
+priv fn tell(mut d: Dht, h: u64, move peers: Vec<Contact>) {
+    if peers.is_empty() { return }
+    for c in peers { d.hasty[h].asked.push(c.peer.clone()) }
+    d.hasty[h].groups += 1
+    let own = wire_peer(Contact { peer: d.me.clone(), addrs: d.addrs.clone() }, .Connected)
+    let key = d.hasty[h].key.clone()
+    let ask = Message { kind: .AddProvider, key: key.clone(), providers: [own] }.encode()
+    let of = d.hasty[h].query
+    let q = new_query(mut d, .Tell(of), move key, move ask, [])
+    peers.reverse()
+    q.fan = .Some(Fan { todo: peers })
+    let _ = launch(mut d, move q)
+}
+
+/// The search is over. Those of the nearest that haven't been told are told now.
+priv fn tell_rest(mut d: Dht, q: Query) {
+    let .Some(h) = d.hasty.find_index({ x => x.query == q.id }) else { return }
+    d.hasty[h].searching = false
+    let rest: Vec<Contact> = [c.clone() for c in q.lookup.result() if !d.hasty[h].asked.contains(c.peer)]
+    tell(mut d, h, move rest)
+    end_hasty(mut d, q.id)
+}
+
+priv fn told_one(mut d: Dht, of: u64, peer: p2p.peer.PeerId) {
+    let .Some(h) = d.hasty.find_index({ x => x.query == of }) else { return }
+    d.hasty[h].told.push(peer.clone())
+    if d.hasty[h].told.len() * 4 >= d.cfg.k * 3 { report(mut d, h) }
+}
+
+/// One group of messages is over.
+priv fn told_some(mut d: Dht, of: u64) {
+    let .Some(h) = d.hasty.find_index({ x => x.query == of }) else { return }
+    d.hasty[h].groups -= 1
+    end_hasty(mut d, of)
+}
+
+priv fn report(mut d: Dht, h: u64) {
+    if d.hasty[h].reported { return }
+    d.hasty[h].reported = true
+    d.events.push_back(.Provided { query: d.hasty[h].query, key: d.hasty[h].key.clone(), peers: d.hasty[h].told.clone() })
+}
+
+priv fn end_hasty(mut d: Dht, of: u64) {
+    let .Some(h) = d.hasty.find_index({ x => x.query == of }) else { return }
+    if d.hasty[h].searching || d.hasty[h].groups > 0 { return }
+    report(mut d, h)
+    let _ = d.hasty.try_remove(h)
+}
+
+/// The application doesn't want it any more.
+priv fn drop_hasty(mut d: Dht, of: u64) {
+    let .Some(h) = d.hasty.find_index({ x => x.query == of }) else { return }
+    let _ = d.hasty.try_remove(h)
+    let parts: Vec<u64> = [q.id for q in d.queries if q.goal is .Tell(x) && x == of]
+    for id in parts { d.cancel(id) }
+}

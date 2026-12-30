@@ -1,0 +1,310 @@
+namespace p2p.noise
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn key(text: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, hex(text))
+    out
+}
+
+priv fn pair(prologue: [u8]) -> (Handshake, Handshake) {
+    (
+        Handshake.new(.Dialer, prologue, INIT_S, INIT_E),
+        Handshake.new(.Listener, prologue, RESP_S, RESP_E),
+    )
+}
+
+const INIT_S: [u8; 32] = [1; 32]
+const INIT_E: [u8; 32] = [2; 32]
+const RESP_S: [u8; 32] = [3; 32]
+const RESP_E: [u8; 32] = [4; 32]
+
+test "hkdf2 matches js-libp2p's fixture" {
+    // js-libp2p packages/connection-encrypter-noise/test/protocol.spec.ts, "Test get HKDF" (k1, k2).
+    let chain: [u8; 32] = [0; 32]
+    // The fixture's chaining key names XChaChaPoly and is cut to 32 bytes, as the original test does.
+    let _ = std.slice.copy_bytes(mut chain, b"Noise_XX_25519_XChaChaPoly_SHA25")
+    let okm: [u8; 64] = [0; 64]
+    hkdf2(chain, hex("a3eae50ea37a47e8a7aa0c7cd8e16528670536dcd538cebfd724fb68ce44f1910ad898860666227d4e8dd50d22a9a64d1c0a6f47ace092510161e9e442953da3"), mut okm)
+    assert std.enc.hex_str(okm) == "cc5659adff12714982f806e2477a8d5ddd071def4c29bb38777b7e37046f6914a16ada915e551ab623f38be674bb4ef15d428ae9d80688899c9ef9b62ef208fa"
+}
+
+test "protocol names up to 32 bytes are padded and longer ones hashed" {
+    let short = SymmetricState.new(b"abc")
+    assert short.hash[0] == 'a' && short.hash[2] == 'c' && short.hash[3] == 0 && short.hash[31] == 0
+    let long = SymmetricState.new(b"Noise_XXpsk3_25519_ChaChaPoly_SHA256")
+    assert std.enc.hex_str(long.hash) == std.enc.hex_str(std.crypto.sha256(b"Noise_XXpsk3_25519_ChaChaPoly_SHA256"))
+}
+
+// A second derivation of the XX transcript, written straight from the message pattern with std
+// primitives and none of this package's code.
+struct Script { h: [u8; 32], ck: [u8; 32], k: [u8; 32], n: u8 }
+
+priv fn script_hash(mut t: Script, data: [u8]) {
+    let joined = std.bytes.Bytes.new()
+    joined.push_bytes(t.h)
+    joined.push_bytes(data)
+    t.h = std.crypto.sha256(joined)
+}
+
+priv fn script_kdf(ck: [u8; 32], ikm: [u8]) -> ([u8; 32], [u8; 32]) {
+    let prk = std.crypto.hmac_sha256(ck, ikm)
+    let one = std.crypto.hmac_sha256(prk, b"\x01")
+    let next = std.bytes.Bytes.new()
+    next.push_bytes(one)
+    next.push_byte(2)
+    (one, std.crypto.hmac_sha256(prk, next))
+}
+
+priv fn script_dh(mut t: Script, secret: [u8; 32], public: [u8; 32]) {
+    let keys = script_kdf(t.ck, std.crypto.x25519(secret, public))
+    t.ck = keys.0
+    t.k = keys.1
+    t.n = 0
+}
+
+priv fn script_seal(mut t: Script, plain: [u8], mut out: std.bytes.Bytes) fails { std.crypto.AeadSealError } {
+    let nonce: [u8; 12] = [0; 12]
+    nonce[4] = t.n
+    let box = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(t.k, nonce, t.h, plain, mut box)?
+    t.n += 1
+    script_hash(mut t, box)
+    out.push_bytes(box)
+}
+
+test "XX matches the published cacophony vector and a second derivation" {
+    // Noise_XX_25519_ChaChaPoly_SHA256 from vectors/cacophony.txt in
+    // https://github.com/haskell-cryptography/cacophony: every message and the handshake hash.
+    let is = key("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1")
+    let ie = key("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")
+    let rs = key("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893")
+    let re = key("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")
+    let prologue = b"John Galt"
+
+    let t = Script { h: key(""), ck: key(""), k: key(""), n: 0 }
+    let _ = std.slice.copy_bytes(mut t.h, b"Noise_XX_25519_ChaChaPoly_SHA256")
+    t.ck = t.h
+    script_hash(mut t, prologue)
+    let isp = std.crypto.x25519_public(is)
+    let iep = std.crypto.x25519_public(ie)
+    let rsp = std.crypto.x25519_public(rs)
+    let rep = std.crypto.x25519_public(re)
+
+    let want1 = std.bytes.Bytes.new()
+    want1.push_bytes(iep)
+    want1.push_bytes(b"Ludwig von Mises")
+    script_hash(mut t, iep)
+    script_hash(mut t, b"Ludwig von Mises")
+
+    let want2 = std.bytes.Bytes.new()
+    want2.push_bytes(rep)
+    script_hash(mut t, rep)
+    script_dh(mut t, re, iep)
+    script_seal(mut t, rsp, mut want2)?
+    script_dh(mut t, rs, iep)
+    script_seal(mut t, b"Murray Rothbard", mut want2)?
+
+    let want3 = std.bytes.Bytes.new()
+    script_seal(mut t, isp, mut want3)?
+    script_dh(mut t, is, rep)
+    script_seal(mut t, b"F. A. Hayek", mut want3)?
+    let keys = script_kdf(t.ck, b"")
+
+    let init = Handshake.new(.Dialer, prologue, is, ie)
+    let resp = Handshake.new(.Listener, prologue, rs, re)
+    let wire = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    init.write_message(b"Ludwig von Mises", mut wire)?
+    assert std.enc.hex_str(wire) == std.enc.hex_str(want1)
+    assert std.enc.hex_str(wire) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+    resp.read_message(wire, mut got)?
+    assert got.to_str()? == "Ludwig von Mises"
+
+    wire.clear()
+    got.clear()
+    resp.write_message(b"Murray Rothbard", mut wire)?
+    assert std.enc.hex_str(wire) == std.enc.hex_str(want2)
+    assert std.enc.hex_str(wire) == "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884381cbad1f276e038c48378ffce2b65285e08d6b68aaa3629a5a8639392490e5b9bd5269c2f1e4f488ed8831161f19b7815528f8982ffe09be9b5c412f8a0db50f8814c7194e83f23dbd8d162c9326ad"
+    init.read_message(wire, mut got)?
+    assert got.to_str()? == "Murray Rothbard"
+
+    wire.clear()
+    got.clear()
+    init.write_message(b"F. A. Hayek", mut wire)?
+    assert std.enc.hex_str(wire) == std.enc.hex_str(want3)
+    assert std.enc.hex_str(wire) == "c7195ffacac1307ff99046f219750fc47693e23c3cb08b89c2af808b444850a80ae475b9df0f169ae80a89be0865b57f58c9fea0d4ec82a286427402f113e4b6ae769a1d95941d49b25030"
+    resp.read_message(wire, mut got)?
+    assert got.to_str()? == "F. A. Hayek"
+
+    assert std.enc.hex_str(init.hash()) == std.enc.hex_str(t.h)
+    assert std.enc.hex_str(init.hash()) == "c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e"
+    assert std.enc.hex_str(resp.hash()) == std.enc.hex_str(t.h)
+    assert std.enc.hex_str(init.remote_static() ?? key("")) == std.enc.hex_str(rsp)
+
+    let a_send = CipherState.empty()
+    let a_recv = CipherState.empty()
+    let b_send = CipherState.empty()
+    let b_recv = CipherState.empty()
+    init.split(mut a_send, mut a_recv)?
+    resp.split(mut b_send, mut b_recv)?
+    assert std.enc.hex_str(a_send.key) == std.enc.hex_str(keys.0)
+    assert std.enc.hex_str(b_send.key) == std.enc.hex_str(keys.1)
+    assert std.enc.hex_str(b_recv.key) == std.enc.hex_str(keys.0)
+    assert std.enc.hex_str(a_recv.key) == std.enc.hex_str(keys.1)
+
+    // The vector's transport messages: listener, dialer, listener.
+    wire.clear()
+    b_send.encrypt(b"", b"Carl Menger", mut wire)?
+    assert std.enc.hex_str(wire) == "96763ed773f8e47bb3712f0e29b3060ffc956ffc146cee53d5e1df"
+    wire.clear()
+    a_send.encrypt(b"", b"Jean-Baptiste Say", mut wire)?
+    assert std.enc.hex_str(wire) == "3e40f15f6f3a46ae446b253bf8b1d9ffb6ed9b174d272328ff91a7e2e5c79c07f5"
+    wire.clear()
+    b_send.encrypt(b"", hex("457567656e2042f6686d20766f6e2042617765726b"), mut wire)?
+    assert std.enc.hex_str(wire) == "eb3f3515110702e047a6c9da4478b6ead94873c11c0f2d710ddb3f09fce024b3a58502ae3f"
+    // `split` wiped what the handshake held.
+    assert std.enc.hex_str(init.s) == std.enc.hex_str(key(""))
+    assert std.enc.hex_str(init.sym.chain) == std.enc.hex_str(key(""))
+}
+
+priv fn error_of(r: Result<(), Error>) -> Option<Error> {
+    match r {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "different prologues can't finish" {
+    let a = Handshake.new(.Dialer, b"one", INIT_S, INIT_E)
+    let b = Handshake.new(.Listener, b"two", RESP_S, RESP_E)
+    let wire = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    a.write_message(b"", mut wire)?
+    b.read_message(wire, mut got)?
+    wire.clear()
+    b.write_message(b"", mut wire)?
+    assert error_of(try a.read_message(wire, mut got)) == .Some(Error.Decrypt)
+    // The failure is final and the secrets are gone.
+    assert error_of(try a.read_message(wire, mut got)) == .Some(Error.BadState)
+    assert a.remote_static().is_none() && a.s[0] == 0 && a.e[0] == 0
+}
+
+test "calls out of turn fail" {
+    let (a, b) = pair(b"")
+    let wire = std.bytes.Bytes.new()
+    let send = CipherState.empty()
+    let receive = CipherState.empty()
+    assert error_of(try b.write_message(b"", mut wire)) == .Some(Error.BadState)
+    assert error_of(try a.read_message(b"", mut wire)) == .Some(Error.BadState)
+    assert error_of(try a.split(mut send, mut receive)) == .Some(Error.BadState)
+    a.write_message(b"", mut wire)?
+    assert error_of(try a.write_message(b"", mut wire)) == .Some(Error.BadState)
+}
+
+test "a zero or low-order ephemeral is refused" {
+    // The points of order 1, 2, 4 and 8 from RFC 7748's security considerations: 0, 1 and an order-8 one.
+    let points: Vec<str> = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    ]
+    for p in points {
+        let (_, b) = pair(b"")
+        let wire = std.bytes.Bytes.new()
+        let got = std.bytes.Bytes.new()
+        b.read_message(hex(p), mut got)?
+        assert error_of(try b.write_message(b"", mut wire)) == .Some(Error.WeakKey)
+        // Nothing of ours beyond the ephemeral reached the buffer.
+        assert wire.len() == 32
+    }
+}
+
+priv fn refuses(waiting: Handshake, message: [u8]) -> bool {
+    let h = waiting.clone()
+    let got = std.bytes.Bytes.new()
+    error_of(try h.read_message(message, mut got)).is_some() && got.is_empty()
+}
+
+priv fn flip(mut b: std.bytes.Bytes, i: u64) {
+    let s = b.slice_mut(i, i + 1)
+    s[0] = s[0] ^ 0x40
+}
+
+test "every altered or shortened byte of messages 2 and 3 is caught" {
+    let (a, b) = pair(b"p")
+    let one = std.bytes.Bytes.new()
+    let two = std.bytes.Bytes.new()
+    let three = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    a.write_message(b"", mut one)?
+    b.read_message(one, mut got)?
+    let b_waiting = b.clone()
+    let a_waiting = a.clone()
+    b.write_message(b"hello", mut two)?
+    a.read_message(two, mut got)?
+    a.write_message(b"there", mut three)?
+    let again = std.bytes.Bytes.new()
+    b_waiting.write_message(b"hello", mut again)?
+    for i in 0..two.len() {
+        let bad = two.clone()
+        flip(mut bad, i)
+        assert refuses(a_waiting, bad)
+        assert refuses(a_waiting, two.view_range(0, i))
+    }
+    for i in 0..three.len() {
+        let bad = three.clone()
+        flip(mut bad, i)
+        assert refuses(b_waiting, bad)
+        assert refuses(b_waiting, three.view_range(0, i))
+    }
+}
+
+test "handshake payloads stop at the message limit" {
+    let (a, b) = pair(b"")
+    let wire = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    let big: Vec<u8> = Vec.filled(65536, 7)
+    a.write_message(b"", mut wire)?
+    b.read_message(wire, mut got)?
+    wire.clear()
+    assert error_of(try b.write_message(big.view_of()[0..65440], mut wire)) == .Some(Error.MessageTooLarge)
+    // The refusal changed nothing, so a smaller payload still works.
+    assert wire.is_empty()
+    b.write_message(big.view_of()[0..65439], mut wire)?
+    assert wire.len() == MAX_MESSAGE
+    a.read_message(wire, mut got)?
+    assert got.len() == 65439
+}
+
+test "an exhausted nonce is an error in both directions" {
+    let c = CipherState.new([9; 32])
+    let d = CipherState.new([9; 32])
+    let wire = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    c.nonce = std.u64.MAX - 1
+    d.nonce = std.u64.MAX - 1
+    c.encrypt(b"", b"last", mut wire)?
+    d.decrypt(b"", wire, mut got)?
+    assert got.to_str()? == "last"
+    let n = wire.len()
+    assert error_of(try c.encrypt(b"", b"over", mut wire)) == .Some(Error.NonceExhausted)
+    assert error_of(try d.decrypt(b"", wire, mut got)) == .Some(Error.NonceExhausted)
+    assert wire.len() == n && got.len() == 4
+}
+
+test "a failed decrypt doesn't move the nonce or emit text" {
+    let c = CipherState.new([9; 32])
+    let d = CipherState.new([9; 32])
+    let wire = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    c.encrypt(b"ad", b"text", mut wire)?
+    assert error_of(try d.decrypt(b"AD", wire, mut got)) == .Some(Error.Decrypt)
+    assert error_of(try d.decrypt(b"ad", b"short", mut got)) == .Some(Error.Truncated)
+    assert got.is_empty() && d.nonce == 0
+    d.decrypt(b"ad", wire, mut got)?
+    assert got.to_str()? == "text"
+    d.wipe()
+    assert !d.keyed && d.key[0] == 0
+}

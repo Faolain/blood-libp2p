@@ -1,0 +1,248 @@
+/// The periodic work: mesh and fanout maintenance, gossip, and forgetting.
+namespace p2p.gossipsub
+
+/// Call this every `Config.heartbeat_interval`.
+pub fn Router.heartbeat(mut r: Router, now_ns: u64) {
+    r.clock = now_ns
+    r.ticks += 1
+    r.offered = 0
+    break_promises(mut r, now_ns)
+    if r.scoring { score_tick(mut r.score, now_ns) }
+    if r.gating { gater_tick(mut r.gater, now_ns) }
+    for i in 0..r.peers.rows.len() {
+        let score: f64 = live_score(r, r.peers.keys[i])
+        r.peers.rows[i].score = score
+        r.peers.rows[i].ihave_count = 0
+        r.peers.rows[i].asked = 0
+        r.peers.rows[i].iwant_bytes = 0
+        r.peers.rows[i].idontwant_count = 0
+        r.peers.rows[i].forgeries = 0
+        cache_expire(mut r.peers.rows[i].refused, now_ns)
+    }
+    if r.ticks % r.cfg.explicit_peer_ticks == 0 { redial_explicit(mut r) }
+    let gossip: Map<str, Vec<Vec<u8>>> = mcache_gossip_ids(r.mcache)
+    for t in 0..r.topics.len() {
+        if r.topics[t].subscribed {
+            tend_mesh(mut r, t, now_ns)
+        } else if r.topics[t].fanout_used != 0 {
+            tend_fanout(mut r, t, now_ns)
+        }
+        if move gossip.remove(r.topics[t].name) is .Some(ids) { emit_gossip(mut r, t, move ids) }
+    }
+    partial_tick(mut r, now_ns)
+    flush(mut r)
+    mcache_shift(mut r.mcache)
+    forget(mut r, now_ns)
+    if r.cfg.report_mesh { r.events.push_back(.Heartbeat) }
+}
+
+priv fn break_promises(mut r: Router, now: u64) {
+    let broken: Vec<u64> = []
+    for id in r.promises.keys() {
+        let keep: Vec<Promise> = []
+        for p in r.promises.get_cloned(id) ?? [] {
+            if p.expires < now { broken.push(p.peer) } else { keep.push(p.clone()) }
+        }
+        if keep.is_empty() { let _ = r.promises.remove(id) } else { r.promises.insert(id.clone(), keep) }
+    }
+    for h in broken {
+        let i: u64 = row(r, h)
+        if i != NONE && r.peers.rows[i].gated > 0 && add_time(r.peers.rows[i].gated, 2 * r.cfg.iwant_followup) >= now { continue }
+        score_penalty(mut r.score, h, 1)
+    }
+}
+
+priv fn redial_explicit(mut r: Router) {
+    for h in r.explicit.keys_view().to_vec() {
+        if row(r, h) != NONE { continue }
+        if r.explicit.get_cloned(h) is .Some(peer) { r.events.push_back(.Connect { peer, addrs: [], record: [] }) }
+    }
+}
+
+/// Up to `n` random peers with the topic that may join the mesh. `above` asks for more than that
+/// score, and `outbound` for connections we made.
+priv fn graft_candidates(mut r: Router, t: u64, n: u64, above: Option<f64>, outbound: bool, now: u64) -> Vec<u64> {
+    let name: str = r.topics[t].name.clone()
+    let found: Vec<u64> = []
+    for i in 0..r.peers.rows.len() {
+        let score: f64 = r.peers.rows[i].score
+        if (outbound && !r.peers.rows[i].outbound) || !has_topic(r, i, name) { continue }
+        if above is .Some(x) && score <= x { continue }
+        if may_graft(r, t, r.peers.keys[i], score, now) { found.push(r.peers.keys[i]) }
+    }
+    choose(mut r, move found, n)
+}
+
+priv fn row_score(r: Router, h: u64) -> f64 { r.peers.rows[row(r, h)].score }
+
+priv fn is_outbound(r: Router, h: u64) -> bool { r.peers.rows[row(r, h)].outbound }
+
+priv fn outbound_in(r: Router, peers: [u64]) -> u64 {
+    let n: u64 = 0
+    for h in peers { if is_outbound(r, h) { n += 1 } }
+    n
+}
+
+priv fn drop_from_mesh(mut r: Router, t: u64, h: u64, px: bool, now: u64) {
+    let _ = mesh_remove(mut r, t, h)
+    send_prune(mut r, t, h, px, false, now)
+}
+
+priv fn tend_mesh(mut r: Router, t: u64, now: u64) {
+    for h in r.topics[t].mesh.clone() {
+        if row_score(r, h) < 0.0 { drop_from_mesh(mut r, t, h, false, now) }
+    }
+    let size: u64 = r.topics[t].mesh.len()
+    let m: MeshSize = r.topics[t].rules.mesh
+    if size < m.d_low {
+        for h in graft_candidates(mut r, t, m.d - size, .None, false, now) { graft(mut r, t, h, now) }
+    }
+    if r.topics[t].mesh.len() > m.d_high {
+        let keep: Vec<u64> = survivors(mut r, r.topics[t].mesh.clone(), m)
+        for h in r.topics[t].mesh.clone() {
+            if !keep.contains(h) { drop_from_mesh(mut r, t, h, r.cfg.do_px, now) }
+        }
+    }
+    if r.topics[t].mesh.len() >= m.d_low {
+        let have: u64 = outbound_in(r, r.topics[t].mesh)
+        if have < m.d_out {
+            for h in graft_candidates(mut r, t, m.d_out - have, .None, true, now) { graft(mut r, t, h, now) }
+        }
+    }
+    if r.scoring && r.ticks % r.cfg.opportunistic_graft_ticks == 0 && r.topics[t].mesh.len() > 1 {
+        let scores: Vec<f64> = []
+        for h in r.topics[t].mesh { scores.push(row_score(r, h)) }
+        scores.sort_by { a, b => a.cmp(b) }
+        let median: f64 = scores[scores.len() / 2]
+        if median < r.limits.opportunistic_graft {
+            for h in graft_candidates(mut r, t, r.cfg.opportunistic_graft_peers, .Some(median), false, now) { graft(mut r, t, h, now) }
+        }
+    }
+}
+
+/// The `D` peers an oversized mesh keeps: the `D_score` best, the rest at random, and then
+/// outbound peers in place of the last ones until there are `D_out`.
+priv fn survivors(mut r: Router, move mesh: Vec<u64>, m: MeshSize) -> Vec<u64> {
+    let order: Vec<u64> = mesh
+    // Shuffled first, so that equal scores do not favour older members.
+    shuffle(mut r.rng, mut order)
+    order.sort_by { a, b => row_score(r, b).cmp(row_score(r, a)) }
+    let best: u64 = std.num.min(m.d_score, order.len())
+    let rest: Vec<u64> = order.slice(best, order.len())
+    shuffle(mut r.rng, mut rest)
+    order.truncate(best)
+    order.append_move(move rest)
+    let d: u64 = std.num.min(m.d, order.len())
+    let have: u64 = outbound_in(r, order.view_of()[0..d])
+    let slot: u64 = d
+    let from: u64 = d
+    while have < m.d_out && slot > 0 && from < order.len() {
+        if !is_outbound(r, order[from]) {
+            from += 1
+            continue
+        }
+        slot -= 1
+        if is_outbound(r, order[slot]) { continue }
+        order.swap(slot, from)
+        have += 1
+        from += 1
+    }
+    order.truncate(d)
+    order
+}
+
+priv fn tend_fanout(mut r: Router, t: u64, now: u64) {
+    if now > add_time(r.topics[t].fanout_used, r.cfg.fanout_ttl) {
+        r.topics[t].fanout.clear()
+        r.topics[t].fanout_used = 0
+        return
+    }
+    let name: str = r.topics[t].name.clone()
+    let keep: Vec<u64> = []
+    let spare: Vec<u64> = []
+    for i in 0..r.peers.rows.len() {
+        let h: u64 = r.peers.keys[i]
+        if !has_topic(r, i, name) || r.peers.rows[i].score < r.limits.publish || r.explicit.contains(h) { continue }
+        if r.topics[t].fanout.contains(h) { keep.push(h) } else { spare.push(h) }
+    }
+    let d: u64 = r.topics[t].rules.mesh.d
+    if keep.len() < d { keep.append_move(choose(mut r, move spare, d - keep.len())) }
+    r.topics[t].fanout = keep
+}
+
+/// Tells some peers outside the mesh and fanout which messages we have.
+priv fn emit_gossip(mut r: Router, t: u64, move ids: Vec<Vec<u8>>) {
+    let name: str = r.topics[t].name.clone()
+    let parts: bool = sends_parts(r, t)
+    let found: Vec<u64> = []
+    for i in 0..r.peers.rows.len() {
+        let h: u64 = r.peers.keys[i]
+        if !has_topic(r, i, name) || r.explicit.contains(h) || r.peers.rows[i].score < r.limits.gossip { continue }
+        // Whoever wants parts hears of them by the gossip of partial messages.
+        if parts && wants_parts(r, i, name) { continue }
+        if !r.topics[t].mesh.contains(h) && !r.topics[t].fanout.contains(h) { found.push(h) }
+    }
+    let n: u64 = std.num.max(r.topics[t].rules.mesh.d_lazy, (found.len().to_f64() * r.cfg.gossip_factor).to_u64())
+    for h in choose(mut r, move found, n) {
+        // A different part for each peer when there are too many, and never in the order received.
+        let most: u64 = std.num.min(ids.len(), r.cfg.max_ihave_length)
+        for k in 0..most {
+            let other: u64 = k + r.rng.below(ids.len() - k)
+            if other != k { ids.swap(k, other) }
+        }
+        let part: Vec<Vec<u8>> = ids.slice(0, most)
+        let i: u64 = row(r, h)
+        r.peers.rows[i].out.ihave.push(IHave { topic: name.clone(), ids: part })
+    }
+}
+
+/// Ends the wait of messages whose time for a verdict is over, and counts the others anew.
+priv fn end_waiting(mut r: Router, now: u64) {
+    for t in mut r.topics { t.waiting = 0 }
+    let (waiting, late): (u64, Vec<Vec<u8>>) = (0, [])
+    for k in 0..r.pending.map.len() {
+        let p: view Pending = r.pending.map.values_view()[k].value
+        let t: u64 = topic_row(r, p.message.topic)
+        let most: u64 = rules_at(r, t, p.message.topic).validate_timeout
+        if most > 0 && now >= add_time(p.since, most) { late.push(r.pending.map.keys_view()[k].clone()) }
+        waiting += p.size
+        if t != NONE { r.topics[t].waiting += 1 }
+    }
+    r.pending_bytes = waiting
+    for id in late { let _ = settle_waiting(mut r, id, .Ignore, now) }
+}
+
+priv fn forget(mut r: Router, now: u64) {
+    cache_expire(mut r.seen, now)
+    cache_expire(mut r.ignored, now)
+    cache_expire(mut r.pending, now)
+    end_waiting(mut r, now)
+    if !r.blocked.is_empty() { r.blocked.retain { _, until => until > now } }
+    let held: Set<u64> = Set.new()
+    let t: u64 = 0
+    while t < r.topics.len() {
+        let over: Vec<u64> = []
+        for h in r.topics[t].backoff.keys_view() {
+            // One heartbeat of slack, as in may_graft.
+            let until: u64 = r.topics[t].backoff.get_cloned(h) ?? 0
+            if add_time(until, r.cfg.heartbeat_interval) <= now { over.push(h) } else { let _ = held.insert(h) }
+        }
+        for h in over { let _ = r.topics[t].backoff.remove(h) }
+        if r.topics[t].subscribed || r.topics[t].fanout_used != 0 || r.topics[t].backoff.len() > 0 || partial_in_use(r.topics[t].partial) {
+            t += 1
+            continue
+        }
+        let _ = r.topic_index.remove(r.topics[t].name.clone())
+        let _ = try r.topics.swap_remove(t)
+        if t < r.topics.len() { r.topic_index.insert(r.topics[t].name.clone(), t) }
+    }
+    if r.names.len() == r.peers.rows.len() { return }
+    let gone: Vec<Vec<u8>> = []
+    for i in 0..r.names.len() {
+        let h: u64 = r.names.values_view()[i]
+        if row(r, h) == NONE && !held.contains(h) && !r.explicit.contains(h) && !score_knows(r.score, h) {
+            gone.push(r.names.keys_view()[i].clone())
+        }
+    }
+    for id in gone { let _ = r.names.remove(id) }
+}

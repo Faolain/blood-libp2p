@@ -1,0 +1,212 @@
+namespace p2p.ws
+
+/// The key of RFC 6455, section 1.3.
+const KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+const ACCEPT: str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+priv fn bytes(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b
+}
+
+priv fn dialer() -> Channel { Channel.new(.Dialer, Config { host: "example.com:4001" }, [7; 32]) }
+
+priv fn listener() -> Channel { Channel.new(.Listener, Config {}, [0; 32]) }
+
+/// A channel with its handshake begun, and what it wrote.
+priv fn started(move c: Channel) -> (Channel, std.bytes.Bytes) fails { Error } {
+    let tx = std.bytes.Bytes.new()
+    c.start(mut tx)?
+    (c, tx)
+}
+
+/// Both sides with the handshake done.
+priv fn open_pair() -> (Channel, Channel) fails { Error } {
+    let (a, ab) = started(dialer())?
+    let (b, ba) = started(listener())?
+    let done: bool = b.handshake(mut ab, mut ba)?
+    if !done || !a.handshake(mut ba, mut ab)? { fail .BadState }
+    (a, b)
+}
+
+priv fn error_of<T>(r: Result<T, Error>) -> Option<Error> {
+    match r {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+/// How a fresh listener takes this request: its error, and what it answers.
+priv fn asked(request: str) -> (Option<Error>, str) fails { Error, std.Malformed } {
+    let (b, tx) = started(listener())?
+    let rx = bytes(request)
+    let r = try b.handshake(mut rx, mut tx)
+    if r is .Ok(done) && !done { return (.None, "more") }
+    (error_of(r), tx.to_str()?)
+}
+
+/// How a dialer that sent `KEY` takes this answer.
+priv fn answered(reply: str) -> Option<Error> fails { Error } {
+    let (a, tx) = started(dialer())?
+    a.accept = accept_for(KEY)
+    let rx = bytes(reply)
+    let r = try a.handshake(mut rx, mut tx)
+    if r is .Ok(done) && !done { return .Some(.BadState) }
+    error_of(r)
+}
+
+/// A request with every field that is needed, and `extra` lines.
+priv fn request(extra: str) -> str {
+    "GET / HTTP/1.1\r\nHost: a:1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $KEY\r\nSec-WebSocket-Version: 13\r\n$extra\r\n"
+}
+
+priv fn reply(extra: str) -> str {
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $ACCEPT\r\n$extra\r\n"
+}
+
+test "RFC 6455, section 1.3: the accept value" {
+    assert accept_for(KEY) == ACCEPT
+}
+
+test "RFC 6455, section 1.2: the listener takes the example request" {
+    let (why, said) = asked("GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $KEY\r\nOrigin: http://example.com\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+    assert why.is_none()
+    assert said == "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $ACCEPT\r\n\r\n"
+}
+
+test "the dialer's request" {
+    let (_, tx) = started(dialer())?
+    let text: str = tx.to_str()?
+    assert text.starts_with("GET / HTTP/1.1\r\nHost: example.com:4001\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    assert text.ends_with("==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    let (_, again) = started(Channel.new(.Dialer, Config { host: "example.com:4001" }, [8; 32]))?
+    assert again.to_str()? != text
+}
+
+/// Written after the field order and case each client is known for, not captured from a run.
+test "requests in the shapes browsers and proxies send" {
+    let key = "sec-websocket-key: $KEY\r\nsec-websocket-version: 13\r\n"
+    for text in [
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:1\r\nUser-Agent: Go-http-client/1.1\r\nConnection: Upgrade\r\n${key}Upgrade: websocket\r\n\r\n",
+        "GET / HTTP/1.1\r\nhost: [::1]:1\r\nupgrade:WebSocket\r\nconnection:\tkeep-alive ,  upgrade \r\n${key}Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n",
+        "GET http://a/ HTTP/1.1\r\nHost: a\r\nConnection: close\r\nConnection: Upgrade\r\nUpgrade: h2c, websocket\r\nContent-Length: 0\r\n$key\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: é=1\r\nX-Empty:\r\n$key\r\n",
+    ] {
+        let (why, _) = asked(text)?
+        assert why.is_none()
+    }
+}
+
+test "requests that are refused, and the answer they get" {
+    let good: str = request("")
+    assert asked(good)?.0.is_none()
+    for (from, to) in [
+        ("GET / HTTP/1.1", "GET / HTTP/1.0"), ("GET / HTTP/1.1", "GET / HTTP/2.0"), ("GET / ", "GET  / "), ("GET / ", "GET "),
+        ("GET / HTTP/1.1", "GET / HTTP/1.1 "), ("Host: a:1\r\n", ""), ("Host: a:1\r\n", "Host: a:1\r\nHost: a:1\r\n"), ("Host:", "Host :"),
+        ("Host: a:1\r\n", "Host: a:1\r\n folded: 1\r\n"), ("Host: a:1\r\n", "Host: a:1\n"), ("Host: a:1\r\n", "Host: a:1\r"), ("Host: a:1\r\n", "Host: a\x00\r\n"),
+        ("Host: a:1\r\n", "Host: a:1\r\nno colon\r\n"), ("Host: a:1\r\n", "Host: a:1\r\n: empty\r\n"), ("Upgrade: websocket", "Upgrade: h2c"),
+        ("Upgrade: websocket\r\n", ""), ("Connection: Upgrade", "Connection: keep-alive"), ("Connection: Upgrade\r\n", ""),
+        ("Sec-WebSocket-Version: 13\r\n", ""), ("Sec-WebSocket-Version: 13\r\n", "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n"),
+        (KEY, ""), (KEY, "dGhlIHNhbXBsZQ=="), (KEY, "dGhlIHNhbXBsZSBub25jZQAA"), (KEY, "????IHNhbXBsZSBub25jZQ=="),
+        ("Host: a:1\r\n", "Host: a:1\r\nSec-WebSocket-Key: $KEY\r\n"), ("Host: a:1\r\n", "Host: a:1\r\nContent-Length: 5\r\n"),
+        ("Host: a:1\r\n", "Host: a:1\r\nTransfer-Encoding: chunked\r\n"), ("Host: a:1\r\n", "Host: a:1\r\nContent-Length: 0\r\nContent-Length: 0\r\n"),
+    ] {
+        let (why, said) = asked(good.replace(from, to))?
+        assert why == .Some(Error.BadHead)
+        assert said == "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    }
+    let (why, said) = asked(good.replace("Version: 13", "Version: 8"))?
+    assert why == .Some(Error.BadHead)
+    assert said == "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+}
+
+test "a peer that speaks something else is refused at its first wrong byte" {
+    for text in ["\x13/multistream/1.0.0\n", "\x16\x03\x01", "POST / HTTP/1.1", "get", "GEX"] {
+        assert asked(text)?.0 == .Some(Error.BadHead)
+    }
+    assert asked("GE")?.1 == "more"
+    assert answered("\x13/multistream/1.0.0\n")? == .Some(Error.BadHead)
+    assert answered("HTTP/2")? == .Some(Error.BadHead)
+}
+
+test "answers the dialer takes and refuses" {
+    let good: str = reply("")
+    assert answered(good)?.is_none()
+    assert answered(good.replace("Connection: Upgrade", "connection: upgrade\r\nServer: soketto"))?.is_none()
+    assert answered(good.replace(" Switching Protocols", ""))?.is_none()
+    for (from, to) in [
+        ("Upgrade: websocket\r\n", ""), ("Upgrade: websocket", "Upgrade: h2c"), ("Connection: Upgrade\r\n", ""), (ACCEPT, ""),
+        (ACCEPT, "S3pPLMBiTxaQ9kYGzzhZRbK+xOo="), ("HTTP/1.1 101", "HTTP/1.1 1"), ("HTTP/1.1 101", "HTTP/1.1 1010"), ("HTTP/1.1 101", "HTTP/1.1 abc"),
+        ("HTTP/1.1", "HTTP/1.0"),
+    ] {
+        assert answered(good.replace(from, to))? == .Some(Error.BadHead)
+    }
+    // Only what was asked for may come back.
+    assert answered(reply("Sec-WebSocket-Protocol: chat\r\n"))? == .Some(Error.BadHead)
+    assert answered(reply("Sec-WebSocket-Extensions: permessage-deflate\r\n"))? == .Some(Error.BadHead)
+    assert answered(reply("Sec-WebSocket-Accept: $ACCEPT\r\n"))? == .Some(Error.BadHead)
+    assert answered("HTTP/1.1 404 Not Found\r\n\r\n")? == .Some(Error.Refused(404))
+    assert answered("HTTP/1.1 301 Moved\r\nLocation: ws://b/\r\n\r\n")? == .Some(Error.Refused(301))
+}
+
+test "a head may be as long as the limit, and no longer" {
+    let room: u64 = MAX_HEAD - request("X: \r\n").len()
+    let padded = request("X: ${"a".repeat(room)}\r\n")
+    assert padded.len() == MAX_HEAD
+    assert asked(padded)?.0.is_none()
+    let (why, said) = asked(request("X: ${"a".repeat(room + 1)}\r\n"))?
+    assert why == .Some(Error.HeadTooLarge) && said.starts_with("HTTP/1.1 431 ")
+    // An endless head is refused at the limit, not held.
+    assert asked("GET /${"a".repeat(MAX_HEAD - 6)}")?.1 == "more"
+    assert asked("GET /${"a".repeat(MAX_HEAD - 5)}")?.0 == .Some(Error.HeadTooLarge)
+    assert answered("HTTP/1.1 ${"1".repeat(MAX_HEAD)}")? == .Some(Error.HeadTooLarge)
+}
+
+test "a head may have as many fields as the limit, and no more" {
+    let spare: u64 = MAX_FIELDS - 5
+    assert asked(request("X: 1\r\n".repeat(spare)))?.0.is_none()
+    assert asked(request("X: 1\r\n".repeat(spare + 1)))?.0 == .Some(Error.HeadTooLarge)
+}
+
+test "a host or path that can't go into a request is refused" {
+    for (host, path) in [("", "/"), ("a b", "/"), ("a\r\nX: 1", "/"), ("é.example", "/"), ("a", ""), ("a", "x"), ("a", "/ HTTP/1.1")] {
+        let c = Channel.new(.Dialer, Config { host: host.clone(), path: path.clone() }, [0; 32])
+        let tx = std.bytes.Bytes.new()
+        assert error_of(try c.start(mut tx)) == .Some(Error.BadTarget) && tx.is_empty()
+        assert error_of(try c.start(mut tx)) == .Some(Error.BadState)
+    }
+}
+
+priv fn host_for(text: str) -> str fails { p2p.multi.AddrError } {
+    if Config.for_addr(p2p.multi.Multiaddr.parse(text)?) is .Some(c) { "${c.host}${c.path}" } else { "" }
+}
+
+test "the host of a multiaddr" {
+    assert host_for("/ip4/192.0.2.0/tcp/1234/ws")? == "192.0.2.0:1234/"
+    assert host_for("/ip4/192.0.2.0/tcp/80/ws")? == "192.0.2.0/"
+    assert host_for("/ip6/::1/tcp/443/ws")? == "[::1]:443/"
+    assert host_for("/ip6zone/en0/ip6/fe80::1/tcp/9/ws")? == "[fe80::1]:9/"
+    assert host_for("/dns4/example.com/tcp/443/wss")? == "example.com/"
+    assert host_for("/ip4/192.0.2.0/tcp/1234/tls/sni/foo.example.com/ws")? == "foo.example.com:1234/"
+    assert host_for("/dns/example.com/tcp/1/tls/ws/p2p/12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA")? == "example.com:1/"
+    for other in ["/ip4/192.0.2.0/tcp/1234", "/dnsaddr/example.com/tcp/1/ws", "/ip4/192.0.2.0/udp/1/quic-v1"] { assert host_for(other)? == "" }
+}
+
+test "calls out of order" {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let c = listener()
+    assert error_of(try c.handshake(mut rx, mut tx)) == .Some(Error.BadState)
+    c.start(mut tx)?
+    assert error_of(try c.start(mut tx)) == .Some(Error.BadState)
+    let d = dialer()
+    assert error_of(try d.seal(b"x", mut tx)) == .Some(Error.BadState)
+    assert error_of(try d.open(mut rx, mut tx, mut out)) == .Some(Error.BadState)
+    // Closing before the handshake is done abandons it.
+    d.start(mut tx)?
+    tx.clear()
+    d.close(mut tx)
+    assert tx.is_empty() && error_of(try d.handshake(mut rx, mut tx)) == .Some(Error.BadState)
+}

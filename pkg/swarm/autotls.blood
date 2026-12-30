@@ -1,0 +1,156 @@
+/// A web certificate for this node, if [[Node.start_autotls]] asks for one: the requests and lookups for a
+/// [[p2p.autotls.Manager]], which knows what to ask, and what its certificate changes here. Every request has a connection of its own
+/// over TLS, which ends with the answer.
+namespace p2p.swarm
+
+priv struct AutoTls {
+    manager: p2p.autotls.Manager
+    /// What its certificate is for
+    names: str
+    /// Lookups under way, by the manager's number and that in `Node.lookups`
+    asks: Vec<(u64, u64)>
+}
+
+/// Gets a certificate for `*.<our peer ID>.libp2p.direct` once others can reach this node, serves `/tls/ws` with it, and renews it in time.
+/// [[Node.addresses]] then has every such listener under a name that browsers accept.
+///
+/// Listen on `/ip4/0.0.0.0/tcp/PORT/tls/ws` for that, and on `/tcp` or `/ws` as well, where the broker can dial us first.
+/// `Config.dns_servers` and `Config.web_roots` have to be set. It starts [[Node.check_reach]], since nothing is asked for before others
+/// have confirmed an address of ours. Keep what [[Event.SaveCertificate]] brings. Don't call [[Node.serve_wss]] beside it.
+///
+/// This tells the authority, the broker and, through public logs, everybody that this peer ID exists, for good.
+pub fn Node.start_autotls(mut n: Node, move config: p2p.autotls.Config) needs { SockCalls } fails { p2p.autotls.Error } {
+    if !n.autotls.is_empty() || n.down { return }
+    let (private, label): (bool, str) = (config.private, n.me.to_label())
+    let names: str = "*.$label.${config.domain}"
+    let manager = p2p.autotls.Manager.new(move config, n.cfg.key, n.rng.next_seed(), n.now, n.unix_s)?
+    n.autotls.push(AutoTls { manager: move manager, names, asks: [] })
+    if n.autotls[0].manager.certificate() is .Some(_) { use_certificate(mut n) }
+    name_site(mut n)
+    n.check_reach(private)
+}
+
+/// Serves the certificate that the manager has now. False if TLS doesn't take it.
+priv fn use_certificate(mut n: Node) -> bool needs { SockCalls } {
+    let .Some(c) = n.autotls[0].manager.certificate() else { return false }
+    let (chain, key): (Vec<u8>, Vec<u8>) = (c.chain().to_vec(), c.key())
+    let good: bool = (try n.serve_wss(chain, key)).is_ok()
+    key.zeroize()
+    changed(mut n)
+    good
+}
+
+/// Our addresses as others should see them: a listener for `/tls/ws` under its name if there is a certificate, and not
+/// at all if there is none. One that somebody has named by hand stays.
+priv fn named_places(n: Node, all: Vec<p2p.multi.Multiaddr>) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for a in all {
+        if !(a.transport() is .Wss) || a.ip() is .None || has_name(a) { out.push(a.clone()) } else if n.autotls[0].manager.announced(a) is .Some(b) { add_new(mut out, [b]) }
+    }
+    out
+}
+
+/// Whether the address says what the certificate is for. `*.` leaves it to us.
+priv fn has_name(a: p2p.multi.Multiaddr) -> bool { a.value_of(p2p.multi.P_SNI) is .Some(raw) && raw[0] != '*' }
+
+/// Tells the manager where others have reached us. A peer that knows only version 1 of AutoNAT speaks of the whole node.
+priv fn autotls_look(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    if n.autotls.is_empty() || n.reach.is_empty() { return }
+    let found: Vec<p2p.multi.Multiaddr> = []
+    for p in n.reach[0].places {
+        if p.tally.verdict() != .Public { continue }
+        if p.addr is .Some(a) { add_new(mut found, [a.clone()]) } else { add_new(mut found, whole_node(n)) }
+    }
+    n.autotls[0].manager.set_reachable(found, n.now, n.unix_s)
+    autotls_drain(mut n)
+}
+
+priv fn autotls_due(n: Node) -> u64 {
+    if !has_sockets() || n.autotls.is_empty() { return std.u64.MAX }
+    n.autotls[0].manager.deadline()
+}
+
+priv fn autotls_tick(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    if n.now < autotls_due(n) || n.autotls.is_empty() { return }
+    n.autotls[0].manager.tick(n.now, n.unix_s)
+    autotls_drain(mut n)
+}
+
+/// Ends everything, and forgets the keys.
+priv fn autotls_stop(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if !has_sockets() || n.autotls.is_empty() { return }
+    while n.webs.find_index({ w => w.use is .AutoTls }) is .Some(k) { end_web(mut n, k) }
+    n.autotls[0].manager.wipe()
+    n.autotls = []
+}
+
+priv fn autotls_drain(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    while n.autotls[0].manager.poll() is .Some(e) {
+        match move e {
+            .Fetch { id, host, port, request } => {
+                let _ = open_web(mut n, .AutoTls, id, host, port, .None, std.bytes.Bytes.from_vec(move request))
+            }
+            .Cancel { id } => if n.webs.find_index({ w => w.use is .AutoTls && w.job == id }) is .Some(k) { end_web(mut n, k) }
+            .Ask { id, name } => {
+                let lookup: u64 = next_id(mut n)
+                n.autotls[0].asks.push((id, lookup))
+                if !look_up(mut n, lookup, name, [DNS_TXT]) { texts_found(mut n, lookup, []) }
+            }
+            .Save(s) => n.events.push_back(.SaveCertificate(s))
+            .Obtained { until } => {
+                let _ = use_certificate(mut n)
+                n.events.push_back(.CertificateObtained { until_s: until })
+            }
+            .Renewed { until } => {
+                let _ = use_certificate(mut n)
+                n.events.push_back(.CertificateRenewed { until_s: until })
+            }
+            .Failed { why, retry_ns } => n.events.push_back(.CertificateFailed { why, retry_ns })
+            .Expired => {
+                // Nobody would accept it. Connections that are open stay.
+                let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+                if n.wss_own != 0 { SockCalls.wss_close(n.wss_own, mut rest) }
+                n.wss_own = 0
+                changed(mut n)
+                n.events.push_back(.CertificateExpired)
+            }
+        }
+    }
+}
+
+// Names
+
+/// Looks up a name for something other than a dial. False if that fails at once.
+priv fn look_up(mut n: Node, id: u64, name: str, kinds: Vec<u16>) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let .Some(raw) = dns_name(name) else { return false }
+    let nowhere = Target { addr: p2p.multi.Multiaddr.empty(), expect: .None, web: .None, secure: .None, depth: 0, root: 0, public: false }
+    begin_lookup(mut n, Lookup { id, dial: 0, target: nowhere, name: raw, left: kinds.clone(), asks: [], ips: [], texts: [], tries: 0, due: n.now })
+}
+
+priv fn texts_found(mut n: Node, lookup: u64, texts: Vec<Vec<u8>>) {
+    if n.autotls.is_empty() { return }
+    let .Some(k) = n.autotls[0].asks.find_index({ a => a.1 == lookup }) else { return }
+    let id: u64 = n.autotls[0].asks[k].0
+    n.autotls[0].asks.retain { a => a.1 != lookup }
+    n.autotls[0].manager.resolved(id, texts, n.now, n.unix_s)
+}
+
+// Requests
+
+/// Passes on what the server has said. The answer ends with the connection.
+priv fn autotls_heard(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let (id, over): (u64, bool) = (n.webs[k].job, n.webs[k].over)
+    let plain: std.bytes.Bytes = std.mem.replace(mut n.webs[k].rx, std.bytes.Bytes.new())
+    if over { end_web(mut n, k) } else if plain.is_empty() { return }
+    if n.autotls.is_empty() { return }
+    n.autotls[0].manager.answered(id, plain, over, n.now, n.unix_s)
+    autotls_drain(mut n)
+}
+
+priv fn autotls_unreached(mut n: Node, id: u64, untrusted: bool) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if n.autotls.is_empty() { return }
+    n.autotls[0].manager.unreached(id, untrusted, n.now, n.unix_s)
+    autotls_drain(mut n)
+}

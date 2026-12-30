@@ -1,0 +1,672 @@
+/// Whole connections: between two channels, against Anomaly's TLS 1.3 server and client, and
+/// against peers that misbehave.
+namespace p2p.tls
+
+const YAMUX: str = "/yamux/1.0.0"
+const MPLEX: str = "/mplex/6.7.0"
+
+fn t_key(n: u8) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519(t_seed(n)) }
+fn t_id(n: u8) -> p2p.peer.PeerId { t_key(n).public_key().peer_id() }
+
+fn t_channel(role: Role, key: u8, move expect: Option<p2p.peer.PeerId>, move muxers: Vec<str>) -> Channel {
+    Channel.new(role, Config { key: t_key(key), expect, muxers }, t_seed(key + 100), T_NOW)
+}
+
+/// Two ends and the bytes between them.
+struct Pair {
+    d: Channel
+    l: Channel
+    to_l: std.bytes.Bytes
+    to_d: std.bytes.Bytes
+}
+
+fn t_pair(move d: Channel, move l: Channel) -> Pair fails { Error } {
+    let p = Pair { d, l, to_l: std.bytes.Bytes.new(), to_d: std.bytes.Bytes.new() }
+    p.d.start(mut p.to_l)?
+    p.l.start(mut p.to_d)?
+    p
+}
+
+/// Both know each other: dialer 1, listener 2.
+fn t_plain_pair() -> Pair fails { Error } {
+    t_pair(t_channel(.Dialer, 1, .Some(t_id(2)), [YAMUX]), t_channel(.Listener, 2, .None, [YAMUX]))?
+}
+
+/// Runs the handshake to its end on both sides.
+fn t_connect(mut p: Pair) fails { Error } {
+    for _ in 0..4 {
+        p.l.handshake(mut p.to_l, mut p.to_d)?
+        p.d.handshake(mut p.to_d, mut p.to_l)?
+    }
+}
+
+fn t_connected() -> Pair fails { Error } {
+    let p = t_plain_pair()?
+    t_connect(mut p)?
+    p
+}
+
+fn t_error(r: Result<(), Error>) -> str { if r is .Err(e) { "$e" } else { "ok" } }
+fn t_rule(rule: tls.Rule) -> str { "${broken(rule)}" }
+
+fn t_says(mut from: Channel, mut to: Channel, text: str) -> str fails { Error, std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    from.seal(text, mut wire)?
+    to.open(mut wire, mut out)?
+    out.to_str()?
+}
+
+test "two channels authenticate each other, agree on a muxer and exchange data" {
+    let p = t_connected()?
+    assert p.d.remote_peer() == .Some(t_id(2))
+    assert p.l.remote_peer() == .Some(t_id(1))
+    assert p.d.remote_key() == .Some(t_key(2).public_key())
+    assert p.d.muxer() == .Some(YAMUX.clone())
+    assert p.l.muxer() == .Some(YAMUX.clone())
+    assert t_says(mut p.d, mut p.l, "ping")? == "ping"
+    assert t_says(mut p.l, mut p.d, "pong")? == "pong"
+}
+
+test "nothing is known about the peer, and nothing is sealed or opened, before the end" {
+    let p = t_plain_pair()?
+    assert p.d.remote_peer().is_none() && p.d.muxer().is_none()
+    assert !p.l.handshake(mut p.to_l, mut p.to_d)?
+    // The listener could send now, but it does not know to whom.
+    assert p.l.remote_peer().is_none()
+    let tx = std.bytes.Bytes.new()
+    assert t_error(try p.l.seal("early", mut tx)) == "${Error.NotReady}"
+    assert t_error(try p.l.open(mut p.to_l, mut tx)) == "${Error.NotReady}"
+    assert tx.is_empty()
+    assert t_error(try p.d.start(mut tx)) == "${Error.NotReady}"
+}
+
+test "a handshake and its first data survive any split of the bytes" {
+    let p = t_plain_pair()?
+    let rx_l = std.bytes.Bytes.new()
+    let rx_d = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let sent = false
+    // One byte each way per round.
+    for _ in 0..4000 {
+        if !p.to_l.is_empty() {
+            rx_l.push_byte(p.to_l.byte(0))
+            p.to_l.consume(1)
+            if p.l.core.is_done() { p.l.open(mut rx_l, mut out)? } else { p.l.handshake(mut rx_l, mut p.to_d)? }
+        }
+        if !p.to_d.is_empty() {
+            rx_d.push_byte(p.to_d.byte(0))
+            p.to_d.consume(1)
+            if !p.d.core.is_done() && p.d.handshake(mut rx_d, mut p.to_l)? && !sent {
+                sent = true
+                p.d.seal("hello", mut p.to_l)?
+            }
+        }
+    }
+    assert p.l.remote_peer() == .Some(t_id(1))
+    assert out.to_str()? == "hello"
+}
+
+test "data that arrives with the dialer's last flight stays in rx for open" {
+    let p = t_plain_pair()?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    assert p.d.handshake(mut p.to_d, mut p.to_l)?
+    p.d.seal("at once", mut p.to_l)?
+    assert p.l.handshake(mut p.to_l, mut p.to_d)?
+    let out = std.bytes.Bytes.new()
+    p.l.open(mut p.to_l, mut out)?
+    assert out.to_str()? == "at once"
+}
+
+fn t_muxers(move dialer: Vec<str>, move listener: Vec<str>) -> str fails { Error } {
+    let p = t_pair(t_channel(.Dialer, 1, .None, dialer), t_channel(.Listener, 2, .None, listener))?
+    t_connect(mut p)?
+    let a = p.d.muxer() ?? "none"
+    let b = p.l.muxer() ?? "none"
+    if a == b { a } else { "$a and $b" }
+}
+
+test "the muxer is the dialer's first that the listener has, or none (inlined-muxer-negotiation.md)" {
+    // The cases of go-libp2p's TestHandshakeWithNextProtoSucceeds, by what they mean.
+    assert t_muxers([YAMUX, MPLEX], [YAMUX, MPLEX])? == YAMUX
+    assert t_muxers([MPLEX, YAMUX], [YAMUX, MPLEX])? == MPLEX
+    assert t_muxers([YAMUX], [MPLEX, YAMUX])? == YAMUX
+    assert t_muxers([YAMUX], [MPLEX])? == "none"
+    assert t_muxers([YAMUX], [])? == "none"
+    assert t_muxers([], [YAMUX])? == "none"
+    assert t_muxers([], [])? == "none"
+}
+
+test "a dialer that reaches the wrong peer stops, and says so" {
+    let p = t_pair(t_channel(.Dialer, 1, .Some(t_id(3)), []), t_channel(.Listener, 2, .None, []))?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    assert t_error(try { let _ = p.d.handshake(mut p.to_d, mut p.to_l)? }) == "${Error.PeerMismatch}"
+    assert p.d.remote_peer().is_none()
+    // The listener reads the alert, bad_certificate, which came under the handshake keys.
+    assert t_error(try { let _ = p.l.handshake(mut p.to_l, mut p.to_d)? }) == "${Error.Alert { code: 42 }}"
+    // Both are over.
+    assert t_error(try { let _ = p.d.handshake(mut p.to_d, mut p.to_l)? }) == "${Error.Closed}"
+    assert t_error(try { let _ = p.l.handshake(mut p.to_l, mut p.to_d)? }) == "${Error.Closed}"
+}
+
+test "a listener that refuses the dialer tells it after the dialer was done" {
+    let p = t_pair(t_channel(.Dialer, 1, .None, []), t_channel(.Listener, 2, .Some(t_id(3)), []))?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    assert p.d.handshake(mut p.to_d, mut p.to_l)?
+    assert t_error(try { let _ = p.l.handshake(mut p.to_l, mut p.to_d)? }) == "${Error.PeerMismatch}"
+    assert p.l.remote_peer().is_none()
+    let out = std.bytes.Bytes.new()
+    assert t_error(try p.d.open(mut p.to_d, mut out)) == "${Error.Alert { code: 42 }}"
+}
+
+/// `handshake` for a test that holds a linear value and so cannot fail: false for a failure too.
+fn t_steps(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool {
+    match try c.handshake(mut rx, mut tx) {
+        .Ok(done) => done
+        .Err(_) => false
+    }
+}
+
+/// Opens everything in `rx` with Anomaly's session.
+fn t_drain(mut s: tls.Session, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> str {
+    let got = std.bytes.Bytes.new()
+    while !rx.is_empty() {
+        if (try s.open(mut rx, mut got, mut tx)).is_err() { return "refused" }
+    }
+    got.to_str() ?? "not text"
+}
+
+fn t_opens(mut c: Channel, mut rx: std.bytes.Bytes) -> str {
+    let out = std.bytes.Bytes.new()
+    if (try c.open(mut rx, mut out)).is_err() { return "refused" }
+    out.to_str() ?? "not text"
+}
+
+test "every suite and both groups work against Anomaly's TLS server, which retries for P-256" {
+    // An independent TLS 1.3 implementation. It asks for no client
+    // certificate, so this covers everything but ours being sent.
+    let groups: Vec<tls.Group> = [tls.Group.X25519, tls.Group.Secp256r1]
+    for suite in tls.SUITES {
+        for group in groups {
+            let id = Identity.generate(t_key(2), t_seed(9), T_NOW)?
+            let config = tls.ServerConfig {
+                identities: [tls.ServerIdentity { chain: [std.slice.to_vec(id.cert_der())], key: tls.ServerKey.p256(id.scalar)? }],
+                fallback: .Some(0), alpn: ["libp2p"], suites: [suite], groups: [group],
+            }
+            let server = tls.TlsServer.from_config(config)?
+            let first = server.handshake(t_seed(8))
+            server.close()
+            let d = t_channel(.Dialer, 1, .Some(t_id(2)), [YAMUX])
+            t_with_anomaly(move first, d, suite, group)
+        }
+    }
+}
+
+fn t_with_anomaly(move first: tls.ServerHandshake, move d: Channel, suite: tls.CipherSuite, group: tls.Group) needs { std.test.Asserts } {
+    let to_s = std.bytes.Bytes.new()
+    let to_d = std.bytes.Bytes.new()
+    assert (try d.start(mut to_s)).is_ok()
+    let end: Option<tls.Session> = try {
+        loop (hs: tls.ServerHandshake = first, rounds: u64 = 0) {
+            match move hs.step(mut to_s, mut to_d)? {
+                .Established { session, peer } => {
+                    t_check_choice(peer, suite, group)
+                    break .Some(session)
+                }
+                .NeedMore { hs: waiting } => {
+                    if rounds > 3 {
+                        let _ = waiting.abort()
+                        break .None
+                    }
+                    let _ = t_steps(mut d, mut to_d, mut to_s)
+                    continue(waiting, rounds + 1)
+                }
+            }
+        }
+    } catch {
+        e => {
+            assert "$e" == "no error"
+            .None
+        }
+    }
+    match move end {
+        .None => { assert "the handshake" == "finished" }
+        .Some(session) => {
+            assert d.remote_peer() == .Some(t_id(2))
+            assert d.muxer().is_none()
+            assert (try d.seal("from us", mut to_s)).is_ok()
+            assert t_drain(mut session, mut to_s, mut to_d) == "from us"
+            assert session.seal("from them", mut to_d).is_ok()
+            // Anomaly's KeyUpdate, which asks for one back.
+            assert session.update_keys(.Requested, mut to_d).is_ok()
+            assert session.seal(" on new keys", mut to_d).is_ok()
+            assert t_opens(mut d, mut to_d) == "from them on new keys"
+            d.flush(mut to_s)
+            assert (try d.seal("ours too", mut to_s)).is_ok()
+            assert t_drain(mut session, mut to_s, mut to_d) == "ours too"
+            session.close_notify(mut to_d)
+            assert t_opens(mut d, mut to_d) == ""
+            assert d.is_peer_closed()
+        }
+    }
+}
+
+fn t_check_choice(peer: tls.ServerPeer, suite: tls.CipherSuite, group: tls.Group) needs { std.test.Asserts } {
+    assert peer.suite == suite && peer.group == group
+    assert peer.alpn == .Some("libp2p")
+}
+
+test "Anomaly's TLS client reads our listener's flight up to the name it cannot find in it" {
+    // A web client must refuse a libp2p certificate; by then it has decrypted our flight and
+    // checked our certificate's place in it.
+    let id = Identity.generate(t_key(2), t_seed(9), T_NOW)?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(id.cert_der())?
+    let config = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["libp2p"] }
+    let l = Channel.with_identity(.Listener, id, .None, [], t_seed(5), T_NOW)
+    let to_l = std.bytes.Bytes.new()
+    let to_c = std.bytes.Bytes.new()
+    l.start(mut to_c)?
+    let at = std.time.Timestamp { ns: T_NOW.to_i64() * 1_000_000_000 }
+    let refused = try {
+        loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move config, t_seed(8), at), rounds: u64 = 0) {
+            match move hs.step(mut to_c, mut to_l)? {
+                .NeedMore { hs: h } => {
+                    if rounds > 3 {
+                        let _ = h.abort()
+                        break "stuck"
+                    }
+                    let _ = t_steps(mut l, mut to_l, mut to_c)
+                    continue(h, rounds + 1)
+                }
+                .Established { session, .. } => {
+                    session.abort()
+                    break "accepted"
+                }
+            }
+        }
+    } catch { e => "$e" }
+    assert refused.starts_with("Error.Cert")
+    // And its alert, sealed with the client's handshake key, opens here.
+    assert t_error(try { let _ = l.handshake(mut to_l, mut to_c)? }).starts_with("Error.Alert")
+}
+
+/// The dialer's hello as from a client with no share or group this listener has but P-256.
+fn t_without_x25519(mut p: Pair) -> bool {
+    let hello = p.d.core.transcript.clone()
+    let patched: u64 = 0
+    for i in 0..hello.len() - 10 {
+        // supported_groups: X25519 becomes secp384r1. key_share: so does its group.
+        if hello.view_range(i, i + 10).eq([0, 10, 0, 6, 0, 4, 0, 0x1d, 0, 0x17]) {
+            hello[i + 7] = 0x18
+            patched += 1
+        }
+        if hello.view_range(i, i + 8).eq([0, 51, 0, 38, 0, 36, 0, 0x1d]) {
+            hello[i + 7] = 0x18
+            patched += 1
+        }
+    }
+    p.to_l.clear()
+    tls.push_plain_record(tls.RecordKind.Handshake, 0x0301, hello, mut p.to_l)
+    p.d.core.transcript = hello
+    patched == 2
+}
+
+test "our listener asks for P-256 when it must, and the handshake completes" {
+    let p = t_plain_pair()?
+    assert t_without_x25519(mut p)
+    t_connect(mut p)?
+    assert p.l.core.retry == .Some(P256)
+    assert p.d.core.retry == .Some(P256)
+    assert p.l.remote_peer() == .Some(t_id(1))
+    assert t_says(mut p.d, mut p.l, "after a retry")? == "after a retry"
+}
+
+test "a second hello must repeat the first" {
+    let p = t_plain_pair()?
+    assert t_without_x25519(mut p)
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    p.d.handshake(mut p.to_d, mut p.to_l)?
+    // Record header, message header, version, then the random. The dialer's CCS comes first.
+    let at: u64 = 6 + 5 + 4 + 2
+    p.to_l.set(at, p.to_l.byte(at) ^ 1)
+    assert t_error(try { let _ = p.l.handshake(mut p.to_l, mut p.to_d)? }) == t_rule(.IllegalParameter)
+}
+
+test "a peer must prove it holds the certificate's key" {
+    // go-libp2p's TestInvalidCerts, "private key used in the TLS handshake doesn't match".
+    let stolen = Identity.generate(t_key(2), t_seed(9), T_NOW)?
+    let other: [u8; 32] = [0; 32]
+    expand_scalar(t_seed(77), "p2p cert key", mut other)
+    stolen.scalar = other
+    let as_listener = t_pair(t_channel(.Dialer, 1, .Some(t_id(2)), []), Channel.with_identity(.Listener, stolen.duplicate(), .None, [], t_seed(5), T_NOW))?
+    as_listener.l.handshake(mut as_listener.to_l, mut as_listener.to_d)?
+    assert t_error(try { let _ = as_listener.d.handshake(mut as_listener.to_d, mut as_listener.to_l)? }) == t_rule(.BadCertificateVerify)
+    let as_dialer = t_pair(Channel.with_identity(.Dialer, stolen, .None, [], t_seed(5), T_NOW), t_channel(.Listener, 1, .None, []))?
+    as_dialer.l.handshake(mut as_dialer.to_l, mut as_dialer.to_d)?
+    as_dialer.d.handshake(mut as_dialer.to_d, mut as_dialer.to_l)?
+    assert t_error(try { let _ = as_dialer.l.handshake(mut as_dialer.to_l, mut as_dialer.to_d)? }) == t_rule(.BadCertificateVerify)
+}
+
+test "a dialer that ignores the certificate request is refused" {
+    let p = t_plain_pair()?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    // Take the listener's flight message by message, then forget it asked.
+    let core = p.d.core.clone()
+    let server = p.l.clone()
+    let flight = server.core.transcript.view_range(core.transcript.len(), server.core.transcript.len())
+    let at: u64 = 0
+    while at < flight.len() {
+        let n = 4 + std.bytes.load_u24_be(flight, at + 1).to_u64()
+        core.requested = false
+        core.receive(flight[at..at + n])?
+        at += n
+    }
+    assert core.is_done()
+    let last: Vec<u8> = []
+    while core.poll() is .Some(event) { if event is .Send(bytes) { last = bytes.clone() } }
+    assert last[0] == HS_FINISHED
+    assert t_error(try server.core.receive(last)) == t_rule(.UnexpectedMessage)
+}
+
+test "an expired or future certificate is refused in the handshake" {
+    let late = Channel.new(.Dialer, Config { key: t_key(1), expect: .None, muxers: [] }, t_seed(101), T_NOW + 4_000_000_000)
+    let p = t_pair(late, t_channel(.Listener, 2, .None, []))?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    assert t_error(try { let _ = p.d.handshake(mut p.to_d, mut p.to_l)? }) == "${Error.Certificate { fault: .Expired }}"
+    let early = Channel.new(.Dialer, Config { key: t_key(1), expect: .None, muxers: [] }, t_seed(101), T_NOW - 7200)
+    let q = t_pair(early, t_channel(.Listener, 2, .None, []))?
+    q.l.handshake(mut q.to_l, mut q.to_d)?
+    assert t_error(try { let _ = q.d.handshake(mut q.to_d, mut q.to_l)? }) == "${Error.Certificate { fault: .NotYetValid }}"
+}
+
+test "no changed byte in the listener's flight gets past the dialer" {
+    let p = t_plain_pair()?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    let accepted: u64 = 0
+    for i in 0..p.to_d.len() {
+        let d = p.d.clone()
+        let rx = p.to_d.clone()
+        rx.set(i, rx.byte(i) ^ 0x20)
+        let tx = std.bytes.Bytes.new()
+        // legacy_record_version is ignored, as RFC 8446 §5.1 requires.
+        if t_steps(mut d, mut rx, mut tx) && !t_is_version(p.to_d, i) { accepted += 1 }
+    }
+    assert p.to_d.len() > 600 && accepted == 0
+}
+
+test "no changed byte in the dialer's last flight gets past the listener" {
+    let p = t_plain_pair()?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    assert p.d.handshake(mut p.to_d, mut p.to_l)?
+    let accepted: u64 = 0
+    for i in 0..p.to_l.len() {
+        let l = p.l.clone()
+        let rx = p.to_l.clone()
+        rx.set(i, rx.byte(i) ^ 0x20)
+        let tx = std.bytes.Bytes.new()
+        if t_steps(mut l, mut rx, mut tx) && !t_is_version(p.to_l, i) { accepted += 1 }
+    }
+    assert p.to_l.len() > 500 && accepted == 0
+}
+
+test "a changed byte in the dialer's hello never ends in a connection" {
+    // The listener may well answer a changed hello, but then the transcripts differ.
+    let p = t_plain_pair()?
+    let accepted: u64 = 0
+    for i in 0..p.to_l.len() {
+        let l = p.l.clone()
+        let d = p.d.clone()
+        let rx = p.to_l.clone()
+        rx.set(i, rx.byte(i) ^ 0x01)
+        let to_d = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let _ = t_steps(mut l, mut rx, mut to_d)
+        if t_steps(mut d, mut to_d, mut tx) && !t_is_version(p.to_l, i) { accepted += 1 }
+    }
+    assert p.to_l.len() > 150 && accepted == 0
+}
+
+/// A pair in which the dialer has read the ServerHello and nothing else: both sides' handshake
+/// keys are in its hands, so a test can write whatever either side might send.
+fn t_half_way() -> Pair fails { Error } {
+    let p = t_plain_pair()?
+    p.l.handshake(mut p.to_l, mut p.to_d)?
+    let hello = std.bytes.Bytes.new()
+    let n = 5 + std.bytes.load_u16_be(p.to_d, 3).to_u64()
+    hello.push_bytes(p.to_d.view_range(0, n))
+    p.d.handshake(mut hello, mut p.to_l)?
+    p.to_d.clear()
+    p.to_l.clear()
+    p
+}
+
+/// A Certificate message with the same good certificate `count` times.
+fn t_chain(count: u64) -> Vec<u8> fails { Error } {
+    let id = Identity.generate(t_key(2), t_seed(9), T_NOW)?
+    let list: Vec<u8> = []
+    for _ in 0..count {
+        put24(mut list, id.der)
+        list.push_u16_be(0)
+    }
+    let body: Vec<u8> = [0]
+    put24(mut body, list)
+    message(HS_CERTIFICATE, body)
+}
+
+test "a listener that sends no certificate, or two, is refused with an alert" {
+    for count in 0..3 {
+        let p = t_half_way()?
+        let theirs = p.d.read.clone()
+        seal_record(mut theirs, REC_HANDSHAKE, write_encrypted_extensions(.None), mut p.to_d)
+        seal_record(mut theirs, REC_HANDSHAKE, write_certificate_request(), mut p.to_d)
+        seal_record(mut theirs, REC_HANDSHAKE, t_chain(count)?, mut p.to_d)
+        let got = t_error(try { let _ = p.d.handshake(mut p.to_d, mut p.to_l)? })
+        // One is the control: it is taken, and the dialer waits for the next message.
+        if count == 1 {
+            assert got == "ok" && p.d.core.stage is .CertificateVerify
+        } else {
+            let fault: CertFault = if count == 0 { .Absent } else { .Chain }
+            assert got == "${Error.Certificate { fault }}"
+            let code = Error.Certificate { fault }.alert() ?? 0
+            assert t_error(try { let _ = p.l.handshake(mut p.to_l, mut p.to_d)? }) == "${Error.Alert { code }}"
+        }
+        assert p.d.remote_peer().is_none()
+    }
+}
+
+test "a dialer that sends no certificate, or two, is refused with an alert" {
+    for count in 0..3 {
+        let p = t_half_way()?
+        seal_record(mut p.d.write, REC_HANDSHAKE, t_chain(count)?, mut p.to_l)
+        let got = t_error(try { let _ = p.l.handshake(mut p.to_l, mut p.to_d)? })
+        if count == 1 {
+            assert got == "ok" && p.l.core.stage is .CertificateVerify
+        } else {
+            let fault: CertFault = if count == 0 { .Absent } else { .Chain }
+            assert got == "${Error.Certificate { fault }}"
+            // Sealed, so all to see is one record of an alert's size.
+            assert p.to_d.len() == 5 + 3 + 16
+        }
+        assert p.l.remote_peer().is_none()
+    }
+}
+
+/// Whether byte `i` is a plain record's legacy_record_version.
+fn t_is_version(wire: [u8], i: u64) -> bool {
+    let at: u64 = 0
+    while at + 5 <= wire.len() {
+        if wire[at] != REC_DATA && (i == at + 1 || i == at + 2) { return true }
+        at += 5 + std.bytes.load_u16_be(wire, at + 3).to_u64()
+    }
+    false
+}
+
+test "a changed, repeated, dropped or reordered record is refused, with an alert to send" {
+    let p = t_connected()?
+    let wire = std.bytes.Bytes.new()
+    p.d.seal("one", mut wire)?
+    let first = wire.len()
+    p.d.seal("two", mut wire)?
+    let bad: Vec<Vec<u8>> = []
+    let places: Vec<u64> = [0, 5, first - 1]
+    for at in places {
+        let changed = std.slice.to_vec(wire.view_range(0, first))
+        changed[at] = changed[at] ^ 0x04
+        bad.push(changed)
+    }
+    bad.push(std.slice.to_vec(wire.view_range(first, wire.len())))
+    let twice = std.slice.to_vec(wire.view_range(0, first))
+    twice.push_bytes(wire.view_range(0, first))
+    bad.push(twice)
+    for b in bad {
+        let l = p.l.clone()
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(b)
+        let out = std.bytes.Bytes.new()
+        assert (try l.open(mut rx, mut out)).is_err()
+        assert !out.view_of().eq("oneone") && !out.view_of().eq("two")
+        let tx = std.bytes.Bytes.new()
+        l.flush(mut tx)
+        // The other side reads a fatal alert.
+        let d = p.d.clone()
+        assert t_error(try d.open(mut tx, mut out)).starts_with("Error.Alert")
+        assert t_error(try l.seal("more", mut tx)) == "${Error.Closed}"
+    }
+}
+
+test "large writes become several records and come back whole" {
+    let p = t_connected()?
+    let data = std.bytes.Bytes.new()
+    for i in 0..40000 {
+        let n: u64 = i
+        data.push_byte((n % 251).to_u8())
+    }
+    let wire = std.bytes.Bytes.new()
+    p.l.seal(data, mut wire)?
+    assert wire.len() == 40000 + 3 * 22
+    // All but the last byte of the last record: two records come out, the third waits.
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(wire.view_range(0, wire.len() - 1))
+    let out = std.bytes.Bytes.new()
+    p.d.open(mut rx, mut out)?
+    assert out.len() == 32768
+    rx.push_byte(wire.byte(wire.len() - 1))
+    p.d.open(mut rx, mut out)?
+    assert out.view_of().eq(data) && rx.is_empty()
+}
+
+test "keys change when one side asks, and on their own after enough records" {
+    let p = t_connected()?
+    p.d.wants_rekey = true
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    p.d.flush(mut wire)
+    assert p.d.write.seq == 0
+    p.l.open(mut wire, mut out)?
+    // The answer waits for the listener to send something.
+    assert p.l.core.owes_update()
+    assert t_says(mut p.l, mut p.d, "answered")? == "answered"
+    assert !p.l.core.owes_update()
+    assert t_says(mut p.d, mut p.l, "still here")? == "still here"
+    // Near the limit: the writer rotates before its next record.
+    p.d.write.seq = REKEY_AFTER
+    p.l.read.seq = REKEY_AFTER
+    assert t_says(mut p.d, mut p.l, "rotated")? == "rotated"
+    assert p.d.write.seq == 1 && p.l.read.seq == 1
+    // A peer that never rotates is asked to, and cut off at the end.
+    p.d.write.seq = REKEY_AFTER - 1
+    p.l.read.seq = REKEY_AFTER - 1
+    assert t_says(mut p.d, mut p.l, "x")? == "x"
+    assert p.l.wants_rekey
+    // Also when the record that gets there carries no data.
+    p.l.wants_rekey = false
+    p.d.write.seq = REKEY_AFTER - 1
+    p.l.read.seq = REKEY_AFTER - 1
+    seal_record(mut p.d.write, REC_ALERT, [1, 90], mut wire)
+    p.l.open(mut wire, mut out)?
+    assert p.l.wants_rekey
+    p.l.read.seq = READ_LIMIT
+    wire.push_bytes([23, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert t_error(try p.l.open(mut wire, mut out)) == t_rule(.SeqOverflow)
+}
+
+test "close_notify ends the peer's side and nothing follows it" {
+    let p = t_connected()?
+    let wire = std.bytes.Bytes.new()
+    p.d.seal("last", mut wire)?
+    p.d.close(mut wire)
+    assert t_error(try p.d.seal("more", mut wire)) == "${Error.Closed}"
+    wire.push_bytes("noise after the end")
+    let out = std.bytes.Bytes.new()
+    assert !p.l.is_peer_closed()
+    p.l.open(mut wire, mut out)?
+    assert out.to_str()? == "last"
+    assert p.l.is_peer_closed() && wire.is_empty()
+    // Every key is gone from the closed side.
+    assert p.d.write.key == [0u8; 32] && p.d.read.key == [0u8; 32]
+    assert p.d.core.write_secret.len() == 0
+}
+
+test "records that carry nothing cannot go on for ever" {
+    let p = t_connected()?
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..MAX_IDLE_RECORDS { seal_record(mut p.d.write, REC_DATA, "", mut wire) }
+    let out = std.bytes.Bytes.new()
+    p.l.open(mut wire, mut out)?
+    seal_record(mut p.d.write, REC_DATA, "", mut wire)
+    assert t_error(try p.l.open(mut wire, mut out)) == t_rule(.UnexpectedMessage)
+}
+
+test "after the handshake only tickets and key updates are taken" {
+    let p = t_connected()?
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    // rustls and OpenSSL send tickets; they are dropped.
+    let ticket: Vec<u8> = [0, 0, 0, 9, 0, 0, 0, 9, 1, 7, 0, 2, 5, 5, 0, 0]
+    seal_record(mut p.l.write, REC_HANDSHAKE, message(HS_NEW_SESSION_TICKET, ticket), mut wire)
+    p.d.open(mut wire, mut out)?
+    assert t_says(mut p.l, mut p.d, "after a ticket")? == "after a ticket"
+    // A client has none to give.
+    let l = p.l.clone()
+    let d = p.d.clone()
+    seal_record(mut d.write, REC_HANDSHAKE, message(HS_NEW_SESSION_TICKET, ticket), mut wire)
+    assert t_error(try l.open(mut wire, mut out)) == t_rule(.UnexpectedMessage)
+    // Post-handshake authentication was never offered.
+    wire.clear()
+    seal_record(mut p.l.write, REC_HANDSHAKE, write_certificate_request(), mut wire)
+    assert t_error(try p.d.open(mut wire, mut out)) == t_rule(.UnexpectedMessage)
+}
+
+test "a key change must end its record" {
+    let p = t_connected()?
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let two = message(HS_KEY_UPDATE, [0])
+    two.push_bytes(message(HS_KEY_UPDATE, [0]))
+    seal_record(mut p.d.write, REC_HANDSHAKE, two, mut wire)
+    assert t_error(try p.l.open(mut wire, mut out)) == t_rule(.KeyBoundary)
+}
+
+test "junk where a handshake should be is refused, not trapped on" {
+    let junk: Vec<Vec<u8>> = [
+        std.bytes.of_str("GET / HTTP/1.1\r\n\r\n"),
+        [22, 3, 1, 0, 0],
+        [22, 3, 1, 0xff, 0xff],
+        [22, 3, 1, 0, 4, 1, 0xff, 0xff, 0xff],
+        [22, 3, 1, 0, 4, 2, 0, 0, 0],
+        [22, 3, 1, 0, 4, 1, 0, 0, 0],
+        [20, 3, 3, 0, 1, 1],
+        [23, 3, 3, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    for j in junk {
+        let l = t_channel(.Listener, 2, .None, [])
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        l.start(mut tx)?
+        rx.push_bytes(j)
+        assert (try { let _ = l.handshake(mut rx, mut tx)? }).is_err()
+        // An alert in the clear: 21, version, length 2, fatal.
+        assert tx.len() == 7 && tx.byte(0) == 21 && tx.byte(5) == 2
+    }
+}

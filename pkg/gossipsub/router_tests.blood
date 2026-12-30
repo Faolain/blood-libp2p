@@ -1,0 +1,1002 @@
+/// Behaviour tests. Names in comments are the rust-libp2p tests they follow, in
+/// protocols/gossipsub/src/behaviour/tests/.
+namespace p2p.gossipsub
+
+test "subscribe tells every peer and grafts D" { // test_subscribe, test_join
+    let b = bench(test_config())?
+    add_peers(mut b, 20, ["t"])
+    forget_sent(mut b)
+    assert b.r.subscribe("t", b.now)
+    assert !b.r.subscribe("t", b.now)
+    pump(mut b)
+    assert b.sent.len() == 20
+    for s in b.sent { assert s.rpc.subscriptions == [Subscription { subscribe: true, topic: "t" }] }
+    assert grafts(b).len() == 6
+    assert b.r.mesh_peers("t").len() == 6
+    for i in grafts(b) { assert mesh_has(b, "t", i) }
+    assert b.r.topics() == ["t"]
+}
+
+test "unsubscribe tells every peer and prunes the mesh for 10 s" { // test_unsubscribe, test_unsubscribe_backoff
+    let b = bench(test_config())?
+    add_peers(mut b, 8, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    forget_sent(mut b)
+    assert b.r.unsubscribe("t", b.now)
+    assert !b.r.unsubscribe("t", b.now)
+    pump(mut b)
+    assert b.sent.len() == 8 && prunes(b).len() == 6
+    for s in b.sent { if !s.rpc.prune.is_empty() { assert s.rpc.prune[0].backoff == .Some(10) } }
+    b.sent.clear()
+    let _ = b.r.subscribe("t", b.now)
+    pump(mut b)
+    assert grafts(b).len() == 2
+    b.sent.clear()
+    for _ in 0..10 { beat(mut b) }
+    assert grafts(b).len() == 0
+    beat(mut b)
+    assert grafts(b).len() == 4
+}
+
+test "a new peer gets one hello with every topic" { // test_peer_added_on_connection, test_hello_rpc_is_single_batched_message
+    let b = bench(test_config())?
+    for t in ["a", "b", "c"] { let _ = b.r.subscribe(t, b.now) }
+    let i: u64 = join_as(mut b, .V12, .Outbound, [])
+    pump(mut b)
+    assert b.sent.len() == 1 && b.sent[0].to == i
+    assert b.sent[0].rpc.subscriptions.len() == 3
+}
+
+test "subscriptions are tracked and graft a short mesh" { // test_handle_received_subscriptions
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 6, ["t", "u"])
+    assert b.r.topic_peers("u").len() == 6
+    assert grafts(b) == [0, 1, 2, 3]
+    assert b.events.len() == 12
+    give(mut b, 0, topic_rpc(["t"]))
+    assert b.events.len() == 12
+    give(mut b, 0, Rpc { subscriptions: [Subscription { subscribe: false, topic: "t" }] })
+    assert b.r.topic_peers("t").len() == 5
+    assert !mesh_has(b, "t", 0)
+    assert b.events.len() == 13
+}
+
+test "floodsub peers get messages but never control" { // floodsub.rs
+    let b = bench(Config { flood_publish: false, ..test_config() })?
+    let f: u64 = join_as(mut b, .Floodsub, .Inbound, [])
+    give(mut b, f, topic_rpc(["t"]))
+    let _ = b.r.subscribe("t", b.now)
+    beat(mut b)
+    assert b.r.mesh_peers("t").len() == 0 && grafts(b).len() == 0
+    assert b.r.publish("t", [1], b.now)?.peers == 1
+    let g: u64 = join_as(mut b, .V11, .Inbound, [])
+    give(mut b, g, topic_rpc(["t"]))
+    forget_sent(mut b)
+    give(mut b, g, Rpc { publish: [note("t", [2])] })
+    assert receivers(b) == [f]
+    give(mut b, f, Rpc { graft: ["t"] })
+    assert !mesh_has(b, "t", f)
+    beat(mut b)
+    assert gossiped(b).len() == 0
+}
+
+test "publish without flood goes to the mesh" { // test_publish_without_flood_publishing
+    let b = bench(Config { flood_publish: false, ..test_config() })?
+    add_peers(mut b, 20, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    forget_sent(mut b)
+    assert b.r.publish("t", [1], b.now)?.peers == 6
+    pump(mut b)
+    for i in receivers(b) { assert mesh_has(b, "t", i) }
+    assert (try b.r.publish("t", [1], b.now)).err() == .Some(PublishError.Duplicate)
+}
+
+test "fanout is kept, used by subscribe, and expires" { // test_fanout, test_join
+    let b = bench(Config { flood_publish: false, ..test_config() })?
+    add_peers(mut b, 20, ["t"])
+    forget_sent(mut b)
+    assert b.r.publish("t", [1], b.now)?.peers == 6
+    pump(mut b)
+    let first: Vec<u64> = receivers(b)
+    b.sent.clear()
+    let _ = b.r.publish("t", [2], b.now)?
+    pump(mut b)
+    let second: Vec<u64> = receivers(b)
+    for i in first { assert second.contains(i) }
+    let gone: u64 = first[0]
+    b.r.peer_disconnected(b.ids[gone], b.now)
+    beat(mut b)
+    assert b.r.topics[topic_row(b.r, "t")].fanout.len() == 6
+    let _ = b.r.subscribe("t", b.now)
+    for i in first { assert mesh_has(b, "t", i) == (i != gone) }
+    let c = bench(Config { flood_publish: false, ..test_config() })?
+    add_peers(mut c, 5, ["t"])
+    let _ = c.r.publish("t", [1], c.now)?
+    for _ in 0..60 { beat(mut c) }
+    assert c.r.topics.len() == 1
+    beat(mut c)
+    assert c.r.topics.len() == 0
+}
+
+test "flood publishing reaches every peer in the topic" { // test_flood_publish
+    let b = bench(test_config())?
+    add_peers(mut b, 20, ["t"])
+    add_peers(mut b, 3, ["u"])
+    assert b.r.publish("t", [1], b.now)?.peers == 20
+    assert b.r.publish("none", [2], b.now)?.peers == 0
+}
+
+test "a message is delivered once and forwarded to the mesh but not back" {
+    let b = bench(test_config())?
+    add_peers(mut b, 20, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    forget_sent(mut b)
+    let from: u64 = 0
+    for i in 0u64..20 { if mesh_has(b, "t", i) { from = i } }
+    give(mut b, from, Rpc { publish: [note("t", [7]), note("other", [8])] })
+    assert receivers(b).len() == 5 && !receivers(b).contains(from)
+    assert b.events.len() == 1
+    let good: bool = match b.events[0] {
+        .Message { peer, message, .. } => peer == b.ids[from] && message == note("t", [7]),
+        _ => false,
+    }
+    assert good
+    give(mut b, 1, Rpc { publish: [note("t", [7])] })
+    assert b.events.len() == 1 && receivers(b).len() == 5
+}
+
+test "IWANT is answered from the cache, three times, for five heartbeats" { // gossip.rs test_handle_iwant_*
+    let b = bench(test_config())?
+    add_peers(mut b, 2, ["t"])
+    let id = b.r.publish("t", [1], b.now)?.id
+    forget_sent(mut b)
+    for _ in 0..5 { give(mut b, 0, Rpc { iwant: [id.clone(), [9]] }) }
+    assert receivers(b) == [0, 0, 0]
+    for _ in 0..4 { beat(mut b) }
+    give(mut b, 1, Rpc { iwant: [id.clone()] })
+    assert receivers(b).len() == 4
+    beat(mut b)
+    give(mut b, 1, Rpc { iwant: [id.clone()] })
+    assert receivers(b).len() == 4
+}
+
+test "IWANT after IDONTWANT is not answered" { // test_handle_iwant_msg_but_already_sent_idontwant
+    let b = bench(test_config())?
+    add_peers(mut b, 1, ["t"])
+    let id = b.r.publish("t", [1], b.now)?.id
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { idontwant: [id.clone()] })
+    give(mut b, 0, Rpc { iwant: [id.clone()] })
+    assert receivers(b).len() == 0
+    for _ in 0..4 { beat(mut b) }
+    give(mut b, 0, Rpc { iwant: [id.clone()] })
+    assert receivers(b).len() == 1
+}
+
+test "IHAVE asks for unseen messages of our topics only" { // test_handle_ihave_*
+    let b = bench(test_config())?
+    add_peers(mut b, 2, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    let id = b.r.publish("t", [1], b.now)?.id
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { ihave: [IHave { topic: "u", ids: [[1]] }, IHave { topic: "t", ids: [id] }] })
+    assert b.sent.len() == 0
+    give(mut b, 0, Rpc { ihave: [IHave { topic: "t", ids: [[1], [2], [1]] }] })
+    assert iwants(b) == 2
+}
+
+priv fn many_ids(from: u64, n: u64) -> Vec<Vec<u8>> { [seq_id(i) for i in from..from + n] }
+
+test "IHAVE messages and IDs are limited per heartbeat" { // test_ignore_too_many_ihaves, test_ignore_too_many_messages_in_ihave
+    let b = bench(Config { max_ihave_messages: 3, max_ihave_length: 10, ..test_config() })?
+    add_peers(mut b, 2, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    forget_sent(mut b)
+    for k in 0u64..5 { give(mut b, 0, Rpc { ihave: [IHave { topic: "t", ids: many_ids(k, 1) }] }) }
+    assert iwants(b) == 3
+    give(mut b, 1, Rpc { ihave: [IHave { topic: "t", ids: many_ids(100, 25) }] })
+    assert iwants(b) == 13
+    give(mut b, 1, Rpc { ihave: [IHave { topic: "t", ids: many_ids(200, 5) }] })
+    assert iwants(b) == 13
+    beat(mut b)
+    give(mut b, 1, Rpc { ihave: [IHave { topic: "t", ids: many_ids(200, 5) }] })
+    assert iwants(b) == 18
+}
+
+test "gossip goes to D_lazy peers or a quarter, never to the mesh" { // test_gossip_to_at_{least_gossip_lazy,most_gossip_factor}_peers
+    let b = bench(Config { flood_publish: false, ..test_config() })?
+    add_peers(mut b, 12, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    let _ = b.r.publish("t", [1], b.now)?
+    forget_sent(mut b)
+    beat(mut b)
+    assert gossiped(b).len() == 6
+    for i in gossiped(b) { assert !mesh_has(b, "t", i) }
+    add_peers(mut b, 44, ["t"])
+    b.sent.clear()
+    beat(mut b)
+    assert gossiped(b).len() == 12
+    beat(mut b)
+    b.sent.clear()
+    beat(mut b)
+    assert gossiped(b).len() == 0
+}
+
+test "gossip carries at most max_ihave_length ids" { // test_limit_number_of_message_ids_inside_ihave
+    let b = bench(Config { flood_publish: false, max_ihave_length: 10, d_lazy: 4, ..test_config() })?
+    add_peers(mut b, 10, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    for i in 0u8..30 { let _ = b.r.publish("t", [i], b.now)? }
+    forget_sent(mut b)
+    beat(mut b)
+    let seen: Vec<Vec<u8>> = []
+    for s in b.sent {
+        let n: u64 = 0
+        for h in s.rpc.ihave {
+            n += h.ids.len()
+            for id in h.ids { if !seen.contains(id) { seen.push(id.clone()) } }
+        }
+        assert n == 10
+    }
+    assert seen.len() > 10
+}
+
+test "GRAFT joins the mesh only for our topics" { // graft_prune.rs test_handle_graft_*, test_ignore_graft_from_unknown_topic, test_graft_without_subscribe
+    let b = bench(test_config())?
+    for t in ["a", "b"] { let _ = b.r.subscribe(t, b.now) }
+    add_peers(mut b, 4, ["a", "b"])
+    add_peers(mut b, 1, ["a", "b", "c"])
+    let late: u64 = join_as(mut b, .V11, .Inbound, [])
+    forget_sent(mut b)
+    give(mut b, 4, Rpc { graft: ["a", "b", "c"] })
+    assert mesh_has(b, "a", 4) && mesh_has(b, "b", 4)
+    assert b.sent.len() == 0
+    give(mut b, late, Rpc { graft: ["a"] })
+    // Someone who never announced a topic of ours is told no, or it would count on us.
+    assert !mesh_has(b, "a", late) && prunes(b) == [late]
+    b.sent.clear()
+    give(mut b, late, Rpc { graft: ["elsewhere"] })
+    assert b.sent.len() == 0
+    give(mut b, 4, Rpc { prune: [Prune { topic: "a" }] })
+    assert !mesh_has(b, "a", 4) && mesh_has(b, "b", 4)
+}
+
+test "a full mesh takes only outbound peers" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 13, ["t"])
+    for i in 4u64..12 { give(mut b, i, Rpc { graft: ["t"] }) }
+    assert b.r.mesh_peers("t").len() == 12
+    forget_sent(mut b)
+    give(mut b, 12, Rpc { graft: ["t"] })
+    assert prunes(b) == [12] && b.r.mesh_peers("t").len() == 12
+    let out: u64 = join_as(mut b, .V11, .Outbound, [])
+    give(mut b, out, topic_rpc(["t"]))
+    give(mut b, out, Rpc { graft: ["t"] })
+    assert mesh_has(b, "t", out)
+}
+
+test "a prune's backoff is honoured, by default one minute" { // test_do_not_graft_within_backoff_period, ..._without_backoff
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { prune: [Prune { topic: "t", backoff: .Some(3) }] })
+    give(mut b, 1, Rpc { prune: [Prune { topic: "t" }] })
+    for _ in 0..3 { beat(mut b) }
+    assert grafts(b).len() == 0
+    beat(mut b)
+    assert grafts(b) == [0]
+    for _ in 0..56 { beat(mut b) }
+    assert grafts(b) == [0]
+    beat(mut b)
+    assert grafts(b) == [0, 1]
+}
+
+test "a huge remote backoff is cut to an hour" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 1, ["t"])
+    give(mut b, 0, Rpc { prune: [Prune { topic: "t", backoff: .Some(std.u64.MAX) }] })
+    let t: u64 = topic_row(b.r, "t")
+    assert b.r.topics[t].backoff.values_view()[0] == b.now + 3600 * SECOND
+}
+
+test "explicit peers get everything and are never in a mesh" { // explicit_peers.rs
+    let b = bench(test_config())?
+    let away = fake_id(5000)
+    b.r.add_explicit_peer(away, b.now)
+    pump(mut b)
+    assert b.events.len() == 1 && b.events[0] is .Connect { .. }
+    let e: u64 = join_as(mut b, .V11, .Inbound, [])
+    b.r.add_explicit_peer(b.ids[e], b.now)
+    let _ = b.r.subscribe("t", b.now)
+    give(mut b, e, topic_rpc(["t"]))
+    beat(mut b)
+    assert b.r.mesh_peers("t").len() == 0 && grafts(b).len() == 0
+    add_peers(mut b, 1, ["t"])
+    forget_sent(mut b)
+    give(mut b, e, Rpc { graft: ["t"] })
+    assert prunes(b) == [e] && !mesh_has(b, "t", e)
+    b.sent.clear()
+    give(mut b, 1, Rpc { publish: [note("t", [1])] })
+    assert receivers(b) == [e]
+    beat(mut b)
+    assert gossiped(b).len() == 0
+    b.events.clear()
+    for _ in 0..300 { beat(mut b) }
+    let dials: u64 = 0
+    for ev in b.events { if ev is .Connect { .. } { dials += 1 } }
+    assert dials == 1
+}
+
+test "heartbeat fills a short mesh and trims a long one" { // mesh.rs test_mesh_addition, test_mesh_subtraction
+    let b = bench(test_config())?
+    add_peers(mut b, 7, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    for i in 0u64..7 { if b.r.mesh_peers("t").len() > 3 { give(mut b, i, Rpc { prune: [Prune { topic: "t" }] }) } }
+    add_peers(mut b, 5, ["u"])
+    for i in 7u64..12 { give(mut b, i, Rpc { subscriptions: [Subscription { subscribe: true, topic: "t" }] }) }
+    beat(mut b)
+    assert b.r.mesh_peers("t").len() >= 4 && b.r.mesh_peers("t").len() <= 6
+    let c = bench(test_config())?
+    let _ = c.r.subscribe("t", c.now)
+    for _ in 0..20 {
+        let i: u64 = join_as(mut c, .V11, .Outbound, [])
+        give(mut c, i, topic_rpc(["t"]))
+        give(mut c, i, Rpc { graft: ["t"] })
+    }
+    assert c.r.mesh_peers("t").len() == 20
+    forget_sent(mut c)
+    beat(mut c)
+    assert c.r.mesh_peers("t").len() == 6 && prunes(c).len() == 14
+}
+
+test "trimming keeps D_out outbound peers" { // test_do_not_remove_too_many_outbound_peers
+    let b = bench(Config { d_high: 7, d_score: 3, d_out: 3, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 7, ["t"])
+    for i in 0u64..7 { if !mesh_has(b, "t", i) { give(mut b, i, Rpc { graft: ["t"] }) } }
+    for _ in 0..3 {
+        let i: u64 = join_as(mut b, .V11, .Outbound, [])
+        give(mut b, i, topic_rpc(["t"]))
+        give(mut b, i, Rpc { graft: ["t"] })
+    }
+    assert b.r.mesh_peers("t").len() == 10
+    beat(mut b)
+    assert b.r.mesh_peers("t").len() == 6
+    for i in 7u64..10 { assert mesh_has(b, "t", i) }
+}
+
+test "a mesh without outbound peers gets some" { // test_add_outbound_peers_if_min_is_not_satisfied
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 5, ["t"])
+    for _ in 0..3 {
+        let i: u64 = join_as(mut b, .V11, .Outbound, [])
+        give(mut b, i, topic_rpc(["t"]))
+    }
+    assert b.r.mesh_peers("t").len() == 4
+    beat(mut b)
+    assert b.r.mesh_peers("t").len() == 6
+}
+
+test "IDONTWANT goes to 1.2 mesh peers for large new messages" { // idontwant.rs
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    for p in [Protocol.V12, .V12, .V11, .V12] {
+        let i: u64 = join_as(mut b, p, .Inbound, [])
+        give(mut b, i, topic_rpc(["t"]))
+    }
+    forget_sent(mut b)
+    let big: [u8; 1024] = [5; 1024]
+    give(mut b, 0, Rpc { publish: [note("t", big)] })
+    let told: Vec<u64> = [s.to for s in b.sent if !s.rpc.idontwant.is_empty()]
+    assert told == [1, 3]
+    assert receivers(b) == [1, 2, 3]
+    b.sent.clear()
+    give(mut b, 1, Rpc { publish: [note("t", big), note("t", big[1..])] })
+    let again: Vec<u64> = [s.to for s in b.sent if !s.rpc.idontwant.is_empty()]
+    assert again.len() == 0
+}
+
+test "a message refused by IDONTWANT is not forwarded" { // doesnt_forward_idontwant, clear_stale_idontwant
+    let b = bench(Config { max_idontwant_ids: 2, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 3, ["t"])
+    let m = note("t", [1])
+    let id = b.r.cfg.ids.of(m)
+    give(mut b, 1, Rpc { idontwant: [id.clone()] })
+    give(mut b, 2, Rpc { idontwant: [[1], [2], id.clone()] })
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { publish: [m] })
+    assert receivers(b) == [2]
+    for _ in 0..4 { beat(mut b) }
+    assert b.r.peers.rows[1].refused.map.is_empty()
+}
+
+test "messages wait for validation" {
+    let b = bench(Config { validate: true, max_validating: 2, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 4, ["t"])
+    forget_sent(mut b)
+    let id = b.r.cfg.ids.of(note("t", [1]))
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    give(mut b, 1, Rpc { publish: [note("t", [1])] })
+    assert b.events.len() == 1 && b.events[0] is .Validate { .. }
+    assert receivers(b).len() == 0
+    assert b.r.validated(id, .Accept, b.now)
+    assert !b.r.validated(id, .Accept, b.now)
+    pump(mut b)
+    assert receivers(b) == [2, 3]
+    assert b.events.len() == 2 && b.events[1] is .Message { .. }
+    for i in 2u8..6 { give(mut b, 0, Rpc { publish: [note("t", [i])] }) }
+    assert b.events.len() == 4
+    assert b.r.validated(b.r.cfg.ids.of(note("t", [2])), .Reject, b.now)
+    assert b.r.validated(b.r.cfg.ids.of(note("t", [3])), .Ignore, b.now)
+    pump(mut b)
+    assert b.events.len() == 4 && b.r.pending_bytes == 0
+}
+
+test "a verdict that never comes is given up" {
+    let b = bench(Config { validate: true, seen_ttl: 2_000_000_000, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 1, ["t"])
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    for _ in 0..4 { beat(mut b) }
+    assert b.r.pending_bytes == 0 && b.r.pending.map.is_empty() && b.r.seen.map.is_empty()
+}
+
+test "an ID from the application comes before validation" {
+    let b = bench(Config { validate: true, ..test_config() })?
+    b.r.defer_ids()
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 4, ["t"])
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    let .Validate { id: ticket, .. } = b.events[0] else { assert false; return }
+    assert ticket.len() == 129 && b.r.seen.map.is_empty()
+    assert !b.r.validated(ticket, .Accept, b.now)
+    b.r.resolve_id(ticket, .Id([7]), b.now)
+    b.r.resolve_id(ticket, .Id([8]), b.now)
+    pump(mut b)
+    assert b.events.len() == 2 && b.events[1] is .Validate { .. }
+    assert receivers(b).len() == 0
+    // Another message to which the application gives the same ID is a duplicate.
+    give(mut b, 1, Rpc { publish: [note("t", [2])] })
+    let .Validate { id: other, .. } = b.events[2] else { assert false; return }
+    b.r.resolve_id(other, .Id([7]), b.now)
+    assert b.r.validated([7], .Accept, b.now)
+    pump(mut b)
+    assert receivers(b) == [2, 3]
+    assert b.events.len() == 4 && b.events[3] is .Message { .. }
+    // Without an ID, and with one that is too long, a message is dropped.
+    for i in 3u8..5 { give(mut b, 0, Rpc { publish: [note("t", [i])] }) }
+    for k in 4u64..6 {
+        let .Validate { id, .. } = b.events[k] else { assert false; return }
+        let answer: Vec<u8> = []
+        if k == 5 { for _ in 0..MAX_ID_BYTES + 1 { answer.push(9) } }
+        b.r.resolve_id(id, .Id(answer), b.now)
+    }
+    pump(mut b)
+    assert b.events.len() == 6 && b.r.pending_bytes == 0 && b.r.pending.map.is_empty()
+}
+
+test "a draft goes out under the application's ID" {
+    let b = bench(Config { validate: true, ..test_config() })?
+    b.r.defer_ids()
+    let empty = b.r.draft("t", [1])?
+    assert (try b.r.send_draft(empty, [], b.now, true, .None)).err() == .Some(PublishError.TooLarge)
+    // With nobody to send it to, it isn't used up unless that is allowed.
+    assert b.r.send_draft(empty, [5], b.now, false, .None)?.0.peers == 0
+    add_peers(mut b, 3, ["t"])
+    let (done, to) = b.r.send_draft(empty, [5], b.now, false, .None)?
+    assert done.id == [5] && done.peers == 3 && to.len() == 3
+    assert (try b.r.send_draft(empty, [5], b.now, true, .None)).err() == .Some(PublishError.Duplicate)
+}
+
+test "a message whose content the application refuses costs its sender" {
+    let b = bench(Config { validate: true, score: .Some(ScoreConfig { topics: one_topic("t") }), ..test_config() })?
+    b.r.defer_ids()
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    forget_sent(mut b)
+    for i in 0..2 {
+        give(mut b, i, Rpc { publish: [note("t", [i.to_u8()])] })
+        let .Validate { id, .. } = b.events[i] else { assert false; return }
+        b.r.resolve_id(id, if i == 0 { .Bad } else { .Nothing }, b.now)
+    }
+    let stats = b.r.score_stats(b.now)
+    assert stats.len() == 2 && stats[0].peer == b.ids[0] && stats[0].topics[0].1.invalid == 1.0
+    assert stats[1].topics[0].1.invalid == 0.0 && b.r.pending.map.is_empty()
+}
+
+test "an ID that looks like a ticket is refused" {
+    let b = bench(Config { validate: true, ..test_config() })?
+    b.r.defer_ids()
+    let ticket: Vec<u8> = [0 for _ in 0..129]
+    assert is_ticket(ticket) && !is_ticket(ticket[1..])
+    assert (try b.r.send_draft(b.r.draft("t", [1])?, ticket, b.now, true, .None)).err() == .Some(PublishError.TooLarge)
+    let long: Vec<u8> = [7 for _ in 0..302]
+    assert b.r.send_draft(b.r.draft("t", [1])?, long, b.now, true, .None)?.0.id == long
+}
+
+test "one message can be flooded, or not" {
+    for flood in [true, false] {
+        let b = bench(Config { flood_publish: !flood, ..test_config() })?
+        let _ = b.r.subscribe("t", b.now)
+        add_peers(mut b, 9, ["t"])
+        forget_sent(mut b)
+        let (done, _) = b.r.send_draft(b.r.draft("t", [1])?, [], b.now, false, .Some(flood))?
+        assert done.peers == if flood { 9 } else { 6 }
+    }
+}
+
+test "only allowed topics are heard of" {
+    let b = bench(Config { allowed_topics: .Some(only("t")), ..test_config() })?
+    for t in ["t", "u"] { let _ = b.r.subscribe(t, b.now) }
+    add_peers(mut b, 1, ["t", "u"])
+    assert b.r.topic_peers("t").len() == 1 && b.r.topic_peers("u").is_empty()
+    b.events.clear()
+    for t in ["t", "u"] { give(mut b, 0, Rpc { publish: [note(t, [1])] }) }
+    assert b.events.len() == 1 && b.events[0] is .Message { .. }
+}
+
+test "a topic counts for more than its name" {
+    let b = bench(Config { max_topic_bytes_per_peer: 2050, topic_overhead: 1024, ..test_config() })?
+    add_peers(mut b, 1, ["a", "b", "c"])
+    assert b.r.topic_peers("b").len() == 1 && b.r.topic_peers("c").is_empty()
+    give(mut b, 0, Rpc { subscriptions: [Subscription { subscribe: false, topic: "a" }] })
+    give(mut b, 0, topic_rpc(["c"]))
+    assert b.r.topic_peers("c").len() == 1
+}
+
+priv fn one_topic(topic: str) -> Map<str, TopicScore> {
+    let m: Map<str, TopicScore> = Map.new()
+    m.insert(topic.clone(), TopicScore {})
+    m
+}
+
+priv fn only(topic: str) -> Set<str> {
+    let s: Set<str> = Set.new()
+    let _ = s.insert(topic.clone())
+    s
+}
+
+priv fn told(e: Event) -> str {
+    match e {
+        .Met(_) => "met"
+        .Grafted { ours, .. } => "graft $ours"
+        .Pruned { ours, .. } => "prune $ours"
+        .Heartbeat => "beat"
+        .Subscribed { .. } => "topic"
+        _ => "other"
+    }
+}
+
+test "mesh links and heartbeats are told of if asked" {
+    let b = bench(Config { report_mesh: true, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 1, ["t"])
+    assert [told(e) for e in b.events] == ["met", "topic", "graft true"]
+    b.events.clear()
+    give(mut b, 0, Rpc { prune: [Prune { topic: "t" }] })
+    let i: u64 = join_as(mut b, .V11, .Inbound, [])
+    give(mut b, i, Rpc { graft: ["t"], ..topic_rpc(["t"]) })
+    beat(mut b)
+    let _ = b.r.unsubscribe("t", b.now)
+    pump(mut b)
+    assert [told(e) for e in b.events] == ["prune false", "met", "topic", "graft true", "beat", "prune true"]
+}
+
+test "peers that start in the same second number their messages apart" {
+    let numbers: Vec<u64> = []
+    for k in 1u8..=2 {
+        let r = Router.new(Config { policy: .StrictSign, ..test_config() }, [k; 32], 0, 1_800_000_000)?
+        let first = r.draft("t", [1])?.view()
+        let second = r.draft("t", [1])?.view()
+        let at: u64 = std.bytes.load_u64_be(first.seqno ?? [], 0)
+        assert at / SECOND == 1_800_000_000
+        assert std.bytes.load_u64_be(second.seqno ?? [], 0) == at + 1
+        numbers.push(at)
+    }
+    assert std.num.max(numbers[0], numbers[1]) - std.num.min(numbers[0], numbers[1]) > 1000
+}
+
+test "receive refuses strangers, nonsense and a full queue" {
+    let b = bench(Config { max_events: 2, ..test_config() })?
+    assert (try b.r.receive(fake_id(9), [], b.now)).err() == .Some(ReceiveError.UnknownPeer)
+    let i: u64 = join_as(mut b, .V11, .Inbound, [])
+    assert (try b.r.receive(b.ids[i], [255], b.now)).err() == .Some(ReceiveError.Bad(.Malformed))
+    b.r.receive(b.ids[i], topic_rpc(["a", "b", "c"]).encode(), b.now)?
+    assert (try b.r.receive(b.ids[i], [], b.now)).err() == .Some(ReceiveError.Busy)
+    pump(mut b)
+    b.r.receive(b.ids[i], [], b.now)?
+}
+
+test "a peer's topics are bounded" {
+    let b = bench(Config { max_topics_per_peer: 3, max_topic_bytes_per_peer: 5, ..test_config() })?
+    let i: u64 = join_as(mut b, .V11, .Inbound, [])
+    give(mut b, i, topic_rpc(["a", "b", "c", "d"]))
+    assert b.r.peers.rows[i].topics.len() == 3
+    give(mut b, i, Rpc { subscriptions: [Subscription { subscribe: false, topic: "a" }, Subscription { subscribe: true, topic: "long" }] })
+    assert b.r.peers.rows[i].topics.len() == 2 && b.r.peers.rows[i].topic_bytes == 2
+}
+
+test "blocked peers and authors are ignored" {
+    let b = bench(Config { policy: .LaxNoSign, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    forget_sent(mut b)
+    b.r.block_peer(b.ids[0])
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    give(mut b, 1, Rpc { publish: [Message { author: .Some(b.ids[0].to_bytes()), ..note("t", [2]) }] })
+    assert b.events.len() == 0
+    b.r.unblock_peer(b.ids[0])
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    assert b.events.len() == 1
+}
+
+test "peers that leave are forgotten everywhere" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 30, ["t"])
+    for i in 0u64..30 { b.r.peer_disconnected(b.ids[i], b.now) }
+    assert b.r.mesh_peers("t").len() == 0
+    beat(mut b)
+    assert b.r.names.len() == 0 && b.r.peers.rows.len() == 0
+}
+
+test "an ignored message can still be published by us" { // go TestGossipsubForwardAfterIgnore
+    let b = bench(Config { validate: true, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    assert (try b.r.publish("t", [1], b.now)).err() == .Some(PublishError.Duplicate)
+    assert b.r.validated(b.r.cfg.ids.of(note("t", [1])), .Ignore, b.now)
+    assert b.r.publish("t", [1], b.now)?.peers == 2
+    assert (try b.r.publish("t", [1], b.now)).err() == .Some(PublishError.Duplicate)
+}
+
+test "repeated GRAFTs in a backoff cost one PRUNE per topic" { // go TestGossipsubHandleGraftDeduplicatesPrunes
+    let b = bench(test_config())?
+    for t in ["a", "b"] { let _ = b.r.subscribe(t, b.now) }
+    add_peers(mut b, 1, ["a", "b"])
+    give(mut b, 0, Rpc { prune: [Prune { topic: "a" }, Prune { topic: "b" }] })
+    forget_sent(mut b)
+    let m = Rpc { graft: ["unknown"] }
+    for _ in 0..1000 {
+        m.graft.push("a")
+        m.graft.push("b")
+    }
+    give(mut b, 0, m)
+    assert b.sent.len() == 1 && b.sent[0].rpc.prune.len() == 2
+}
+
+test "without scores peer exchange must answer our GRAFT" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 1, ["t"])
+    let offer = Rpc { prune: [Prune { topic: "t", peers: [PeerInfo { id: fake_id(700).to_bytes() }] }] }
+    forget_sent(mut b)
+    give(mut b, 0, offer)
+    assert b.events.len() == 1
+    give(mut b, 0, offer)
+    assert b.events.len() == 1
+}
+
+/// An RPC with every field, whose GRAFT, PRUNE and IDs the bench below acts on.
+priv fn acting_rpc() -> Rpc {
+    Rpc {
+        subscriptions: [Subscription { subscribe: true, topic: "u" }, Subscription { subscribe: false, topic: "u" }]
+        publish: [Message { author: .Some([0, 1, 7]), seqno: .Some([0, 0, 0, 0, 0, 0, 0, 1]), key: .Some([1]), ..note("t", [2]) }]
+        ihave: [IHave { topic: "t", ids: [[1], [2]] }]
+        iwant: [[1], [2]]
+        graft: ["t", "u"]
+        prune: [Prune { topic: "t", backoff: .Some(300), peers: [PeerInfo { id: fake_id(700).to_bytes(), record: [1, 2] }] }]
+        idontwant: [[1]]
+        extensions: .Some(BOTH)
+        partial: .Some(Partial { topic: "t", group: [7], parts: .Some([1]), metadata: .Some([8, 9]) })
+        test_extension: true
+    }
+}
+
+test "every byte value at every position, and every cut, of an RPC" {
+    let whole: Vec<u8> = acting_rpc().encode()
+    let good: u64 = 0
+    for i in 0..whole.len() {
+        for x in 1u64..256 {
+            let m: Vec<u8> = whole.clone()
+            m[i] = m[i] ^ x.to_u8()
+            if (try Rpc.decode(m, Limits {})).ok() is .Some(rpc) {
+                // What decodes also survives our encoder.
+                assert Rpc.decode(rpc.encode(), Limits {})? == rpc
+                good += 1
+            }
+        }
+        let _ = try Rpc.decode(whole.view_of()[0..i], Limits {})
+    }
+    assert good > 0
+}
+
+/// Feeds a router all of the above, with the clock standing still or moving.
+priv fn mutate_into(step: u64) fails { ConfigError } {
+    let low: f64 = -1.0e300
+    // Nobody is ever ignored for a low score, and every offer of peers is taken.
+    let t = Thresholds { gossip: low, publish: low, graylist: low, accept_px: 0.0 }
+    let s = ScoreConfig { thresholds: t, behaviour_penalty_weight: 0.0 }
+    s.topics.insert("t", TopicScore { time_in_mesh_cap: 10.0, ..quiet_topic() })
+    let b = bench(Config { do_px: true, validate: true, policy: .LaxNoSign, score: .Some(s), test_extension: true, partial: .Some(PartialConfig { blame_unasked: true }), ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    let _ = try b.r.set_partial("t", .Requests, b.now)
+    for _ in 0..3 { let _ = add_partial_peer(mut b, true) }
+    let _ = try b.r.offer_partial("t", [7], [1], b.now)
+    let whole: Vec<u8> = acting_rpc().encode()
+    let n: u64 = 0
+    for i in 0..whole.len() {
+        for x in 0u64..256 {
+            let m: Vec<u8> = whole.clone()
+            if x == 0 { m.truncate(i) } else { m[i] = m[i] ^ x.to_u8() }
+            let _ = try b.r.receive(b.ids[n % 3], m, b.now)
+            while b.r.poll() is .Some(e) {
+                if e is .Validate { id, .. } {
+                    let v: Verdict = if n % 3 == 0 { .Accept } else if n % 3 == 1 { .Reject } else { .Ignore }
+                    let _ = b.r.validated(id, v, b.now)
+                }
+            }
+            n += 1
+            b.now += step
+            if n % 16 == 0 { b.r.heartbeat(b.now) }
+        }
+    }
+    assert b.r.pending_bytes < 1_000_000
+}
+
+test "no mutated RPC traps a router whose clock stands still" { mutate_into(0)? }
+
+test "no mutated RPC traps a router whose clock moves" { mutate_into(700_000_000)? }
+
+test "extreme numbers from a peer" {
+    let b = bench(Config { validate: false, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    for s in [0u64, 1, 3600, 3601, std.u64.MAX / SECOND, std.u64.MAX - 1, std.u64.MAX] {
+        give(mut b, 0, Rpc { prune: [Prune { topic: "t", backoff: .Some(s) }], graft: ["t"] })
+        beat(mut b)
+    }
+    // And at the end of time.
+    b.now = std.u64.MAX
+    give(mut b, 1, Rpc { prune: [Prune { topic: "t", backoff: .Some(std.u64.MAX) }], graft: ["t"], ihave: [IHave { topic: "t", ids: [[1]] }] })
+    b.r.heartbeat(b.now)
+    b.r.heartbeat(b.now)
+    b.r.peer_disconnected(b.ids[0], 0)
+    b.r.heartbeat(0)
+}
+
+/// Peers that connect, send one RPC and go away again.
+priv fn passers_by(mut b: Bench, n: u64, rpc: Rpc) {
+    let wire: Vec<u8> = rpc.encode()
+    for k in 0..n {
+        let id = fake_id(100_000 + k)
+        b.r.peer_connected(id, .V11, .Inbound, [], b.now)
+        assert (try b.r.receive(id, wire, b.now)).is_ok()
+        b.r.peer_disconnected(id, b.now)
+    }
+    while b.r.poll().is_some() {}
+}
+
+test "a PRUNE from a peer outside the mesh is ignored" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    passers_by(mut b, 50, Rpc { prune: [Prune { topic: "t", backoff: .Some(3600) }] })
+    assert b.r.topics[0].backoff.len() == 0
+}
+
+test "a full list of backoffs still takes those of peers that are here" {
+    let b = bench(Config { max_backoffs_per_topic: 20, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    assert mesh_has(b, "t", 0) && mesh_has(b, "t", 1)
+    // Refused for not having the topic, which leaves a backoff each.
+    passers_by(mut b, 50, Rpc { graft: ["t"] })
+    assert b.r.topics[0].backoff.len() == 20
+    for i in 0u64..2 { give(mut b, i, Rpc { prune: [Prune { topic: "t", backoff: .Some(5) }] }) }
+    passers_by(mut b, 50, Rpc { graft: ["t"] })
+    assert b.r.topics[0].backoff.len() == 20
+    forget_sent(mut b)
+    for _ in 0..5 { beat(mut b) }
+    assert grafts(b).is_empty()
+    give(mut b, 0, Rpc { graft: ["t"] })
+    assert mesh_has(b, "t", 0)
+}
+
+test "both sides prune at once: the longer backoff counts" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    // Our PRUNE of 60 s, or of 10 s for leaving the topic, crosses the other side's.
+    drop_from_mesh(mut b.r, 0, handle(b.r, b.ids[0].view_bytes()), false, b.now)
+    give(mut b, 0, Rpc { prune: [Prune { topic: "t", backoff: .Some(100) }] })
+    let _ = b.r.unsubscribe("t", b.now)
+    let _ = b.r.subscribe("t", b.now)
+    give(mut b, 1, Rpc { prune: [Prune { topic: "t", backoff: .Some(20) }] })
+    forget_sent(mut b)
+    for _ in 0..20 { beat(mut b) }
+    assert grafts(b).is_empty()
+    beat(mut b)
+    assert grafts(b) == [1]
+    for _ in 0..79 { beat(mut b) }
+    assert grafts(b) == [1]
+    beat(mut b)
+    assert grafts(b) == [1, 0]
+}
+
+test "both sides graft at once: one link, and a PRUNE still ends it" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    let i: u64 = join_as(mut b, .V11, .Inbound, [])
+    give(mut b, i, topic_rpc(["t"]))
+    assert grafts(b) == [i]
+    b.sent.clear()
+    give(mut b, i, Rpc { graft: ["t"] })
+    assert b.r.mesh_peers("t").len() == 1 && b.sent.is_empty()
+    give(mut b, i, Rpc { prune: [Prune { topic: "t" }] })
+    assert !mesh_has(b, "t", i) && b.r.topics[0].backoff.len() == 1
+}
+
+/// A PRUNE that offers sixteen peers nobody knows, from number `from` on.
+priv fn sixteen(topic: str, from: u64) -> Prune {
+    let p = Prune { topic: topic.clone() }
+    for k in 0..16u64 { p.peers.push(PeerInfo { id: fake_id(from + k).to_bytes() }) }
+    p
+}
+
+priv fn dials(b: Bench) -> u64 {
+    let n: u64 = 0
+    for e in b.events { if e is .Connect { .. } { n += 1 } }
+    n
+}
+
+test "peer exchange is taken once per GRAFT, and only so much of it" {
+    let th = Thresholds { accept_px: 0.0 }
+    let b = bench(Config { score: .Some(ScoreConfig { thresholds: th, ip_colocation_factor_weight: 0.0 }), ..test_config() })?
+    let topics: Vec<str> = []
+    for k in 0..20u64 { topics.push("t$k") }
+    for t in topics { let _ = b.r.subscribe(t, b.now) }
+    add_peers(mut b, 1, topics)
+    forget_sent(mut b)
+    let many = Rpc {}
+    for k in 0..200u64 { many.prune.push(sixteen("t0", 1000 + 16 * k)) }
+    give(mut b, 0, many)
+    assert dials(b) == 16
+    let all = Rpc {}
+    for k in 1..20u64 { all.prune.push(sixteen("t$k", 10_000 + 16 * k)) }
+    give(mut b, 0, all)
+    assert dials(b) == 128
+}
+
+test "after enough forgeries the rest of a peer's messages wait for the next heartbeat" {
+    let b = bench(Config { policy: .StrictSign, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    let key = p2p.peer.Keypair.ed25519([5; 32])
+    let m = Rpc {}
+    for n in 0..101u8 {
+        let one = Message { author: .Some(key.peer_id().to_bytes()), seqno: .Some([0, 0, 0, 0, 0, 0, 0, n]), ..note("t", [n]) }
+        one.sign(key)?
+        // The last one is genuine.
+        if n < 100 { one.data = .Some([n, 1]) }
+        m.publish.push(one)
+    }
+    let good = m.publish[100].clone()
+    give(mut b, 0, m)
+    assert b.r.peers.rows[0].forgeries == 32
+    assert b.r.seen.map.len() == 0
+    // Others are not affected, and nor is this one for long.
+    give(mut b, 1, Rpc { publish: [m.publish[0].clone()] })
+    assert b.r.peers.rows[1].forgeries == 1
+    beat(mut b)
+    give(mut b, 0, Rpc { publish: [good] })
+    assert b.r.seen.map.len() == 1
+}
+
+/// Random RPCs from a small vocabulary, from peers that come and go. Whatever the configuration
+/// bounds must stay so.
+test "random hostile peers stay within every limit" {
+    storm(hostile_config())?
+    // The same with every finer control on
+    let cfg = hostile_config()
+    cfg.filter = .Some(TopicFilter { patterns: ["t*"] })
+    cfg.topics.insert("t0", TopicConfig { max_validating: .Some(5), max_bytes: .Some(20), mesh: .Some(MeshSize { d: 3, d_low: 2, d_high: 4, d_out: 0 }) })
+    cfg.validate_timeout = 4 * SECOND
+    cfg.gater = .Some(GaterConfig { max_retained: 20 })
+    cfg.replay = .Some(ReplayConfig { max_authors: 10 })
+    cfg.trace_bytes = 50_000
+    cfg.idontwant_on_publish = true
+    storm(move cfg)?
+}
+
+priv fn hostile_config() -> Config {
+    let th = Thresholds { accept_px: 0.0 }
+    let s = ScoreConfig { thresholds: th, behaviour_penalty_weight: -0.01 }
+    s.topics.insert("t0", TopicScore {})
+    Config { do_px: true, validate: true, policy: .LaxNoSign, score: .Some(s), max_seen: 500, max_cache_bytes: 6000, max_validating: 50, max_backoffs_per_topic: 5, ..test_config() }
+}
+
+priv fn storm(move cfg: Config) fails { ConfigError } {
+    let b = bench(move cfg)?
+    let rng = p2p.multi.Prng.new([77; 32])
+    for t in 0..4 { let _ = b.r.subscribe("t$t", b.now) }
+    for p in 0..12u64 { b.r.peer_connected(fake_id(p), .V11, .Inbound, [], b.now) }
+    let waiting: Vec<Vec<u8>> = []
+    for step in 0..20_000u64 {
+        let p = fake_id(rng.below(12))
+        let m = Rpc {}
+        for _ in 0..rng.below(4) {
+            let topic: str = "t${rng.below(6)}"
+            let id: Vec<u8> = [rng.below(256).to_u8(); 32].to_vec()
+            match rng.below(8) {
+                0 => m.subscriptions.push(Subscription { subscribe: rng.below(3) > 0, topic })
+                1 => m.publish.push(Message { topic, data: .Some(rng.next_seed().to_vec()) })
+                2 => m.publish.push(Message { topic, data: .Some([rng.below(256).to_u8()]), author: .Some(fake_id(rng.below(20)).to_bytes()), seqno: .Some([0u8; 8].to_vec()) })
+                3 => m.ihave.push(IHave { topic, ids: [id] })
+                4 => m.iwant.push(id)
+                5 => m.graft.push(topic)
+                6 => m.prune.push(Prune { topic, backoff: .Some(rng.next_u64()), peers: [PeerInfo { id: fake_id(rng.below(40)).to_bytes() }] })
+                _ => m.idontwant.push(id)
+            }
+        }
+        let _ = (try b.r.receive(p, m.encode(), b.now)).is_ok()
+        while b.r.poll() is .Some(e) { if e is .Validate { id, .. } { waiting.push(id.clone()) } }
+        if rng.below(3) == 0 && (try waiting.pop()).ok() is .Some(id) {
+            let v: Verdict = match rng.below(3) {
+                0 => .Accept,
+                1 => .Reject,
+                _ => .Ignore,
+            }
+            let _ = b.r.validated(id, v, b.now)
+        }
+        if rng.below(40) == 0 {
+            if rng.below(2) == 0 { b.r.peer_disconnected(p, b.now) } else { b.r.peer_connected(p, .V12, .Outbound, [10, 0, 0, rng.below(200).to_u8()], b.now) }
+        }
+        if step % 50 == 0 {
+            b.now += rng.below(3 * SECOND)
+            b.r.heartbeat(b.now)
+        }
+        assert b.r.seen.map.len() <= 500
+        assert b.r.mcache.bytes <= 6000 && b.r.mcache.map.len() <= 11
+        assert b.r.pending.map.len() <= 50
+        assert b.r.offered <= 128
+        assert b.r.trace.len() <= 50_000 && b.r.gater.sources.len() <= 32 && b.r.authors.young.len() <= 10
+        if step % 1000 == 0 { let _ = b.r.take_trace() }
+        for t in b.r.topics { assert t.backoff.len() <= 5 }
+        for q in b.r.score.peers.rows { assert q.ips.len() <= MAX_PEER_IPS }
+    }
+}
+
+test "an RPC over a limit is passed over as a whole if so configured, and the next one counts" {
+    let limits = Limits { subscriptions: 2, messages: 1, control: 2, ids: 2, iwant_ids: 2, idontwant_ids: 2, px_peers: 1, whole: true, rpc_bytes: 1000 }
+    let three: Vec<Vec<u8>> = [[1], [1], [1]]
+    let px = PeerInfo { id: [1] }
+    let over: Vec<Rpc> = [
+        topic_rpc(["a", "b", "c"])
+        Rpc { publish: [Message { topic: "a" }, Message { topic: "a" }] }
+        Rpc { ihave: [IHave { topic: "a", ids: three.clone() }] }
+        Rpc { iwant: three.clone() }
+        Rpc { idontwant: three.clone() }
+        Rpc { graft: ["a", "b", "c"] }
+        Rpc { prune: [Prune { topic: "a", peers: [px.clone(), px.clone()] }] }
+    ]
+    for m in over { assert (try Rpc.decode(m.encode(), limits)).err() == .Some(RpcError.OverLimit) }
+    let fits = Rpc { subscriptions: topic_rpc(["a", "b"]).subscriptions, publish: [Message { topic: "a" }], iwant: [[1], [1]], graft: ["a", "b"], prune: [Prune { topic: "a", peers: [px] }] }
+    assert Rpc.decode(fits.encode(), limits)? == fits
+    assert (try Rpc.decode([0 for _ in 0..1001], limits)).err() == .Some(RpcError.TooLarge)
+    let b = bench(Config { limits, ..test_config() })?
+    let i: u64 = join_as(mut b, .V11, .Inbound, [])
+    b.r.receive(b.ids[i], topic_rpc(["a", "b", "c"]).encode(), b.now)?
+    assert b.r.topic_peers("a").is_empty()
+    b.r.receive(b.ids[i], topic_rpc(["a", "b"]).encode(), b.now)?
+    assert b.r.topic_peers("a").len() == 1
+}

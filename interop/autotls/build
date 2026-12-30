@@ -1,0 +1,19 @@
+#!/bin/sh
+# build: fetches and builds in AT_HOME, in the VM, what trials.py runs beside our own peer: Pebble, p2p-forge, and the
+# clients of go and js. Only sources and packages are fetched. Copy Blood's peer to AT_HOME/bin/peerd.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd); R=${AT_HOME:-/srv/interop/autotls}
+mkdir -p "$R/src" "$R/bin" "$R/home" "$R/nss"
+export GOTOOLCHAIN=auto GOPATH="$R/go" GOCACHE="$R/gocache" GOFLAGS=-modcacherw HOME="$R/home" npm_config_cache="$R/npm"
+export PATH="/opt/node/bin:/usr/local/go/bin:$PATH"
+get() { [ -d "$R/src/$1" ] || git clone -q "https://github.com/$2" "$R/src/$1"; git -C "$R/src/$1" checkout -q "$3"; }
+get pebble letsencrypt/pebble e06fce8a9af1e101bbad86ee22601bdac30377e5
+get p2p-forge ipshipyard/p2p-forge 1743bb9549758e26bf22ddb2876f2e3d457780ea
+(cd "$R/src/pebble" && nice go build -o "$R/bin/pebble" ./cmd/pebble)
+(cd "$R/src/p2p-forge" && nice go build -o "$R/bin/p2p-forge" .)
+(cd "$HERE/peers/go" && nice go build -o "$R/bin/autotls-go" .)
+cd "$HERE/peers/js"
+nice npm ci --no-audit --no-fund
+npx esbuild page.js --bundle --format=esm --outfile=bundle.js --define:global=globalThis --log-level=warning
+# Chrome's list of trusted authorities is made with certutil. It is only unpacked, not installed.
+cd "$R/nss" && apt-get download libnss3-tools && dpkg -x libnss3-tools*.deb .

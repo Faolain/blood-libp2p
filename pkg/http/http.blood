@@ -1,0 +1,112 @@
+/// What both sides of an exchange have in common.
+namespace p2p.http
+
+/// The protocol ID of a stream that carries one request and its answer
+pub const PROTOCOL: str = "/http/1.1"
+/// Where a server says which protocols it has, and under which paths
+pub const WELL_KNOWN: str = "/.well-known/libp2p/protocols"
+
+/// Why an exchange came to nothing
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// What came isn't HTTP/1.1, or leaves room for doubt.
+    Malformed
+    /// It is longer than it may be.
+    TooLarge
+    TimedOut
+    /// The stream or the connection ended too early, or there was none to be had.
+    Closed
+    /// The server doesn't take our login.
+    Refused
+    /// The server can't prove which peer it is, or it is another than the one we asked for.
+    Unproven
+    /// The server's web certificate isn't good for its name.
+    Untrusted
+}
+
+/// Limits on what the other side can make us keep and wait for
+@derive(Copy)
+pub struct Limits {
+    /// Bytes and lines of a head
+    pub head: u64 = 16_384
+    pub headers: u64 = 100
+    /// Bytes ready to be sent or read, for one exchange and direction. A head has to fit in.
+    pub buffer: u64 = 65_536
+    /// How long the head of a request may take, and then how long the other side may do nothing while it is its turn. A client gives
+    /// a server as long to begin with its answer.
+    pub head_ns: u64 = 10_000_000_000
+    pub idle_ns: u64 = 60_000_000_000
+    /// How long all of it may take. 0 sets no limit.
+    pub total_ns: u64 = 600_000_000_000
+}
+
+/// The body of a message that we send
+pub enum Send {
+    None
+    /// All of it. We keep it until it has gone out.
+    Whole(Vec<u8>)
+    /// To be written piece by piece, as many bytes as this
+    Sized(u64)
+    /// The same with no telling how many
+    Pieces
+}
+
+/// Why something can't be sent
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A method, path, header or status that could be read as something else, or one that this package sets by itself
+    BadHead
+    /// There is nothing to write any more, or not yet.
+    NotNow
+    /// More or less than was announced
+    WrongSize
+    /// The path or protocol of a mount can't be used, or is taken.
+    BadMount
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`
+pub fn http_date(unix_s: u64) -> str {
+    let at = std.time.Timestamp { ns: std.num.min(unix_s, 9_000_000_000).to_i64() * 1_000_000_000 }
+    std.time.format_civil(std.time.utc(at), "%a, %d %b %Y %H:%M:%S GMT").clone()
+}
+
+/// The words after a status, for people
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        413 => "Content Too Large"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => ""
+    }
+}
+
+/// Whether an application may set these. How a message ends and whom it is for isn't up to it, or somebody could be told two things.
+priv fn may_send(headers: Vec<(str, str)>) -> bool {
+    for h in headers {
+        if !p2p.h1.is_name(h.0) || !p2p.h1.is_value(h.1) { return false }
+        for own in ["content-length", "transfer-encoding", "connection", "host", "expect", "trailer", "upgrade", "te"] { if std.text.eq_ignore_ascii_case(h.0, own) { return false } }
+    }
+    true
+}

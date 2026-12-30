@@ -1,0 +1,192 @@
+/// Answers to other peers' requests, and the rules for keeping records.
+namespace p2p.kad
+
+priv fn wire_peer(c: Contact, link: Link) -> WirePeer {
+    WirePeer { id: c.peer.to_bytes(), addrs: [a.to_bytes() for a in c.addrs], link }
+}
+
+/// Whether the caller judges records for `key`.
+priv fn is_outside(d: Dht, key: [u8]) -> bool {
+    if d.cfg.outside_names.is_empty() { return false }
+    let .Some(ns) = namespace_of(key) else { return false }
+    for name in d.cfg.outside_names { if std.bytes.eq(std.bytes.of_str(name), ns) { return true } }
+    false
+}
+
+/// Whether a record may be believed. With `allow_unvalidated` any key without a validator passes.
+priv fn record_ok(d: Dht, key: [u8], value: [u8]) -> bool {
+    if is_outside(d, key) { return true }
+    let .Some(i) = validator_for(d.cfg.validators, key) else { return d.cfg.allow_unvalidated }
+    let check = d.cfg.validators[i].check
+    check(key, value, unix_now(d))
+}
+
+/// Whether `new` is a better record for `key` than `old`.
+pub fn Dht.is_better(d: Dht, key: [u8], old: [u8], new: [u8]) -> bool { record_better(d, key, old, new) }
+
+/// Whether `new` should replace `old`.
+priv fn record_better(d: Dht, key: [u8], old: [u8], new: [u8]) -> bool {
+    let .Some(i) = validator_for(d.cfg.validators, key) else { return false }
+    let better = d.cfg.validators[i].better
+    better(key, old, new)
+}
+
+/// The record held for `key`, if it is still genuine, and when it arrived.
+priv fn held_record(d: Dht, key: [u8]) -> Option<(Vec<u8>, u64)> {
+    let h = d.store.get(key, d.now_ns)?
+    if record_ok(d, key, h.0) { .Some(h) } else { .None }
+}
+
+/// Stores a record if it is genuine and no worse than the one held.
+priv fn keep_record(mut d: Dht, from: p2p.peer.PeerId, key: [u8], value: [u8]) fails { RequestError } {
+    if !record_ok(d, key, value) { fail .InvalidRecord }
+    if held_record(d, key) is .Some(h) && !std.bytes.eq(h.0, value) {
+        // Two records nobody can rank: the newer arrival wins, as in rust-libp2p.
+        let ranked = !is_outside(d, key) && validator_for(d.cfg.validators, key).is_some()
+        if ranked && !record_better(d, key, h.0, value) { fail .Outdated }
+    }
+    let now = d.now_ns
+    let unix_s = unix_now(d)
+    d.store.put(from, key, value, now, unix_s) catch { _ => { fail RequestError.StoreFull } }
+}
+
+/// The record that `bytes`, a request, wants stored, if it is for the caller to judge. Then don't pass them to `request`: once
+/// the record has been found good, give it to `keep` and answer with what that returns, or else reset the stream.
+pub fn Dht.to_judge(d: Dht, bytes: [u8]) -> Option<Record> {
+    if !d.cfg.server || d.cfg.outside_names.is_empty() { return .None }
+    let .Ok(m) = try Message.decode(bytes) else { return .None }
+    let r = m.record?
+    if m.kind != .PutValue || r.key != m.key || !is_outside(d, m.key) { return .None }
+    .Some(r.clone())
+}
+
+/// Stores a record in one of the `outside_names` that the caller found good and no worse than the one held. Gives the
+/// answer for the peer that sent it.
+pub fn Dht.keep(mut d: Dht, from: p2p.peer.PeerId, key: [u8], value: [u8]) -> Vec<u8> fails { RequestError } {
+    if !is_outside(d, key) { fail .InvalidRecord }
+    keep_record(mut d, from, key, value)?
+    put_request(key, value)
+}
+
+/// The record this node has for `key`. In one of the `outside_names` it may no longer be good.
+pub fn Dht.held(d: Dht, key: [u8]) -> Option<Vec<u8>> {
+    let h = held_record(d, key)?
+    .Some(h.0)
+}
+
+/// The `k` nearest servers to `key` with an address, leaving out the peer that asks.
+priv fn closer_to(d: Dht, key: [u8], asker: p2p.peer.PeerId) -> Vec<WirePeer> {
+    let out: Vec<WirePeer> = []
+    for c in d.table.closest(Key.of(key), d.cfg.k, .Some(asker.clone())) {
+        if !c.addrs.is_empty() { out.push(wire_peer(c, link_to(d, c.peer))) }
+    }
+    out
+}
+
+priv fn link_to(d: Dht, peer: p2p.peer.PeerId) -> Link {
+    if d.links.contains(peer.to_bytes()) { .Connected } else { .NotConnected }
+}
+
+/// Encodes an answer, leaving out addresses and then peers until it is at most `most` bytes.
+priv fn encode_within(mut m: Message, most: u64) -> Vec<u8> {
+    let addrs: u64 = 8
+    loop {
+        let out = m.encode()
+        if out.len() <= most { return out }
+        if addrs > 0 {
+            for p in mut m.closer { p.addrs.truncate(addrs) }
+            for p in mut m.providers { p.addrs.truncate(addrs) }
+            addrs /= 2
+        } else if m.closer.len() > 1 {
+            m.closer.truncate(m.closer.len() / 2)
+        } else if m.providers.len() > 1 {
+            m.providers.truncate(m.providers.len() / 2)
+        } else {
+            return out
+        }
+        continue
+    }
+}
+
+/// A request from `peer`, without its length prefix. Send the bytes back behind a varint length,
+/// or nothing for `.None` (`ADD_PROVIDER` has no answer). A stream can carry several requests.
+pub fn Dht.request(mut d: Dht, peer: p2p.peer.PeerId, bytes: [u8]) -> Option<Vec<u8>> fails { RequestError } {
+    if !d.cfg.server { fail .NotServing }
+    let m = Message.decode(bytes) catch { e => { fail RequestError.Malformed(e) } }
+    d.tally.received[kind_place(m.kind)] += 1
+    match m.kind {
+        .Ping => .Some(Message { kind: .Ping }.encode()),
+        .FindNode => .Some(answer_find(d, peer, m)?),
+        .GetValue => .Some(answer_get(d, peer, m)?),
+        .PutValue => .Some(answer_put(mut d, peer, m)?),
+        .GetProviders => .Some(answer_providers(d, peer, m)?),
+        .AddProvider => {
+            take_provider(mut d, peer, m)?
+            .None
+        },
+    }
+}
+
+priv fn answer_find(d: Dht, peer: p2p.peer.PeerId, m: Message) -> Vec<u8> fails { RequestError } {
+    if m.key.is_empty() { fail .BadKey }
+    let closer: Vec<WirePeer> = []
+    // The peer sought comes first whenever its addresses are known, even if it is this node, the asker
+    // or a client, none of which are among the closest. go-libp2p and js-libp2p do the same.
+    if m.key == d.me.to_bytes() {
+        if !d.addrs.is_empty() { closer.push(wire_peer(Contact { peer: d.me.clone(), addrs: d.addrs.clone() }, .Connected)) }
+    } else if d.links.get_view(m.key) is .Some(l) && !l.contact.addrs.is_empty() {
+        closer.push(wire_peer(l.contact, .Connected))
+    }
+    for p in closer_to(d, m.key, peer) {
+        if p.id != m.key { closer.push(p.clone()) } else if closer.is_empty() { closer.push(p.clone()) }
+    }
+    encode_within(mut Message { kind: .FindNode, closer }, d.cfg.max_answer)
+}
+
+priv fn answer_get(d: Dht, peer: p2p.peer.PeerId, m: Message) -> Vec<u8> fails { RequestError } {
+    if m.key.is_empty() { fail .BadKey }
+    let out = Message { kind: .GetValue, key: m.key.clone(), closer: closer_to(d, m.key, peer) }
+    let most = d.cfg.max_answer
+    // Not judged again: it was when it was stored, and whoever asks has to judge it anyway.
+    if d.store.get(m.key, d.now_ns) is .Some(h) {
+        // A record too big for a small answer gets the room it needs, and its peers theirs.
+        if h.0.len() + m.key.len() * 2 > most / 2 { most = MAX_MESSAGE }
+        let at = std.time.Timestamp { ns: std.num.min(h.1, 9_000_000_000).to_i64() * 1_000_000_000 }
+        out.record = .Some(Record { key: m.key.clone(), value: h.0.clone(), time_received: std.time.format_rfc3339(at) })
+    }
+    encode_within(mut out, most)
+}
+
+priv fn answer_put(mut d: Dht, peer: p2p.peer.PeerId, m: Message) -> Vec<u8> fails { RequestError } {
+    let .Some(r) = m.record else { fail .BadRecord }
+    if m.key.is_empty() { fail .BadKey }
+    if r.key != m.key { fail .BadRecord }
+    if is_outside(d, m.key) { fail .InvalidRecord }
+    keep_record(mut d, peer, m.key, r.value)?
+    put_request(m.key, r.value)
+}
+
+priv fn answer_providers(d: Dht, peer: p2p.peer.PeerId, m: Message) -> Vec<u8> fails { RequestError } {
+    if m.key.is_empty() || m.key.len() > MAX_PROVIDER_KEY { fail .BadKey }
+    let providers: Vec<WirePeer> = []
+    for c in providers_here(d, m.key) {
+        let known = if c.addrs.is_empty() { Contact { peer: c.peer.clone(), addrs: addrs_for(d, c) } } else { c.clone() }
+        providers.push(wire_peer(known, link_to(d, c.peer)))
+    }
+    let out = Message { kind: .GetProviders, key: m.key.clone(), closer: closer_to(d, m.key, peer), providers }
+    encode_within(mut out, d.cfg.max_answer)
+}
+
+/// Only what a peer says about itself counts.
+priv fn take_provider(mut d: Dht, peer: p2p.peer.PeerId, m: Message) fails { RequestError } {
+    if m.key.is_empty() || m.key.len() > MAX_PROVIDER_KEY { fail .BadKey }
+    let id = peer.to_bytes()
+    for p in m.providers {
+        if p.id != id { continue }
+        let addrs = clean_addrs(p.addrs, id, d.scope, d.cfg.max_addrs)
+        if addrs.is_empty() { continue }
+        let now = d.now_ns
+        d.store.add_provider(m.key, Contact { peer: peer.clone(), addrs }, now) catch { _ => { fail RequestError.StoreFull } }
+        return
+    }
+}

@@ -1,0 +1,71 @@
+/// Many small records, and whole sessions with a changed byte.
+namespace p2p.noise
+
+/// Opens 40,000 records of a byte in reads of `piece` bytes, and gives the time in ns.
+priv fn opened_in(piece: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let (a, b) = open_pair()?
+    let (wire, rx, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for _ in 0u64..40_000 { a.seal(b"x", mut wire)? }
+    let (at, spent): (u64, u64) = (0, 0)
+    while at < wire.len() {
+        let end = std.num.min(at + piece, wire.len())
+        rx.push_bytes(wire.view_range(at, end))
+        at = end
+        let t = std.sys.Clock.now()
+        b.open(mut rx, mut out)?
+        spent += std.sys.Clock.now() - t
+    }
+    assert out.len() == 40_000
+    spent
+}
+
+test "small records that arrive together cost no more than one after the other" {
+    provide { std.sys.Clock.Live } {
+        let (whole, pieces) = (std.u64.MAX, std.u64.MAX)
+        for _ in 0u64..3 {
+            whole = std.num.min(whole, opened_in(std.u64.MAX / 2)?)
+            pieces = std.num.min(pieces, opened_in(4000)?)
+        }
+        assert whole < 5 * pieces
+    }
+}
+
+test "random traffic with a changed byte: no trap, no wrong peer, and nothing but what was sent" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let ends: Vec<Channel> = [channel(.Dialer, config(1, [YAMUX])), channel(.Listener, config(2, [YAMUX]))]
+    let wires: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let rx: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let out: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let sent: Vec<Vec<u8>> = [[], []]
+    let passed: [u64; 2] = [0; 2]
+    for i in 0u64..2 { ends[i].start(mut wires[1 - i])? }
+    let victim = rng.below(2)
+    let bad = if rng.below(4) == 0 { std.u64.MAX } else { rng.below(if rng.below(2) == 0 { 500 } else { 20_000 }) }
+    let mask = (1 + rng.below(255)).to_u8()
+    let hit = false
+    for round in 0u64..400 {
+        let i = if round >= 390 { round % 2 } else { rng.below(2) }
+        let k = std.num.min(wires[i].len(), if round >= 390 { std.u64.MAX } else { 1 + rng.below([3u64, 40, 700, 70_000][rng.below(4)]) })
+        let start = rx[i].len()
+        rx[i].push_bytes(wires[i].view_range(0, k))
+        wires[i].consume(k)
+        if i == victim && bad >= passed[i] && bad < passed[i] + k {
+            let at = start + bad - passed[i]
+            rx[i].set(at, rx[i].byte(at) ^ mask)
+            hit = true
+        }
+        passed[i] += k
+        let r: Result<(), Error> = if ends[i].phase == Phase.Open { try ends[i].open(mut rx[i], mut out[i]) } else {
+            let done = try ends[i].handshake(mut rx[i], mut wires[1 - i])
+            if done is .Err(e) { .Err(e) } else { .Ok(()) }
+        }
+        assert hit || r is .Ok(_)
+        if round < 390 && rng.below(2) == 0 {
+            let words = std.rand.stream_bytes(rng.next(), rng.below([10u64, 3000, 140_000][rng.below(3)]))
+            if (try ends[i].seal(words, mut wires[1 - i])).is_ok() { sent[i].push_bytes(words) }
+        }
+        assert out[i].len() <= sent[1 - i].len() && std.bytes.eq(out[i], sent[1 - i][0..out[i].len()])
+        assert (ends[i].remote_peer() ?? peer((2 - i).to_u8())) == peer((2 - i).to_u8())
+    }
+    if !hit { for i in 0u64..2 { assert std.bytes.eq(out[i], sent[1 - i]) && ends[i].remote_peer().is_some() } }
+}

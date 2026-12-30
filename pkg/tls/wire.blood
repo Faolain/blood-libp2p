@@ -1,0 +1,460 @@
+/// Handshake messages (RFC 8446 §4): bytes to structs and back. Every read is bounded by the
+/// message it is in, and nothing here knows what state the handshake is in.
+namespace p2p.tls
+
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_NEW_SESSION_TICKET: u8 = 4
+priv const HS_ENCRYPTED_EXTENSIONS: u8 = 8
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_CERTIFICATE_VERIFY: u8 = 15
+priv const HS_FINISHED: u8 = 20
+priv const HS_KEY_UPDATE: u8 = 24
+priv const HS_MESSAGE_HASH: u8 = 254
+
+priv const EXT_SERVER_NAME: u16 = 0
+priv const EXT_GROUPS: u16 = 10
+priv const EXT_SCHEMES: u16 = 13
+priv const EXT_ALPN: u16 = 16
+priv const EXT_VERSIONS: u16 = 43
+priv const EXT_COOKIE: u16 = 44
+priv const EXT_KEY_SHARE: u16 = 51
+
+priv const TLS13: u16 = 0x0304
+priv const LEGACY_VERSION: u16 = 0x0303
+priv const X25519: u16 = 0x001d
+priv const P256: u16 = 0x0017
+priv const ECDSA_P256_SHA256: u16 = 0x0403
+
+/// The largest handshake message read. libp2p's are a few hundred bytes; a hello with a
+/// post-quantum share is under two thousand.
+priv const MAX_MESSAGE: u64 = 32768
+/// The most extensions one block may hold: comfortably over what any stack sends.
+priv const MAX_BLOCK_EXTENSIONS: u64 = 64
+
+/// The signature schemes offered: ECDSA first, as every libp2p implementation uses P-256, then
+/// Ed25519 and RSA-PSS. The last three may sign a certificate but never a handshake.
+priv const SCHEMES: [u16; 6] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806]
+priv const SCHEMES_CERT_ONLY: [u16; 3] = [0x0401, 0x0501, 0x0601]
+
+/// The random of a ServerHello that is a HelloRetryRequest (§4.1.3).
+priv const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+
+// ---- reading ----
+
+@derive(Copy)
+priv struct Cursor { at: u64 }
+
+priv fn Cursor.take(mut c: Cursor, src: [u8], n: u64) -> [u8] fails { Error } {
+    if n > src.len() - c.at { fail broken(.Decode) }
+    let from = c.at
+    c.at += n
+    src[from..from + n]
+}
+
+priv fn Cursor.byte(mut c: Cursor, src: [u8]) -> u8 fails { Error } { c.take(src, 1)?[0] }
+priv fn Cursor.word(mut c: Cursor, src: [u8]) -> u16 fails { Error } { std.bytes.load_u16_be(c.take(src, 2)?, 0) }
+
+/// A vector led by a length of one, two or three bytes.
+priv fn Cursor.vec8(mut c: Cursor, src: [u8]) -> [u8] fails { Error } {
+    let n = c.byte(src)?.to_u64()
+    c.take(src, n)?
+}
+priv fn Cursor.vec16(mut c: Cursor, src: [u8]) -> [u8] fails { Error } {
+    let n = c.word(src)?.to_u64()
+    c.take(src, n)?
+}
+priv fn Cursor.vec24(mut c: Cursor, src: [u8]) -> [u8] fails { Error } {
+    let n = std.bytes.load_u24_be(c.take(src, 3)?, 0).to_u64()
+    c.take(src, n)?
+}
+
+priv fn Cursor.finish(c: Cursor, src: [u8]) fails { Error } {
+    if c.at != src.len() { fail broken(.Decode) }
+}
+
+/// Every u16 of a list, which must be whole and not empty.
+priv fn words(src: [u8]) -> Vec<u16> fails { Error } {
+    if src.len() == 0 || src.len() % 2 != 0 { fail broken(.Decode) }
+    let out: Vec<u16> = Vec.with_capacity(src.len() / 2)
+    for i in 0..src.len() / 2 { out.push(std.bytes.load_u16_be(src, i * 2)) }
+    out
+}
+
+@derive(Copy)
+priv struct Ext { kind: u16, from: u64, to: u64 }
+
+/// The extensions in `src` as ranges of it, refusing a type that appears twice (§4.2).
+priv fn read_block(src: [u8]) -> Vec<Ext> fails { Error } {
+    let out: Vec<Ext> = []
+    let c = Cursor { at: 0 }
+    while c.at < src.len() {
+        if out.len() == MAX_BLOCK_EXTENSIONS { fail broken(.Decode) }
+        let kind = c.word(src)?
+        let n = c.vec16(src)?.len()
+        for e in out { if e.kind == kind { fail broken(.IllegalParameter) } }
+        out.push(Ext { kind, from: c.at - n, to: c.at })
+    }
+    out
+}
+
+priv struct Share { group: u16, key: Vec<u8> }
+
+priv fn read_share(mut c: Cursor, src: [u8]) -> Share fails { Error } {
+    let group = c.word(src)?
+    let key = std.slice.to_vec(c.vec16(src)?)
+    if key.len() == 0 { fail broken(.Decode) }
+    Share { group, key }
+}
+
+/// A ProtocolNameList (RFC 7301 §3.1).
+priv fn read_names(src: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let c = Cursor { at: 0 }
+    let list = c.vec16(src)?
+    c.finish(src)?
+    if list.len() == 0 { fail broken(.Decode) }
+    let out: Vec<Vec<u8>> = []
+    let l = Cursor { at: 0 }
+    while l.at < list.len() {
+        let name = l.vec8(list)?
+        if name.len() == 0 { fail broken(.Decode) }
+        out.push(std.slice.to_vec(name))
+    }
+    out
+}
+
+priv struct ClientHello {
+    random: Vec<u8>
+    session_id: Vec<u8>
+    suites: Vec<u16>
+    groups: Vec<u16>
+    schemes: Vec<u16>
+    shares: Vec<Share>
+    /// `None` without the extension.
+    alpn: Option<Vec<Vec<u8>>>
+}
+
+/// Reads a ClientHello that offers TLS 1.3 with certificate authentication. Unknown extensions
+/// are ignored, and so is a server name (specs/tls/tls.md, Future Extensibility).
+priv fn read_client_hello(body: [u8]) -> ClientHello fails { Error } {
+    let c = Cursor { at: 0 }
+    let _legacy = c.word(body)?
+    let random = std.slice.to_vec(c.take(body, 32)?)
+    let session_id = std.slice.to_vec(c.vec8(body)?)
+    if session_id.len() > 32 { fail broken(.Decode) }
+    let suites = words(c.vec16(body)?)?
+    let compression = c.vec8(body)?
+    // A hello from before extensions existed ends here: it cannot ask for TLS 1.3.
+    if c.at == body.len() { fail broken(.VersionDowngrade) }
+    let block = c.vec16(body)?
+    c.finish(body)?
+    let out = ClientHello { random, session_id, suites, groups: [], schemes: [], shares: [], alpn: .None }
+    let tls13 = false
+    let has_shares = false
+    for e in read_block(block)? {
+        let x = block[e.from..e.to]
+        let r = Cursor { at: 0 }
+        match e.kind {
+            EXT_VERSIONS => {
+                tls13 = words(r.vec8(x)?)?.contains(TLS13)
+                r.finish(x)?
+            }
+            EXT_GROUPS => {
+                out.groups = words(r.vec16(x)?)?
+                r.finish(x)?
+            }
+            EXT_SCHEMES => {
+                out.schemes = words(r.vec16(x)?)?
+                r.finish(x)?
+            }
+            EXT_KEY_SHARE => {
+                has_shares = true
+                let list = r.vec16(x)?
+                r.finish(x)?
+                let l = Cursor { at: 0 }
+                while l.at < list.len() {
+                    if out.shares.len() == MAX_BLOCK_EXTENSIONS { fail broken(.Decode) }
+                    let share = read_share(mut l, list)?
+                    for s in out.shares { if s.group == share.group { fail broken(.IllegalParameter) } }
+                    out.shares.push(share)
+                }
+            }
+            EXT_ALPN => { out.alpn = .Some(read_names(x)?) }
+            _ => {}
+        }
+    }
+    if !tls13 { fail broken(.VersionDowngrade) }
+    if compression.len() != 1 || compression[0] != 0 { fail broken(.IllegalParameter) }
+    if out.groups.len() == 0 || out.schemes.len() == 0 || !has_shares { fail broken(.MissingExtension) }
+    out
+}
+
+priv struct ServerHello {
+    retry: bool
+    session_id: Vec<u8>
+    suite: u16
+    /// The server's share; for a HelloRetryRequest the group alone, or `None` for a cookie only.
+    share: Option<Share>
+    cookie: Vec<u8>
+}
+
+priv fn read_server_hello(body: [u8]) -> ServerHello fails { Error } {
+    let c = Cursor { at: 0 }
+    let legacy = c.word(body)?
+    let random = c.take(body, 32)?
+    let retry = random.eq(RETRY_RANDOM)
+    let session_id = std.slice.to_vec(c.vec8(body)?)
+    let suite = c.word(body)?
+    let compression = c.byte(body)?
+    if c.at == body.len() { fail broken(.VersionDowngrade) }
+    let block = c.vec16(body)?
+    c.finish(body)?
+    let out = ServerHello { retry, session_id, suite, share: .None, cookie: [] }
+    let version: Option<u16> = .None
+    let extensions = read_block(block)?
+    // The version first: an older server's other extensions are not judged by TLS 1.3's rules.
+    for e in extensions {
+        if e.kind == EXT_VERSIONS {
+            let x = block[e.from..e.to]
+            let r = Cursor { at: 0 }
+            version = .Some(r.word(x)?)
+            r.finish(x)?
+        }
+    }
+    let .Some(v) = version else { fail broken(.VersionDowngrade) }
+    if v != TLS13 || legacy != LEGACY_VERSION || compression != 0 { fail broken(.IllegalParameter) }
+    for e in extensions {
+        let x = block[e.from..e.to]
+        let r = Cursor { at: 0 }
+        match e.kind {
+            EXT_VERSIONS => {}
+            EXT_KEY_SHARE => {
+                out.share = .Some(if retry { Share { group: r.word(x)?, key: [] } } else { read_share(mut r, x)? })
+                r.finish(x)?
+            }
+            EXT_COOKIE if retry => {
+                out.cookie = std.slice.to_vec(r.vec16(x)?)
+                r.finish(x)?
+                if out.cookie.len() == 0 { fail broken(.Decode) }
+            }
+            _ => fail broken(.UnsupportedExtension)
+        }
+    }
+    out
+}
+
+/// The ALPN name in EncryptedExtensions, all of it that matters here.
+priv fn read_encrypted_extensions(body: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let c = Cursor { at: 0 }
+    let block = c.vec16(body)?
+    c.finish(body)?
+    let alpn: Option<Vec<u8>> = .None
+    for e in read_block(block)? {
+        let x = block[e.from..e.to]
+        match e.kind {
+            EXT_ALPN => {
+                let names = read_names(x)?
+                if names.len() != 1 { fail broken(.IllegalParameter) }
+                alpn = .Some(names[0].clone())
+            }
+            // The server's own groups, for next time (§4.2.7).
+            EXT_GROUPS => {}
+            _ => fail broken(.UnsupportedExtension)
+        }
+    }
+    alpn
+}
+
+/// The signature schemes of a CertificateRequest. Everything else in one is advice (§4.3.2).
+priv fn read_certificate_request(body: [u8]) -> Vec<u16> fails { Error } {
+    let c = Cursor { at: 0 }
+    // A context is only for requests after the handshake.
+    if c.vec8(body)?.len() != 0 { fail broken(.IllegalParameter) }
+    let block = c.vec16(body)?
+    c.finish(body)?
+    for e in read_block(block)? {
+        if e.kind == EXT_SCHEMES {
+            let x = block[e.from..e.to]
+            let r = Cursor { at: 0 }
+            let schemes = words(r.vec16(x)?)?
+            r.finish(x)?
+            return schemes
+        }
+    }
+    fail broken(.MissingExtension)
+}
+
+/// The one certificate of a Certificate message: none and more than one are both refused.
+priv fn read_certificate(body: [u8]) -> Vec<u8> fails { Error } {
+    let c = Cursor { at: 0 }
+    if c.vec8(body)?.len() != 0 { fail broken(.IllegalParameter) }
+    let list = c.vec24(body)?
+    c.finish(body)?
+    if list.len() == 0 { fail Error.Certificate { fault: .Absent } }
+    let l = Cursor { at: 0 }
+    let der = std.slice.to_vec(l.vec24(list)?)
+    if der.len() == 0 { fail broken(.Decode) }
+    // Nothing that may answer here was asked for (§4.4.2).
+    if l.vec16(list)?.len() != 0 { fail broken(.UnsupportedExtension) }
+    if l.at != list.len() { fail Error.Certificate { fault: .Chain } }
+    der
+}
+
+priv struct SchemeSignature { scheme: u16, signature: Vec<u8> }
+
+priv fn read_certificate_verify(body: [u8]) -> SchemeSignature fails { Error } {
+    let c = Cursor { at: 0 }
+    let scheme = c.word(body)?
+    let signature = std.slice.to_vec(c.vec16(body)?)
+    c.finish(body)?
+    SchemeSignature { scheme, signature }
+}
+
+/// Checks a NewSessionTicket's form. Tickets are never used, so none is kept.
+priv fn check_ticket(body: [u8]) fails { Error } {
+    let c = Cursor { at: 0 }
+    let _times = c.take(body, 8)?
+    let _nonce = c.vec8(body)?
+    if c.vec16(body)?.len() == 0 { fail broken(.Decode) }
+    let _extensions = c.vec16(body)?
+    c.finish(body)?
+}
+
+// ---- writing ----
+
+priv fn put8(mut out: Vec<u8>, body: [u8]) {
+    out.push(body.len().to_u8())
+    out.push_bytes(body)
+}
+
+priv fn put16(mut out: Vec<u8>, body: [u8]) {
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+}
+
+priv fn put24(mut out: Vec<u8>, body: [u8]) {
+    out.push_u24_be(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn put_ext(mut out: Vec<u8>, kind: u16, body: [u8]) {
+    out.push_u16_be(kind)
+    put16(mut out, body)
+}
+
+/// A whole message: its type, 24-bit length and body.
+priv fn message(kind: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + body.len())
+    out.push(kind)
+    put24(mut out, body)
+    out
+}
+
+priv fn words_list(xs: [u16], more: [u16]) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for x in xs { list.push_u16_be(x) }
+    for x in more { list.push_u16_be(x) }
+    let out: Vec<u8> = []
+    put16(mut out, list)
+    out
+}
+
+priv fn scheme_list() -> Vec<u8> { words_list(SCHEMES, SCHEMES_CERT_ONLY) }
+
+priv fn name_list(names: [str]) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for n in names { put8(mut list, n) }
+    let out: Vec<u8> = []
+    put16(mut out, list)
+    out
+}
+
+priv fn share_entry(group: u16, key: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(group)
+    put16(mut out, key)
+    out
+}
+
+priv fn write_client_hello(random: [u8], session_id: [u8], group: u16, share: [u8], alpn: [str], cookie: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_be(LEGACY_VERSION)
+    body.push_bytes(random)
+    put8(mut body, session_id)
+    let suites: Vec<u8> = []
+    for s in tls.SUITES { suites.push_u16_be(s.code()) }
+    put16(mut body, suites)
+    put8(mut body, [0])
+    let ext: Vec<u8> = []
+    put_ext(mut ext, EXT_VERSIONS, [2, 0x03, 0x04])
+    put_ext(mut ext, EXT_GROUPS, words_list([X25519, P256], []))
+    put_ext(mut ext, EXT_SCHEMES, scheme_list())
+    let shares: Vec<u8> = []
+    put16(mut shares, share_entry(group, share))
+    put_ext(mut ext, EXT_KEY_SHARE, shares)
+    if alpn.len() > 0 { put_ext(mut ext, EXT_ALPN, name_list(alpn)) }
+    if cookie.len() > 0 {
+        let c: Vec<u8> = []
+        put16(mut c, cookie)
+        put_ext(mut ext, EXT_COOKIE, c)
+    }
+    put16(mut body, ext)
+    message(HS_CLIENT_HELLO, body)
+}
+
+/// A ServerHello, or with an empty `share` the HelloRetryRequest for `group`.
+priv fn write_server_hello(random: [u8], session_id: [u8], suite: tls.CipherSuite, group: u16, share: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_be(LEGACY_VERSION)
+    body.push_bytes(random)
+    put8(mut body, session_id)
+    body.push_u16_be(suite.code())
+    body.push(0)
+    let ext: Vec<u8> = []
+    put_ext(mut ext, EXT_VERSIONS, [0x03, 0x04])
+    if share.len() == 0 {
+        let only: Vec<u8> = []
+        only.push_u16_be(group)
+        put_ext(mut ext, EXT_KEY_SHARE, only)
+    } else {
+        put_ext(mut ext, EXT_KEY_SHARE, share_entry(group, share))
+    }
+    put16(mut body, ext)
+    message(HS_SERVER_HELLO, body)
+}
+
+priv fn write_encrypted_extensions(alpn: Option<str>) -> Vec<u8> {
+    let ext: Vec<u8> = []
+    if alpn is .Some(name) { put_ext(mut ext, EXT_ALPN, name_list([name.clone()])) }
+    let body: Vec<u8> = []
+    put16(mut body, ext)
+    message(HS_ENCRYPTED_EXTENSIONS, body)
+}
+
+priv fn write_certificate_request() -> Vec<u8> {
+    let ext: Vec<u8> = []
+    put_ext(mut ext, EXT_SCHEMES, scheme_list())
+    let body: Vec<u8> = [0]
+    put16(mut body, ext)
+    message(HS_CERTIFICATE_REQUEST, body)
+}
+
+priv fn write_certificate(der: [u8]) -> Vec<u8> {
+    let list: Vec<u8> = []
+    put24(mut list, der)
+    list.push_u16_be(0)
+    let body: Vec<u8> = [0]
+    put24(mut body, list)
+    message(HS_CERTIFICATE, body)
+}
+
+priv fn write_certificate_verify(signature: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_be(ECDSA_P256_SHA256)
+    put16(mut body, signature)
+    message(HS_CERTIFICATE_VERIFY, body)
+}

@@ -1,0 +1,19 @@
+/// The allocator's own books, from `p2p_soak_shim.c`.
+namespace p2p.soak
+
+pub extern service Heap {
+    priv fn heap(mut out: [u64]) = "p2p_soak_heap"
+    priv fn trim() = "p2p_soak_trim"
+}
+
+/// `KEY: N kB` in the text of a file of `/proc`, in bytes.
+priv fn kb_of(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if !line.starts_with(key) { continue }
+        for word in line.split(" ") {
+            let n: Option<u64> = try std.num.parse_u64(word.trim())
+            if n is .Some(kb) { return kb * 1024 }
+        }
+    }
+    0
+}

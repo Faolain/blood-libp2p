@@ -1,0 +1,69 @@
+namespace p2p.autotls
+
+/// Padding is up to the sender.
+priv fn unb64(text: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)).ok() }
+
+test "a key as in RFC 7515, appendix A.3, and its signature" {
+    let d: Vec<u8> = unb64("jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI") ?? []
+    let secret: [u8; 32] = [0; 32]
+    for i in 0u64..32 { secret[i] = d[i] }
+    let key = p2p.peer.Keypair.ecdsa(secret)?
+    assert jwk(key.public_key()) == "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}"
+    // A request that is signed is one that the key's own check takes.
+    let text: str = signed(key, Purpose { url: "https://ca.test/new", nonce: "n0\"nce" }, "{}")?
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    let (head, body, sig): (str, str, str) = (c.field("protected")?.as_str()?, c.field("payload")?.as_str()?, c.field("signature")?.as_str()?)
+    assert std.text.from_utf8(unb64(head) ?? [])? == "{\"alg\":\"ES256\",\"jwk\":${jwk(key.public_key())},\"nonce\":\"n0\\\"nce\",\"url\":\"https://ca.test/new\"}"
+    let raw: Vec<u8> = unb64(sig) ?? []
+    assert raw.len() == 64 && body == "e30" && key.public_key().verify(std.bytes.of_str("$head.$body"), der_signature(raw))
+    let known: str = signed(key, Purpose { url: "https://ca.test/x", nonce: "n", account: "https://ca.test/acct/1" }, "")?
+    assert known.contains("\"payload\":\"\"") && std.text.from_utf8(unb64(std.json.Cursor.new(std.bytes.of_str(known)).field("protected")?.as_str()?) ?? [])? == "{\"alg\":\"ES256\",\"kid\":\"https://ca.test/acct/1\",\"nonce\":\"n\",\"url\":\"https://ca.test/x\"}"
+}
+
+/// The way back from [[plain_signature]]
+priv fn der_signature(raw: [u8]) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = []
+    for half in 0u64..2 {
+        let n: Vec<u8> = raw[half * 32..half * 32 + 32].to_vec()
+        while n.len() > 1 && n[0] == 0 && n[1] < 0x80 { let _ = try n.remove(0) }
+        parts.push(wrapped(0x02, if n[0] >= 0x80 { [[0], n] } else { [n] }))
+    }
+    wrapped(0x30, parts)
+}
+
+test "short numbers in a signature are filled up, and broken signatures are refused" {
+    let out: [u8; 64] = plain_signature([0x30, 0x07, 0x02, 0x01, 0x05, 0x02, 0x02, 0x00, 0x81]) ?? [0; 64]
+    assert out[31] == 5 && out[63] == 0x81 && out[0] == 0 && out[62] == 0
+    let bad: Vec<Vec<u8>> = [[], [0x30, 0x00], [0x30, 0x03, 0x02, 0x01, 0x05], [0x31, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x05]]
+    for b in bad { assert plain_signature(b) is .None }
+}
+
+priv fn long_id() -> p2p.peer.PeerId fails { p2p.peer.KeyError } {
+    let raw: Vec<u8> = [0, 42]
+    raw.push_bytes([7u8; 42])
+    p2p.peer.PeerId.from_bytes(raw)?
+}
+
+priv fn named_text(a: p2p.multi.Multiaddr, short: bool) -> str { if named(a, "k5.x.test", short) is .Some(x) { x.to_text() } else { "" } }
+
+test "names for peers, addresses and listeners" {
+    // From tls/autotls-client.md
+    let peer = p2p.peer.PeerId.parse("12D3KooWATZi2wFwQxQ14Z3q24TDNWKap6f8W5ryLE6Da4RMfsxy")?
+    let label: str = peer_label(peer) ?? ""
+    assert label == "k51qzi5uqu5dgf513xbrfjl4smgo2eh1x8p8y6grzsf1oz0reiy56p65tds3s6"
+    // The longest that a key makes just fits: a secp256k1 key is in its peer ID whole.
+    assert (peer_label(p2p.peer.Keypair.secp256k1([1; 32])?.peer_id()) ?? "").len() == 63
+    assert peer_label(long_id()?) is .None
+    assert peer_label(p2p.peer.Keypair.ecdsa([1; 32])?.peer_id()).is_some()
+    let cases: Vec<(str, str)> = [("1.2.3.4", "1-2-3-4"), ("2001:db8::1", "2001-db8--1"), ("2001:db8::", "2001-db8--0"), ("::1", "0--1"), ("::", "0--0")]
+    for c in cases { assert ip_label(std.sys.IpAddr.parse(c.0)?) == c.1 }
+    let four = p2p.multi.Multiaddr.parse("/ip4/9.8.7.6/tcp/443/tls/ws")?
+    let six = p2p.multi.Multiaddr.parse("/ip6/2a01::5/tcp/8443/wss")?
+    assert named_text(four, false) == "/ip4/9.8.7.6/tcp/443/tls/sni/9-8-7-6.k5.x.test/ws"
+    assert named_text(four, true) == "/dns4/9-8-7-6.k5.x.test/tcp/443/tls/ws"
+    assert named_text(six, false) == "/ip6/2a01::5/tcp/8443/tls/sni/2a01--5.k5.x.test/ws"
+    assert named_text(six, true) == "/dns6/2a01--5.k5.x.test/tcp/8443/tls/ws"
+    assert named(p2p.multi.Multiaddr.parse("/dns4/a.test/tcp/1/ws")?, "x.test", false) is .None
+    let provable: Vec<(str, bool)> = [("/ip4/9.8.7.6/tcp/1", true), ("/ip4/10.0.0.1/tcp/1", false), ("/ip6/64:ff9b::908:706/tcp/1", false), ("/ip6/2a01::5/udp/1/quic-v1", true), ("/ip4/9.8.7.6/tcp/1/p2p/12D3KooWATZi2wFwQxQ14Z3q24TDNWKap6f8W5ryLE6Da4RMfsxy/p2p-circuit", false), ("/dns4/a.test/tcp/1", false)]
+    for p in provable { assert is_provable(p2p.multi.Multiaddr.parse(p.0)?) == p.1 }
+}

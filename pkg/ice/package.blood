@@ -1,0 +1,15 @@
+/// `p2p.ice`: STUN (RFC 8489) and an ICE agent (RFC 8445, RFC 8838, RFC 7675) for libp2p's WebRTC
+/// transports, as a state machine without I/O.
+///
+/// The agent is a port, with changes, of the `ice` package of https://github.com/CapacityLove/blood-rtc,
+/// which is under the MIT licence in `LICENSE-THIRD-PARTY`. README.md lists what differs.
+/// `p2p.proto` and `p2p.peer` below it pass `.Fs` on to `tls`; nothing here opens a file.
+Package {
+    name: "p2p.ice"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.proto", caps: [.Fs] }
+    ]
+}

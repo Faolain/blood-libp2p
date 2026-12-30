@@ -1,0 +1,105 @@
+namespace p2p.http
+
+priv fn us() -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([1; 32]) }
+
+priv fn them() -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([2; 32]) }
+
+priv fn site() -> Site fails { Error } {
+    let s: Site = Site.new(us(), [3; 32], 60, ["X.test", "*.wild.test"])
+    s.mount(Mount { protocol: "/echo/1.0.0" })?
+    s.mount(Mount { protocol: "/files", path: "/f", max_body: 5 })?
+    s.mount(Mount { protocol: "/secret", path: "/f/secret/", who: .Peers })?
+    s
+}
+
+priv fn asked(text: str) -> p2p.h1.Request fails { p2p.h1.Error } {
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    p2p.h1.take_request(mut rx, p2p.h1.Limits {})? ?? fail .Bad
+}
+
+/// The status of an answer of our own, or `protocol path query` of what a handler gets
+priv fn at(s: Site, method: str, target: str, link: Option<p2p.peer.PeerId>) -> str fails { p2p.h1.Error } {
+    match s.route(asked("$method $target HTTP/1.1\r\nHost: x.test\r\n\r\n")?, link, 0, [0; 32]) {
+        .Reply { status, .. } => "$status"
+        .Hand { request, .. } => "${request.protocol} ${request.path} ${request.query}"
+    }
+}
+
+test "the longest path wins, and a handler sees what is below it" {
+    let s: Site = site()?
+    let all: Vec<(str, str)> = [
+        ("/echo/1.0.0/", "/echo/1.0.0 / "), ("/echo/1.0.0", "/echo/1.0.0 / "), ("/echo/1.0.0/a%2Fb/c?d=e?f", "/echo/1.0.0 /a%2Fb/c d=e?f"), ("/f/x", "/files /x "), ("/f?q", "/files / q"), ("/f/secret/x", "/secret /x "), ("/f/secretx", "/files /secretx ")
+        ("https://x.test/f/x?y", "/files /x y"), ("http://x.test?y", "404")
+        ("/", "404"), ("/echo/1.0.01", "404"), ("/echo", "404"), ("/F/x", "404"), ("//f/x", "404")
+        ("/f/../secret/x", "400"), ("/f/%2e%2E/x", "400"), ("/f/./x", "400"), ("/f/.%2e", "400"), ("/f/%00", "400"), ("/f/%5c..%5cx", "400"), ("/f/\\..\\x", "400"), ("/f/%zz", "400"), ("/f/%2", "400"), ("/f#x", "400"), ("*", "400"), ("x.test:443", "400"), ("ftp://x/f", "400")
+        ("/f/..x", "/files /..x ")
+    ]
+    for a in all { assert at(s, "GET", a.0, .Some(them().peer_id()))? == a.1 }
+    let bad: Vec<Mount> = [Mount { protocol: "" }, Mount { protocol: "a b" }, Mount { protocol: "/x", path: "x" }, Mount { protocol: "/x", path: "/a/../b" }, Mount { protocol: "/x", path: "/a?b" }, Mount { protocol: "/x", path: "/.well-known/libp2p/protocols" }, Mount { protocol: "/x", path: "/f/" }, Mount { protocol: "/files", path: "/g" }]
+    for m in bad { assert (try s.mount(m.clone())) is .Err(.BadMount) }
+    s.unmount("/f")
+    s.unmount("/secret")
+    assert at(s, "GET", "/f/secret/x", .None)? == "/files /secret/x "
+    // One at the root takes the rest.
+    s.mount(Mount { protocol: "/all", path: "/" })?
+    assert at(s, "GET", "/what/ever", .None)? == "/all /what/ever " && at(s, "GET", "/", .None)? == "/all / " && at(s, "GET", "/f/x", .None)? == "/files /x "
+}
+
+test "the list of protocols can be read by go and js, and as the spec has it" {
+    let s: Site = site()?
+    let .Reply { status, body, headers } = s.route(asked("GET $WELL_KNOWN HTTP/1.1\r\nHost:\r\n\r\n")?, .None, 0, [0; 32]) else { assert false }
+    assert status == 200 && headers[0].1 == "application/json"
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    assert c.field("/files")?.field("path")?.as_str()? == "/f/" && c.field("protocols")?.field("/files")?.field("path")?.as_str()? == "/f/"
+    let want: Vec<(str, str)> = [("/echo/1.0.0", "/echo/1.0.0/"), ("/files", "/f/"), ("/secret", "/f/secret/")]
+    assert read_listing(std.bytes.of_str(body)) == want
+    assert read_listing(b"{\"/a\":{\"path\":\"/b/\"}}") == [("/a", "/b/")] && read_listing(b"{\"protocols\":{\"/a\\u0062\":{\"path\":\"/b\",\"x\":[1]}},\"y\":3}") == [("/ab", "/b")]
+    for b in ["", "[]", "{", "{\"a\":3}", "{\"a\":{\"path\":\"x\"}}", "{\"a\":{\"path\":\"/../x\"}}", "{\"a\":{\"path\":3}}", "null"] { assert read_listing(std.bytes.of_str(b)).is_empty() }
+    assert at(s, "HEAD", WELL_KNOWN, .None)? == "200" && at(s, "POST", WELL_KNOWN, .None)? == "405"
+    assert read_listing(std.bytes.of_str(listing(Site.new(us(), [0; 32], 1, [])))).is_empty()
+}
+
+/// What the site says to this login: the status, and the header that goes with it or who it is.
+priv fn door(s: Site, host: str, auth: str, link: Option<p2p.peer.PeerId>, unix_s: u64) -> (u16, str) fails { p2p.h1.Error } {
+    let line: str = if auth.is_empty() { "" } else { "Authorization: $auth\r\n" }
+    match s.route(asked("GET /f/secret/ HTTP/1.1\r\nHost: $host\r\n$line\r\n")?, link, unix_s, [4; 32]) {
+        .Reply { status, headers, .. } => (status, if headers.is_empty() { "" } else { headers[0].1.clone() })
+        .Hand { request, headers, .. } => {
+            assert request.peer.is_some()
+            (200, if headers.is_empty() { "" } else { headers[0].1.clone() })
+        }
+    }
+}
+
+test "over the web only a login under our own name gets in, and on a stream the connection says it" {
+    let s: Site = site()?
+    let key: p2p.peer.Keypair = them()
+    for host in ["x.test", "X.TEST:8443", "a.wild.test"] {
+        let c = p2p.httpauth.Client.new(host, [5; 32])
+        let (first, asked1): (u16, str) = door(s, host, c.hello(key), .None, 0)?
+        let proof: str = c.answer(key, asked1)?
+        let (then, info): (u16, str) = door(s, host, proof, .None, 1)?
+        c.finish(key, info)?
+        assert first == 401 && then == 200 && c.server() == .Some(us().peer_id())
+        assert door(s, host, c.token(), .None, 61)?.0 == 200 && door(s, host, c.token(), .None, 62)?.0 == 401
+        // Under another of our names the token is worth nothing.
+        assert door(s, "b.wild.test", c.token(), .None, 1)?.0 == 401
+    }
+    assert door(s, "x.test", "", .None, 0)?.0 == 401 && door(s, "x.test", "Basic abc", .None, 0)?.0 == 401 && door(s, "x.test", "libp2p-PeerID", .None, 0)?.0 == 400
+    // Names that aren't ours, a peer ID among them: on the web anybody could say so.
+    for host in ["evil.test", "", "xx.test", "wild.test", "a.b.wild.test", ".wild.test.", us().peer_id().to_text()] { assert door(s, host, p2p.httpauth.Client.new(host, [5; 32]).hello(key), .None, 0)?.0 == 400 }
+    // On a stream nobody has to log in.
+    let link: Option<p2p.peer.PeerId> = .Some(key.peer_id())
+    assert door(s, "", "", link, 0)?.0 == 200 && door(s, "evil.test", "Basic abc", link, 0)?.0 == 200
+    for host in [us().peer_id().to_text(), us().peer_id().to_cid_text(), "x.test"] {
+        let c = p2p.httpauth.Client.new(host, [5; 32])
+        let proof: str = c.answer(key, door(s, host, c.hello(key), link, 0)?.1)?
+        assert door(s, host, proof, link, 0)?.0 == 200
+        // But not as somebody else than who the connection is with
+        assert door(s, host, proof, .Some(us().peer_id()), 0)?.0 == 403
+    }
+    assert door(s, "evil.test", p2p.httpauth.Client.new("evil.test", [5; 32]).hello(key), link, 0)?.0 == 400
+    let two = asked("GET /f/x HTTP/1.1\r\nHost: x.test\r\nAuthorization: a\r\nAuthorization: b\r\n\r\n")?
+    assert s.route(two, .None, 0, [0; 32]) is .Reply { status: 400, .. }
+    assert at(s, "GET", p2p.httpauth.PROTOCOL, .None)? == "401" && at(s, "GET", p2p.httpauth.PROTOCOL, link)? == "200"
+}

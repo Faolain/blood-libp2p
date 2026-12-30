@@ -1,0 +1,155 @@
+/// A record of what the router does, in the form of go-libp2p-pubsub's `PBTracer`: `TraceEvent`s of its `trace.proto`, each
+/// behind its length. Whoever reads go's trace files can read these.
+namespace p2p.gossipsub
+
+/// The numbers of `TraceEvent.Type`. An event's own field comes four after its number.
+priv const T_PUBLISH: u32 = 0
+priv const T_REJECT: u32 = 1
+priv const T_DUPLICATE: u32 = 2
+priv const T_DELIVER: u32 = 3
+priv const T_OPENED: u32 = 4
+priv const T_CLOSED: u32 = 5
+priv const T_RECEIVE_RPC: u32 = 6
+priv const T_SEND_RPC: u32 = 7
+priv const T_DROP_RPC: u32 = 8
+priv const T_JOIN: u32 = 9
+priv const T_LEAVE: u32 = 10
+priv const T_GRAFT: u32 = 11
+priv const T_PRUNE: u32 = 12
+
+/// What has been recorded since the last call, with `Config.trace_bytes`. Written to a file one after another, these make
+/// a trace. What found no room is missing: `gossip.trace_lost` of [[Router.counts]] says how many events.
+pub fn Router.take_trace(mut r: Router) -> Vec<u8> { std.mem.replace(mut r.trace, std.bytes.Bytes.new()).into_vec() }
+
+priv fn trace_event(mut r: Router, kind: u32, w: proto.Writer) {
+    let e = proto.Writer.new()
+    e.present_uint64(1, kind.to_u64())
+    e.present_bytes(2, r.me)
+    e.present_uint64(3, add_time(r.unix_from, r.clock))
+    let .Some(field) = proto.FieldNumber.check(kind + 4) else { return }
+    e.message(field, w.view_of())
+    if r.trace.len() + e.len() + 10 > r.cfg.trace_bytes {
+        r.trace_lost += 1
+        return
+    }
+    p2p.multi.put_frame(mut r.trace, e.view_of())
+}
+
+priv fn peer_bytes(r: Router, h: u64) -> Vec<u8> {
+    let i: u64 = row(r, h)
+    if i != NONE { return r.peers.rows[i].id.to_bytes() }
+    if name_of(r, h) is .Some(peer) { peer.to_bytes() } else { [] }
+}
+
+priv fn trace_publication(mut r: Router, topic: str, id: [u8]) {
+    if r.cfg.trace_bytes == 0 { return }
+    let w = proto.Writer.new()
+    w.present_bytes(1, id)
+    w.present_string(2, topic)
+    trace_event(mut r, T_PUBLISH, w)
+}
+
+/// Works out the ID of a message that is refused before it has one.
+priv fn trace_reject(mut r: Router, h: u64, m: Message, id: [u8], why: str) {
+    if r.cfg.trace_bytes == 0 { return }
+    let w = proto.Writer.new()
+    if id.is_empty() { if !r.deferred_ids { w.present_bytes(1, id_of(r, m)) } } else { w.present_bytes(1, id) }
+    w.present_bytes(2, peer_bytes(r, h))
+    w.present_string(3, why)
+    w.present_string(4, m.topic)
+    trace_event(mut r, T_REJECT, w)
+}
+
+priv fn trace_duplicate(mut r: Router, h: u64, topic: str, id: [u8]) {
+    if r.cfg.trace_bytes == 0 { return }
+    let w = proto.Writer.new()
+    w.present_bytes(1, id)
+    w.present_bytes(2, peer_bytes(r, h))
+    w.present_string(3, topic)
+    trace_event(mut r, T_DUPLICATE, w)
+}
+
+priv fn trace_delivery(mut r: Router, h: u64, topic: str, id: [u8]) {
+    if r.cfg.trace_bytes == 0 { return }
+    let w = proto.Writer.new()
+    w.present_bytes(1, id)
+    w.present_string(2, topic)
+    w.present_bytes(3, peer_bytes(r, h))
+    trace_event(mut r, T_DELIVER, w)
+}
+
+/// A peer has come with that protocol, or gone.
+priv fn trace_stream(mut r: Router, peer: p2p.peer.PeerId, protocol: Option<Protocol>) {
+    if r.cfg.trace_bytes == 0 { return }
+    let w = proto.Writer.new()
+    w.present_bytes(1, peer.view_bytes())
+    if protocol is .Some(p) { w.present_string(2, p.name()) }
+    trace_event(mut r, if protocol.is_some() { T_OPENED } else { T_CLOSED }, w)
+}
+
+priv fn trace_topic(mut r: Router, topic: str, joined: bool) {
+    if r.cfg.trace_bytes == 0 { return }
+    let w = proto.Writer.new()
+    w.present_string(if joined { 1 } else { 2 }, topic)
+    trace_event(mut r, if joined { T_JOIN } else { T_LEAVE }, w)
+}
+
+priv fn trace_mesh(mut r: Router, h: u64, topic: str, grafted: bool) {
+    if r.cfg.trace_bytes == 0 { return }
+    let w = proto.Writer.new()
+    w.present_bytes(1, peer_bytes(r, h))
+    w.present_string(2, topic)
+    trace_event(mut r, if grafted { T_GRAFT } else { T_PRUNE }, w)
+}
+
+/// The RPCs in the queue of events from `from` on
+priv fn trace_sent(mut r: Router, from: u64) {
+    for k in from..r.events.len() {
+        if r.events.get(k) is .Some(.Send { peer, rpc }) {
+            let (who, raw) = (peer.clone(), rpc.clone())
+            trace_raw(mut r, T_SEND_RPC, who, raw)
+        }
+    }
+}
+
+/// An RPC that we made.
+priv fn trace_raw(mut r: Router, kind: u32, peer: p2p.peer.PeerId, rpc: [u8]) {
+    if r.cfg.trace_bytes == 0 { return }
+    let all: u64 = std.u64.MAX
+    let limits = Limits { rpc_bytes: all, subscriptions: all, messages: all, control: all, ids: all, iwant_ids: all, idontwant_ids: all, px_peers: all }
+    if (try decode_rpc(rpc, limits, true)) is .Ok(m) { trace_rpc(mut r, kind, peer, m) }
+}
+
+/// What was in an RPC, by the IDs of its messages.
+priv fn trace_rpc(mut r: Router, kind: u32, peer: p2p.peer.PeerId, m: Rpc) {
+    if r.cfg.trace_bytes == 0 { return }
+    let meta = proto.Writer.new()
+    for p in m.publish {
+        let x = proto.Writer.new()
+        if !r.deferred_ids { x.present_bytes(1, id_of(r, p)) }
+        x.present_string(2, p.topic)
+        meta.message(1, x.view_of())
+    }
+    for s in m.subscriptions {
+        let x = proto.Writer.new()
+        x.present_bool(1, s.subscribe)
+        x.present_string(2, s.topic)
+        meta.message(2, x.view_of())
+    }
+    let control = proto.Writer.new()
+    for x in m.ihave { control.message(1, encode_ihave(x.topic, x.ids)) }
+    if !m.iwant.is_empty() { control.message(2, encode_ids(m.iwant)) }
+    for x in m.graft { control.message(3, encode_graft(x)) }
+    for x in m.prune {
+        let y = proto.Writer.new()
+        y.present_string(1, x.topic)
+        for p in x.peers { y.present_bytes(2, p.id) }
+        control.message(4, y.view_of())
+    }
+    if !m.idontwant.is_empty() { control.message(5, encode_ids(m.idontwant)) }
+    if control.len() > 0 { meta.message(3, control.view_of()) }
+    let w = proto.Writer.new()
+    w.present_bytes(1, peer.view_bytes())
+    w.message(2, meta.view_of())
+    trace_event(mut r, kind, w)
+}

@@ -1,0 +1,130 @@
+/// Memory that is given back while connections last.
+namespace p2p.swarm
+
+priv fn count_of(n: Node, name: str) -> u64 needs { Quic } {
+    for (key, count) in n.counts() { if key == name { return count } }
+    0
+}
+
+/// Runs both nodes for a while, and reads what the second gets on `stream`. Answers how much that was.
+priv fn run_two(mut a: Node, mut wa: Watch, mut b: Node, mut wb: Watch, stream: StreamId, ms: u64) -> u64 needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error } {
+    let sum: u64 = 0
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..ms / 10 {
+        spin(mut a, mut wa)?
+        spin(mut b, mut wb)?
+        got.clear()
+        sum += b.read(stream, mut got, 1_000_000)?
+        std.sim.Env.advance_ns(10 * MS)
+    }
+    sum
+}
+
+test "a large question to the DHT takes no memory once it is answered, though its stream stays open" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let n: Node = kad_node(1, true)?
+        let peer: Node = sim_node(2, Limits {})?
+        let (wn, wp): (Watch, Watch) = (new_watch(), new_watch())
+        let at: p2p.multi.Multiaddr = n.listen(loopback()?)?
+        peer.dial_peer(n.peer_id(), [at])?
+        for _ in 0..20 {
+            spin(mut n, mut wn)?
+            spin(mut peer, mut wp)?
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        let s: StreamId = peer.open_stream(n.peer_id(), [KAD_TEST])?
+        // A ping, with a field of 3 MB that nobody knows
+        let ask: std.bytes.Bytes = std.bytes.Bytes.new()
+        for b in [8u8, 5, 0xfa, 1, 0xc0, 0x8d, 0xb7, 1] { ask.push_byte(b) }
+        ask.push_bytes([0u8 for _ in 0..3_000_000])
+        let framed: std.bytes.Bytes = std.bytes.Bytes.new()
+        p2p.multi.put_frame(mut framed, ask)
+        let _ = run_two(mut n, mut wn, mut peer, mut wp, s, 100)?
+        let (sent, got): (u64, u64) = (0, 0)
+        for _ in 0..500 {
+            if sent < framed.len() { sent += peer.write(s, framed.view_range(sent, framed.len()))? }
+            got += run_two(mut n, mut wn, mut peer, mut wp, s, 10)?
+        }
+        assert sent == framed.len() && got > 0 && count_of(n, "streams") > 0
+        assert count_of(n, "buffer_bytes") < 1_000_000
+        n.kill()
+        peer.kill()
+    }
+}
+
+test "a quiet connection gives back the buffers of what went before" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(2)
+        let (n, peer): (Node, Node) = (sim_node(1, Limits {})?, sim_node(2, Limits {})?)
+        let (wn, wp): (Watch, Watch) = (new_watch(), new_watch())
+        n.handle("/any/1")?
+        peer.dial_peer(n.peer_id(), [n.listen(loopback()?)?])?
+        for _ in 0..20 {
+            spin(mut n, mut wn)?
+            spin(mut peer, mut wp)?
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        let s: StreamId = peer.open_stream(n.peer_id(), ["/any/1"])?
+        let _ = run_two(mut n, mut wn, mut peer, mut wp, s, 100)?
+        let part: Vec<u8> = [7u8 for _ in 0..60_000]
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..40 {
+            let _ = peer.write(s, part)?
+            let _ = run_two(mut n, mut wn, mut peer, mut wp, s, 20)?
+            let _ = n.read(wn.streams[0], mut got, 1_000_000)?
+        }
+        assert got.len() > 1_000_000 && count_of(n, "buffer_bytes") > 100_000
+        let _ = run_two(mut n, mut wn, mut peer, mut wp, s, 60_000)?
+        // The stream is still there, and still good.
+        assert count_of(n, "streams") > 0 && count_of(n, "buffer_bytes") < 40_000 && count_of(peer, "buffer_bytes") < 40_000
+        let before: u64 = got.len()
+        let _ = peer.write(s, part)?
+        let _ = run_two(mut n, mut wn, mut peer, mut wp, s, 100)?
+        let _ = n.read(wn.streams[0], mut got, 1_000_000)?
+        assert got.len() > before
+        n.kill()
+        peer.kill()
+    }
+}
+
+/// Has a node with `limits` send two megabytes, and answers how large a buffer for sending its connection has kept.
+priv fn kept_after(limits: Limits) -> u64 needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let (n, peer): (Node, Node) = (sim_node(1, Limits {})?, sim_node(2, limits)?)
+    let (wn, wp): (Watch, Watch) = (new_watch(), new_watch())
+    n.handle("/any/1")?
+    peer.dial_peer(n.peer_id(), [n.listen(loopback()?)?])?
+    for _ in 0..20 {
+        spin(mut n, mut wn)?
+        spin(mut peer, mut wp)?
+        std.sim.Env.advance_ns(10 * MS)
+    }
+    let s: StreamId = peer.open_stream(n.peer_id(), ["/any/1"])?
+    let _ = run_two(mut n, mut wn, mut peer, mut wp, s, 100)?
+    let part: Vec<u8> = [7u8 for _ in 0..65_536]
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..60 {
+        let _ = peer.write(s, part)?
+        let _ = run_two(mut n, mut wn, mut peer, mut wp, s, 20)?
+        let _ = n.read(wn.streams[0], mut got, 1_000_000)?
+    }
+    assert got.len() > 2_000_000
+    let most: u64 = 0
+    for conn in peer.conns { most = std.num.max(most, std.num.max(conn.link.plain_tx.cap(), conn.link.tx.data.cap())) }
+    n.kill()
+    peer.kill()
+    most
+}
+
+test "a busy connection keeps its buffers for sending, unless all of them together could take much" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let much: u64 = kept_after(Limits {})?
+        assert much > KEEP_LITTLE && much <= KEEP_CAPACITY
+        assert kept_after(Limits { memory: 1_000_000 })? <= KEEP_LITTLE
+    }
+}

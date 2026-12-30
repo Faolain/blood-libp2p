@@ -1,0 +1,100 @@
+namespace p2p.metrics
+
+priv fn text(families: [Family], format: Format) -> str {
+    let out = std.bytes.Bytes.new()
+    encode(families, format, mut out)
+    out.to_str() ?? "?"
+}
+
+test "both formats, as Prometheus reads them" {
+    let c = counter("a_total", "Lines\nand \\ and \"")
+    c.count([("dir", "in\"\\\n"), ("x", "ü")], 3)
+    c.count([], 18446744073709551615)
+    let g = gauge("b_bytes", "B")
+    g.number([], 0.5)
+    let h = histogram("c_seconds", "C")
+    let s = Histogram.new([0.001, 0.5, 2.0])
+    for x in [0.0005f64, 0.001, 0.25, 9.0] { s.observe(x) }
+    h.spread([("k", "v")], s)
+    let all: Vec<Family> = [c, g, h]
+    let bucket: str = "c_seconds_bucket{k=\"v\",le="
+    let tail: str = "$bucket\"0.001\"} 2\n$bucket\"0.5\"} 3\n$bucket\"2.0\"} 3\n$bucket\"+Inf\"} 4\nc_seconds_sum{k=\"v\"} 9.2515\nc_seconds_count{k=\"v\"} 4\n"
+    let lines: str = "a_total{dir=\"in\\\"\\\\\\n\",x=\"ü\"} 3\na_total 18446744073709551615\n"
+    assert text(all, .Prometheus) == "# HELP a_total Lines\\nand \\\\ and \"\n# TYPE a_total counter\n$lines# HELP b_bytes B\n# TYPE b_bytes gauge\nb_bytes 0.5\n# HELP c_seconds C\n# TYPE c_seconds histogram\n$tail"
+    assert text(all, .OpenMetrics) == "# HELP a Lines\\nand \\\\ and \\\"\n# TYPE a counter\n$lines# HELP b_bytes B\n# TYPE b_bytes gauge\n# UNIT b_bytes bytes\nb_bytes 0.5\n# HELP c_seconds C\n# TYPE c_seconds histogram\n# UNIT c_seconds seconds\n$tail# EOF\n"
+}
+
+test "numbers of every size are written so that they read the same" {
+    for x in [0.0f64, 1.0, -1.5, 0.1, 1e-9, 1.0 / 3.0, 1e15, 123456789012345680.0, 1.7e300, 5e-324] {
+        assert std.num.parse_f64(number(x))? == x
+    }
+    let inf: f64 = 1e308 * 10.0
+    assert number(inf) == "+Inf" && number(0.0 - inf) == "-Inf" && number(inf - inf) == "NaN"
+}
+
+test "nothing that would spoil the whole text gets into it" {
+    let twice = gauge("a", "")
+    twice.count([("x", "1")], 1)
+    twice.count([("x", "1")], 2)
+    twice.count([("x", "2"), ("x", "3"), ("le", "4"), ("__y", "5"), ("a b", "6")], 3)
+    twice.spread([], Histogram.new([]))
+    let spread = histogram("b", "")
+    spread.count([], 1)
+    let less = counter("d_total", "")
+    less.number([], -1.0)
+    let bad: Vec<Family> = [twice, gauge("a", "again"), counter("c", ""), gauge("c_total", ""), gauge("1", ""), gauge("a\nb", ""), gauge("", ""), spread, gauge("b_count", ""), less]
+    assert text(bad, .Prometheus) == "# HELP a \n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 3\n# HELP b \n# TYPE b histogram\n# HELP d_total \n# TYPE d_total counter\n"
+}
+
+test "a histogram counts each value once, up to and with its bound" {
+    let h = Histogram.new([1.0, 1.0, 0.5, 2.0, 1e308 * 10.0])
+    let nan: f64 = 1e308 * 10.0 - 1e308 * 10.0
+    for x in [-1.0f64, 1.0, 1.5, 2.0, 3.0, nan] { h.observe(x) }
+    assert h.cumulative() == [(1.0, 2), (2.0, 4)] && h.total() == 5 && h.sum() == 6.5
+    assert exponential(1.0, 2.0, 4) == [1.0, 2.0, 4.0, 8.0]
+    let none = Histogram.new([])
+    none.observe(1.0)
+    assert none.total() == 1 && none.cumulative().is_empty()
+}
+
+test "the format follows the Accept header" {
+    let prometheus3: str = "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,application/openmetrics-text;version=0.0.1;q=0.5,text/plain;version=1.0.0;escaping=allow-utf-8;q=0.4,text/plain;version=0.0.4;q=0.3,*/*;q=0.2"
+    for a in [prometheus3, "Application/OpenMetrics-Text; version=1.0.0", "application/openmetrics-text"] { assert Format.for_accept(a) == .OpenMetrics }
+    for a in ["", "*/*", "text/plain", "text/html, */*;q=0.1", "application/openmetrics-text;version=0.0.1", "application/openmetrics-text;q=0.1,text/plain;q=0.2", "application/openmetrics-text;q=x", "application/openmetrics-text;q=-1", ";;,,;q=,"] {
+        assert Format.for_accept(a) == .Prometheus
+    }
+}
+
+test "a registry has as many series as it may, and the rest goes to one more" {
+    let r = Registry.new()
+    let asked = r.counter("app_requests_total", "Requests", ["route", "code"], 3)?
+    let open = r.gauge("app_open", "Open", [], 1)?
+    let time = r.histogram("app_seconds", "Time", ["route"], 2, [1.0])?
+    assert (try r.gauge("app_open", "", [], 1)) == .Err(.Taken)
+    for bad in ["", "9a", "a b", "a_total", "a-b"] { assert (try r.gauge(bad, "", [], 1)) == .Err(.BadName) }
+    assert (try r.counter("a", "", [], 1)) == .Err(.BadName) && (try r.gauge("a", "", ["x", "x"], 1)) == .Err(.BadName) && (try r.gauge("a", "", ["le"], 1)) == .Err(.BadName)
+    for i in 0..1000 {
+        r.add(asked, ["r$i", "200"], 2)
+        r.observe(time, ["r$i"], 0.5)
+    }
+    r.add(asked, ["r1", "200"], 1)
+    r.add(asked, ["r1"], 1)
+    r.set(open, [], 4.0)
+    r.add(open, [], 1)
+    r.set(asked, ["r1", "200"], 9.0)
+    r.observe(open, [], 1.0)
+    let all = r.gather()
+    assert all[0].samples.len() == 4 && all[2].samples.len() == 3
+    assert all[0].samples[1].value == .Count(3) && all[0].samples[3] == Sample { labels: [("route", "other"), ("code", "other")], value: .Count(1995) }
+    assert all[1].samples == [Sample { labels: [], value: .Number(5.0) }]
+    let long: str = ""
+    for _ in 0..300 { long.push("x") }
+    let one = r.counter("app_long_total", "", ["x"], 5)?
+    r.add(one, [long], 1)
+    assert r.gather()[3].samples[0].labels == [("x", "other")]
+    // Values with the same letters in other places are others.
+    let two = r.gauge("app_two", "", ["a", "b"], 5)?
+    r.set(two, ["a", "bc"], 1.0)
+    r.set(two, ["ab", "c"], 2.0)
+    assert r.gather()[4].samples.len() == 2
+}

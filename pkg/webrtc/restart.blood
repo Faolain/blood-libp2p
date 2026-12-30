@@ -1,0 +1,136 @@
+/// ICE restarts (RFC 8445 §9, RFC 8839 §4.4): a call gets a new path, with new names, passwords and candidates, while DTLS,
+/// SCTP and every stream go on. The old path stays in use until the new one is there, and after that nothing signed with
+/// the old passwords counts any more.
+///
+/// It takes a signaling stream like that of a call. libp2p has none for this: `/webrtc-signaling/0.0.1` ends with the
+/// call, and js-libp2p takes whatever comes on another one for a new connection. So this is for programs that know that
+/// their peer can do it.
+namespace p2p.webrtc
+
+/// How long nothing has come from the peer while it owes us an answer before we look into it.
+priv const DOUBT_AFTER: u64 = 1_000_000_000
+/// How long the peer may confirm nothing, although it answers our checks, until we say so. Firefox 162 stays with the first
+/// path that we chose, so it sends into the void if we move without a restart.
+priv const MUTE_AFTER: u64 = 5_000_000_000
+/// A peer may begin five restarts in a row and then one every thirty seconds. Each has us send checks to where it says.
+priv const RESTART_COST: u64 = 30_000_000_000
+priv const RESTART_BURST: u64 = 5 * RESTART_COST
+
+/// Begins a restart: a new signaling stream to the peer is open. `here` are our sockets and addresses by now. Move bytes
+/// between the stream and [[Endpoint.signal]] and [[Endpoint.signals]] until `Restarted` or `RestartFailed`. The other
+/// side uses [[Endpoint.take_restart]]. Fails with `Calling` if one is under way.
+pub fn Endpoint.restart(mut e: Endpoint, conn: u64, here: [p2p.ice.Base], now: u64) needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = call_slot(e, conn)?
+    if is_restarting(e, slot) { fail .Calling }
+    restart_begin(mut e, slot, here, true, now_ns)?
+    describe(mut e, slot, 1, .Either)
+    call_news(mut e, slot, now_ns)
+}
+
+/// Takes a restart: `peer` has opened a signaling stream for it. The connection below that stream must have proven who it
+/// is. If this fails, reset the stream.
+///
+/// If we have begun one at the same time, only that of the one with the greater ID goes on: this fails with `Calling`, or
+/// ours is over, without an event for it. The peer comes to the same end.
+pub fn Endpoint.take_restart(mut e: Endpoint, conn: u64, peer: p2p.peer.PeerId, here: [p2p.ice.Base], now: u64) needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = call_slot(e, conn)?
+    if e.links[slot].call[0].peer != peer { fail .NoCall }
+    if is_restarting(e, slot) {
+        // Once it has answered ours, it must have given that up if it comes with one of its own.
+        let ours = e.links[slot].call[0].talks[1].offered && !e.links[slot].call[0].talks[1].heard
+        if ours && std.bytes.cmp(e.key.peer_id().to_bytes(), peer.to_bytes()) == std.Ordering.Greater { fail .Calling }
+    }
+    let paid = std.num.max(e.links[slot].call[0].paid, now_ns)
+    if paid + RESTART_COST > now_ns + RESTART_BURST { fail .TooManyCalls }
+    e.links[slot].call[0].paid = paid + RESTART_COST
+    restart_end(mut e, slot)
+    restart_begin(mut e, slot, here, false, now_ns)?
+    call_news(mut e, slot, now_ns)
+}
+
+/// The names of a call's ICE session, ours and the peer's, which tell one call of two peers from another, and a restart
+/// that is over from one that is due. They are no secrets.
+pub fn Endpoint.names(e: Endpoint, conn: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let slot = e.slots.lookup(conn)?
+    if e.links[slot].call.is_empty() { return .None }
+    .Some((e.links[slot].call[0].talks[0].ice.ufrag(), e.links[slot].call[0].talks[0].ice.peer_ufrag()))
+}
+
+/// The slot of an open connection that began as a call.
+priv fn call_slot(e: Endpoint, conn: u64) -> u64 fails { Error } {
+    let slot = open_slot(e, conn)?
+    if e.links[slot].call.is_empty() { fail .NoCall }
+    slot
+}
+
+priv fn is_restarting(e: Endpoint, slot: u64) -> bool { !e.links[slot].call.is_empty() && e.links[slot].call[0].talks.len() > 1 }
+
+priv fn restart_begin(mut e: Endpoint, slot: u64, here: [p2p.ice.Base], offered: bool, now_ns: u64) fails { Error } {
+    if here.is_empty() { fail .NoAddress }
+    let ice = e.links[slot].call[0].talks[0].ice.restart(here, e.cfg.stun_servers, e.rng.next_seed(), now_ns)
+    e.calls.names.insert(ice.ufrag(), e.links[slot].id)
+    // What the call had left to say went with its stream.
+    e.links[slot].call[0].talks[0].tx.clear()
+    e.links[slot].call[0].talks.push(talk_new(move ice, here, offered, now_ns + e.cfg.call_timeout_ns))
+    lease_for(mut e, slot, now_ns)
+}
+
+/// Whether a description belongs to the connection that is up: the same certificate and the same part in DTLS, but
+/// another ICE session. Anything else would be a new connection (RFC 8842 §5.1).
+priv fn is_same_call(e: Endpoint, slot: u64, t: u64, d: Description) -> bool {
+    let call = e.links[slot].call[0]
+    // No handshake follows, so the part only tells whether an offer means this call. Firefox 162 answers `active` to every
+    // `actpass`, against RFC 8842 §5.3, and goes on in its old part.
+    let part = call.talks[t].offered || (if call.client { d.setup != Setup.Client } else { d.setup != Setup.Server })
+    let old = call.talks[0].ice.peer_ufrag()
+    part && d.mid == call.mid && d.certs.contains(e.links[slot].certs[0]) && !std.bytes.eq(std.bytes.of_str(d.ufrag), old)
+}
+
+/// Nothing gets through on the path in use. Tells it once for each silence.
+priv fn quiet(mut e: Endpoint, slot: u64) {
+    if !e.cfg.restarts || e.links[slot].stage != Stage.Open || is_restarting(e, slot) { return }
+    if e.links[slot].call[0].told == e.links[slot].spoke { return }
+    e.links[slot].call[0].told = e.links[slot].spoke
+    e.events.push_back(.Quiet { conn: e.links[slot].id })
+}
+
+/// The new ICE session has its path: it takes the place of the old one. False if that can't be.
+priv fn take_over(mut e: Endpoint, slot: u64, path: Path, now_ns: u64) -> bool needs { Native } {
+    if holder(e, path.remote) is .Some(other) && other != slot {
+        // WebRTC can't tell two connections apart there. The old path is still ours.
+        restart_failed(mut e, slot)
+        return false
+    }
+    let conn = e.links[slot].id
+    let .Ok(old) = (try e.links[slot].call[0].talks.remove(0)) else { return false }
+    let _ = e.calls.names.remove(old.ice.ufrag())
+    e.links[slot].call[0].talks[0].until = NEVER
+    // The silence is over, though we may hear it only with the next packet.
+    e.links[slot].call[0].told = e.links[slot].spoke
+    // DTLS may still come over the last path for a moment. For what was before, only the old session spoke.
+    let last = e.links[slot].path.remote
+    for a in e.links[slot].others.clone() {
+        if a != last && !e.links[slot].call[0].talks[0].ice.has_heard(a) { release_claim(mut e, slot, a) }
+    }
+    e.events.push_back(.Restarted { conn })
+    lease_soon(mut e, LEASE_CHOICE)
+    settle_on(mut e, slot, path, !old.ice.is_sound(now_ns), now_ns)
+    e.slots.lookup(conn) == .Some(slot)
+}
+
+/// Forgets a restart that isn't through.
+priv fn restart_end(mut e: Endpoint, slot: u64) {
+    if !is_restarting(e, slot) { return }
+    let .Ok(t) = (try e.links[slot].call[0].talks.pop()) else { return }
+    let _ = e.calls.names.remove(t.ice.ufrag())
+    e.links[slot].call[0].streams_at = NEVER
+    lease_soon(mut e, LEASE_REST)
+}
+
+priv fn restart_failed(mut e: Endpoint, slot: u64) {
+    if !is_restarting(e, slot) { return }
+    restart_end(mut e, slot)
+    e.events.push_back(.RestartFailed { conn: e.links[slot].id })
+}

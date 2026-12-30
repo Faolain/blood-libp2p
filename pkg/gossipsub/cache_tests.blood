@@ -1,0 +1,87 @@
+namespace p2p.gossipsub
+
+priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7; 16]) }
+
+test "table keeps the index right when a row is removed" {
+    let t: Table<str> = table_new()
+    let _ = table_add(mut t, 10, "a")
+    let _ = table_add(mut t, 11, "b")
+    let _ = table_add(mut t, 12, "c")
+    table_remove(mut t, 10)
+    table_remove(mut t, 99)
+    assert table_find(t, 10) == NONE
+    assert t.rows[table_find(t, 12)] == "c"
+    assert t.rows[table_find(t, 11)] == "b"
+}
+
+test "time cache expires, evicts and survives take then add" {
+    let c: TimeCache<u64> = cache_new(test_key(), 100, 3)
+    assert cache_add(mut c, [1], 1, 0)
+    assert !cache_add(mut c, [1], 9, 50)
+    assert cache_take(mut c, [1]) == .Some(1)
+    assert cache_add(mut c, [1], 2, 60)
+    cache_expire(mut c, 101)
+    assert cache_has(c, [1])
+    cache_expire(mut c, 161)
+    assert !cache_has(c, [1])
+    for i in 0u64..5 { let _ = cache_add(mut c, [i.to_u8()], i, 200) }
+    assert !cache_has(c, [1])
+    assert cache_has(c, [2]) && cache_has(c, [4])
+    assert c.order.len() == 3
+}
+
+// mcache.rs test_get_shift / test_empty_shift / test_remove_last_from_shift, adapted.
+priv fn gossip_of(c: MessageCache, topic: str) -> u64 { (mcache_gossip_ids(c).get_cloned(topic) ?? []).len() }
+
+test "message cache windows" {
+    let c = mcache_new(test_key(), 5, 3, 10_000)
+    for i in 0u8..10 { mcache_put(mut c, [i], "t", [i]) }
+    assert gossip_of(c, "t") == 10
+    assert gossip_of(c, "u") == 0
+    mcache_shift(mut c)
+    mcache_shift(mut c)
+    assert gossip_of(c, "t") == 10
+    mcache_shift(mut c)
+    assert gossip_of(c, "t") == 0
+    assert mcache_ask(mut c, [3], 1) == 1
+    assert mcache_ask(mut c, [3], 1) == 2
+    assert mcache_ask(mut c, [3], 2) == 1
+    mcache_shift(mut c)
+    assert c.map.len() == 10
+    mcache_shift(mut c)
+    assert c.map.len() == 0 && c.bytes == 0
+    assert mcache_ask(mut c, [3], 1) == 0
+}
+
+test "message cache stays inside its bytes" {
+    let c = mcache_new(test_key(), 5, 3, 2000)
+    for i in 0u8..20 {
+        mcache_put(mut c, [i], "t", [0u8; 30])
+        mcache_shift(mut c)
+        assert c.bytes <= 2000 && c.map.len() <= 3
+    }
+    assert c.map.contains([19])
+}
+
+test "tiny messages can't fill memory for free" {
+    let c = mcache_new(test_key(), 5, 3, 51_300)
+    for i in 0u64..1000 { mcache_put(mut c, [(i >> 8).to_u8(), (i & 255).to_u8()], "t", [1]) }
+    assert c.map.len() == 100 && c.windows.len() == 1
+}
+
+test "each topic gets its own messages to gossip about" {
+    let c = mcache_new(test_key(), 5, 3, 1_000_000)
+    for i in 0u8..200 {
+        mcache_put(mut c, [i], "t${i % 7}", [i])
+        if i % 50 == 0 { mcache_shift(mut c) }
+    }
+    let all = mcache_gossip_ids(c)
+    let total: u64 = 0
+    for t in all.keys_view() {
+        for id in all.get_cloned(t) ?? [] {
+            assert "t${id[0] % 7}" == t && id[0] > 50
+            total += 1
+        }
+    }
+    assert all.len() == 7 && total == 149
+}

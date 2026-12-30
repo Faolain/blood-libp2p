@@ -1,0 +1,235 @@
+namespace p2p.autotls
+
+/// A world and what came of it after `for_s` seconds
+priv fn try_with(trick: Trick, for_s: u64) -> (World, Run) fails { Error } {
+    let (m, w, r) = (manager(settings(), START_S)?, world(trick), run())
+    m.set_reachable(public(), m.now, m.unix_s)
+    go(mut m, mut w, mut r, for_s, false)
+    (w, r)
+}
+
+test "a certificate from the first request to the last, in the right order, and only for a node that others can reach" {
+    let (m, w, r) = (manager(settings(), START_S)?, world(.None), run())
+    go(mut m, mut w, mut r, 10_000, false)
+    // Behind a NAT, or with nothing but QUIC, or a certificate still to come, nothing goes out.
+    for a in ["/ip4/10.0.0.1/tcp/4001", "/ip6/64:ff9b::908:706/tcp/4001", "/ip4/9.8.7.6/udp/4001/quic-v1", "/ip4/9.8.7.6/tcp/443/tls/ws"] {
+        m.set_reachable(addrs([a.clone()]), m.now, m.unix_s)
+        go(mut m, mut w, mut r, 10_000, false)
+    }
+    assert w.log.is_empty() && r.events.is_empty() && r.saved is .None && m.certificate() is .None
+    m.set_reachable(public(), m.now, m.unix_s)
+    go(mut m, mut w, mut r, 60, true)
+    assert w.log == [
+        "GET broker.test/v1/health", "GET ca.test/dir", "GET ca.test/nonce", "POST ca.test/account", "POST ca.test/order", "POST ca.test/authz/1"
+        "POST broker.test/v1/_acme-challenge", "POST broker.test/v1/_acme-challenge", "POST ca.test/chall/1", "POST ca.test/authz/1", "POST ca.test/finalize/1", "POST ca.test/cert/1"
+    ]
+    assert r.events.len() == 1 && r.events[0].1 == "obtained ${90 * DAY}"
+    assert w.addrs == "[\"/ip4/9.8.7.6/tcp/4001\",\"/ip4/9.8.7.6/udp/4001/quic-v1\"]"
+    let .Some(c) = m.certificate() else { return }
+    // TLS takes it.
+    let own = tls.ServerIdentity.from_pem(c.chain(), c.key(), [])?
+    tls.ServerIdentity.wipe(move own)
+    let ours: Vec<p2p.multi.Multiaddr> = addrs(["/ip4/9.8.7.6/tcp/443/tls/ws", "/ip4/10.0.0.1/tcp/443/tls/ws"])
+    assert (if m.announced(ours[0]) is .Some(a) { a.to_text() } else { "" }) == "/ip4/9.8.7.6/tcp/443/tls/sni/9-8-7-6.${zone()}/ws"
+    assert m.announced(ours[1]) is .None
+}
+
+test "it is renewed after two thirds of its life with a new key and the same account, for years" {
+    let (m, w, r) = (manager(settings(), START_S)?, world(.None), run())
+    m.set_reachable(public(), m.now, m.unix_s)
+    go(mut m, mut w, mut r, 60, false)
+    let first: Vec<u8> = if m.certificate() is .Some(c) { c.key() } else { [] }
+    go(mut m, mut w, mut r, 400 * DAY, false)
+    assert r.events.len() == 7 && w.accounts.len() == 1
+    for i in 1..r.events.len() {
+        let gap: u64 = r.events[i].0 - r.events[i - 1].0
+        assert r.events[i].1.starts_with("renewed ") && gap <= 60 * DAY + 10 && gap >= 55 * DAY + 12 * 3600 - 10
+    }
+    assert first != (if m.certificate() is .Some(c) { c.key() } else { first.clone() })
+    // Short ones too, but never more often than every half minute.
+    w.life_s = 1
+    for _ in 0u64..1500 { if r.events.len() == 7 { go(mut m, mut w, mut r, 3600, false) } }
+    assert r.events.len() > 7
+    let before: u64 = w.log.len()
+    go(mut m, mut w, mut r, 300, false)
+    assert w.log.len() - before <= 11 * 10
+}
+
+test "what was saved is used again as far as it is good" {
+    let (w, r) = try_with(.None, 60)?
+    let .Some(s) = r.saved else { return }
+    let raw: Vec<u8> = s.to_bytes()
+    let asked: u64 = w.log.len()
+    let later = Run { now: 100, ..run() }
+    let m = manager(Config { saved: Saved.from_bytes(raw), ..settings() }, START_S + 100)?
+    assert m.certificate().is_some()
+    m.set_reachable(public(), m.now, m.unix_s)
+    go(mut m, mut w, mut later, 10 * DAY, false)
+    assert w.log.len() == asked && later.events.is_empty()
+    // It has run out in the meantime: a new one at once, with the old account
+    later.now = 100 * DAY
+    let m2 = manager(Config { saved: Saved.from_bytes(raw), ..settings() }, START_S + 100 * DAY)?
+    assert m2.certificate() is .None
+    m2.tick(1_000 + 100 * DAY * SECOND, START_S + 100 * DAY)
+    m2.set_reachable(public(), m2.now, m2.unix_s)
+    go(mut m2, mut w, mut later, 60, false)
+    assert later.events.len() == 1 && later.events[0].1.starts_with("obtained ") && w.accounts.len() == 1
+    // The authority has forgotten the account: another one
+    w.trick = .ForgotAccount
+    later.now = 200 * DAY
+    m2.tick(1_000 + 200 * DAY * SECOND, START_S + 200 * DAY)
+    go(mut m2, mut w, mut later, 200, false)
+    assert later.events[later.events.len() - 1].1.starts_with("obtained ") && w.accounts.len() == 2
+    // From another authority, or for another node
+    let other = manager(Config { saved: Saved.from_bytes(raw), ca: "https://ca2.test/dir", ..settings() }, START_S + 100)?
+    assert other.certificate() is .None && other.account.is_empty()
+    let foreign = Manager.new(Config { saved: Saved.from_bytes(raw), ..settings() }, broker_key(), [3; 32], 0, START_S + 100)?
+    assert foreign.certificate() is .None && !foreign.account.is_empty()
+    // Cut short anywhere it is refused, or only the account is left.
+    for n in 0..raw.len() { if Saved.from_bytes(raw[..n]) is .Some(x) { assert x.certificate is .None } }
+    raw.push(0)
+    assert Saved.from_bytes(raw) is .None
+}
+
+test "with the broker down the authority hears nothing, and the pauses grow to six hours" {
+    let (w, r) = try_with(.BrokerDown, 3 * DAY)?
+    assert !w.log.any({ l => l.contains("ca.test") }) && r.events[0].1.starts_with("Fault.NoAnswer")
+    let gaps: Vec<u64> = [r.events[i].0 - r.events[i - 1].0 for i in 1..r.events.len()]
+    for i in 0..gaps.len() {
+        let want: u64 = std.num.min(120 << std.num.min(i, 20), 21_600)
+        assert gaps[i] + 1 >= want - want / 10 && gaps[i] <= want + want / 10 + 1
+    }
+    assert gaps.len() >= 16
+    // It comes back, and the next try does it.
+    let (m, w2, r2) = (manager(settings(), START_S)?, world(.BrokerDown), run())
+    m.set_reachable(public(), m.now, m.unix_s)
+    go(mut m, mut w2, mut r2, 1000, false)
+    w2.trick = .None
+    go(mut m, mut w2, mut r2, 2000, false)
+    assert r2.events[r2.events.len() - 1].1.starts_with("obtained")
+}
+
+test "whatever goes wrong has its name" {
+    let cases: Vec<(Trick, str)> = [
+        (.BrokerRefuses, "status: 400")
+        (.NoDns, "NotInDns")
+        (.CaDown, "NoAnswer")
+        (.RateLimited, "status: 429, why: rateLimited")
+        (.BadNonce, "why: badNonce")
+        (.Invalid, "status: 0, why: dns")
+        (.Stuck, "NoAnswer")
+        (.WrongName, "BadCertificate")
+        (.WrongKey, "BadCertificate")
+        (.Old, "BadCertificate")
+        (.Abroad, "Broken")
+    ]
+    for c in cases {
+        let (w, r) = try_with(c.0, 600)?
+        assert !r.events.is_empty() && r.events[0].1.contains(c.1) && w.log.len() < 100
+        assert !r.events.any({ e => e.1.starts_with("obtained") })
+    }
+    // The authority said to come back in two hours.
+    let (_, r) = try_with(.RateLimited, 7100)?
+    assert r.events.len() == 1 && r.events[0].1.ends_with(" 7200")
+}
+
+test "a slow authority, one that forgets our nonces, and a broker that wants our proof first are no trouble" {
+    for t in [Trick.Slow, Trick.OddNonce, Trick.BrokerFirst] {
+        let (_, r) = try_with(t, 60)?
+        assert r.events.len() == 1 && r.events[0].1.starts_with("obtained")
+    }
+}
+
+test "a certificate that can't be renewed is used until it runs out, and then it is gone" {
+    let (m, w, r) = (manager(settings(), START_S)?, world(.None), run())
+    m.set_reachable(public(), m.now, m.unix_s)
+    go(mut m, mut w, mut r, 60, false)
+    w.trick = .CaDown
+    go(mut m, mut w, mut r, 89 * DAY, false)
+    assert m.certificate().is_some() && r.events.len() > 50
+    go(mut m, mut w, mut r, DAY, false)
+    assert m.certificate() is .None && r.events.any({ e => e.1 == "expired" })
+    w.trick = .None
+    go(mut m, mut w, mut r, DAY, false)
+    assert r.events[r.events.len() - 1].1 == "obtained ${90 * DAY}"
+}
+
+test "a node that is found to be reachable late has as long for its requests as any other" {
+    let (m, w, r) = (manager(settings(), START_S)?, world(.None), run())
+    // Nobody ticks a manager that has no deadline.
+    assert m.deadline() == std.u64.MAX
+    r.now = 5 * DAY
+    m.set_reachable(public(), 1_000 + r.now * SECOND, START_S + r.now)
+    assert m.deadline() == 1_000 + r.now * SECOND + CALL_NS
+    go(mut m, mut w, mut r, 60, false)
+    assert r.events.len() == 1 && r.events[0].1 == "obtained ${90 * DAY}"
+}
+
+test "a node that stops being reachable leaves the broker alone" {
+    let (m, w, r) = (manager(settings(), START_S)?, world(.None), run())
+    m.set_reachable(public(), m.now, m.unix_s)
+    for _ in 0..200 {
+        let .Some(e) = m.poll() else { break }
+        if e is .Fetch { id, host, port, request } {
+            if w.log.len() == 5 { m.set_reachable([], m.now, m.unix_s) }
+            m.answered(id, world_answer(mut w, host, port, request, START_S), true, m.now, START_S)
+        }
+    }
+    go(mut m, mut w, mut r, DAY, false)
+    assert w.log.len() == 6 && !w.log.any({ l => l.contains("_acme") }) && r.events.is_empty()
+    m.set_reachable(public(), m.now, m.unix_s)
+    go(mut m, mut w, mut r, 200, false)
+    assert r.events.len() == 1 && r.events[0].1.starts_with("obtained")
+}
+
+test "servers that say anything at all neither trap us nor get more than a few requests" {
+    let rng = p2p.multi.Prng.new([5; 32])
+    for round in 0..150 {
+        let (m, w) = (manager(settings(), START_S)?, world(if round % 2 == 0 { .None } else { .BrokerFirst }))
+        m.set_reachable(public(), m.now, m.unix_s)
+        w.strict = false
+        let victim: u64 = rng.below(13)
+        let asked: u64 = 0
+        for _ in 0..200 {
+            let .Some(e) = m.poll() else { break }
+            match move e {
+                .Fetch { id, host, port, request } => {
+                    let back: Vec<u8> = world_answer(mut w, host, port, request, START_S)
+                    if asked == victim { spoil(mut back, mut rng) }
+                    asked += 1
+                    m.answered(id, back, true, m.now, START_S)
+                }
+                .Ask { id, .. } => m.resolved(id, [std.bytes.of_str(w.answer)], m.now, START_S)
+                _ => {}
+            }
+            if asked > 40 { break }
+            m.tick(m.now + 2 * SECOND, START_S)
+        }
+        assert asked <= 40
+    }
+}
+
+/// Changes, cuts out or adds a few bytes.
+priv fn spoil(mut raw: Vec<u8>, mut rng: p2p.multi.Prng) {
+    for _ in 0..1 + rng.below(4) {
+        if raw.is_empty() { return }
+        let at: u64 = rng.below(raw.len())
+        match rng.below(4) {
+            0 => raw[at] = rng.below(256).to_u8()
+            1 => raw.truncate(at)
+            2 => raw[at] = std.bytes.of_str("\"{0\n")[rng.below(4)]
+            _ => { let _ = try raw.remove(at) }
+        }
+    }
+}
+
+test "settings that can't be right are refused, and nothing in them can break out of a header" {
+    assert (try manager(Config { ca: "http://ca.test/dir", ..settings() }, 0)).err() == .Some(.BadUrl)
+    for u in ["", "https://", "https://a b/", "https://me@ca.test/", "https://ca.test:0/", "https://[::1]/"] { assert (try manager(Config { broker: u.clone(), ..settings() }, 0)).err() == .Some(.BadUrl) }
+    for t in ["a\r\nb", "a\nb", "é"] {
+        assert (try manager(Config { token: t.clone(), ..settings() }, 0)).err() == .Some(.BadText)
+        assert (try manager(Config { agent: t.clone(), ..settings() }, 0)).err() == .Some(.BadText)
+        assert (try manager(Config { contact: t.clone(), ..settings() }, 0)).err() == .Some(.BadText)
+        assert (try manager(Config { domain: t.clone(), ..settings() }, 0)).err() == .Some(.BadText)
+    }
+}

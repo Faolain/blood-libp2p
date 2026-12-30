@@ -1,0 +1,101 @@
+/// Listening on every address: what others are told, and what happens when the addresses change.
+namespace p2p.swarm
+
+priv fn here_at(ip: str, prefix: u8, interface: u32) -> HostAddr {
+    HostAddr { ip: std.sys.IpAddr.parse(ip) ?? std.sys.SocketAddr.unspecified(0).ip(), prefix, interface }
+}
+
+/// Moves to another network when the simulated clock is at 100 s, and later the system won't say.
+priv layer Moving: SockCalls needs { std.sys.Clock } {
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 4001)) }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+    fn addresses() -> Option<Vec<HostAddr>> {
+        let s: u64 = std.sys.Clock.now() / 1_000_000_000
+        if s >= 200 { return .None }
+        let own: HostAddr = if s < 100 { here_at("192.168.7.5", 24, 2) } else { here_at("10.1.1.9", 8, 2) }
+        .Some([here_at("127.0.0.1", 8, 1), here_at("::1", 128, 1), own, here_at("fe80::1", 64, 2), here_at("2001:41d0::5", 64, 2)])
+    }
+}
+
+priv fn texts(addrs: Vec<p2p.multi.Multiaddr>) -> str {
+    let out: str = ""
+    for a in addrs { out = "$out ${a.to_text()}" }
+    out
+}
+
+test "a listener on every address names this machine's own, and tells its peers when they change" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { Moving } {
+            std.sim.Env.seed(1)
+            let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+            for i in 0..2 {
+                let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+                if i == 0 { n.serve_relay(p2p.proto.relay.Config { allow_private: true })? }
+                let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/${4000 + i}")?)?
+                w.at.push(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/${4000 + i}")?)
+                w.nodes.push(move n)
+                w.seen.push(new_watch())
+            }
+            w.nodes[0].listen(p2p.multi.Multiaddr.parse("/ip6/::/tcp/4000/ws")?)?
+            assert texts(w.nodes[1].addresses()) == " /ip4/192.168.7.5/tcp/4001 /ip4/127.0.0.1/tcp/4001"
+            assert texts(w.nodes[0].addresses()) == " /ip4/192.168.7.5/tcp/4000 /ip4/127.0.0.1/tcp/4000 /ip6/2001:41d0::5/tcp/4000/ws /ip6/::1/tcp/4000/ws"
+            w.join(1, 0)?
+            w.run(200)?
+            w.nodes[1].reserve(w.nodes[0].peer_id())?
+            w.run(200)?
+            let through: str = texts(w.nodes[1].addresses())
+            assert through.contains("/ip4/192.168.7.5/tcp/4000/p2p/") && !through.contains("0.0.0.0") && !through.contains("/ip6/::/")
+            assert w.nodes[0].conns[0].info is .Some(before) && before.certified && texts(before.listen_addrs).contains("/ip4/192.168.7.5/tcp/4001")
+            // Nothing happens while nothing changes.
+            assert w.count(0, "addresses changed") == 0
+            w.run(110_000)?
+            assert w.count(0, "addresses changed") == 1 && w.count(1, "addresses changed") == 1
+            assert texts(w.nodes[1].addresses()).starts_with(" /ip4/10.1.1.9/tcp/4001 /ip4/127.0.0.1/tcp/4001")
+            // So does the address through the relay, which has moved as well.
+            assert !texts(w.nodes[1].addresses()).contains("192.168.7.5") && texts(w.nodes[1].addresses()).contains("/ip4/10.1.1.9/tcp/4000/p2p/")
+            assert w.nodes[0].conns[0].info is .Some(after) && after.certified && !texts(after.listen_addrs).contains("192.168.7.5") && texts(after.listen_addrs).contains("/ip4/10.1.1.9/tcp/4001")
+            // Not knowing changes nothing.
+            w.run(100_000)?
+            assert w.count(1, "addresses changed") == 1 && texts(w.nodes[1].addresses()).starts_with(" /ip4/10.1.1.9/tcp/4001")
+        }
+    }
+}
+
+test "a machine with very many addresses names some of each worth" {
+    let all: Vec<HostAddr> = [here_at("127.0.0.1", 8, 1), here_at("fe80::7", 64, 1), here_at("0.0.0.0", 0, 1)]
+    for i in 0..200 { all.push(here_at("10.0.$i.1", 24, 2)) }
+    all.push(here_at("8.8.4.4", 24, 3))
+    all.push(here_at("8.8.4.4", 24, 4))
+    let some: Vec<HostAddr> = usable(all)
+    assert some.len() == MAX_HERE && some[0].ip.text() == "8.8.4.4" && some[1].ip.text() == "10.0.0.1"
+}
+
+test "the system's own list has loopback, and IPv4 and IPv6 listeners share a port" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let all: Vec<HostAddr> = SockCalls.addresses() ?? []
+        assert all.any { h => h.ip.text() == "127.0.0.1" && h.prefix == 8 && h.interface > 0 }
+        assert all.any { h => h.ip.text() == "::1" && h.prefix == 128 && h.interface > 0 }
+        let b: Node = test_node(2)?
+        let four: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/0")?)?
+        let port: u16 = four.port() ?? 0
+        let _ = b.listen(p2p.multi.Multiaddr.parse("/ip6/::/tcp/$port")?)?
+        assert !texts(b.addresses()).contains("0.0.0.0") && texts(b.addresses()).contains("/ip4/127.0.0.1/tcp/$port") && texts(b.addresses()).contains("/ip6/::1/tcp/$port")
+        for at in ["/ip4/127.0.0.1/tcp/$port", "/ip6/::1/tcp/$port"] {
+            let a: Node = test_node(1)?
+            a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse(at)?])?
+            let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+            assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 3 true", "identified blood-libp2p/0.1.0 3 false")?
+            assert a.conns[0].info is .Some(info) && texts(info.listen_addrs).contains("/ip4/127.0.0.1/tcp/$port") && !texts(info.listen_addrs).contains("0.0.0.0")
+            a.kill()
+        }
+        // The two families go to their own sockets.
+        assert b.conns.len() > 0
+        // An IPv6 port that has just been closed can be taken again.
+        b.kill()
+        let again: Node = test_node(3)?
+        let _ = again.listen(p2p.multi.Multiaddr.parse("/ip6/::/tcp/$port")?)?
+        again.kill()
+    }
+}

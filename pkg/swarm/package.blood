@@ -1,0 +1,33 @@
+/// `p2p.swarm`: the reactor. Sockets, timers, connection upgrades, dialing, and the services that
+/// run on streams.
+/// `.Fs` is only passed on to `tls`. The C calls are those that `std.sys.Net` lacks.
+Package {
+    name: "p2p.swarm"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Stdio, .Net, .Scheduler]
+    ffi: Ffi { symbols: ["getpeername", "getsockname", "setsockopt", "listen", "getifaddrs", "freeifaddrs", "if_nametoindex", "memcpy", "socket", "send", "recv", "close", "malloc", "free", "syscall"] }
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.mss" }
+        Dep { name: "p2p.yamux" }
+        Dep { name: "p2p.mplex" }
+        Dep { name: "p2p.plaintext", caps: [.Fs] }
+        Dep { name: "p2p.noise", caps: [.Fs] }
+        Dep { name: "p2p.tls", caps: [.Fs] }
+        Dep { name: "p2p.ws" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "p2p.pnet" }
+        Dep { name: "p2p.gossipsub", caps: [.Fs] }
+        Dep { name: "p2p.kad", caps: [.Fs] }
+        Dep { name: "p2p.proto", caps: [.Fs] }
+        Dep { name: "p2p.mdns", caps: [.Fs] }
+        Dep { name: "p2p.portmap", caps: [.Fs] }
+        Dep { name: "p2p.autotls", caps: [.Fs] }
+        Dep { name: "p2p.h1" }
+        Dep { name: "p2p.httpauth", caps: [.Fs] }
+        Dep { name: "p2p.http", caps: [.Fs] }
+        Dep { name: "p2p.metrics" }
+    ]
+}

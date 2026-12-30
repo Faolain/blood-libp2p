@@ -1,0 +1,720 @@
+namespace p2p.yamux
+
+priv fn frame(kind: u8, flags: u16, stream: u32, length: u32) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_header(mut b, Header { kind, flags, stream, length })
+    b
+}
+
+priv fn data_frame(flags: u16, stream: u32, body: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = frame(TYPE_DATA, flags, stream, body.len().to_u32())
+    b.push_bytes(body)
+    b
+}
+
+/// A config without pings, so that only the frames under test are sent.
+priv fn quiet() -> Config { Config { keepalive_ns: 0 } }
+
+priv fn listener(cfg: Config) -> Session { Session.new(.Listener, cfg) }
+
+/// Feeds bytes in and returns what the session sent back.
+priv fn feed(mut s: Session, bytes: [u8]) -> std.bytes.Bytes fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    s.receive(mut rx, mut tx)?
+    tx
+}
+
+/// The violation a frame causes. Also checks the go-away and that the session stays dead.
+priv fn violation(mut s: Session, bytes: [u8]) -> Option<Violation> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    let r: Result<(), Error> = try s.receive(mut rx, mut tx)
+    let away: std.bytes.Bytes = frame(TYPE_GO_AWAY, 0, 0, CODE_PROTOCOL)
+    if !std.bytes.ends_with(tx, away) || !s.dead || !rx.is_empty() { return .None }
+    let again: Result<(), Error> = try s.receive(mut rx, mut tx)
+    if !(again is .Err(.Dead)) { return .None }
+    if r is .Err(.Protocol(v)) { .Some(v) } else { .None }
+}
+
+test "headers match the js-libp2p codec vectors" {
+    // js-libp2p packages/stream-multiplexer-yamux/test/codec.spec.ts, encoded by codec.util.ts
+    assert std.bytes.eq(frame(TYPE_PING, FLAG_SYN, 0, 1), b"\x00\x02\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01")
+    assert std.bytes.eq(frame(TYPE_WINDOW, FLAG_SYN, 1, 1), b"\x00\x01\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01")
+    assert std.bytes.eq(frame(TYPE_GO_AWAY, 0, 0, 0), b"\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert std.bytes.eq(frame(TYPE_PING, FLAG_ACK, 0, 100), b"\x00\x02\x00\x02\x00\x00\x00\x00\x00\x00\x00\x64")
+    assert std.bytes.eq(frame(TYPE_WINDOW, 0, 99, 1000), b"\x00\x01\x00\x00\x00\x00\x00\x63\x00\x00\x03\xe8")
+    let top: std.bytes.Bytes = frame(TYPE_WINDOW, 0, 0xffff_ffff, 0xffff_ffff)
+    assert std.bytes.eq(top, b"\x00\x01\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff")
+    assert read_header(top)? == Header { kind: TYPE_WINDOW, flags: 0, stream: 0xffff_ffff, length: 0xffff_ffff }
+}
+
+test "header decoding refuses bad versions, types and lengths" {
+    let short: Result<Header, Error> = try read_header(b"\x00\x01\x00\x00\x00\x00\x00\x63\x00\x00\x03")
+    assert short is .Err(.Protocol(.Truncated))
+    let version: Result<Header, Error> = try read_header(b"\x01\x01\x00\x00\x00\x00\x00\x63\x00\x00\x03\x00")
+    assert version is .Err(.Protocol(.Version))
+    let kind: Result<Header, Error> = try read_header(b"\x00\x04\x00\x00\x00\x00\x00\x63\x00\x00\x03\x00")
+    assert kind is .Err(.Protocol(.FrameType))
+}
+
+test "a dialer uses odd IDs, a listener even ones, and SYN goes out first" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d: Session = Session.new(.Dialer, quiet())
+    assert d.open(mut tx)? == 1
+    assert d.open(mut tx)? == 3
+    let want: std.bytes.Bytes = frame(TYPE_WINDOW, FLAG_SYN, 1, 0)
+    want.push_bytes(frame(TYPE_WINDOW, FLAG_SYN, 3, 0))
+    assert std.bytes.eq(tx, want)
+    let l: Session = Session.new(.Listener, quiet())
+    assert l.open(mut tx)? == 2
+    assert l.open(mut tx)? == 4
+}
+
+test "a stream runs from open to freed" {
+    let d: Session = Session.new(.Dialer, quiet())
+    let l: Session = listener(quiet())
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let id: u32 = d.open(mut a)?
+    assert d.write(id, b"hello", mut a)? == 5
+    d.close_write(id, mut a)?
+    d.close_write(id, mut a)?
+    let late: Result<u64, Error> = try d.write(id, b"x", mut a)
+    assert late is .Err(.WriteClosed)
+    l.receive(mut a, mut b)?
+    assert l.poll() == .Some(.Opened(1))
+    assert l.poll() == .Some(.Readable(1))
+    assert l.poll() is .None
+    assert l.read(1, mut got, 2, mut b)? == 2
+    assert l.poll() == .Some(.Readable(1))
+    assert l.read(1, mut got, 100, mut b)? == 3
+    assert got.to_str()? == "hello"
+    assert l.poll() == .Some(.RemoteClosed(1))
+    assert l.stream_count() == 1
+    assert l.write(1, b"bye", mut b)? == 3
+    l.close_write(1, mut b)?
+    assert l.stream_count() == 0
+    d.receive(mut b, mut a)?
+    assert d.poll() == .Some(.Readable(1))
+    got.clear()
+    assert d.read(1, mut got, 100, mut a)? == 3
+    assert d.poll() == .Some(.RemoteClosed(1))
+    assert d.stream_count() == 0
+    let gone: Result<u64, Error> = try d.read(1, mut got, 1, mut a)
+    assert gone is .Err(.NoStream)
+    assert a.is_empty()
+    // The ID isn't handed out again.
+    assert d.open(mut a)? == 3
+}
+
+test "the ACK rides on the first frame of an accepted stream" {
+    let s: Session = listener(quiet())
+    assert feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 1, 0))?.is_empty()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.write(1, b"ab", mut tx)?
+    s.write(1, b"cd", mut tx)?
+    let want: std.bytes.Bytes = data_frame(FLAG_ACK, 1, b"ab")
+    want.push_bytes(data_frame(0, 1, b"cd"))
+    assert std.bytes.eq(tx, want)
+    feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 3, 0))?
+    tx.clear()
+    s.accept(3, mut tx)?
+    s.accept(3, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, FLAG_ACK, 3, 0))
+    feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 5, 0))?
+    tx.clear()
+    s.close_write(5, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, FLAG_ACK | FLAG_FIN, 5, 0))
+}
+
+test "credit comes back only when the application reads" {
+    let s: Session = listener(quiet())
+    let body: Vec<u8> = Vec.zeroed_u8(262_144)
+    let sent: std.bytes.Bytes = feed(mut s, data_frame(FLAG_SYN, 1, body))?
+    assert sent.is_empty()
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.accept(1, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, FLAG_ACK, 1, 0))
+    tx.clear()
+    s.read(1, mut into, 131_071, mut tx)?
+    assert tx.is_empty()
+    s.read(1, mut into, 1, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, 0, 1, 131_072))
+    assert violation(mut s, frame(TYPE_DATA, 0, 1, 131_073)) == .Some(.WindowExceeded)
+}
+
+test "exactly the window is accepted and one byte more is a protocol error" {
+    let s: Session = listener(quiet())
+    feed(mut s, frame(TYPE_DATA, FLAG_SYN, 1, 262_144))?
+    let t: Session = listener(quiet())
+    assert violation(mut t, frame(TYPE_DATA, FLAG_SYN, 1, 262_145)) == .Some(.WindowExceeded)
+    // js-libp2p test/muxer.spec.ts "should abort when a data frame exceeds the max stream window"
+    let u: Session = listener(quiet())
+    assert violation(mut u, frame(TYPE_DATA, FLAG_SYN, 1, 0xffff_ffff)) == .Some(.WindowExceeded)
+}
+
+test "protocol violations end the session" {
+    let v: Session = listener(quiet())
+    assert violation(mut v, b"\x01\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00") == .Some(.Version)
+    let k: Session = listener(quiet())
+    assert violation(mut k, frame(9, 0, 0, 0)) == .Some(.FrameType)
+    let zero: Session = listener(quiet())
+    assert violation(mut zero, frame(TYPE_DATA, 0, 0, 0)) == .Some(.StreamId)
+    let even: Session = listener(quiet())
+    assert violation(mut even, frame(TYPE_WINDOW, FLAG_SYN, 2, 0)) == .Some(.StreamId)
+    let odd: Session = Session.new(.Dialer, quiet())
+    assert violation(mut odd, frame(TYPE_WINDOW, FLAG_SYN, 1, 0)) == .Some(.StreamId)
+    let twice: Session = listener(quiet())
+    feed(mut twice, frame(TYPE_WINDOW, FLAG_SYN, 1, 0))?
+    assert violation(mut twice, frame(TYPE_WINDOW, FLAG_SYN, 1, 0)) == .Some(.DuplicateStream)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let open: Result<u32, Error> = try twice.open(mut tx)
+    assert open is .Err(.Dead)
+}
+
+test "frames for unknown and reset streams are ignored" {
+    let s: Session = listener(quiet())
+    let wire: std.bytes.Bytes = data_frame(0, 7, b"stray body")
+    wire.push_bytes(frame(TYPE_WINDOW, 0, 7, 50))
+    wire.push_bytes(frame(TYPE_WINDOW, FLAG_FIN, 7, 0))
+    wire.push_bytes(frame(TYPE_WINDOW, FLAG_RST, 7, 0))
+    // rust-yamux checks RST before SYN, so this opens nothing.
+    wire.push_bytes(data_frame(FLAG_SYN | FLAG_RST, 9, b"zz"))
+    wire.push_bytes(frame(TYPE_WINDOW, FLAG_SYN, 1, 0))
+    assert feed(mut s, wire)?.is_empty()
+    assert s.poll() == .Some(.Opened(1))
+    assert s.poll() is .None
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.reset_with(1, 42, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, FLAG_RST, 1, 42))
+    assert feed(mut s, data_frame(FLAG_FIN, 1, b"late"))?.is_empty()
+    assert s.poll() is .None
+    assert s.stream_count() == 0
+}
+
+test "a stream reset in the middle of a data frame discards the rest of it" {
+    let s: Session = listener(quiet())
+    let wire: std.bytes.Bytes = data_frame(FLAG_SYN, 1, b"abcdefgh")
+    wire.push_bytes(data_frame(FLAG_SYN, 3, b"next"))
+    feed(mut s, wire.view_range(0, 15))?
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.reset(1, mut tx)?
+    feed(mut s, wire.view_range(15, wire.len()))?
+    assert s.poll() == .Some(.Opened(3))
+    assert s.poll() == .Some(.Readable(3))
+    assert s.poll() is .None
+    assert s.readable(3) == 4
+}
+
+test "a remote reset frees the stream and carries its code" {
+    let s: Session = Session.new(.Dialer, quiet())
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let id: u32 = s.open(mut tx)?
+    feed(mut s, data_frame(FLAG_ACK, id, b"unread"))?
+    feed(mut s, frame(TYPE_WINDOW, FLAG_RST, id, 7))?
+    // The stale Readable is dropped.
+    assert s.poll() == .Some(.Reset(1))
+    assert s.reset_code() == 7
+    assert s.poll() is .None
+    assert s.stream_count() == 0
+}
+
+test "streams opened and reset before poll are never reported" {
+    let s: Session = listener(quiet())
+    for round in 0u32..500 {
+        let id: u32 = round * 2 + 1
+        let wire: std.bytes.Bytes = data_frame(FLAG_SYN | FLAG_FIN, id, b"")
+        wire.push_bytes(frame(TYPE_WINDOW, FLAG_RST, id, 0))
+        feed(mut s, wire)?
+    }
+    assert s.poll() is .None
+    assert s.stream_count() == 0
+    assert s.slots.len() == 1
+}
+
+test "a peer may reuse the ID of a stream that has gone" {
+    // go-yamux and rust-yamux only refuse a SYN for a live stream.
+    let s: Session = listener(quiet())
+    feed(mut s, data_frame(FLAG_SYN, 1, b"old"))?
+    assert s.poll() == .Some(.Opened(1))
+    feed(mut s, frame(TYPE_WINDOW, FLAG_RST, 1, 0))?
+    feed(mut s, data_frame(FLAG_SYN | FLAG_FIN, 1, b"new"))?
+    assert s.poll() == .Some(.Reset(1))
+    assert s.poll() == .Some(.Opened(1))
+    assert s.poll() == .Some(.Readable(1))
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.read(1, mut into, 10, mut tx)?
+    assert into.to_str()? == "new"
+    assert s.poll() == .Some(.RemoteClosed(1))
+}
+
+test "a reset fails later calls on that stream only" {
+    let s: Session = Session.new(.Dialer, quiet())
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.open(mut tx)?
+    s.open(mut tx)?
+    s.reset(1, mut tx)?
+    let w: Result<u64, Error> = try s.write(1, b"x", mut tx)
+    assert w is .Err(.NoStream)
+    assert s.write(3, b"x", mut tx)? == 1
+}
+
+test "writing stops at the send window and resumes on an update" {
+    let cfg: Config = Config { max_frame: 100_000, ..quiet() }
+    let s: Session = Session.new(.Dialer, cfg)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.open(mut tx)?
+    tx.clear()
+    let body: Vec<u8> = Vec.zeroed_u8(300_000)
+    assert s.write(1, body, mut tx)? == 262_144
+    assert tx.len() == 262_144 + 3 * HEADER_LEN
+    assert s.write(1, b"x", mut tx)? == 0
+    assert s.writable(1) == 0
+    feed(mut s, frame(TYPE_WINDOW, 0, 1, 0))?
+    assert s.poll() is .None
+    feed(mut s, frame(TYPE_WINDOW, FLAG_ACK, 1, 10))?
+    assert s.poll() == .Some(.Writable(1))
+    assert s.write(1, body, mut tx)? == 10
+}
+
+test "huge window updates don't overflow" {
+    let s: Session = Session.new(.Dialer, quiet())
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.open(mut tx)?
+    s.slots[0].send_window = MAX_SEND_WINDOW - 5
+    for _ in 0u64..10 { feed(mut s, frame(TYPE_WINDOW, 0, 1, 0xffff_ffff))? }
+    assert s.writable(1) == MAX_SEND_WINDOW
+}
+
+test "at most 256 of our streams wait for an ACK" {
+    let s: Session = Session.new(.Dialer, Config { peer_max_streams: 0, ..quiet() })
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..256 { s.open(mut tx)? }
+    let full: Result<u32, Error> = try s.open(mut tx)
+    assert full is .Err(.AckBacklog)
+    assert !s.can_open()
+    feed(mut s, frame(TYPE_WINDOW, FLAG_ACK, 5, 0))?
+    feed(mut s, frame(TYPE_WINDOW, FLAG_ACK, 5, 0))?
+    assert s.open(mut tx)? == 513
+    let again: Result<u32, Error> = try s.open(mut tx)
+    assert again is .Err(.AckBacklog)
+    s.reset(1, mut tx)?
+    assert s.open(mut tx)? == 515
+}
+
+test "inbound streams past the unacknowledged limit are reset" {
+    let s: Session = listener(quiet())
+    for i in 0u32..256 { assert feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, i * 2 + 1, 0))?.is_empty() }
+    // The refused stream's body is skipped too.
+    let extra: std.bytes.Bytes = data_frame(FLAG_SYN, 1001, b"body")
+    assert std.bytes.eq(feed(mut s, extra)?, frame(TYPE_WINDOW, FLAG_RST, 1001, 0))
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.accept(1, mut tx)?
+    assert feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 1003, 0))?.is_empty()
+    assert s.stream_count() == 257
+}
+
+test "stream and window limits hold in both directions" {
+    let s: Session = listener(Config { max_inbound: 1, max_outbound: 1, ..quiet() })
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 1, 0))?
+    assert std.bytes.eq(feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 3, 0))?, frame(TYPE_WINDOW, FLAG_RST, 3, 0))
+    s.open(mut tx)?
+    let full: Result<u32, Error> = try s.open(mut tx)
+    assert full is .Err(.TooManyStreams)
+    let t: Session = listener(Config { max_total_window: 600_000, ..quiet() })
+    feed(mut t, frame(TYPE_WINDOW, FLAG_SYN, 1, 0))?
+    t.open(mut tx)?
+    let broke: Result<u32, Error> = try t.open(mut tx)
+    assert broke is .Err(.TooManyStreams)
+    assert feed(mut t, frame(TYPE_WINDOW, FLAG_SYN, 3, 0))?.len() == HEADER_LEN
+    t.reset(1, mut tx)?
+    assert feed(mut t, frame(TYPE_WINDOW, FLAG_SYN, 3, 0))?.is_empty()
+}
+
+test "running out of stream IDs is an error, not a wrap" {
+    let s: Session = Session.new(.Dialer, quiet())
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.next_id = 0xffff_fffd
+    assert s.open(mut tx)? == 0xffff_fffd
+    assert s.open(mut tx)? == 0xffff_ffff
+    let out: Result<u32, Error> = try s.open(mut tx)
+    assert out is .Err(.IdsExhausted)
+    let l: Session = listener(quiet())
+    l.next_id = 0xffff_fffe
+    assert l.open(mut tx)? == 0xffff_fffe
+    let none: Result<u32, Error> = try l.open(mut tx)
+    assert none is .Err(.IdsExhausted)
+}
+
+test "pings are answered and stray pongs ignored" {
+    let s: Session = listener(quiet())
+    assert std.bytes.eq(feed(mut s, frame(TYPE_PING, FLAG_SYN, 0, 0xdead_beef))?, frame(TYPE_PING, FLAG_ACK, 0, 0xdead_beef))
+    assert feed(mut s, frame(TYPE_PING, FLAG_ACK, 0, 3))?.is_empty()
+    assert feed(mut s, frame(TYPE_PING, 0, 0, 3))?.is_empty()
+}
+
+test "keepalive pings measure the round trip and time out" {
+    let s: Session = Session.new(.Dialer, Config { keepalive_ns: 100, ping_timeout_ns: 50 })
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert s.deadline() == .Some(0)
+    s.tick(1000, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_PING, FLAG_SYN, 0, 1))
+    assert s.deadline() == .Some(1050)
+    s.tick(1020, mut tx)?
+    feed(mut s, frame(TYPE_PING, FLAG_ACK, 0, 1))?
+    assert s.rtt == 20
+    assert s.deadline() == .Some(1100)
+    tx.clear()
+    s.tick(1099, mut tx)?
+    assert tx.is_empty()
+    s.tick(1100, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_PING, FLAG_SYN, 0, 2))
+    // An answer to an earlier ping doesn't count.
+    feed(mut s, frame(TYPE_PING, FLAG_ACK, 0, 1))?
+    s.tick(1149, mut tx)?
+    tx.clear()
+    let late: Result<(), Error> = try s.tick(1150, mut tx)
+    assert late is .Err(.PingTimeout)
+    assert std.bytes.eq(tx, frame(TYPE_GO_AWAY, 0, 0, CODE_INTERNAL))
+    assert s.dead
+    assert s.deadline() is .None
+}
+
+test "go-away stops new streams but not old ones" {
+    let s: Session = listener(quiet())
+    feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 1, 0))?
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.go_away(CODE_NORMAL, mut tx)
+    s.go_away(CODE_NORMAL, mut tx)
+    assert std.bytes.eq(tx, frame(TYPE_GO_AWAY, 0, 0, 0))
+    let open: Result<u32, Error> = try s.open(mut tx)
+    assert open is .Err(.GoingAway)
+    assert std.bytes.eq(feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 3, 0))?, frame(TYPE_WINDOW, FLAG_RST, 3, 0))
+    feed(mut s, data_frame(0, 1, b"still here"))?
+    assert s.readable(1) == 10
+    let r: Session = Session.new(.Dialer, quiet())
+    r.open(mut tx)?
+    feed(mut r, frame(TYPE_GO_AWAY, 0, 0, CODE_INTERNAL))?
+    assert r.poll() == .Some(.GoAway(2))
+    let refused: Result<u32, Error> = try r.open(mut tx)
+    assert refused is .Err(.GoingAway)
+    assert r.write(1, b"x", mut tx)? == 1
+}
+
+test "a fast reader's window doubles up to the limits" {
+    let cfg: Config = Config { max_window: 1_000_000, max_total_window: 1_100_000, keepalive_ns: 1_000_000 }
+    let s: Session = listener(cfg)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let body: Vec<u8> = Vec.zeroed_u8(131_072)
+    s.tick(1000, mut tx)?
+    s.tick(2000, mut tx)?
+    feed(mut s, frame(TYPE_PING, FLAG_ACK, 0, 1))?
+    feed(mut s, data_frame(FLAG_SYN, 1, body))?
+    feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 3, 0))?
+    s.accept(1, mut tx)?
+    tx.clear()
+    s.tick(5999, mut tx)?
+    s.read(1, mut into, 131_072, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, 0, 1, 393_216))
+    // Slower than four round trips: the window is topped up but doesn't grow.
+    feed(mut s, data_frame(0, 1, body))?
+    feed(mut s, data_frame(0, 1, body))?
+    s.tick(9999, mut tx)?
+    tx.clear()
+    s.read(1, mut into, 262_144, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, 0, 1, 262_144))
+    // Growth stops at the session's budget: 1_100_000 less the 262_144 of stream 3.
+    feed(mut s, data_frame(0, 1, body))?
+    feed(mut s, data_frame(0, 1, body))?
+    tx.clear()
+    s.read(1, mut into, 262_144, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, 0, 1, 262_144 + 837_856 - 524_288))
+    assert s.total_window == 1_100_000
+}
+
+test "a larger starting window is announced with SYN and ACK" {
+    let cfg: Config = Config { initial_window: 300_000, ..quiet() }
+    let d: Session = Session.new(.Dialer, cfg)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.open(mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, FLAG_SYN, 1, 37_856))
+    let l: Session = listener(cfg)
+    l.receive(mut tx, mut std.bytes.Bytes.new())?
+    assert l.writable(1) == 300_000
+    l.write(1, b"x", mut tx)?
+    let want: std.bytes.Bytes = frame(TYPE_WINDOW, FLAG_ACK, 1, 37_856)
+    want.push_bytes(data_frame(0, 1, b"x"))
+    assert std.bytes.eq(tx, want)
+}
+
+test "nothing changes when the input is split at any byte" {
+    let wire: std.bytes.Bytes = data_frame(FLAG_SYN, 1, b"alpha")
+    wire.push_bytes(frame(TYPE_PING, FLAG_SYN, 0, 9))
+    wire.push_bytes(data_frame(FLAG_SYN, 3, b""))
+    wire.push_bytes(data_frame(FLAG_FIN, 1, b"beta"))
+    wire.push_bytes(frame(TYPE_WINDOW, FLAG_RST, 3, 0))
+    wire.push_bytes(frame(TYPE_GO_AWAY, 0, 0, 0))
+    for cut in 0u64..=wire.len() {
+        let s: Session = listener(quiet())
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        rx.push_bytes(wire.view_range(0, cut))
+        s.receive(mut rx, mut tx)?
+        assert rx.len() < HEADER_LEN
+        rx.push_bytes(wire.view_range(cut, wire.len()))
+        s.receive(mut rx, mut tx)?
+        assert rx.is_empty()
+        assert std.bytes.eq(tx, frame(TYPE_PING, FLAG_ACK, 0, 9))
+        assert s.poll() == .Some(.Opened(1))
+        assert s.poll() == .Some(.Readable(1))
+        assert s.poll() == .Some(.GoAway(0))
+        assert s.poll() is .None
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        s.read(1, mut into, 100, mut tx)?
+        assert into.to_str()? == "alphabeta"
+        assert s.poll() == .Some(.RemoteClosed(1))
+    }
+}
+
+test "a read in the middle of a data frame grants no byte twice" {
+    let s: Session = listener(quiet())
+    let body: Vec<u8> = Vec.zeroed_u8(200_000)
+    let wire: std.bytes.Bytes = data_frame(FLAG_SYN, 1, body)
+    feed(mut s, wire.view_range(0, HEADER_LEN + 131_072))?
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.read(1, mut into, 131_072, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_WINDOW, FLAG_ACK, 1, 131_072))
+    feed(mut s, wire.view_range(HEADER_LEN + 131_072, wire.len()))?
+    assert violation(mut s, frame(TYPE_DATA, 0, 1, 193_217)) == .Some(.WindowExceeded)
+}
+
+test "data after FIN is kept until the end was reported, then dropped" {
+    // An ordinary go peer can send this: Stream.write checks the state (go-yamux stream.go:149-164)
+    // and queues its frame later (185), so a CloseWrite from another goroutine can get in between.
+    let s: Session = listener(quiet())
+    feed(mut s, data_frame(FLAG_SYN | FLAG_FIN, 1, b"one"))?
+    feed(mut s, data_frame(0, 1, b"two"))?
+    assert s.poll() == .Some(.Opened(1))
+    assert s.poll() == .Some(.Readable(1))
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.read(1, mut into, 100, mut tx)?
+    assert into.to_str()? == "onetwo"
+    assert s.poll() == .Some(.RemoteClosed(1))
+    feed(mut s, data_frame(FLAG_FIN, 1, b"three"))?
+    assert s.poll() is .None
+    assert s.readable(1) == 0
+    // It still counts against the window.
+    assert violation(mut s, frame(TYPE_DATA, 0, 1, 262_144)) == .Some(.WindowExceeded)
+}
+
+test "the end waits for a late data frame that is half read" {
+    let s: Session = listener(quiet())
+    feed(mut s, data_frame(FLAG_SYN | FLAG_FIN, 1, b"a"))?
+    let late: std.bytes.Bytes = data_frame(0, 1, b"bcd")
+    feed(mut s, late.view_range(0, HEADER_LEN + 1))?
+    assert s.poll() == .Some(.Opened(1))
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.close_write(1, mut tx)?
+    s.read(1, mut into, 100, mut tx)?
+    assert s.poll() is .None
+    feed(mut s, late.view_range(HEADER_LEN + 1, late.len()))?
+    assert s.poll() == .Some(.Readable(1))
+    s.read(1, mut into, 100, mut tx)?
+    assert into.to_str()? == "abcd"
+    assert s.poll() == .Some(.RemoteClosed(1))
+    assert s.stream_count() == 0
+}
+
+test "data before a FIN survives the reset that follows it" {
+    // go-yamux stream.go:439 leaves a half-closed read side alone; rust-yamux stream.rs:348-368
+    // hands out buffered data before it reports the reset.
+    let wire: std.bytes.Bytes = data_frame(FLAG_SYN | FLAG_FIN, 1, b"answer")
+    wire.push_bytes(frame(TYPE_WINDOW, FLAG_RST, 1, 5))
+    for ours_open in 0u64..2 {
+        let s: Session = listener(quiet())
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        if ours_open == 0 {
+            feed(mut s, wire.view_range(0, 18))?
+            s.close_write(1, mut tx)?
+            feed(mut s, wire.view_range(18, wire.len()))?
+        } else {
+            feed(mut s, wire)?
+        }
+        assert s.poll() == .Some(.Opened(1))
+        assert s.poll() == .Some(.Readable(1))
+        assert s.poll() is .None
+        let w: Result<u64, Error> = try s.write(1, b"x", mut tx)
+        assert w is .Err(.WriteClosed)
+        s.read(1, mut into, 3, mut tx)?
+        s.read(1, mut into, 100, mut tx)?
+        assert into.to_str()? == "answer"
+        // The stale Readable of the partial read is skipped.
+        assert s.poll() == .Some(.RemoteClosed(1))
+        if ours_open == 1 {
+            assert s.poll() == .Some(.Reset(1))
+            assert s.reset_code() == 5
+        }
+        assert s.poll() is .None
+        assert s.stream_count() == 0 && s.total_window == 0 && s.unacked_in == 0
+    }
+}
+
+test "a stream closed before its ACK frees its place in the backlog" {
+    // go-yamux session_test.go TestCloseBeforeAck
+    let cfg: Config = Config { ack_backlog: 8, ..quiet() }
+    let d: Session = Session.new(.Dialer, cfg)
+    let l: Session = listener(cfg)
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..8 {
+        let id: u32 = d.open(mut a)?
+        d.close_write(id, mut a)?
+    }
+    assert !d.can_open()
+    l.receive(mut a, mut b)?
+    while l.poll() is .Some(e) {
+        if e is .Opened(id) { l.close_write(id, mut b)? }
+    }
+    d.receive(mut b, mut a)?
+    assert d.can_open() && d.stream_count() == 0 && l.stream_count() == 0
+    assert d.open(mut a)? == 17
+}
+
+test "a refused stream is reset and a freed place can be used again" {
+    // go-yamux session_test.go TestMaxIncomingStreams
+    let d: Session = Session.new(.Dialer, quiet())
+    let l: Session = listener(Config { max_inbound: 5, ..quiet() })
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..6 { d.open(mut a)? }
+    l.receive(mut a, mut b)?
+    d.receive(mut b, mut a)?
+    assert d.poll() == .Some(.Reset(11))
+    l.reset(1, mut b)?
+    d.receive(mut b, mut a)?
+    assert d.poll() == .Some(.Reset(1))
+    d.open(mut a)?
+    l.receive(mut a, mut b)?
+    assert b.is_empty() && l.stream_count() == 5
+}
+
+test "a default rust-yamux peer never sees more than its 512 streams" (seed: u64) {
+    // rust-yamux counts every stream it knows, both ways (connection.rs:669,771), and refuses to open
+    // its own past 512 (496) or with 256 unacknowledged (501). `rust` below follows those rules;
+    // its streams stay in the pipe for a while, so `ours` often doesn't know about them.
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let ours: Session = Session.new(.Dialer, quiet())
+    let rust: Session = listener(Config { peer_max_streams: 0, ..quiet() })
+    let to_rust: std.bytes.Bytes = std.bytes.Bytes.new()
+    let to_ours: std.bytes.Bytes = std.bytes.Bytes.new()
+    let most: u64 = 0
+    for _ in 0u64..3000 {
+        if rng.below(2) == 0 && ours.can_open() { ours.open(mut to_rust)? }
+        if rng.below(3) > 0 && rust.stream_count() < 512 && rust.can_open() { rust.open(mut to_ours)? }
+        if rng.below(20) == 0 { rust.receive(mut to_rust, mut to_ours)? }
+        if rng.below(100) == 0 { ours.receive(mut to_ours, mut to_rust)? }
+        while ours.poll() is .Some(e) {
+            if e is .Opened(id) && rng.below(4) > 0 { ours.accept(id, mut to_rust)? }
+        }
+        while rust.poll() is .Some(e) {
+            if e is .Opened(id) && rng.below(4) > 0 { rust.accept(id, mut to_ours)? }
+        }
+        most = std.num.max(most, rust.stream_count())
+        assert rust.stream_count() <= 512
+    }
+    assert most > 256
+    ours.receive(mut to_ours, mut to_rust)?
+    assert open_refusal(ours) == .Some(.TooManyStreams)
+    ours.set_peer_max_streams(0)
+    // Only streams `rust` hasn't acknowledged may still hold us back.
+    assert open_refusal(ours) != .Some(.TooManyStreams)
+}
+
+test "a peer that keeps sending is alive without its pong" {
+    let s: Session = Session.new(.Dialer, Config { keepalive_ns: 100, ping_timeout_ns: 50 })
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.tick(1000, mut tx)?
+    s.tick(1040, mut tx)?
+    feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 2, 0))?
+    assert s.deadline() == .Some(1090)
+    s.tick(1080, mut tx)?
+    feed(mut s, data_frame(0, 2, b"x"))?
+    assert s.deadline() == .Some(1100)
+    tx.clear()
+    s.tick(1100, mut tx)?
+    assert std.bytes.eq(tx, frame(TYPE_PING, FLAG_SYN, 0, 2))
+    let late: Result<(), Error> = try s.tick(1150, mut tx)
+    assert late is .Err(.PingTimeout)
+}
+
+test "frames stay within what rust-yamux reads" {
+    // rust-yamux frame/io.rs:28
+    let s: Session = Session.new(.Dialer, Config { max_frame: 9_000_000, ..quiet() })
+    assert s.cfg.max_frame == 1_048_576
+}
+
+test "large receive buffers are reused, and never held by idle streams" {
+    let a: Session = Session.new(.Dialer, quiet())
+    let b: Session = listener(quiet())
+    let x: std.bytes.Bytes = std.bytes.Bytes.new()
+    let y: std.bytes.Bytes = std.bytes.Bytes.new()
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.zeroed_u8(200_000)
+    for i in 0u64..200_000 { chunk[i] = (i * 31 % 251).to_u8() }
+    let ids: Vec<u32> = [a.open(mut x)?, a.open(mut x)?, a.open(mut x)?]
+    for round in 0u64..12 {
+        // Two streams full at once, in turns, so both compete for the spare.
+        let one: u32 = ids[round % 3]
+        let two: u32 = ids[(round + 1) % 3]
+        for id in [one, two] { assert a.write(id, chunk, mut x)? == 200_000 }
+        b.receive(mut x, mut y)?
+        while b.poll() is .Some(_) {}
+        for id in [one, two] {
+            into.clear()
+            assert b.read(id, mut into, 200_000, mut y)? == 200_000
+            assert std.bytes.eq(into, chunk)
+        }
+        a.receive(mut y, mut x)?
+        while a.poll() is .Some(_) {}
+        assert b.spare.is_empty() && b.spare.cap() <= MAX_SPARE
+        for i in 0u64..b.slots.len() { assert b.slots[i].data.cap() <= KEEP_CAPACITY }
+    }
+}
+
+test "bytes come in order whether a read takes all there is, a part of it, or goes behind other bytes" {
+    let a: Session = Session.new(.Dialer, quiet())
+    let b: Session = listener(quiet())
+    let (x, y): (std.bytes.Bytes, std.bytes.Bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let sent: Vec<u8> = [(i * 31 % 251).to_u8() for i in 0u64..60_000]
+    let id: u32 = a.open(mut x)?
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    let part: std.bytes.Bytes = std.bytes.Bytes.new()
+    for round in 0u64..60 {
+        assert a.write(id, sent[round * 1000..(round + 1) * 1000], mut x)? == 1000
+        b.receive(mut x, mut y)?
+        while b.poll() is .Some(_) {}
+        match round % 4 {
+            0 => assert b.read(id, mut part, 5000, mut y)? >= 1000
+            1 => assert b.read(id, mut part, 400, mut y)? == 400
+            2 => assert b.read(id, mut all, 5000, mut y)? == 1600
+            _ => {}
+        }
+        all.push_bytes(part)
+        part.clear()
+    }
+    let _ = b.read(id, mut all, 5000, mut y)?
+    assert b.readable(id) == 0
+    assert std.bytes.eq(all, sent)
+}

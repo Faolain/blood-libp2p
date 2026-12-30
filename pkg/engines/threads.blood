@@ -1,0 +1,133 @@
+/// Several CPUs for the QUIC connections of a node. See `crew.blood` and `crew_udp.blood` of [[p2p.swarm]].
+namespace p2p.engines
+
+/// Goes on top of [[QuicEngines]], and has up to `threads` CPUs work on its connections. It takes `std.tasks.PoolTasks` around it.
+pub layer QuicThreads(threads: u64): p2p.swarm.Quic needs { p2p.swarm.Quic, p2p.quic.Native, std.sys.Net, std.tasks.Tasks } {
+    fn threads() -> u64 { std.num.max(std.num.min(threads, std.tasks.Tasks.width()), 1) }
+    fn receive_all(engine: u64, buffers: Vec<std.bytes.Bytes>, parts: Vec<p2p.swarm.QuicPart>, local: std.sys.SocketAddr, now: u64) {
+        let (work, rest) = p2p.swarm.Quic.lend_reads(engine, buffers, parts, local, now)
+        run_all(mut work, buffers, .None, threads)
+        p2p.swarm.Quic.take_reads(engine, move work, rest, buffers, local, now)
+    }
+    fn transmit_all(engine: u64, count: u64, most: u64, room: u64, by: p2p.swarm.QuicOutlet, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<p2p.swarm.QuicParcel> {
+        let work: Vec<p2p.swarm.QuicWork> = p2p.swarm.Quic.lend_writes(engine, count, most, room, mut spare, now)
+        run_all(mut work, [], .Some(by), threads)
+        p2p.swarm.Quic.take_writes(engine, move work, mut spare, now)
+    }
+    ..
+}
+
+/// Less than this in all isn't worth waking anybody for.
+priv const LEAST_WEIGHT: u64 = 32_768
+/// Nor are jobs smaller than this, however many: at least two have to be bigger.
+priv const HEAVY: u64 = 4096
+/// Jobs differ, so whoever is done first takes the next few.
+priv const SHARES: u64 = 4
+
+priv fn run_all(mut work: Vec<p2p.swarm.QuicWork>, buffers: Vec<std.bytes.Bytes>, by: Option<p2p.swarm.QuicOutlet>, threads: u64) needs { p2p.quic.Native, std.sys.Net, std.tasks.Tasks } {
+    let (weight, heavy): (u64, u64) = (0, 0)
+    for w in work {
+        weight += w.weight
+        if w.weight >= HEAVY { heavy += 1 }
+    }
+    if heavy < 2 || weight < LEAST_WEIGHT {
+        for i in 0..work.len() { run_one(mut work[i], buffers, by) }
+        return
+    }
+    let shares: u64 = if std.tasks.Tasks.width() <= threads { threads * SHARES } else { threads }
+    let size: u64 = (work.len() + shares - 1) / shares
+    std.tasks.par_for_chunks_mut(mut work, size) { _, mut some => for i in 0..some.len() { run_one(mut some[i], buffers, by) } }
+}
+
+/// How many trains a connection may send in one job. Waking a thread takes as long as writing one.
+priv const TRAINS: u64 = 8
+
+/// What it writes goes out at once: here it is still in the cache, and nobody has to be woken again for it.
+priv fn run_one(mut w: p2p.swarm.QuicWork, buffers: Vec<std.bytes.Bytes>, by: Option<p2p.swarm.QuicOutlet>) needs { p2p.quic.Native, std.sys.Net } {
+    let j: p2p.quic.Job = job_of(std.mem.replace(mut w, idle_work(w.at, w.local)))
+    j.run(buffers)
+    let (sent, count): (bool, u64) = (false, 0)
+    if by is .Some(o) {
+        for i in 0..TRAINS {
+            if i > 0 { j.run(buffers) }
+            if j.code != 0 || j.len == 0 { break }
+            count += (j.len + j.size - 1) / j.size
+            let .Some(path) = j.path else { break }
+            sent = o.send(path.remote, j.out.view_of()[0..j.len], j.size)
+            if !sent { break }
+        }
+    }
+    w = work_of(move j)
+    w.sent = sent
+    w.count = count
+}
+
+priv fn idle_work(at: std.ffi.MutPtr<u8>, local: std.sys.SocketAddr) -> p2p.swarm.QuicWork {
+    p2p.swarm.QuicWork {
+        conn: 0, weight: 0, at, now: 0, unix_s: 0, expect: .None, parts: [], local, taken: 0, opened: .None, fine: false, code: 0, who: .None
+        out: std.bytes.Bytes.new(), most: 0, cap: 0, len: 0, size: 0, to: .None, deadline: 0, count: 0, sent: false
+    }
+}
+
+priv fn part_of(p: p2p.swarm.QuicPart, local: std.sys.SocketAddr) -> p2p.quic.Part { p2p.quic.Part { buffer: p.buffer, from: p.from, to: p.to, size: p.size, path: p2p.quic.Path { local, remote: p.remote } } }
+
+priv fn lend_reads(mut all: Engines, i: u64, buffers: Vec<std.bytes.Bytes>, parts: Vec<p2p.swarm.QuicPart>, local: std.sys.SocketAddr, now: u64) -> (Vec<p2p.swarm.QuicWork>, Vec<p2p.swarm.QuicPart>) needs { p2p.quic.Native, p2p.webrtc.Native } {
+    let mine: Vec<p2p.quic.Part> = []
+    for p in parts {
+        let data: [u8] = buffers[p.buffer].view_range(p.from, p.to)
+        for (web, from, to) in runs(all, i, data, p.size, local, p.remote) {
+            if web { web_receive(mut all, i, data[from..to], p.size, local, p.remote, now) } else { mine.push(p2p.quic.Part { from: p.from + from, to: p.from + to, ..part_of(p, local) }) }
+        }
+    }
+    let (jobs, rest) = all.list[i].quic.lend_reads(buffers, mine, now)
+    let work: Vec<p2p.swarm.QuicWork> = []
+    for j in move jobs {
+        let w: p2p.swarm.QuicWork = work_of(move j)
+        w.local = local
+        work.push(w)
+    }
+    (work, [p2p.swarm.QuicPart { buffer: p.buffer, from: p.from, to: p.to, size: p.size, remote: p.path.remote } for p in rest])
+}
+
+// The swarm knows no QUIC, and QUIC no swarm, so the same thing has a name in each.
+
+priv fn work_of(move j: p2p.quic.Job) -> p2p.swarm.QuicWork {
+    let p2p.quic.Job { conn, weight, ptr, now_ns, unix_s, expect, parts, local, taken, opened, fine, code, who, out, most, cap, len, size, path, deadline } = move j
+    p2p.swarm.QuicWork {
+        conn, weight, at: ptr, now: now_ns, unix_s, expect, parts: [p2p.swarm.QuicPart { buffer: p.buffer, from: p.from, to: p.to, size: p.size, remote: p.path.remote } for p in parts], local
+        taken, opened, fine, code, who, out, most, cap, len, size, to: if path is .Some(p) { .Some(p.remote) } else { .None }, deadline, count: 0, sent: false
+    }
+}
+
+priv fn job_of(move w: p2p.swarm.QuicWork) -> p2p.quic.Job {
+    let p2p.swarm.QuicWork { conn, weight, at, now, unix_s, expect, parts, local, taken, opened, fine, code, who, out, most, cap, len, size, to, deadline, .. } = move w
+    p2p.quic.Job {
+        conn, weight, ptr: at, now_ns: now, unix_s, expect, parts: [part_of(p, local) for p in parts], local
+        taken, opened, fine, code, who, out, most, cap, len, size, path: if to is .Some(remote) { .Some(p2p.quic.Path { local, remote }) } else { .None }, deadline
+    }
+}
+
+/// Which of the datagrams, `size` long each, are for WebRTC: runs of one kind, from where to where.
+priv fn runs(all: Engines, i: u64, data: [u8], size: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> Vec<(bool, u64, u64)> {
+    if all.list[i].web.len_linear() == 0 || size == 0 { return [(false, 0, data.len())] }
+    // What a TURN server passes on may look like QUIC's.
+    if all.list[i].web[0].is_from_relay(p2p.webrtc.Path { local, remote }) { return [(true, 0, data.len())] }
+    let out: Vec<(bool, u64, u64)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end: u64 = std.num.min(at + size, data.len())
+        let web: bool = p2p.webrtc.is_ours(data[at..end])
+        if !out.is_empty() && out[out.len() - 1].0 == web { out[out.len() - 1].2 = end } else { out.push((web, at, end)) }
+        at = end
+    }
+    out
+}
+
+priv fn web_receive(mut all: Engines, i: u64, data: [u8], size: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) needs { p2p.webrtc.Native } {
+    let at: u64 = 0
+    while at < data.len() {
+        let end: u64 = std.num.min(at + size, data.len())
+        all.list[i].web[0].receive(data[at..end], p2p.webrtc.Path { local, remote }, now)
+        at = end
+    }
+}

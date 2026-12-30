@@ -1,0 +1,221 @@
+/// Changed bytes, cuts and random input. A trap fails the test.
+namespace p2p.ws
+
+/// A side that is waiting for the other's head, and that head.
+priv fn waiting(role: Role) -> (Channel, std.bytes.Bytes) fails { Error } {
+    let (a, request) = started(dialer())?
+    let (b, reply) = started(listener())?
+    if role is .Listener { return (b, request) }
+    let _ = b.handshake(mut request, mut reply)?
+    (a, reply)
+}
+
+/// Whether a copy of `c` finishes the handshake on `wire`, and what it wrote.
+priv fn shaken(c: Channel, wire: [u8]) -> (bool, std.bytes.Bytes) {
+    let side = c.clone()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    rx.push_bytes(wire)
+    let done: bool = side.handshake(mut rx, mut tx) ?? false
+    (done, tx)
+}
+
+test "the request: every cut, and every other value of every byte" {
+    let (b, wire) = waiting(.Listener)?
+    let bad = wire.clone()
+    let refused: u64 = 0
+    for i in 0..wire.len() {
+        let (done, said) = shaken(b, wire.view_range(0, i))
+        assert !done && said.is_empty()
+        for x in 1..256 {
+            bad.set(i, wire.byte(i) ^ x.to_u8())
+            let (passed, said) = shaken(b, bad)
+            if passed {
+                assert std.slice.eq(said.view_range(0, 12), b"HTTP/1.1 101")
+            } else {
+                refused += 1
+                assert said.is_empty() || std.slice.eq(said.view_range(0, 10), b"HTTP/1.1 4")
+            }
+        }
+        bad.set(i, wire.byte(i))
+    }
+    assert shaken(b, wire).0
+    // Harmless changes: the path, the host, a key, the case of names, a byte of white space.
+    assert refused > wire.len() * 100
+}
+
+test "the answer: every cut, and every other value of every byte" {
+    let (a, wire) = waiting(.Dialer)?
+    let bad = wire.clone()
+    let text: str = wire.to_str()?
+    let accept: u64 = text.find(a.accept)?
+    for i in 0..wire.len() {
+        assert !shaken(a, wire.view_range(0, i)).0
+        for x in 1..256 {
+            bad.set(i, wire.byte(i) ^ x.to_u8())
+            let (passed, _) = shaken(a, bad)
+            // Neither the status nor the proof may change at all.
+            assert !passed || i > 11 && (i < accept || i >= accept + 28)
+        }
+        bad.set(i, wire.byte(i))
+    }
+    assert shaken(a, wire).0
+}
+
+/// What the first two bytes of a frame should lead to, worked out from RFC 6455 on its own.
+priv fn allowed(role: Role, inside: bool, first: u64, second: u64) -> bool {
+    let kind: u64 = first % 16
+    if first / 16 % 8 != 0 || (second >= 128) != (role is .Listener) { return false }
+    if kind == 0 { return inside }
+    if kind == 2 { return !inside }
+    kind >= 8 && kind <= 10 && first >= 128 && second % 128 < 126
+}
+
+test "every first two bytes of a frame, for both sides, inside a message and not" {
+    let (a, b) = open_pair()?
+    for start in [a, b] {
+        for inside in [false, true] {
+            let ready = start.clone()
+            if inside { assert take(mut ready, frame(0x02, b"", ready.framer.role is .Listener)).why.is_none() }
+            for first in 0..256 {
+                for second in 0..256 {
+                    let c = ready.clone()
+                    let t = take(mut c, [first.to_u8(), second.to_u8()])
+                    assert t.why.is_none() == allowed(start.framer.role, inside, first, second)
+                    // The rest may be anything.
+                    if t.why.is_none() { let _ = take(mut c, copies(300, 0xff)) }
+                }
+            }
+        }
+    }
+}
+
+/// Every kind of frame and every length form, as a listener should get them.
+priv fn mixed_wire() -> std.bytes.Bytes {
+    let wire = frame(0x02, b"one", true)
+    wire.push_bytes(frame(PING_START, b"ping", true))
+    wire.push_bytes(frame(0x80, copies(130, 5), true))
+    let at: u64 = wire.len()
+    wire.push_bytes(b"\x82\xff\x00\x00\x00\x00\x00\x01\x00\x00\x01\x02\x03\x04")
+    wire.resize(at + 14 + 65_536, 0)
+    wire.push_bytes(frame(0x88, b"\x03\xe8bye", true))
+    wire
+}
+
+test "frames: every cut gives the start of the data" {
+    let (_, b) = open_pair()?
+    let wire = mixed_wire()
+    let want = on_copy(b, wire)
+    assert want.why.is_none() && want.data.len() == 3 + 130 + 65_536
+    let ends: u64 = 200
+    for i in 0..wire.len() {
+        if i > ends && i + ends < wire.len() && i % 997 != 0 { continue }
+        let c = b.clone()
+        let t = take(mut c, wire.view_range(0, i))
+        assert t.why.is_none() && !c.is_closed()
+        assert std.slice.eq(t.data, want.data.view_range(0, t.data.len()))
+    }
+}
+
+test "frames: every other value of every byte outside the long payload" {
+    let (_, b) = open_pair()?
+    let wire = mixed_wire()
+    let limit: u64 = wire.len()
+    for i in 0..limit {
+        if i > 180 && i + 20 < limit { continue }
+        let was: u8 = wire.byte(i)
+        for x in 1..256 {
+            wire.set(i, was ^ x.to_u8())
+            // The tail matters only for the frames it holds.
+            let t = on_copy(b, if i > 180 { wire.view_range(0, limit) } else { wire.view_range(0, 400) })
+            assert t.data.len() <= limit && t.tx.len() <= 200
+        }
+        wire.set(i, was)
+    }
+}
+
+/// Random bytes in which frames are likely to be well formed, so that they lead somewhere.
+priv fn noise_wire(mut p: p2p.multi.Prng, masked: bool) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    for _i in 0..p.below(12) {
+        let body: Vec<u8> = Vec.filled(p.below(if p.below(4) == 0 { 400 } else { 20 }), 0)
+        p.fill(mut body)
+        let kinds: [u8; 10] = [0x02, 0x82, 0x82, 0x00, 0x80, 0x89, 0x8a, 0x02, 0x00, 0x88]
+        wire.push_bytes(frame(kinds[p.below(10)], body, masked))
+    }
+    if p.below(3) == 0 && wire.len() > 0 { wire.set(p.below(wire.len()), p.below(256).to_u8()) }
+    if p.below(3) == 0 { wire.push_u64_be(p.next_u64()) }
+    wire
+}
+
+test "random frames come out the same whole, in random pieces and byte by byte" {
+    let (a, b) = open_pair()?
+    let p = p2p.multi.Prng.new([42; 32])
+    let failed: u64 = 0
+    for round in 0..20_000 {
+        let start: Channel = if round % 2 == 0 { a.clone() } else { b.clone() }
+        let wire = noise_wire(mut p, round % 2 == 1)
+        let whole = on_copy(start, wire)
+        let patient = start.clone()
+        let slow = take_slowly(mut patient, wire)
+        assert whole.why == slow.why && std.slice.eq(whole.data, slow.data)
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let data = std.bytes.Bytes.new()
+        let why: Option<Error> = .None
+        let at: u64 = 0
+        while at < wire.len() && why.is_none() {
+            let end: u64 = std.num.min(wire.len(), at + 1 + p.below(60))
+            rx.push_bytes(wire.view_range(at, end))
+            why = error_of(try start.open(mut rx, mut tx, mut data))
+            at = end
+        }
+        assert whole.why == why && std.slice.eq(whole.data, data)
+        if why.is_some() { failed += 1 }
+    }
+    // Both outcomes were common.
+    assert failed > 2000 && failed < 18_000
+}
+
+test "random bytes for a handshake never trap" {
+    let p = p2p.multi.Prng.new([43; 32])
+    let marks: [u8; 12] = ['\r', '\n', ':', ' ', ',', '\t', '=', '/', '1', 0, 255, 'a']
+    for role in [Role.Dialer, Role.Listener] {
+        let (c, good) = waiting(role)?
+        for _i in 0..20_000 {
+            let bad = good.clone()
+            for _j in 0..1 + p.below(6) { bad.set(4 + p.below(bad.len() - 4), marks[p.below(12)]) }
+            if p.below(2) == 0 { bad.truncate(p.below(bad.len())) }
+            let (_, said) = shaken(c, bad)
+            assert said.len() < 200
+        }
+    }
+}
+
+/// Taking each frame off `rx` on its own would move terabytes here.
+test "two million one-byte fragments in one read" {
+    let (_, b) = open_pair()?
+    let wire = frame(0x02, b"x", true)
+    for _i in 0..2_000_000 { wire.push_bytes(b"\x00\x81\x00\x00\x00\x00y") }
+    let t = take(mut b, wire)
+    assert t.why.is_none() && t.data.len() == 2_000_001
+}
+
+test "long input byte by byte" {
+    let (a, b) = open_pair()?
+    let wire = std.bytes.Bytes.new()
+    a.seal(copies(1_000_000, 7), mut wire)?
+    assert take_slowly(mut b, wire).data.len() == 1_000_000
+    let c = started(listener())?.0
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let text: str = request("X: ${"a".repeat(16_000)}\r\n")
+    let done: bool = false
+    for i in 0..text.len() {
+        rx.push_byte(text.byte(i))
+        done = c.handshake(mut rx, mut tx)?
+        // The search for the end resumes where it stopped.
+        assert done || c.scan + 3 >= rx.len()
+    }
+    assert done
+}

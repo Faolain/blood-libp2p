@@ -1,0 +1,126 @@
+/// WebSockets over TLS, with certificates of an authority made up here.
+namespace p2p.swarm
+
+priv const CA_KEY: [u8; 32] = [7; 32]
+priv const LEAF_KEY: [u8; 32] = [8; 32]
+/// 2020 and 2100
+priv const EARLY_S: i64 = 1_577_836_800
+priv const LATE_S: i64 = 4_102_444_800
+
+priv fn valid(from_s: i64, to_s: i64) -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: from_s * 1_000_000_000 }, not_after: std.time.Timestamp { ns: to_s * 1_000_000_000 } }
+}
+
+priv fn authority(name: str) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(move tls.CertAuthority { common_name: name.clone(), key: CA_KEY, serial: [1; 16], validity: valid(EARLY_S, LATE_S) })?
+}
+
+priv fn chain_for(name: str, to_s: i64) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_pem(tls.cert_leaf_p256(name, valid(EARLY_S, to_s), authority("Test CA")?, CA_KEY, LEAF_KEY, [2; 16])?)
+}
+
+/// Two nodes, of which the second serves `/wss` with a certificate for `name`, and where that is.
+priv fn web_pair(name: str, to_s: i64, roots: Option<WebRoots>) -> (Node, Node, u16) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError, tls.CertWriteError } {
+    let a: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), web_roots: roots.clone() }, test_seed(51))?
+    let b: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(2)), serve_perf: 10_000_000 }, test_seed(52))?
+    b.serve_wss(chain_for(name, to_s)?, tls.p256_pkcs8_pem(LEAF_KEY)?)?
+    let at: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/tls/ws")?)?
+    (a, b, at.port() ?? 0)
+}
+
+priv fn test_roots() -> Option<WebRoots> fails { tls.Error, tls.CertWriteError } { .Some(WebRoots.only(tls.cert_pem(authority("Test CA")?))?) }
+
+test "nodes talk over TLS and a WebSocket, by a name, an address and a name beside it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        for way in [("localhost", "/dns4/localhost/tcp/PORT/wss"), ("127.0.0.1", "/ip4/127.0.0.1/tcp/PORT/tls/ws"), ("peer.example", "/ip4/127.0.0.1/tcp/PORT/tls/sni/peer.example/ws")] {
+            let (a, b, port): (Node, Node, u16) = web_pair(way.0, LATE_S, test_roots()?)?
+            assert b.addresses()[0].to_text() == "/ip4/127.0.0.1/tcp/$port/tls/ws"
+            a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse(way.1.replace("PORT", "$port"))?])?
+            let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+            assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 4 true", "identified blood-libp2p/0.1.0 3 false")?
+            assert a.conns[0].addr.transport() is .Wss && b.conns[0].addr.transport() is .Wss
+            a.perf(a.connections(b.peer_id())[0], 3_000_000, 3_000_000)?
+            assert run_until(mut a, mut b, mut la, mut lb, "perf 3000000 3000000", "")?
+            a.disconnect(a.connections(b.peer_id())[0])?
+            assert run_until(mut a, mut b, mut la, mut lb, "disconnected Reason.Local", "disconnected Reason.Remote")?
+            assert a.conns[0].wss == 0 && b.conns[0].wss == 0
+            a.kill()
+            b.kill()
+        }
+    }
+}
+
+test "a server whose certificate isn't good is not talked to" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let good: Option<WebRoots> = test_roots()?
+        let other: Option<WebRoots> = .Some(WebRoots.only(tls.cert_pem(tls.cert_ca_p256(move tls.CertAuthority { common_name: "Other CA", key: [9; 32], serial: [1; 16], validity: valid(EARLY_S, LATE_S) })?))?)
+        let cases: Vec<(str, i64, Option<WebRoots>, str)> = [
+            ("other.example", LATE_S, good.clone(), "WssFault.Certificate { 0: CertError.NameMismatch }"),
+            ("localhost", EARLY_S + 10, good.clone(), "WssFault.Certificate { 0: CertError.Expired }"),
+            ("localhost", LATE_S, other, "WssFault.Certificate { 0: CertError.UnknownIssuer }"),
+            ("localhost", LATE_S, .None, "WssFault.NoRoots"),
+        ]
+        for one in cases {
+            let (a, b, port): (Node, Node, u16) = web_pair(one.0, one.1, one.2)?
+            a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse("/dns4/localhost/tcp/$port/wss")?])?
+            let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+            let _ = run_until(mut a, mut b, mut la, mut lb, "dial failed 1 Reason.Wss { 0: ${one.3} }", "")?
+            assert la == ["dial failed 1 Reason.Wss { 0: ${one.3} }"]
+            for _ in 0..50 { if b.poll(.Some(MS))? is .Some(e) { note(mut lb, e) } }
+            assert lb.is_empty() && b.connection_count() == 0
+            a.kill()
+            b.kill()
+        }
+    }
+}
+
+test "what isn't TLS gets nowhere, and a listener needs a certificate" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (Node, Node, u16) = web_pair("localhost", LATE_S, test_roots()?)?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        for form in ["/dns4/localhost/tcp/$port/ws", "/ip4/127.0.0.1/tcp/$port"] {
+            la = []
+            a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse(form)?])?
+            for _ in 0..4000 {
+                if a.poll(.Some(MS))? is .Some(e) { note(mut la, e) }
+                if b.poll(.Some(MS))? is .Some(e) { note(mut lb, e) }
+                if !la.is_empty() { break }
+            }
+            assert la.len() == 1 && la[0].starts_with("dial failed 1 ")
+        }
+        assert lb.is_empty() && b.connection_count() == 0
+        // The other way round: TLS to a port that doesn't speak it.
+        let plain: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/ws")?)?
+        la = []
+        a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse("/dns4/localhost/tcp/${plain.port() ?? 0}/wss")?])?
+        assert run_until(mut a, mut b, mut la, mut lb, "dial failed 1 Reason.Wss { 0: WssFault.Broken }", "")?
+        let nothing: Option<p2p.multi.Multiaddr> = try a.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/wss")?)
+        assert nothing is .None
+        assert (try a.serve_wss(chain_for("localhost", LATE_S)?, tls.p256_pkcs8_pem([10; 32])?)).is_err()
+        assert (try a.serve_wss(b"", b"")).is_err()
+        assert (try WebRoots.only(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")).is_err()
+        a.kill()
+        b.kill()
+    }
+}
+
+test "a listener takes a new certificate while it runs" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (Node, Node, u16) = web_pair("old.example", LATE_S, test_roots()?)?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/$port/tls/sni/old.example/ws")?])?
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 4 true", "identified blood-libp2p/0.1.0 3 false")?
+        b.serve_wss(chain_for("new.example", LATE_S)?, tls.p256_pkcs8_pem(LEAF_KEY)?)?
+        // The connection that is there goes on with the old one.
+        a.ping(a.connections(b.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "pong", "")?
+        a.disconnect(a.connections(b.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "disconnected Reason.Local", "disconnected Reason.Remote")?
+        a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/$port/tls/sni/new.example/ws")?])?
+        la = []
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 4 true", "")?
+        a.kill()
+        b.kill()
+        assert b.wss_own == 0 && a.wss_roots == 0
+    }
+}

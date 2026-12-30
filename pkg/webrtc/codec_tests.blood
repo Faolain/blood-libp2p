@@ -1,0 +1,107 @@
+/// Names, framing, the prologue and addresses, against published vectors where there are any.
+namespace p2p.webrtc
+
+priv fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s) ?? 0
+    out
+}
+
+test "our checks and answers pass our own reading" {
+    let rng = p2p.multi.Prng.new([3; 32])
+    for version in [Version.V1, Version.V2] {
+        let c = credentials(version, mut rng)
+        let b = dial_check([9; 12], c.user, c.server, 77)
+        let .Some(m) = p2p.ice.stun_read(b) else {
+            assert false
+            return
+        }
+        assert p2p.ice.stun_signed(b, m, c.server) && server_ufrag(b[m.user_from..m.user_to]) == .Some(c.server.clone())
+        for at in [std.sys.SocketAddr.localhost(4001), std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([1; 16]), 9)] {
+            let answer = p2p.ice.stun_answer(p2p.ice.stun_id(b), at, c.server)
+            let .Some(r) = p2p.ice.stun_read(answer) else {
+                assert false
+                return
+            }
+            assert r.kind == p2p.ice.STUN_SUCCESS && p2p.ice.stun_signed(answer, r, c.server) && p2p.ice.stun_id(answer) == [9; 12]
+            assert answer.len() < b.len()
+        }
+    }
+}
+
+test "only names of libp2p's two versions are answered" {
+    let pwd = "abcdefghijklmnopqrstuv"
+    for good in ["libp2p+webrtc+v1/abcd:libp2p+webrtc+v1/abcd", "libp2p+webrtc+v2/$pwd:wxyz"] {
+        assert server_ufrag(std.bytes.of_str(good)).is_some()
+    }
+    for bad in ["", ":", "abcd:abcd", "libp2p+webrtc+v1/abcd", "libp2p+webrtc+v1/abcd:abc", "libp2p+webrtc+v2/short:wxyz",
+        "libp2p+webrtc+v3/$pwd:wxyz", "libp2p+webrtc+v1/ab-d:wxyz", "xlibp2p+webrtc+v1/abcd:wxyz", "libp2p+webrtc+v2/$pwd:wx:yz"] {
+        assert server_ufrag(std.bytes.of_str(bad)) is .None
+    }
+    let long = Vec.filled(300, 'a')
+    let user: Vec<u8> = std.bytes.of_str(UFRAG_V1)
+    user.push_bytes(long.view_of())
+    user.push_bytes(b":abcd")
+    assert server_ufrag(user) is .None
+}
+
+test "the Noise prologue is the one in the spec" {
+    let client: [u8; 32] = [0; 32]
+    let server: [u8; 32] = [0; 32]
+    let c = hex("3e79af40d6059617a0d83b83a52ce73b0c1f37a72c6043ad2969e2351bdca870")
+    let s = hex("30fc9f469c207419dfdd0aab5f27a86c973c94e40548db9375cca2e915973b99")
+    for i in 0..32 {
+        client[i] = c[i]
+        server[i] = s[i]
+    }
+    assert noise_prologue(client, server) == hex("6c69627032702d7765627274632d6e6f6973653a12203e79af40d6059617a0d83b83a52ce73b0c1f37a72c6043ad2969e2351bdca870122030fc9f469c207419dfdd0aab5f27a86c973c94e40548db9375cca2e915973b99")
+}
+
+test "frames have the bytes protobuf gives them" {
+    assert data_frame(b"abc") == hex("051203616263") && flag_frame(FLAG_FIN_ACK) == hex("020803")
+    // The largest one is 16 KiB with everything.
+    assert data_frame(Vec.zeroed_u8(PAYLOAD_MAX)).len() == 4096
+    let f = frame_read(hex("08011203616263"))?
+    assert f == Frame { flag: .Some(1), from: 4, to: 7 }
+    assert frame_read(b"")? == Frame { flag: .None, from: 0, to: 0 }
+    // Fields from later versions, of every kind, are passed over. go-libp2p adds number 3.
+    let g = frame_read(hex("180721010203040506070825010203042a02ffff0802"))?
+    assert g.flag == .Some(2) && g.from == g.to
+    for bad in ["12", "1205ab", "08", "0b", "0800ff", "21010203", "2501", "02", "12ffffffffffffffff7f"] {
+        assert (try frame_read(hex(bad))) is .Err(_)
+    }
+}
+
+test "damaged frames never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..500 {
+        let b = std.rand.stream_bytes(rng.next(), rng.below(30))
+        if (try frame_read(b)) is .Ok(f) { assert f.from <= f.to && f.to <= b.len() } else { assert !b.is_empty() }
+    }
+}
+
+test "addresses keep and give back their certificate hashes" {
+    let hash = p2p.multi.Multihash.sha256(b"certificate").to_bytes()
+    let at = std.sys.SocketAddr.localhost(4001)
+    let a = listen_address(at, hash)?
+    assert a.to_text().starts_with("/ip4/127.0.0.1/udp/4001/webrtc-direct/certhash/uEi")
+    let .Some(t) = dial_target(a) else {
+        assert false
+        return
+    }
+    assert t.remote == at && t.certhashes.len() == 1 && sha256_hashes(t.certhashes) == [std.crypto.sha256(b"certificate")]
+    // Two hashes, one of a kind we can't check.
+    let b = a.with(p2p.multi.P_CERTHASH, p2p.multi.Multihash.sha512(b"x").to_bytes())?
+    let .Some(u) = dial_target(b) else {
+        assert false
+        return
+    }
+    assert u.certhashes.len() == 2 && sha256_hashes(u.certhashes).len() == 1
+    for other in ["/ip4/127.0.0.1/udp/4001/webrtc-direct", "/ip4/127.0.0.1/udp/4001/quic-v1", "/dns/example.com/udp/1/webrtc-direct"] {
+        assert dial_target(p2p.multi.Multiaddr.parse(other)?) is .None
+    }
+}
+
+test "QUIC packets on the same socket are told apart" {
+    assert is_ours([0u8, 1]) && is_ours([22u8]) && is_ours([63u8]) && !is_ours([64u8]) && !is_ours([0xc0u8]) && !is_ours(b"") && !is_ours([5u8])
+}

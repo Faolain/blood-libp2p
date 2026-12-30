@@ -1,0 +1,173 @@
+/// `--do gossipsub`, and the gossip bench of `--do perf`.
+namespace p2p.peerd
+
+/// The listener acknowledges this many messages at a time, and the dialer lets this many wait.
+priv const ACK_EVERY: u64 = 8
+priv const WINDOW: u64 = 16
+/// Time for our message to arrive before the dialer goes.
+priv const LINGER_NS: u64 = 2_000_000_000
+
+priv fn uses_gossip(a: Args) -> bool { a.do == "gossipsub" || a.do == "perf" && (a.mode == "listen" || a.bench == "gossip" || a.bench == "crowd") }
+
+priv fn ack_topic(a: Args) -> str { "${a.topic}-ack" }
+
+/// Both schemes of `--msgid` are the same here: ours is the sender and the sequence number.
+priv fn start_gossip(mut n: p2p.swarm.Node, a: Args) fails { Stop } {
+    // The node puts its own key in the place of this one.
+    let cfg = p2p.gossipsub.Config { key: p2p.peer.Keypair.ed25519([0; 32]), ids: .Origin, test_extension: a.test_extension }
+    if !a.versions.is_empty() { cfg.versions = a.versions.clone() }
+    if a.parts != .Off { cfg.partial = .Some(p2p.gossipsub.PartialConfig {}) }
+    a.controls.apply(mut cfg, a.topic)
+    n.start_gossip(move cfg) catch { _ => fail halt("start", "no pubsub") }
+    if a.parts != .Off { n.set_partial(a.topic, a.parts) catch { _ => fail halt("start", "no partial messages") } }
+    if a.controls.relay {
+        let _ = n.relay_topic(a.topic) catch { e => fail halt("gossipsub", "$e") }
+    } else {
+        join(mut n, a.topic)?
+    }
+    if a.do == "perf" { join(mut n, ack_topic(a))? }
+}
+
+priv fn join(mut n: p2p.swarm.Node, topic: str) fails { Stop } {
+    let _ = n.subscribe(topic) catch { e => fail halt("gossipsub", "$e") }
+}
+
+priv fn send(mut n: p2p.swarm.Node, topic: str, data: [u8]) fails { Stop } {
+    let done = n.publish(topic, data) catch { _ => fail halt("gossipsub", "publishing failed") }
+    if done.peers == 0 { fail halt("gossipsub", "nobody to publish to") }
+}
+
+priv fn print_subscribed(peer: p2p.peer.PeerId, topic: str) needs { std.sys.Stdio } {
+    let l = Line.new("subscribed")
+    l.str("peer", peer.to_text())
+    l.str("topic", topic)
+    l.print()
+}
+
+priv fn print_message(m: p2p.gossipsub.Message) needs { std.sys.Stdio } {
+    let from: str = ""
+    if m.author is .Some(raw) && (try p2p.peer.PeerId.from_bytes(raw)) is .Ok(id) { from = id.to_text() }
+    let seqno: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in m.seqno ?? [] { seqno.push_hex(b.to_u64(), 2, .Lower) }
+    let l = Line.new("message")
+    l.str("from", from)
+    l.str("topic", m.topic)
+    l.str("data", std.text.from_utf8_lossy(m.payload()))
+    l.str("seqno", std.text.from_utf8_lossy(seqno.view_of()))
+    l.print()
+}
+
+/// Says `--message` once, some time after the first peer has subscribed.
+pub struct Talk { topic: str, on: bool, settle: u64, at: Option<u64>, said: bool, heard: bool, parts: Parts }
+
+pub fn Talk.new(a: Args) -> Talk {
+    let parts = Parts { have: a.have, on: a.do == "gossipsub" && a.parts != .Off, next: std.u64.MAX }
+    Talk { topic: a.topic.clone(), on: a.do == "gossipsub", settle: a.settle.saturating_mul(1_000_000), at: .None, said: false, heard: false, parts }
+}
+
+pub fn Talk.hear(mut t: Talk, n: p2p.swarm.Node, e: p2p.swarm.Event) needs { std.sys.Stdio, std.sys.Clock } {
+    if !t.on { return }
+    match e {
+        .GossipSubscribed { peer, topic } => {
+            if n.gossip_protocol(peer) is .Some(p) {
+                let l = Line.new("gossip")
+                l.str("peer", peer.to_text())
+                l.str("protocol", p.name())
+                l.print()
+            }
+            if topic != t.topic || t.at.is_some() { return }
+            t.at = .Some(std.sys.Clock.now() + t.settle)
+            t.parts.next = t.at ?? 0
+        }
+        .GossipTest { peer } => {
+            let l = Line.new("test_extension")
+            l.str("peer", peer.to_text())
+            l.print()
+        }
+        .GossipPartial { peer, partial } => t.parts.learn(peer, partial)
+        .GossipMessage { message, .. } => {
+            t.heard = true
+            print_message(message)
+        }
+        _ => {}
+    }
+}
+
+pub fn Talk.say(mut t: Talk, mut n: p2p.swarm.Node, a: Args) needs { std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    t.parts.share(mut n, a.topic)?
+    if t.said || t.at is .None || std.sys.Clock.now() < (t.at ?? 0) { return }
+    t.said = true
+    if a.controls.batch > 1 {
+        let items: Vec<(str, Vec<u8>)> = [(a.topic.clone(), std.bytes.of_str(if k == 0 { a.message.clone() } else { "${a.message}-$k" })) for k in 0..a.controls.batch]
+        let _ = n.publish_batch(items, p2p.gossipsub.PublishOptions { min_peers: 1 }) catch { _ => fail halt("gossipsub", "publishing failed") }
+    } else if a.parts == .Off {
+        send(mut n, a.topic, std.bytes.of_str(a.message))?
+    } else {
+        // Whoever wants parts gets no whole message, and that may be everybody.
+        let _ = n.publish(a.topic, std.bytes.of_str(a.message)) catch { _ => fail halt("gossipsub", "publishing failed") }
+    }
+    let l = Line.new("published")
+    l.str("topic", a.topic)
+    l.str("data", a.message)
+    l.print()
+}
+
+priv fn gossip_dial(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let to: p2p.multi.Multiaddr = target(a)?
+    n.dial(to) catch { e => fail halt("dial", "$e") }
+    let t: Talk = Talk.new(a)
+    let finish: Option<u64> = .None
+    while std.sys.Clock.now() < (finish ?? end) {
+        let wake: u64 = if t.said { finish ?? end } else { t.at ?? end }
+        if next(mut n, std.num.min(std.num.min(end, wake), t.parts.next))? is .Some(e) {
+            report(e)
+            t.hear(n, e)
+            if e is .DialFailed { failures, .. } { fail dial_stop(failures) }
+            if e is .Disconnected { why, .. } { fail halt("connection", "$why") }
+        }
+        t.say(mut n, a)?
+        if t.said && t.heard && finish is .None { finish = .Some(std.sys.Clock.now() + LINGER_NS) }
+    }
+    if finish is .None { fail halt("timeout", "gossipsub did not finish") }
+    close(mut n)?
+    Line.new("done").out()
+}
+
+/// The listener's part of the bench. The dialer may have gone by the time an acknowledgement is due.
+priv fn count_messages(mut n: p2p.swarm.Node, a: Args, e: p2p.swarm.Event, mut got: u64) {
+    let .GossipMessage { message, .. } = e else { return }
+    if message.topic != a.topic { return }
+    got += 1
+    if got % ACK_EVERY != 0 { return }
+    let sent: Option<p2p.gossipsub.Published> = try n.publish(ack_topic(a), b"ack")
+    // If nobody takes it, the next message tries again.
+    if !(sent is .Some(done) && done.peers > 0) { got -= 1 }
+}
+
+/// Publishes `--count` messages, of which few enough are on their way at any time.
+priv fn gossip_job(mut n: p2p.swarm.Node, a: Args, end: u64, warm_up: bool) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let ack: str = ack_topic(a)
+    let waiting: bool = warm_up
+    let seen: u64 = 0
+    while waiting {
+        if expect_event(mut n, end)? is .GossipSubscribed { topic, .. } && (topic == a.topic || topic == ack) { seen += 1 }
+        waiting = seen < 2
+    }
+    let data: Vec<u8> = [0u8 for _ in 0..std.num.max(a.bytes, 8)]
+    // The counter goes on after the warm-up, whose count is a tenth.
+    let from: u64 = if warm_up { 0 } else { a.count / 10 }
+    let (sent, acked): (u64, u64) = (0, 0)
+    while acked < a.count {
+        while sent < a.count && sent - acked < WINDOW {
+            for i in 0..8 { data[i] = (((from + sent) >> (56 - 8 * i.to_u32())) & 255).to_u8() }
+            send(mut n, a.topic, data)?
+            sent += 1
+        }
+        match expect_event(mut n, end)? {
+            .GossipMessage { message, .. } => if message.topic == ack { acked += ACK_EVERY }
+            .Disconnected { why, .. } => fail halt("connection", "$why")
+            _ => {}
+        }
+    }
+    Tally { ops: a.count, bytes: a.count * data.len() }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "http-js",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@libp2p/crypto": "5.2.2",
+    "@libp2p/http": "2.0.6",
+    "@libp2p/http-peer-id-auth": "2.0.3",
+    "@libp2p/http-server": "2.0.4",
+    "@libp2p/identify": "4.1.23",
+    "@libp2p/noise": "17.0.16",
+    "@libp2p/tcp": "11.0.37",
+    "@libp2p/yamux": "8.0.16",
+    "@multiformats/multiaddr": "13.0.3",
+    "libp2p": "3.6.2"
+  }
+}

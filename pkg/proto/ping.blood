@@ -1,0 +1,130 @@
+/// `/ipfs/ping/1.0.0`: is the peer there, and how long does a round trip take?
+/// Spec: `ping/ping.md`.
+namespace p2p.proto.ping
+
+pub const PROTOCOL: str = "/ipfs/ping/1.0.0"
+
+/// Every ping is this many random bytes, echoed back.
+pub const SIZE: u64 = 32
+
+/// A listener accepts at most two streams per connection. The spec says per peer, but js and rust ping each connection by itself. A dialer keeps one.
+pub const MAX_INBOUND: u64 = 2
+
+/// How long to wait for an echo by default. go-libp2p and js-libp2p use the same.
+pub const TIMEOUT_NS: u64 = 10_000_000_000
+
+/// How long a listener keeps a stream on which nothing happens. rust-libp2p pings every 15 seconds
+/// on one stream, so this must be longer.
+pub const IDLE_NS: u64 = 60_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The peer echoed our ping. The round trip, in nanoseconds.
+    Pong(u64)
+    Failed(p2p.proto.Error)
+}
+
+/// The side that opened the stream. `ping` sends one ping and can be called again after its `Pong`.
+pub struct Client {
+    priv rng: p2p.multi.Prng
+    priv timeout_ns: u64
+    /// The bytes that must come back, and when they went out.
+    priv want: Option<[u8; 32]> = .None
+    priv sent_ns: u64 = 0
+    priv link: p2p.proto.Link = p2p.proto.Link {}
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+pub fn Client.new(seed: [u8; 32], timeout_ns: u64) -> Client {
+    Client { rng: p2p.multi.Prng.new(seed), timeout_ns }
+}
+
+/// Sends a ping. False, and nothing sent, while one is under way or once the stream is finished.
+pub fn Client.ping(mut c: Client, mut tx: std.bytes.Bytes, now_ns: u64) -> bool {
+    if c.want.is_some() || !(c.link.next is .Open) { return false }
+    let body: [u8; 32] = c.rng.next_seed()
+    tx.push_bytes(body)
+    c.want = .Some(body)
+    c.sent_ns = now_ns
+    c.link = p2p.proto.Link.within(now_ns, c.timeout_ns)
+    true
+}
+
+pub fn Client.receive(mut c: Client, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, now_ns: u64) {
+    if !c.link.live() || rx.is_empty() { return }
+    let .Some(want) = c.want else { return Client.fail_with(mut c, .Unexpected) }
+    if rx.len() < SIZE { return }
+    let same: bool = std.bytes.eq(rx.view_range(0, SIZE), want)
+    rx.consume(SIZE)
+    if !same || !rx.is_empty() { return Client.fail_with(mut c, .Unexpected) }
+    c.want = .None
+    c.link.deadline = p2p.proto.NEVER
+    c.events.push_back(.Pong(now_ns.saturating_sub(c.sent_ns)))
+}
+
+/// The listener ended the stream. That is only a failure when it owes us an echo.
+pub fn Client.remote_closed(mut c: Client) {
+    if !c.link.live() { return }
+    if c.want.is_some() { Client.fail_with(mut c, .Closed) } else { c.link.next = .Done }
+}
+
+pub fn Client.expired(mut c: Client, now_ns: u64) -> bool {
+    if !c.link.overdue(now_ns) { return false }
+    Client.fail_with(mut c, .TimedOut)
+    true
+}
+
+pub fn Client.deadline(c: Client) -> u64 { c.link.deadline }
+
+pub fn Client.next(c: Client) -> p2p.proto.Next { c.link.next }
+
+pub fn Client.poll(mut c: Client) -> Option<Event> { c.events.pop_front() }
+
+priv fn Client.fail_with(mut c: Client, e: p2p.proto.Error) {
+    c.want = .None
+    c.link.next = .Reset
+    c.events.push_back(.Failed(e))
+}
+
+/// The side that accepted the stream. It echoes, and has an event only when something is wrong.
+pub struct Server {
+    priv idle_ns: u64
+    /// Whole pings are waiting in `rx` for room in `tx`.
+    priv stalled: bool = false
+    priv ended: bool = false
+    priv link: p2p.proto.Link
+}
+
+pub fn Server.new(now_ns: u64, idle_ns: u64) -> Server {
+    Server { idle_ns, link: p2p.proto.Link.within(now_ns, idle_ns) }
+}
+
+/// Echoes each whole ping. While the peer isn't reading its echoes, its pings wait in `rx`.
+pub fn Server.receive(mut s: Server, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if !s.link.live() { return }
+    let room: u64 = p2p.proto.MAX_PENDING.saturating_sub(tx.len()) / SIZE
+    let n: u64 = std.num.min(rx.len() / SIZE, room) * SIZE
+    if n > 0 {
+        tx.push_bytes(rx.view_range(0, n))
+        rx.consume(n)
+        s.link.deadline = now_ns.saturating_add(s.idle_ns)
+    }
+    s.stalled = rx.len() >= SIZE
+    if s.ended && !s.stalled { s.link.next = .Done }
+}
+
+/// The dialer sent its last ping. The stream is done once every ping in `rx` has been echoed.
+pub fn Server.remote_closed(mut s: Server) {
+    s.ended = true
+    if s.link.live() && !s.stalled { s.link.next = .Done }
+}
+
+pub fn Server.expired(mut s: Server, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    s.link.next = .Reset
+    true
+}
+
+pub fn Server.deadline(s: Server) -> u64 { s.link.deadline }
+
+pub fn Server.next(s: Server) -> p2p.proto.Next { s.link.next }

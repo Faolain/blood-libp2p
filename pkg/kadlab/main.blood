@@ -1,0 +1,207 @@
+/// One DHT node in the closed network of interop/dht. It does the jobs of a file and prints a JSON line for each.
+///
+/// `kadlab NUMBER IP ROLE SEEDS JOBS [CONNECTIONS [optimistic]]`: NUMBER names its key, IP is where it listens (over QUIC, port 4001), or `-`.
+/// ROLE is `server` or `client`. SEEDS has addresses to begin with, JOBS lines `NUMBER KIND KEY WANT`, and may grow. For
+/// `announce` KEY is a text, and the content of WANT keys is that with a space and a number behind it. A line `end` ends the run. CONNECTIONS is the most it may have, 4096 if left out. Go's side is interop/peers/go/cmd/kadlab.
+///
+/// It keeps any record from anybody. Never let it into another network.
+namespace p2p.kadlab
+
+priv const MS: u64 = 1_000_000
+
+/// Why a run ended early
+pub struct Stop { message: str }
+
+priv struct Job {
+    number: str
+    kind: str
+    query: u64
+    began: u64
+    /// The first provider has been reported
+    first: bool = false
+}
+
+priv fn stop(message: str) -> Stop { Stop { message: message.clone() } }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, p2p.engines.QuicEngines() } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}
+
+/// The number in front of the colon of a record `NUMBER:anything`
+priv fn version(value: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..std.num.min(value.len(), 10) {
+        if value[i] == ':' { return if i == 0 { .None } else { .Some(n) } }
+        if value[i] < '0' || value[i] > '9' { return .None }
+        n = n * 10 + (value[i] - '0').to_u64()
+    }
+    .None
+}
+
+priv fn has_version(_key: [u8], value: [u8], _unix_s: u64) -> bool { version(value) is .Some(_) }
+priv fn is_later(_key: [u8], old: [u8], new: [u8]) -> bool { (version(new) ?? 0) > (version(old) ?? 0) }
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Stop } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail stop("no randomness") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    if argv.len() < 5 { fail stop("usage: kadlab NUMBER IP ROLE SEEDS JOBS [CONNECTIONS]") }
+    let most = if argv.len() > 5 { std.num.parse_u64(argv[5]) ?? 0 } else { 4096 }
+    let server = argv[2] == "server"
+    let own: [u8; 32] = std.crypto.sha256(std.bytes.of_str("lab-${argv[0]}"))
+    // The address says where this node is, so that a crowd from one address can load it.
+    let cfg = p2p.swarm.Config {
+        key: p2p.peer.Keypair.ed25519(own)
+        agent_version: "lab"
+        limits: p2p.swarm.Limits { connections: most, inbound: most - most / 4, upgrading: 256 }
+    }
+    let fresh = random_seed()?
+    let n = p2p.swarm.Node.new(move cfg, fresh) catch { e => fail stop("$e") }
+    let optimistic_provide = argv.len() > 6 && argv[6] == "optimistic"
+    let kad = p2p.kad.Config { server, optimistic_provide, validators: [p2p.kad.Validator { name: "v", check: has_version, better: is_later }] }
+    n.start_kad("/lab/kad/1.0.0", move kad, true) catch { e => fail stop("$e") }
+    if argv[1] != "-" {
+        let at = p2p.multi.Multiaddr.parse("/ip4/${argv[1]}/udp/4001/quic-v1") catch { _ => fail stop("bad address") }
+        let _ = n.listen(at) catch { _ => fail stop("can't listen") }
+    }
+    let seeds = std.sys.Fs.read_text(argv[3]) catch { _ => fail stop("can't read ${argv[3]}") }
+    for line in seeds.lines() { if !line.is_empty() { add_seed(mut n, line)? } }
+    let began = std.sys.Clock.now()
+    let start = n.ask_kad(.Bootstrap) catch { _ => fail stop("no bootstrap") }
+    let jobs: Vec<Job> = []
+    let (read, ended): (u64, bool) = (0, false)
+    let (ready, look_at): (bool, u64) = (seeds.is_empty(), 0)
+    if ready { print("{\"event\":\"ready\",\"peer\":\"${hex(n.peer_id().to_bytes())}\"}") }
+    while !ended || !jobs.is_empty() {
+        let now = std.sys.Clock.now()
+        if ready && !ended && now >= look_at {
+            look_at = now + 10 * MS
+            let text = std.sys.Fs.read_text(argv[4]) ?? ""
+            // The last line may still be on its way.
+            let whole = text.lines()
+            if !text.ends_with("\n") { let _ = whole.try_pop() }
+            while read < whole.len() && !ended {
+                if whole[read] == "end" { ended = true } else { begin(mut n, mut jobs, whole[read])? }
+                read += 1
+            }
+        }
+        let e = n.poll(.Some(10 * MS)) catch { why => fail stop("$why") }
+        let .Some(.Kad(k)) = e else { continue }
+        if k is .Bootstrapped { query, peers } && query == start && !ready {
+            ready = true
+            print("{\"event\":\"ready\",\"peer\":\"${hex(n.peer_id().to_bytes())}\",\"peers\":$peers,\"ms\":${(std.sys.Clock.now() - began) / MS}}")
+        }
+        settle(mut jobs, k)
+    }
+    n.kill()
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+priv fn hex(raw: [u8]) -> str { p2p.multi.Base.encode(.Base16, raw) }
+
+priv fn unhex(text: str) -> Vec<u8> fails { Stop } {
+    p2p.multi.multibase_decode("f$text") catch { _ => fail stop("bad hex $text") }
+}
+
+priv fn add_seed(mut n: p2p.swarm.Node, line: str) fails { Stop } {
+    let whole = p2p.multi.Multiaddr.parse(line) catch { _ => fail stop("bad seed address") }
+    let (addr, id) = whole.split_peer()
+    let .Some(raw) = id else { fail stop("a seed needs its peer ID") }
+    let peer = p2p.peer.PeerId.from_bytes(raw) catch { _ => fail stop("bad peer ID") }
+    n.add_kad_seed(peer, [addr]) catch { e => fail stop("$e") }
+}
+
+priv fn begin(mut n: p2p.swarm.Node, mut jobs: Vec<Job>, line: str) needs { std.sys.Stdio, std.sys.Clock, p2p.swarm.Quic } fails { Stop } {
+    let p = line.split(" ")
+    if p.len() != 4 { fail stop("bad job $line") }
+    let head = "{\"number\":${p[0]},\"kind\":\"${p[1]}\""
+    if p[1] == "table" { return print("$head,\"peers\":${names(n.kad_nearest(unhex(p[2])?, 100_000))}}") }
+    if p[1] == "conns" { return print("$head,\"count\":${n.connection_count()}}") }
+    if p[1] == "counts" {
+        let all = ["\"${c.0}\":${c.1}" for c in n.counts()]
+        return print("$head,\"counts\":{${std.text.join(all, ",")}}}")
+    }
+    let key = unhex(p[2])?
+    let want = std.num.parse_u64(p[3]) ?? 0
+    if p[1] == "size" { return print("$head,\"count\":${n.kad_size() ?? 0}}") }
+    if p[1] == "announce" {
+        let text = std.text.from_utf8(key) catch { _ => fail stop("bad job $line") }
+        let keys = [p2p.multi.Multihash.sha256(std.bytes.of_str("$text $i")).to_bytes() for i in 0..want]
+        jobs.push(Job { number: p[0].clone(), kind: p[1].clone(), query: 0, began: std.sys.Clock.now() })
+        try { let _ = n.announce_kad(keys)? } catch { _ => fail stop("$line can't start") }
+        return
+    }
+    let q: p2p.swarm.KadQuery = match p[1] {
+        "closest" => .Closest { key }
+        "put" => .Put { key, value: unhex(p[3])? }
+        "get" => .Get { key, quorum: want }
+        "provide" => .Provide { key }
+        "find" => .FindProviders { key, want }
+        "refresh" => .Bootstrap
+        _ => fail stop("bad job $line")
+    }
+    let began = std.sys.Clock.now()
+    let query = try { n.ask_kad(q)? } catch { _ => fail stop("$line can't start") }
+    jobs.push(Job { number: p[0].clone(), kind: p[1].clone(), query, began })
+}
+
+priv fn names(all: [p2p.kad.Contact]) -> str {
+    let quoted = ["\"${hex(c.peer.to_bytes())}\"" for c in all]
+    "[${std.text.join(quoted, ",")}]"
+}
+
+priv fn ids(all: [p2p.peer.PeerId]) -> str {
+    let quoted = ["\"${hex(p.to_bytes())}\"" for p in all]
+    "[${std.text.join(quoted, ",")}]"
+}
+
+/// Milliseconds with a fraction, as go prints them
+priv fn ms_since(began: u64) -> str needs { std.sys.Clock } {
+    let us = (std.sys.Clock.now() - began) / 1000
+    let rest = "${1000 + us % 1000}"
+    "${us / 1000}.${rest[1..]}"
+}
+
+/// Prints the answer that `e` brings, if it ends a job.
+priv fn settle(mut jobs: Vec<Job>, e: p2p.kad.Event) needs { std.sys.Stdio, std.sys.Clock } {
+    let id: u64 = match e {
+        .Closest { query, .. } | .Stored { query, .. } | .Value { query, .. } | .Provided { query, .. } => query
+        .Providers { query, .. } | .ProvidersFound { query, .. } | .Bootstrapped { query, .. } => query
+        .Announced { .. } => 0
+        _ => return
+    }
+    let .Some(i) = jobs.find_index({ j => j.query == id }) else { return }
+    let ms = ms_since(jobs[i].began)
+    let found: str = match e {
+        .ProvidersFound { .. } => {
+            if jobs[i].first { return }
+            jobs[i].first = true
+            print("{\"event\":\"first\",\"number\":${jobs[i].number},\"ms\":$ms}")
+            return
+        }
+        .Closest { peers, .. } => "\"peers\":${names(peers)}"
+        .Providers { providers, .. } => "\"peers\":${names(providers)}"
+        .Stored { peers, .. } | .Provided { peers, .. } => "\"ok\":true,\"peers\":${ids(peers)}"
+        .Value { value, seen, .. } => "\"value\":\"${hex(value ?? [])}\",\"seen\":$seen"
+        .Bootstrapped { peers, .. } => "\"count\":$peers"
+        .Announced { keys } => "\"count\":$keys"
+        _ => return
+    }
+    print("{\"number\":${jobs[i].number},\"kind\":\"${jobs[i].kind}\",\"ms\":$ms,$found}")
+    let _ = jobs.try_remove(i)
+}

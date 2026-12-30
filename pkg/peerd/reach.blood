@@ -1,0 +1,53 @@
+/// AutoNAT and hole punching: these are not in the reference peers' command line.
+namespace p2p.peerd
+
+/// The listener dials others back, and the dialer wants to know about itself. Loopback counts, and so
+/// does everything else private: never copy this to a public node, or strangers can have it dial inside its
+/// own network. With `--portmap`, only the address outside is of interest.
+priv fn start_autonat(mut n: p2p.swarm.Node, a: Args) {
+    if a.mode == "dial" { return n.check_reach(a.portmap.is_empty()) }
+    let transports: Vec<p2p.multi.Transport> = [p2p.multi.Transport.Tcp, p2p.multi.Transport.Ws, p2p.multi.Transport.QuicV1]
+    let policy = p2p.proto.addr.DialPolicy { allow_private: true, transports }
+    n.serve_autonat(p2p.proto.autonat2.Config { policy })
+}
+
+priv fn print_punched(event: str, peer: p2p.peer.PeerId) needs { std.sys.Stdio } {
+    let l = Line.new(event)
+    l.str("peer", peer.to_text())
+    l.print()
+}
+
+/// Without `reachable`, the peer couldn't say.
+priv fn print_reach(addr: Option<p2p.multi.Multiaddr>, peer: p2p.peer.PeerId, reachable: Option<bool>) needs { std.sys.Stdio } {
+    let l = Line.new("autonat")
+    l.str("peer", peer.to_text())
+    l.str("addr", if addr is .Some(a) { a.to_text() } else { "" })
+    if reachable is .Some(yes) { l.bool("reachable", yes) } else { l.str("reachable", "unknown") }
+    l.print()
+}
+
+/// Dials while listening itself. Done with the first answer about its address, or once it has a direct
+/// connection to a peer that it dialed through a relay.
+priv fn reach_dial(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let text: str = if a.listen.is_empty() { usual_address(a.transport) } else { a.listen.clone() }
+    let at = p2p.multi.Multiaddr.parse(text) catch { _ => fail halt("args", "bad address $text") }
+    n.listen(at) catch { _ => fail halt("listen", "listening on $text failed") }
+    let target = p2p.multi.Multiaddr.parse(a.peer) catch { _ => fail halt("args", "bad address ${a.peer}") }
+    n.dial(target) catch { e => fail halt("dial", "$e") }
+    let wanted: Option<p2p.peer.PeerId> = peer_in(target)
+    while next(mut n, end)? is .Some(e) {
+        report(e)
+        let over: bool = match e {
+            .DialFailed { failures, .. } => fail dial_stop(failures)
+            .Reach { .. } => true
+            // There is nobody else to ask here.
+            .ReachUnknown { .. } => fail halt("autonat", "no verdict")
+            .Connected(c) => a.do == "dcutr" && !c.relayed && wanted == .Some(c.peer.clone())
+            _ => false
+        }
+        if !over { continue }
+        close(mut n)?
+        return Line.new("done").out()
+    }
+    fail halt("timeout", "${a.do} did not finish")
+}

@@ -1,0 +1,47 @@
+/// What nodes count over real QUIC
+namespace p2p.engines
+
+priv fn metric(n: p2p.swarm.Node, name: str) -> i64 needs { p2p.swarm.Quic } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    p2p.metrics.encode(n.metrics(), .Prometheus, mut raw)
+    for line in std.text.from_utf8_lossy(raw).lines() { if line.starts_with("$name ") { return std.num.parse_i64(line[name.len() + 1..]) ?? -2 } }
+    -1
+}
+
+test "connections, streams and packets over QUIC are counted, and stay so when the connection is gone" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let a: Side = side(1, p2p.swarm.Limits {})?
+        let b: Side = side(2, p2p.swarm.Limits {})?
+        a.node.start_metrics(p2p.swarm.MetricsConfig {})?
+        b.node.start_metrics(p2p.swarm.MetricsConfig {})?
+        a.node.handle("/any/1")?
+        let to: p2p.multi.Multiaddr = quic_at(mut a)?
+        b.node.dial_peer(a.node.peer_id(), [to])?
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while (times(a, "identified") == 0 || times(b, "identified") == 0) && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        let labels: str = "transport=\"quic-v1\",security=\"/tls/1.0.0\",muxer=\"/quic-v1\",early_muxer=\"false\",ip_version=\"ip4\""
+        assert metric(a.node, "libp2p_swarm_connections_opened_total{dir=\"inbound\",$labels}") == 1
+        assert metric(b.node, "libp2p_swarm_handshake_latency_seconds_count{$labels}") == 1 && metric(a.node, "libp2p_swarm_handshake_latency_seconds_count{$labels}") == -1
+        let s: p2p.swarm.StreamId = b.node.open_stream(a.node.peer_id(), ["/any/1"])?
+        let _ = b.node.write(s, b"hello")?
+        while a.streams.is_empty() && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        let out: i64 = metric(b.node, "libp2p_transport_bytes_total{dir=\"outbound\",protocol=\"quic\"}")
+        assert out > 1200 && metric(b.node, "libp2p_quic_packets_total{dir=\"inbound\"}") > 2 && metric(b.node, "libp2p_transport_bytes_total{dir=\"outbound\",protocol=\"tcp\"}") == 0
+        b.node.disconnect(b.conns[0])?
+        while a.node.connection_count() + b.node.connection_count() > 0 && std.sys.Clock.now() < end {
+            step(mut a)?
+            step(mut b)?
+        }
+        assert metric(b.node, "libp2p_transport_bytes_total{dir=\"outbound\",protocol=\"quic\"}") >= out
+        assert metric(a.node, "libp2p_swarm_connections_closed_total{dir=\"inbound\",$labels}") == 1
+        assert metric(a.node, "libp2p_protocol_streams_opened_total{dir=\"inbound\",protocol=\"/any/1\"}") == 1
+        a.node.kill()
+        b.node.kill()
+    }
+}

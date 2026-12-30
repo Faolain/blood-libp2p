@@ -1,0 +1,55 @@
+/// Finding peers on the local network. These tests stay on this machine's loopback interface.
+namespace p2p.swarm
+
+priv fn found_by(log: Vec<str>) -> bool { log.any { x => x.starts_with("found ") } }
+
+test "peers find each other on the network, dial only if asked to, and say goodbye" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let nodes: Vec<Node> = []
+        let logs: Vec<Vec<str>> = []
+        // The last one is of a private network.
+        for i in 0..4 {
+            let n: Node = test_node((i + 31).to_u8())?
+            if i == 3 { n.cfg.psk = .Some(p2p.pnet.Psk.new([5; 32])) }
+            let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/0")?)?
+            assert n.start_mdns(MdnsConfig { loopback: true, dial: i == 0 })? == 1
+            assert (try n.start_mdns(MdnsConfig {})).is_err()
+            nodes.push(move n)
+            logs.push([])
+        }
+        for _ in 0..800 {
+            for i in 0..4 { if nodes[i].poll(.Some(2 * MS))? is .Some(e) { note(mut logs[i], e) } }
+            if found_by(logs[1]) && found_by(logs[2]) && !nodes[1].peers.is_empty() && !nodes[2].peers.is_empty() { break }
+        }
+        // Nodes 1 and 2 know each other, but only node 0 has dialed.
+        let (one, two): (p2p.peer.PeerId, p2p.peer.PeerId) = (nodes[1].peer_id(), nodes[2].peer_id())
+        assert found_by(logs[1]) && found_by(logs[2])
+        assert nodes[1].connections(two).is_empty() && nodes[1].dials.is_empty()
+        assert nodes[0].connections(one).len() == 1 && nodes[0].connections(two).len() == 1
+        assert !found_by(logs[3]) && nodes[0].connections(nodes[3].peer_id()).is_empty()
+        nodes[1].kill()
+        for _ in 0..1500 {
+            for i in [0u64, 2] { if nodes[i].poll(.Some(2 * MS))? is .Some(e) { note(mut logs[i], e) } }
+            if logs[2].any({ x => x.starts_with("expired ") }) { break }
+        }
+        assert logs[2].any { x => x.starts_with("expired ") }
+        for n in mut nodes { n.kill() }
+    }
+}
+
+test "packets from beyond the network are told apart" {
+    let own: Vec<HostAddr> = [here_at("192.168.7.5", 23, 2), here_at("fe80::1", 10, 2), here_at("10.0.0.1", 0, 2)]
+    for ip in ["192.168.6.200", "192.168.7.5", "fe80::99", "febf::1"] { assert is_near(own, here_at(ip, 0, 0).ip) }
+    for ip in ["192.168.8.1", "192.168.5.255", "8.8.8.8", "fec0::1", "10.0.0.1"] { assert !is_near(own, here_at(ip, 0, 0).ip) }
+}
+
+test "a neighbour is told the addresses of its own network only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { Moving } {
+            let n: Node = sim_node(1, Limits {})?
+            for at in ["/ip4/0.0.0.0/tcp/4001", "/ip6/::/tcp/4001", "/ip4/127.0.0.1/tcp/4002"] { let _ = n.listen(p2p.multi.Multiaddr.parse(at)?)? }
+            let near: Vec<HostAddr> = [h for h in SockCalls.addresses() ?? [] if h.interface == 2]
+            assert texts(places_near(n, near)) == " /ip4/192.168.7.5/tcp/4001 /ip6/2001:41d0::5/tcp/4001"
+        }
+    }
+}

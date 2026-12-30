@@ -1,0 +1,478 @@
+/// The settings of single topics, filters, relays, the gater, the replay guard and the ways to publish.
+namespace p2p.gossipsub
+
+priv fn delivered(b: Bench) -> u64 { b.events.count { e => e is .Message { .. } } }
+
+priv fn first_verdict(b: Bench) -> Vec<u8> {
+    for e in b.events { if e is .Validate { id, .. } { return id.clone() } }
+    []
+}
+
+test "patterns match whole names, each star any text" {
+    for (p, t, want) in [
+        ("*", "", true), ("*", "abc", true), ("", "", true), ("", "a", false), ("a", "a", true), ("a", "ab", false)
+        ("a*", "a", true), ("a*", "abc", true), ("*c", "abc", true), ("*c", "abd", false), ("a*c", "ac", true)
+        ("a*c", "abcbc", true), ("a*c", "abcb", false), ("*b*", "abc", true), ("**a", "ba", true)
+        ("/chat/*/v1", "/chat/room/v1", true), ("/chat/*/v1", "/chat/room/v2", false), ("a*b*c", "a-b-b-c", true), ("a*b*c", "acb", false)
+    ] { assert matches_pattern(p, t) == want }
+}
+
+test "a hostile name costs a pattern no more than their product" {
+    let (p, t): (str, str) = ("", "")
+    for _ in 0..50 { p.push("a*") }
+    p.push("b")
+    for _ in 0..20_000 { t.push("a") }
+    assert !matches_pattern(p, t)
+}
+
+test "a filter keeps other topics away, ours as well" {
+    let f = TopicFilter { patterns: ["/x/*"], check: .Some(ends_in_y) }
+    f.names.insert("t")
+    let b = bench(Config { filter: .Some(move f), ..test_config() })?
+    assert b.r.subscribe("t", b.now) && b.r.subscribe("/x/1", b.now) && b.r.subscribe("may", b.now) && !b.r.subscribe("might", b.now)
+    assert !b.r.relay("other", b.now) && b.r.topics().len() == 3
+    add_peers(mut b, 2, ["t", "/x/2", "other", "/y", "z"])
+    assert b.r.topics_of(b.ids[0]) == ["t", "/x/2", "/y"]
+    assert b.r.topic_peers("other").is_empty() && b.r.topic_peers("t").len() == 2
+    // A peer's own reports, too, are only of these.
+    assert b.events.count({ e => e is .Subscribed { .. } }) == 6
+}
+
+priv fn ends_in_y(topic: str) -> bool { topic.ends_with("y") }
+
+test "each topic has a mesh of its own size" { // rust test_only_send... per-topic mesh
+    let cfg = test_config()
+    cfg.topics.insert("small", TopicConfig { mesh: .Some(MeshSize { d: 2, d_low: 1, d_high: 3, d_score: 1, d_out: 0, d_lazy: 1 }) })
+    cfg.topics.insert("large", TopicConfig { mesh: .Some(MeshSize { d: 10, d_low: 8, d_high: 15, d_score: 4, d_out: 2, d_lazy: 9 }) })
+    let b = bench(move cfg)?
+    add_peers(mut b, 20, ["small", "large", "t"])
+    for t in ["small", "large", "t"] { assert b.r.subscribe(t, b.now) }
+    assert b.r.mesh_peers("small").len() == 2 && b.r.mesh_peers("large").len() == 10 && b.r.mesh_peers("t").len() == 6
+    // Peers push the small mesh to its limit; the heartbeat trims it to D.
+    forget_sent(mut b)
+    for i in 0u64..20 { give(mut b, i, Rpc { graft: ["small"] }) }
+    assert b.r.mesh_peers("small").len() == 3 && prunes(b).len() == 17
+    let _ = b.r.configure_topic("small", TopicConfig { mesh: .Some(MeshSize { d: 1, d_low: 1, d_high: 1, d_score: 1, d_out: 0, d_lazy: 1 }) }, b.now)?
+    beat(mut b)
+    assert b.r.mesh_peers("small").len() == 1 && b.r.mesh_peers("large").len() == 10
+    // One set of settings for all of the parameters is refused when they contradict each other.
+    assert (try b.r.configure_topic("t", TopicConfig { mesh: .Some(MeshSize { d: 3, d_low: 4 }) }, b.now)).err() == .Some(ConfigError { field: "d_low" })
+}
+
+test "a topic's own lazy degree, size limit, policy and message IDs" {
+    let cfg = Config { flood_publish: false, ..test_config() }
+    cfg.topics.insert("t", TopicConfig { mesh: .Some(MeshSize { d_lazy: 2 }), max_bytes: .Some(3), ids: .Some(IdScheme.Custom(first_byte)) })
+    cfg.topics.insert("signed", TopicConfig { policy: .Some(.StrictSign) })
+    let b = bench(move cfg)?
+    add_peers(mut b, 12, ["t", "signed"])
+    let _ = b.r.subscribe("t", b.now)
+    let _ = b.r.subscribe("signed", b.now)
+    assert b.r.publish("t", [1, 2, 3], b.now)?.id == [1]
+    assert (try b.r.publish("t", [2, 2, 3, 4], b.now)).err() == .Some(PublishError.TooLarge)
+    assert b.r.publish("signed", [2, 2, 3, 4], b.now)?.id.len() > 8
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { publish: [note("t", [7]), note("t", [7, 7]), note("t", [8, 0, 0, 0]), note("signed", [1])] })
+    assert delivered(b) == 1 && !cache_has(b.r.seen, [8])
+    beat(mut b)
+    let of_t: u64 = b.sent.count { s => s.rpc.ihave.any { h => h.topic == "t" } }
+    assert of_t == 2
+}
+
+test "a message above a topic's limit costs its sender" {
+    let cfg = Config { score: .Some(ScoreConfig { topics: one_topic("t") }), ..test_config() }
+    cfg.topics.insert("t", TopicConfig { max_bytes: .Some(3) })
+    let b = bench(move cfg)?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 1, ["t"])
+    give(mut b, 0, Rpc { publish: [note("t", [1, 2, 3, 4])] })
+    assert b.r.score_stats(b.now)[0].topics[0].1.invalid == 1.0 && delivered(b) == 0
+}
+
+test "a closed topic is for its members" {
+    let cfg = test_config()
+    let some: Set<p2p.peer.PeerId> = Set.new()
+    for i in 0u64..2 { some.insert(fake_id(i)) }
+    cfg.topics.insert("t", TopicConfig { peers: .Some(move some) })
+    let b = bench(move cfg)?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 5, ["t"])
+    assert b.r.topic_peers("t").len() == 2 && b.r.mesh_peers("t").len() == 2
+    forget_sent(mut b)
+    let id = b.r.publish("t", [1], b.now)?.id
+    pump(mut b)
+    assert receivers(b) == [0, 1]
+    b.sent.clear()
+    // A stranger gets nothing by asking, and nothing from it counts.
+    give(mut b, 3, Rpc { iwant: [id.clone()], ihave: [IHave { topic: "t", ids: [[5]] }], graft: ["t"], publish: [note("t", [2])] })
+    assert receivers(b).is_empty() && iwants(b) == 0 && delivered(b) == 0 && !mesh_has(b, "t", 3)
+    give(mut b, 0, Rpc { iwant: [id], publish: [note("t", [3])] })
+    assert receivers(b).contains(0) && receivers(b).contains(1) && delivered(b) == 1
+    // Whoever is no longer a member leaves the mesh.
+    let fewer: Set<p2p.peer.PeerId> = Set.new()
+    fewer.insert(fake_id(1))
+    b.r.configure_topic("t", TopicConfig { peers: .Some(move fewer) }, b.now)?
+    assert b.r.mesh_peers("t") == [fake_id(1)]
+}
+
+test "a relay passes messages on and keeps none" { // go TestGossipsubRelay..., TestTopicRelay
+    let b = bench(test_config())?
+    add_peers(mut b, 3, ["t"])
+    forget_sent(mut b)
+    assert b.r.relay("t", b.now) && !b.r.relay("t", b.now)
+    pump(mut b)
+    assert b.sent.len() == 3 && b.r.mesh_peers("t").len() == 3
+    assert b.r.topics().is_empty() && b.r.relayed_topics() == ["t"]
+    b.sent.clear()
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    assert receivers(b) == [1, 2] && delivered(b) == 0
+    // With a subscription as well, nobody is told anything, and messages come.
+    b.sent.clear()
+    assert b.r.subscribe("t", b.now) && b.r.topics() == ["t"]
+    pump(mut b)
+    assert b.sent.is_empty()
+    give(mut b, 0, Rpc { publish: [note("t", [2])] })
+    assert delivered(b) == 1
+    b.sent.clear()
+    assert b.r.unsubscribe("t", b.now) && !b.r.unsubscribe("t", b.now)
+    pump(mut b)
+    assert b.sent.is_empty() && b.r.mesh_peers("t").len() == 3
+    assert b.r.stop_relay("t", b.now) && !b.r.stop_relay("t", b.now)
+    pump(mut b)
+    assert prunes(b).len() == 3 && b.r.mesh_peers("t").is_empty()
+}
+
+test "a verdict has a time of its own, and a topic a number of its own" {
+    let cfg = Config { validate: true, validate_timeout: 3 * SECOND, ..test_config() }
+    cfg.topics.insert("t", TopicConfig { max_validating: .Some(2) })
+    cfg.topics.insert("free", TopicConfig { validate: .Some(false) })
+    let b = bench(move cfg)?
+    for t in ["t", "u", "free"] { let _ = b.r.subscribe(t, b.now) }
+    add_peers(mut b, 2, ["t", "u"])
+    forget_sent(mut b)
+    for i in 0u8..4 { give(mut b, 0, Rpc { publish: [note("t", [i]), note("u", [i, 1]), note("free", [i, 2])] }) }
+    assert b.events.count({ e => e is .Validate { .. } }) == 6 && delivered(b) == 4
+    let id: Vec<u8> = first_verdict(b)
+    assert b.r.validated(id, .Accept, b.now)
+    give(mut b, 0, Rpc { publish: [note("t", [9])] })
+    assert b.events.count({ e => e is .Validate { .. } }) == 7
+    for _ in 0..2 { beat(mut b) }
+    assert b.r.pending.map.len() == 6
+    beat(mut b)
+    assert b.r.pending.map.is_empty() && b.r.pending_bytes == 0 && b.r.topics.all { t => t.waiting == 0 }
+    // Whatever was given up may still be published here.
+    assert b.r.publish("t", [1], b.now)?.peers == 2
+}
+
+test "publishing waits for enough peers, floods once, and signs for others" {
+    let b = bench(Config { flood_publish: false, policy: .StrictSign, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 9, ["t"])
+    assert (try b.r.publish_with("t", [1], PublishOptions { min_peers: 7 }, b.now)).err() == .Some(PublishError.FewPeers)
+    assert b.r.publish_with("t", [1], PublishOptions { min_peers: 7, flood: .Some(true) }, b.now)?.peers == 9
+    let other = p2p.peer.Keypair.ed25519([9; 32])
+    forget_sent(mut b)
+    let done = b.r.publish_with("t", [1], PublishOptions { author: .Some(other.clone()) }, b.now)?
+    pump(mut b)
+    let m = b.sent[0].rpc.publish[0].clone()
+    assert m.author == .Some(other.peer_id().to_bytes()) && (try m.check(.StrictSign)).is_ok() && done.peers == 6
+}
+
+test "a batch gives each peer another message first" { // go TestPublishBatch..., rarest first
+    let b = bench(test_config())?
+    add_peers(mut b, 4, ["t", "u"])
+    forget_sent(mut b)
+    let items: Vec<(str, Vec<u8>)> = [("t", [k.to_u8(); 100].to_vec()) for k in 0..8u64]
+    items.push(("u", [0]))
+    items.push(("t", [3u8; 100].to_vec()))
+    let done = b.r.publish_batch(items, PublishOptions {}, b.now)?
+    pump(mut b)
+    assert done.len() == 10 && done[9].peers == 0 && done[8].peers == 4 && done.slice(0, 8).all { d => d.peers == 4 }
+    let first: Set<u8> = Set.new()
+    for i in 0u64..4 {
+        let got: Vec<Message> = []
+        for s in b.sent { if s.to == i { got.append_move(s.rpc.publish.clone()) } }
+        assert got.len() == 9
+        first.insert(got[0].payload()[0])
+    }
+    assert first.len() == 4
+    // One bad message, and none is sent.
+    let more: Vec<(str, Vec<u8>)> = [("t", [77]), ("t", [3u8; 100].to_vec())]
+    assert (try b.r.publish_batch(more, PublishOptions {}, b.now)).err() == .Some(PublishError.Duplicate)
+    pump(mut b)
+    assert !cache_has(b.r.seen, b.r.cfg.ids.of(note("t", [77]))) && b.r.publish_batch([], PublishOptions {}, b.now)?.is_empty()
+}
+
+test "IDONTWANT goes ahead of our own long messages if we like" { // rust test_sends_idontwant_on_publish
+    for on in [true, false] {
+        let b = bench(Config { idontwant_on_publish: on, ..test_config() })?
+        let _ = b.r.subscribe("t", b.now)
+        let new: u64 = join_as(mut b, .V12, .Inbound, [])
+        give(mut b, new, topic_rpc(["t"]))
+        add_peers(mut b, 1, ["t"])
+        forget_sent(mut b)
+        let _ = b.r.publish("t", [1u8; 2000], b.now)?
+        let _ = b.r.publish("t", [1u8; 20], b.now)?
+        pump(mut b)
+        let told: Vec<u64> = [s.to for s in b.sent if !s.rpc.idontwant.is_empty()]
+        assert told == if on { [new] } else { [] }
+    }
+}
+
+test "a network's own protocol IDs" { // rust protocol_id, go TestGossipsubProtocolFeatures
+    let b = bench(Config { protocol_ids: [("/net/2", .V12), ("/net/1", .V11)], ..test_config() })?
+    assert b.r.protocols() == ["/net/2", "/net/1"]
+    assert b.r.version_of("/net/1") == .Some(.V11) && b.r.version_of(Protocol.V11.name()).is_none()
+    let c = bench(test_config())?
+    assert c.r.version_of(Protocol.V11.name()) == .Some(.V11) && c.r.version_of("/net/1").is_none()
+}
+
+test "a peer can be blocked for a while" { // go TestTimeCachedBlacklist
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 1, ["t"])
+    b.r.block_peer_until(b.ids[0], b.now + 5 * SECOND)
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    assert delivered(b) == 0
+    for _ in 0..5 { beat(mut b) }
+    assert b.r.blocked.is_empty()
+    give(mut b, 0, Rpc { publish: [note("t", [1])] })
+    assert delivered(b) == 1
+}
+
+test "scores of a topic can change while it runs" { // go TestScoreResetTopicParams
+    let b = bench(Config { score: .Some(ScoreConfig { topics: one_topic("t") }), ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 1, ["t"])
+    for i in 0u8..20 { give(mut b, 0, Rpc { publish: [note("t", [i])] }) }
+    let before = b.r.score_stats(b.now)[0].topics[0].1.first_deliveries
+    let .Some(p) = b.r.topic_score("t") else { assert false; return }
+    p.first_message_deliveries_cap = 5.0
+    assert before > 5.0 && b.r.set_topic_score("t", p)?
+    let s = b.r.score_stats(b.now)[0].clone()
+    assert s.topics[0].1.first_deliveries == 5.0 && s.score == b.r.peer_score(b.ids[0])
+    assert b.r.topic_score("new").is_none() && b.r.set_topic_score("new", p)? && b.r.topic_score("new").is_some()
+    p.topic_weight = -1.0
+    assert (try b.r.set_topic_score("t", p)).is_err()
+    let c = bench(test_config())?
+    assert !c.r.set_topic_score("t", TopicScore {})?
+}
+
+// ---- the replay guard ----
+
+priv fn numbered(key: p2p.peer.Keypair, n: u64, data: [u8]) -> Message {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(n)
+    let m = Message { topic: "t", data: .Some(data.to_vec()), author: .Some(key.peer_id().to_bytes()), seqno: .Some(raw.into_vec()) }
+    let ok = (try m.sign(key)).is_ok()
+    assert ok
+    m
+}
+
+test "a forgotten message doesn't come back" { // go TestBasicSeqnoValidatorReplay
+    for guard in [true, false] {
+        let cfg = Config { policy: .StrictSign, seen_ttl: 8 * SECOND, ..test_config() }
+        if guard { cfg.replay = .Some(ReplayConfig {}) }
+        let b = bench(move cfg)?
+        let _ = b.r.subscribe("t", b.now)
+        add_peers(mut b, 2, ["t"])
+        let key = p2p.peer.Keypair.ed25519([5; 32])
+        // Out of order within a while is fine.
+        for n in [100u64, 102, 101, 90] { give(mut b, 0, Rpc { publish: [numbered(key, n, [1])] }) }
+        assert delivered(b) == 4
+        for _ in 0..12 { beat(mut b) }
+        for n in [100u64, 102, 101, 90] { give(mut b, 1, Rpc { publish: [numbered(key, n, [1])] }) }
+        assert delivered(b) == if guard { 4 } else { 8 }
+        give(mut b, 0, Rpc { publish: [numbered(key, 103, [1])] })
+        assert delivered(b) == if guard { 5 } else { 9 }
+    }
+}
+
+test "the replay guard remembers a bounded number of authors, those that write best" {
+    let a = authors_new(test_key(), 10, 8 * SECOND)
+    let busy: Vec<u8> = [255]
+    let m = Message { topic: "t", signature: .Some([1]), seqno: .Some([0, 0, 0, 0, 0, 0, 0, 9]) }
+    m.author = .Some(busy.clone())
+    assert !is_replay(mut a, m, SECOND)
+    let now: u64 = 20 * SECOND
+    for i in 0u8..200 {
+        m.author = .Some([i])
+        assert !is_replay(mut a, m, now)
+        if i % 5 == 0 {
+            m.author = .Some(busy.clone())
+            assert is_replay(mut a, m, now)
+        }
+        assert a.young.len() <= 10 && a.old.len() <= 10
+    }
+}
+
+// ---- the gater ----
+
+test "the gater follows go's sums" { // go TestPeerGater
+    let k = test_key()
+    let g = gater_new(GaterConfig {}, k, SECOND)
+    let now: u64 = SECOND
+    gater_join(mut g, 1, [1, 2, 3, 4], [1])
+    assert gater_chance(g, 1, now) == 1.0
+    g.validated = 100.0
+    for _ in 0..32 { gater_throttled(mut g, now) }
+    gater_note(mut g, 1, "t", .Rejected)
+    assert gater_chance(g, 1, now) == 1.0
+    gater_throttled(mut g, now)
+    assert gater_chance(g, 1, now) == 1.0 / 17.0
+    gater_note(mut g, 1, "t", .Ignored)
+    gater_note(mut g, 1, "t", .Duplicate)
+    assert gater_chance(g, 1, now) == 1.0 / 18.125
+    for _ in 0..10_000 { gater_note(mut g, 1, "t", .Delivered) }
+    assert gater_chance(g, 1, now) > 0.99
+    // Quiet for a minute, and all is open.
+    assert gater_chance(g, 1, now + 61 * SECOND) == 1.0
+    // It is the address that counts, also when all its peers have gone for a while.
+    gater_join(mut g, 2, [1, 2, 3, 4], [2])
+    gater_join(mut g, 3, [1, 2, 3, 5], [3])
+    assert g.sources.len() == 2 && gater_chance(g, 2, now) == gater_chance(g, 1, now) && gater_chance(g, 3, now) == 1.0
+    for h in 1u64..4 { gater_leave(mut g, h, now) }
+    assert g.sources.len() == 1
+    gater_tick(mut g, now + 3600 * SECOND)
+    assert g.sources.len() == 1
+    gater_tick(mut g, now + 7 * 3600 * SECOND)
+    assert g.sources.is_empty() && g.of.is_empty()
+}
+
+test "the gater forgets the oldest addresses beyond its limit" {
+    let g = gater_new(GaterConfig { max_retained: 3 }, test_key(), 0)
+    for i in 0u64..20 {
+        gater_join(mut g, i, [1, 1, 1, i.to_u8()], [i.to_u8()])
+        gater_note(mut g, i, "t", .Rejected)
+        gater_leave(mut g, i, i * SECOND)
+        assert g.sources.len() <= 3
+    }
+    assert g.sources.contains([1, 1, 1, 19]) && !g.sources.contains([1, 1, 1, 16])
+    // Peers without an address stand for themselves, and those of one IPv6 network for each other.
+    assert source_key([], [7]) == [7] && source_key([1u8; 16], [7]) == [1u8; 8].to_vec()
+}
+
+/// A peer that floods a slow application with junk, beside one that doesn't. How many good messages got through of 300,
+/// and whether anyone was blamed.
+priv fn flooded(gated: bool) -> (u64, u64) fails { ConfigError } {
+    let cfg = Config { validate: true, max_validating: 20, ..test_config() }
+    if gated { cfg.gater = .Some(GaterConfig {}) }
+    let b = bench(move cfg)?
+    let _ = b.r.subscribe("t", b.now)
+    for i in 0u64..2 {
+        let _ = join_as(mut b, .V11, .Inbound, [10, 0, 0, i.to_u8()])
+        give(mut b, i, topic_rpc(["t"]))
+    }
+    forget_sent(mut b)
+    let good: u64 = 0
+    for round in 0u64..300 {
+        // The application manages ten messages a round, and fifty come.
+        for k in 0u64..49 { give(mut b, 0, Rpc { publish: [note("t", [9, (round >> 8).to_u8(), round.to_u8(), k.to_u8()])] }) }
+        give(mut b, 1, Rpc { publish: [note("t", [1, (round >> 8).to_u8(), round.to_u8()])] })
+        let some: Vec<Event> = std.mem.take(mut b.events)
+        for e in some.slice(0, std.num.min(some.len(), 10)) {
+            let .Validate { id, message, .. } = e else { continue }
+            if message.payload()[0] == 1 { good += 1 }
+            let _ = b.r.validated(id, if message.payload()[0] == 1 { .Accept } else { .Reject }, b.now)
+        }
+        for k in 10..some.len() { if some[k] is .Validate { .. } { b.events.push(some[k].clone()) } }
+        if round % 10 == 9 { beat(mut b) }
+    }
+    (good, b.r.gater.dropped)
+}
+
+test "with the gater, good messages get through a flood of junk" {
+    let (without, none) = flooded(false)?
+    let (with, dropped) = flooded(true)?
+    assert none == 0 && dropped > 10_000
+    assert without < 10 && with > 200
+}
+
+test "a gated peer is still heard for its control messages, and an explicit one for all" {
+    let b = bench(Config { gater: .Some(GaterConfig {}), ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    b.r.add_explicit_peer(b.ids[1], b.now)
+    for h in b.r.peers.keys { for _ in 0..100_000 { gater_note(mut b.r.gater, h, "t", .Rejected) } }
+    gater_throttled(mut b.r.gater, b.now)
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { publish: [note("t", [1])], subscriptions: [Subscription { subscribe: true, topic: "u" }], ihave: [IHave { topic: "t", ids: [[3]] }] })
+    assert delivered(b) == 0 && iwants(b) == 1 && b.r.topic_peers("u").len() == 1
+    give(mut b, 1, Rpc { publish: [note("t", [1])] })
+    assert delivered(b) == 1
+    let gated: u64 = 0
+    for c in b.r.counts() { if c.0 == "gossip.gated" { gated = c.1 } }
+    assert gated == 1
+}
+
+// ---- P6 by subnet ----
+
+test "subnets are read, and hold what they should" {
+    for (text, ip, want) in [
+        ("10.0.0.0/8", [10u8, 200, 3, 4].to_vec(), true), ("10.0.0.0/8", [11, 0, 0, 0], false), ("10.1.2.3", [10, 1, 2, 3], true)
+        ("10.1.2.3", [10, 1, 2, 4], false), ("10.128.0.0/9", [10, 127, 0, 0], false), ("10.128.0.0/9", [10, 129, 0, 0], true), ("0.0.0.0/0", [1, 2, 3, 4], true)
+        ("fd00::/8", [253, 0, 0, 0, 0, 0, 0, 1], true), ("fd00::/8", [252, 0, 0, 0, 0, 0, 0, 1], false), ("fd00::/96", [253, 0, 0, 0, 0, 0, 0, 0], false)
+        ("::/0", [1, 2, 3, 4], false), ("0.0.0.0/0", [0, 0, 0, 0, 0, 0, 0, 0], false)
+    ] { assert subnet_has(Subnet.parse(text)?, ip) == want }
+    for bad in ["", "10.0.0.0/33", "10.0.0/8", "::/129", "10.0.0.0/", "10.0.0.0/8/8", "10.0.0.0/-1", "x"] { assert (try Subnet.parse(bad)).is_err() }
+}
+
+test "P6 leaves out a subnet" { // go TestScoreIPColocationWhitelist
+    let s = ScoreConfig { ip_colocation_factor_weight: -1.0, ip_colocation_factor_threshold: 1.0, ip_colocation_subnets: [Subnet.parse("10.0.0.0/8")?, Subnet.parse("fd00::/32")?] }
+    let b = bench(Config { score: .Some(s), ..test_config() })?
+    let six: Vec<u8> = [253, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+    for ip in [[10u8, 0, 0, 1].to_vec(), [11, 0, 0, 1], six] { for _ in 0..3 { let _ = join_as(mut b, .V11, .Inbound, ip) } }
+    assert b.r.peer_score(b.ids[0]) == 0.0 && b.r.peer_score(b.ids[3]) == -4.0 && b.r.peer_score(b.ids[6]) == 0.0
+    let wrong = ScoreConfig { ip_colocation_subnets: [Subnet { address: [1], bits: 3 }] }
+    assert (try Router.new(Config { score: .Some(wrong), ..test_config() }, [1; 32], 0, 0)).is_err()
+}
+
+// ---- the trace ----
+
+/// The type of each event, and the first field of what belongs to it.
+priv fn events_in(trace: [u8]) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < trace.len() {
+        let (len, shift): (u64, u64) = (0, 0)
+        loop {
+            let c: u8 = trace[at]
+            at += 1
+            len = len | (c & 127).to_u64() << shift
+            shift += 7
+            if c < 128 { break }
+        }
+        let e: [u8] = trace[at..at + len]
+        at += len
+        assert e[0] == 8 && e[2] == 18
+        let kind: u64 = e[1].to_u64()
+        let k: u64 = 4 + e[3].to_u64()
+        assert e[k] == 24
+        while e[k + 1] >= 128 { k += 1 }
+        assert e[k + 2] == ((kind + 4) * 8 + 2).to_u8() || kind + 4 > 15
+        out.push((kind, e[k + 2..e.len()].to_vec()))
+    }
+    out
+}
+
+test "the trace names what happened, and is bounded" {
+    let b = bench(Config { trace_bytes: 100_000, ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    let _ = b.r.publish("t", [1], b.now)?
+    give(mut b, 0, Rpc { publish: [note("t", [2])] })
+    give(mut b, 1, Rpc { publish: [note("t", [2])] })
+    b.r.dropped(b.ids[0], (Rpc { publish: [note("t", [2])] }).encode())
+    let _ = b.r.unsubscribe("t", b.now)
+    b.r.peer_disconnected(b.ids[0], b.now)
+    pump(mut b)
+    let kinds: Vec<u64> = [e.0 for e in events_in(b.r.take_trace())]
+    for k in [0u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] { assert kinds.contains(k) }
+    assert kinds.count({ k => k == 4 }) == 2 && kinds.count({ k => k == 3 }) == 1 && kinds.count({ k => k == 2 }) == 1
+    assert b.r.take_trace().is_empty()
+    let c = bench(Config { trace_bytes: 200, ..test_config() })?
+    add_peers(mut c, 20, ["t"])
+    assert c.r.trace.len() <= 200 && c.r.trace_lost > 20
+    let off = bench(test_config())?
+    add_peers(mut off, 2, ["t"])
+    assert off.r.trace.is_empty() && off.r.trace_lost == 0
+}

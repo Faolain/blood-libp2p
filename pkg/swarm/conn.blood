@@ -1,0 +1,738 @@
+/// The connection table: one turn of a connection moves bytes between its socket, its link and its
+/// streams, then decides whether it lives on and what wakes it next.
+namespace p2p.swarm
+
+/// The low half of a [[ConnId]] and of a poll token is a slot in a table.
+priv const SLOT_MASK: u64 = 0xffff_ffff
+/// Generations fit in 24 bits, so that a token has room for its kind.
+priv const GEN_MASK: u32 = 0xff_ffff
+priv const TOKEN_CONN: u64 = 1
+priv const TOKEN_ATTEMPT: u64 = 2
+priv const TOKEN_LISTENER: u64 = 3
+priv const TOKEN_UDP: u64 = 4
+priv const TOKEN_DNS: u64 = 5
+priv const TOKEN_MDNS: u64 = 6
+priv const TOKEN_TURN: u64 = 7
+priv const TOKEN_ROUTER: u64 = 8
+priv const TOKEN_WEB: u64 = 9
+priv const TOKEN_SCRAPE: u64 = 10
+
+/// Bytes taken from a socket in one turn, so that busy connections take turns.
+priv const READ_CHUNK: u64 = 65_536
+/// Rounds of stream work and sending in one turn.
+priv const MAX_ROUNDS: u64 = 8
+/// How long a closing connection may take to send what is queued.
+priv const DRAIN_NS: u64 = 5_000_000_000
+/// Enough for identify and ping both ways and a few pushes. Closing waits for older ones.
+priv const MAX_SMALL: u64 = 8
+
+@derive(Copy, Eq)
+priv enum ConnState {
+    Free
+    Upgrading
+    Open
+    /// Sending what is queued before closing
+    Draining
+}
+
+priv struct Conn {
+    gen: u32
+    state: ConnState
+    raw_approved: bool = false
+    /// See [[Node.protect]], and when it opened
+    guarded: bool = false
+    opened_at: u64 = 0
+    upgrade_by: u64 = std.u64.MAX
+    /// Unused on QUIC
+    link: Link
+    /// -1 on QUIC and through a relay
+    fd: i32
+    /// TLS below a WebSocket: its number at [[SockCalls]] or 0, and what is on its way to or from the socket
+    wss: u64
+    wss_state: WssState
+    wire_rx: std.bytes.Bytes
+    wire_tx: Outbox
+    quic: Option<QuicRef>
+    /// Set if it runs over a stream of another connection
+    via: Option<Via>
+    /// QUIC's stream events that wait for a turn, and streams to reset in it
+    inbox: std.VecDeque<QuicStreamEvent>
+    resets: Vec<u64>
+    /// Datagrams that came together with the end of the handshake
+    mail: Vec<Vec<u8>>
+    /// QUIC's engine has forgotten it.
+    gone: bool
+    /// Who is at the other end, once that is proven
+    peer: Option<p2p.peer.PeerId>
+    /// Its signed addresses, if there is pubsub to offer them to others
+    record: Vec<u8>
+    /// What it says about itself, pushes included
+    info: Option<p2p.proto.identify.Info>
+    /// It hasn't heard yet that we have changed.
+    owed: bool
+    /// Our pubsub stream here: failures in a row, when the last try was and when the next may be, and
+    /// whether the peer ever took it
+    gossip_fails: u8
+    gossip_last: u64
+    gossip_at: u64
+    gossip_spoke: bool
+    /// What the poller watches: bit 0 for reading, bit 1 for writing.
+    watching: u8
+    side: Side
+    addr: p2p.multi.Multiaddr
+    /// It ends at a port that we listen on, although we dialed.
+    bound: bool
+    /// Made for a peer that tests its address, and of no other use
+    hidden: bool
+    /// Streams with data that QUIC doesn't get yet
+    choked: Vec<u64>
+    /// Bytes QUIC still had to send when last asked, and those given to it since
+    handed: u64
+    /// Hole punches that the peer led here and that made us dial
+    punched: u64
+    /// Where QUIC, WebTransport or WebRTC has it end. For a call over a relay, `addr` doesn't say.
+    ends_at: Option<std.sys.IpAddr>
+    /// Where the peer sees our end of this very connection, over UDP and by its own word
+    seen_at: Option<std.sys.SocketAddr>
+    /// For an inbound connection that counts towards the limits per address
+    origin: Option<Origin>
+    /// The size of `info`
+    said: u64
+    /// Bytes it held when last counted
+    used: u64
+    /// Bytes received and queued since its last turn, and since the last count
+    grown: u64
+    uncounted: u64
+    /// The dial it belongs to, or 0.
+    dial: u64
+    /// The dial that wants to call the peer over this relayed connection, and at which address
+    caller: Option<(u64, p2p.multi.Multiaddr)>
+    /// While it comes from a call: see [[Signaling]]. `unheard` once the stream there has broken.
+    call: Option<Signaling>
+    unheard: bool
+    streams: Vec<Stream>
+    free_streams: Vec<u64>
+    /// Streams of ours the muxer has no room for yet
+    waiting: std.VecDeque<u64>
+    /// The IDs of the last few streams of [[mark_small]] over QUIC, ended ones too: the engine may still
+    /// hold their bytes.
+    small: Vec<u64>
+    /// Muxer stream ID to slot. The peer picks half of the IDs.
+    by_id: std.SecureMap<u64, u64>
+    live: u64
+    /// Streams with something to do.
+    active: Vec<u64>
+    idle_since: u64
+    /// When a relayed connection opened, or a direct one to its peer did
+    spare_since: u64
+    drain_by: u64
+    /// Set when the connection must end after this turn.
+    ending: Option<Reason>
+    /// On the node's `due` list.
+    due: bool
+    /// Only with several threads, see [[turns]]: its socket has something to read or has hung up, its link has had its part of this
+    /// turn, and how much its last read was
+    thirsty: bool = false
+    hangup: bool = false
+    advanced: bool = false
+    heft: u64 = 0
+}
+
+priv fn token(kind: u64, raw: u64) -> std.sys.Token { std.sys.Token { raw: (kind << 56) | raw } }
+
+priv fn conn_id(n: Node, c: u64) -> ConnId { ConnId { raw: (n.conns[c].gen.to_u64() << 32) | c } }
+
+/// Gives a connection a turn in the next `poll` even if its socket stays quiet.
+priv fn wake(mut n: Node, c: u64) {
+    if n.conns[c].due { return }
+    n.conns[c].due = true
+    n.due.push(c)
+}
+
+/// Takes over a connected socket and starts the upgrade. Without fresh randomness for its keys there
+/// is no connection: the socket is closed, and there is no slot.
+priv fn add_conn(mut n: Node, fd: i32, side: Side, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, dial: u64, from: Option<Origin>, ws: Option<p2p.ws.Config>) -> Option<u64> needs { std.sys.Net, std.sys.Random } {
+    let .Some(seed) = fresh_seed() else {
+        sock_close(fd)
+        return .None
+    }
+    .Some(place(mut n, fd, .None, side, addr, expect, dial, from, seed, ws))
+}
+
+/// Room for every stream's largest window. With less, some that have grown would keep others from
+/// opening. What lies unread is limited by `conn_memory`.
+priv fn yamux_config(cfg: Config) -> p2p.yamux.Config {
+    let c: p2p.yamux.Config = cfg.yamux ?? p2p.yamux.Config { max_inbound: cfg.limits.streams, max_outbound: cfg.limits.streams }
+    c.max_inbound = std.num.min(c.max_inbound, cfg.limits.streams)
+    c.max_outbound = std.num.min(c.max_outbound, cfg.limits.streams)
+    c.max_total_window = cfg.limits.streams.saturating_mul(2).saturating_mul(c.max_window.to_u64())
+    c
+}
+
+/// Puts a connection in the table, with a turn to come, and answers its slot. The `seed` is for the
+/// keys of a TCP connection.
+priv fn place(mut n: Node, fd: i32, quic: Option<QuicRef>, side: Side, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, dial: u64, from: Option<Origin>, seed: [u8; 32], ws: Option<p2p.ws.Config>) -> u64 {
+    let link_cfg = LinkConfig {
+        key: n.cfg.key.clone()
+        expect: expect.clone()
+        outside: n.cfg.outside_keys
+        security: if quic is .None { n.cfg.security.clone() } else { [] }
+        identity: if quic is .None && n.identity is .Some(id) { .Some(id.duplicate()) } else { .None }
+        stage_timeout_ns: n.cfg.stage_timeout_ns
+        yamux: yamux_config(n.cfg)
+        muxers: n.cfg.muxers.clone()
+        mplex: mplex_config(n.cfg)
+        insecure: if quic is .None { n.cfg.insecure.clone() } else { .None }
+        relayed: quic is .None && fd < 0
+        noise: n.cfg.noise.clone()
+        ws: ws.clone()
+        psk: if quic is .None { n.cfg.psk.clone() } else { .None }
+    }
+    let conn: Conn = Conn {
+        gen: 1
+        state: .Upgrading
+        upgrade_by: if side is .Listener && n.cfg.inbound_upgrade_timeout_ns != 0 { n.now.saturating_add(n.cfg.inbound_upgrade_timeout_ns) } else { std.u64.MAX }
+        link: Link.new(side, move link_cfg, seed, n.now)
+        fd
+        wss: 0
+        wss_state: .Shaking
+        wire_rx: std.bytes.Bytes.new()
+        wire_tx: Outbox {}
+        quic
+        via: .None
+        inbox: std.VecDeque.new()
+        resets: []
+        mail: []
+        gone: false
+        peer: .None
+        record: []
+        info: .None
+        owed: false
+        gossip_fails: 0
+        gossip_last: 0
+        gossip_at: 0
+        gossip_spoke: false
+        watching: 0
+        side
+        addr: addr.clone()
+        bound: false
+        hidden: false
+        choked: []
+        handed: 0
+        punched: 0
+        ends_at: .None
+        seen_at: .None
+        origin: from
+        said: 0
+        used: 0
+        grown: 0
+        uncounted: 0
+        dial
+        caller: .None
+        call: .None
+        unheard: false
+        streams: []
+        free_streams: []
+        waiting: std.VecDeque.new()
+        small: []
+        by_id: std.SecureMap.with_key(sip_key(mut n.rng))
+        live: 0
+        active: []
+        idle_since: n.now
+        spare_since: n.now
+        drain_by: std.u64.MAX
+        ending: .None
+        due: false
+    }
+    if side is .Listener {
+        n.inbound += 1
+        n.upgrading += 1
+    }
+    let c: u64 = n.free.try_pop() ?? n.conns.len()
+    if c == n.conns.len() {
+        n.conns.push(move conn)
+    } else {
+        conn.gen = next_gen(n.conns[c].gen)
+        n.conns[c] = move conn
+    }
+    saw_place(mut n, c)
+    wake(mut n, c)
+    c
+}
+
+priv fn fresh_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let .Ok(raw) = try std.sys.Random.bytes(32) else { return .None }
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    .Some(out)
+}
+
+/// Generations start at 1, so no ID is ever 0.
+priv fn next_gen(gen: u32) -> u32 { if gen >= GEN_MASK { 1 } else { gen + 1 } }
+
+/// Whether to go on reading while mplex can't take more, or much is waiting to go out. What streams send stops at the limit, so
+/// beyond it come only answers to what was read. Were reading to stop as early, two nodes that both
+/// send much would wait for each other for ever, and a browser's socket would fill up unread.
+/// Nothing is read before the host has said who is there.
+priv fn is_reading(n: Node, c: u64) -> bool { !is_asking(n, c) && !n.conns[c].link.is_held() && backlog(n, c) < n.cfg.limits.backlog + 2 * n.cfg.limits.stream_buffer }
+
+/// Reads what the socket has, unless too much is still waiting to go out.
+priv fn fill(mut n: Node, c: u64, hangup: bool) needs { std.sys.Net, SockCalls } {
+    if !is_reading(n, c) {
+        // Nothing more will leave through a socket whose peer has gone.
+        if hangup { n.conns[c].ending = .Some(.Remote) }
+        return
+    }
+    let flow: Flow = if n.conns[c].wss != 0 {
+        sock_recv(n.conns[c].fd, mut n.conns[c].wire_rx, READ_CHUNK)
+    } else if n.conns[c].link.is_wrapped() {
+        sock_recv(n.conns[c].fd, mut n.conns[c].link.outer_rx, READ_CHUNK)
+    } else {
+        sock_recv(n.conns[c].fd, mut n.conns[c].link.rx, READ_CHUNK)
+    }
+    match flow {
+        .Moved(got) => {
+            n.conns[c].grown += got
+            n.conns[c].heft = got
+            saw_bytes(mut n, 0, got)
+        }
+        .Blocked => {}
+        .Ended | .Failed => {
+            n.conns[c].ending = .Some(.Remote)
+            n.conns[c].drain_by = 0
+        }
+    }
+    if n.conns[c].wss != 0 && !n.conns[c].wire_rx.is_empty() { wss_read(mut n, c) }
+}
+
+/// Bytes on their way out.
+priv fn backlog(n: Node, c: u64) -> u64 { n.conns[c].link.backlog() + n.conns[c].wire_tx.pending() }
+
+priv fn upgrade_allowed(mut n: Node, c: u64, stage: u32) -> bool needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    let settled: u32 = if n.conns[c].link.early_muxer() { stage + 2 } else { stage }
+    let step: u32 = if n.conns[c].side is .Listener { settled + 1 } else { settled }
+    let answer = if stage == 0 {
+        SockCalls.upgrade_gate(conn_id(n, c).raw, step, n.conns[c].addr, n.conns[c].link.cfg.expect)
+    } else {
+        SockCalls.upgrade_gate(conn_id(n, c).raw, step, n.conns[c].addr, n.conns[c].peer)
+    }
+    if answer > 0 {
+        let ours: i32 = conn_judged(mut n, c, stage == 0)
+        if ours > 0 { return true }
+        if ours == 0 && n.conns[c].ending is .None { hold_conn(mut n, c) } else { close_conn(mut n, c, .Blocked) }
+        return false
+    }
+    if answer == 0 && n.conns[c].ending is .None {
+        tally(mut n, c)
+        // With `outside_keys` the host only polls again once it knows. Any other would spin.
+        n.timers.set(c, .Some(if n.cfg.outside_keys { n.now } else { n.now.saturating_add(1_000_000) }))
+    } else { close_conn(mut n, c, .NotPublic) }
+    false
+}
+
+priv fn is_asking(n: Node, c: u64) -> bool { n.conns[c].state is .Upgrading && n.conns[c].link.question().is_some() }
+
+/// Has the host answer what the handshake asks.
+priv fn prove(mut n: Node, c: u64) needs { SockCalls } {
+    while n.conns[c].link.question() is .Some(q) {
+        let out: [u8; 64] = [0; 64]
+        let id: u64 = conn_id(n, c).raw
+        let (got, made): (i32, u64) = match q {
+            .Sign { text } => (SockCalls.sign(id, text, mut out), 64)
+            .Check { key, text, signature } => (SockCalls.check(id, key, text, signature), 0)
+            .Keys => (SockCalls.bring_rare_keys(), 0)
+        }
+        // `arm` makes sure that this connection gets a turn then.
+        if got == 0 { return }
+        if got < 0 { n.conns[c].link.unproven() } else { n.conns[c].link.answer(out[0..made]) }
+        n.conns[c].link.advance(n.now, n.unix_s)
+        // `pull` left what came through a relay in the meantime.
+        if n.conns[c].via is .Some(_) { wake(mut n, c) }
+    }
+}
+
+/// Lets a connection do everything it can now. It may be gone afterwards.
+priv fn turn(mut n: Node, c: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    if !begin_turn(mut n, c) { return }
+    let rounds: u64 = 0
+    loop {
+        run_streams(mut n, c)
+        if n.conns[c].quic is .None {
+            n.conns[c].link.flush()
+            send(mut n, c)
+        }
+        rounds += 1
+        if n.conns[c].active.is_empty() || backlog(n, c) >= n.cfg.limits.backlog { break }
+        if rounds == MAX_ROUNDS {
+            wake(mut n, c)
+            break
+        }
+    }
+    end_turn(mut n, c)
+}
+
+/// The turn up to the streams. False if there is nothing more to do.
+priv fn begin_turn(mut n: Node, c: u64) -> bool needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    n.conns[c].due = false
+    if n.conns[c].state is .Free { return false }
+    if n.conns[c].state is .Upgrading && n.now >= n.conns[c].upgrade_by {
+        close_conn(mut n, c, .ConnectTimedOut)
+        return false
+    }
+    if n.conns[c].state is .Upgrading && !n.conns[c].raw_approved {
+        if !upgrade_allowed(mut n, c, 0) { return false }
+        n.conns[c].raw_approved = true
+    }
+    if n.conns[c].via is .Some(_) && has_transports() { pull(mut n, c) }
+    if n.conns[c].unheard {
+        n.conns[c].unheard = false
+        if n.conns[c].quic is .Some(q) && n.conns[c].call is .Some(_) { Quic.signal_ended(q.engine, q.conn, n.now) }
+    }
+    if n.conns[c].quic is .None {
+        if n.conns[c].advanced { n.conns[c].advanced = false } else { n.conns[c].link.advance(n.now, n.unix_s) }
+        if is_asking(n, c) { prove(mut n, c) }
+        if n.conns[c].link.is_open() && n.conns[c].peer is .None {
+            n.conns[c].peer = n.conns[c].link.peer()
+            if n.conns[c].fd >= 0 && n.conns[c].peer is .Some(peer) { SockCalls.proven(n.conns[c].fd, peer) }
+        }
+    }
+    if has_lists(n) && n.conns[c].state is .Upgrading && bars_conn(n, c) {
+        close_conn(mut n, c, .Blocked)
+        return false
+    }
+    if n.conns[c].state is .Upgrading && n.conns[c].peer is .Some(_) {
+        if !upgrade_allowed(mut n, c, 2) { return false }
+        on_open(mut n, c)
+    }
+    if n.conns[c].state is .Free { return false }
+    if n.conns[c].quic is .None && n.conns[c].link.is_peer_closed() && n.conns[c].ending is .None { n.conns[c].ending = .Some(.Remote) }
+    expire_streams(mut n, c)
+    true
+}
+
+/// The turn after the streams
+priv fn end_turn(mut n: Node, c: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    tally(mut n, c)
+    if verdict(n, c) is .Some(why) {
+        close_conn(mut n, c, why)
+        return
+    }
+    if holds_much(n) { n.conns[c].link.slim_out() }
+    arm(mut n, c)
+}
+
+/// Whether the empty buffers that all connections may keep for sending could come to a quarter of what the node may hold. They
+/// don't count as held. [[tidy]] takes back what is left of them.
+priv fn holds_much(n: Node) -> bool { n.connection_count().saturating_mul(8 * KEEP_CAPACITY) > n.cfg.limits.memory }
+
+/// Whether the connection has to end now, and why.
+priv fn verdict(n: Node, c: u64) -> Option<Reason> needs { Quic } {
+    if n.conns[c].quic is .None && n.conns[c].link.error() is .Some(e) { return .Some(.Link(e)) }
+    if n.conns[c].ending is .Some(why) {
+        let left: u64 = if n.conns[c].quic is .Some(q) { unsaid(n, c, q) } else { backlog(n, c) }
+        let sent: bool = left == 0 && !sending(n, c)
+        if !(n.conns[c].state is .Draining) || sent || n.now >= n.conns[c].drain_by { return .Some(why) }
+        return .None
+    }
+    if n.now >= idle_limit(n, c) { .Some(.Idle) } else { .None }
+}
+
+/// What a QUIC connection holds that is worth waiting for.
+priv fn unsaid(n: Node, c: u64, q: QuicRef) -> u64 needs { Quic } {
+    Quic.owed(q.engine, q.conn, [id - 1 for id in n.conns[c].small if id != 0])
+}
+
+/// Whether a stream still has something for the peer that is worth waiting for.
+priv fn sending(n: Node, c: u64) -> bool {
+    for st in n.conns[c].streams {
+        if st.live && !st.small && (st.agreed || st.eager) && !st.io.tx.is_empty() { return true }
+    }
+    false
+}
+
+priv fn idle_limit(n: Node, c: u64) -> u64 {
+    if !(n.conns[c].state is .Open) { return std.u64.MAX }
+    if n.conns[c].via is .Some(_) && n.conns[c].peer.clone() is .Some(peer) && direct(n, peer) is .Some(_) {
+        // Pings, which a peer may send on all its connections, are no reason to stay.
+        let used: bool = n.conns[c].streams.any { st => st.live && !(st.handler is .PingServer(_) | .PingClient(_)) }
+        return if used { std.u64.MAX } else { n.conns[c].spare_since.saturating_add(RETIRE_NS) }
+    }
+    if n.conns[c].live > 0 { return std.u64.MAX }
+    if n.cfg.idle_timeout_ns == 0 || is_kept(n, c) { return std.u64.MAX }
+    n.conns[c].idle_since.saturating_add(n.cfg.idle_timeout_ns)
+}
+
+/// Writes as much as the socket takes.
+priv fn send(mut n: Node, c: u64) needs { std.sys.Net, SockCalls } {
+    if n.conns[c].via is .Some(_) {
+        if has_transports() { push(mut n, c) }
+        return
+    }
+    if n.conns[c].wss != 0 {
+        wss_write(mut n, c)
+        return send_wire(mut n, c)
+    }
+    let wrapped: bool = n.conns[c].link.is_wrapped()
+    while n.conns[c].link.outgoing() > 0 {
+        let flow: Flow = if wrapped {
+            sock_send(n.conns[c].fd, n.conns[c].link.outer_tx.data, n.conns[c].link.outer_tx.from)
+        } else {
+            sock_send(n.conns[c].fd, n.conns[c].link.tx.data, n.conns[c].link.tx.from)
+        }
+        match flow {
+            .Moved(count) => {
+                if wrapped { n.conns[c].link.outer_tx.sent(count) } else { n.conns[c].link.tx.sent(count) }
+                saw_bytes(mut n, 1, count)
+            }
+            .Blocked | .Ended => break
+            .Failed => {
+                n.conns[c].ending = .Some(.Remote)
+                n.conns[c].drain_by = 0
+                break
+            }
+        }
+    }
+}
+
+priv fn send_wire(mut n: Node, c: u64) needs { std.sys.Net } {
+    while n.conns[c].wire_tx.pending() > 0 {
+        match sock_send(n.conns[c].fd, n.conns[c].wire_tx.data, n.conns[c].wire_tx.from) {
+            .Moved(count) => {
+                n.conns[c].wire_tx.sent(count)
+                saw_bytes(mut n, 1, count)
+            }
+            .Blocked | .Ended => break
+            .Failed => {
+                if n.conns[c].ending is .None { n.conns[c].ending = .Some(.Remote) }
+                n.conns[c].drain_by = 0
+                break
+            }
+        }
+    }
+}
+
+/// Tells the poller and the timers what to wait for.
+priv fn arm(mut n: Node, c: u64) needs { std.sys.Poll } {
+    let want: u8 = 0
+    let tcp: bool = n.conns[c].quic is .None
+    if is_reading(n, c) { want |= 1 }
+    if if n.conns[c].wss != 0 { n.conns[c].wire_tx.pending() > 0 } else { n.conns[c].link.outgoing() > 0 } { want |= 2 }
+    if tcp && n.conns[c].via is .None && !watch(mut n, c, want) {
+        n.conns[c].ending = .Some(.Remote)
+        n.conns[c].drain_by = 0
+        wake(mut n, c)
+        return
+    }
+    let due: u64 = idle_limit(n, c)
+    if n.conns[c].state is .Upgrading { due = std.num.min(due, n.conns[c].upgrade_by) }
+    if tcp { due = std.num.min(due, n.conns[c].link.deadline()) }
+    if is_asking(n, c) { due = n.now }
+    if n.conns[c].state is .Draining { due = std.num.min(due, n.conns[c].drain_by) }
+    for st in n.conns[c].streams {
+        if st.live { due = std.num.min(due, stream_deadline(st)) }
+    }
+    n.timers.set(c, if due == std.u64.MAX { .None } else { .Some(due) })
+}
+
+/// False if the poller refused.
+priv fn watch(mut n: Node, c: u64, want: u8) -> bool needs { std.sys.Poll } {
+    let had: u8 = n.conns[c].watching
+    if want == had { return true }
+    n.conns[c].watching = want
+    let fd: i32 = n.conns[c].fd
+    if want == 0 { return (try std.sys.Poll.deregister(mut n.poller, fd)).is_ok() }
+    let interest: std.sys.Interest = std.sys.Interest.empty()
+    if want & 1 != 0 { interest = interest.with(.Readable) }
+    if want & 2 != 0 { interest = interest.with(.Writable) }
+    let tag: std.sys.Token = token(TOKEN_CONN, conn_id(n, c).raw)
+    if had == 0 {
+        (try std.sys.Poll.register(mut n.poller, fd, tag, interest)).is_ok()
+    } else {
+        (try std.sys.Poll.modify(mut n.poller, fd, tag, interest)).is_ok()
+    }
+}
+
+/// The upgrade is done and the peer is who it should be.
+priv fn on_open(mut n: Node, c: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    let .Some(peer) = n.conns[c].peer.clone() else { return }
+    if peer == n.me {
+        close_conn(mut n, c, .Oneself)
+        return
+    }
+    if find_dial(n, n.conns[c].dial) is .Some(d) && n.dials[d].back is .Some(b) && has_autonat() { return back_open(mut n, c, b) }
+    let known: Vec<ConnId> = n.connections(peer)
+    if known.len() >= n.cfg.limits.per_peer {
+        close_conn(mut n, c, .Limit)
+        return
+    }
+    if n.conns[c].side is .Listener { n.upgrading -= 1 }
+    n.conns[c].state = .Open
+    saw_open(mut n, c)
+    n.conns[c].idle_since = n.now
+    n.conns[c].spare_since = n.now
+    let at: u64 = known.len()
+    if n.conns[c].via is .None {
+        while at > 0 && n.conns[known[at - 1].raw & SLOT_MASK].via is .Some(_) { at -= 1 }
+    }
+    known.insert(at, conn_id(n, c)) ?? ()
+    n.peers.insert(peer.to_bytes(), move known)
+    let dial: u64 = n.conns[c].dial
+    n.conns[c].dial = 0
+    // The dial for a call goes on over this connection.
+    let caller: Option<(u64, p2p.multi.Multiaddr)> = std.mem.replace(mut n.conns[c].caller, .None)
+    if dial != 0 && caller is .None {
+        if n.conns[c].via is .Some(_) { dial_reached(mut n, dial) } else { end_dial(mut n, dial) }
+    }
+    let made: Option<DialId> = if dial != 0 && caller is .None && find_dial(n, dial) is .None { .Some(DialId { raw: dial }) } else { .None }
+    n.events.push_back(.Connected(Connection { dial: made, ..describe(n, c, peer) }))
+    for bytes in std.mem.take(mut n.conns[c].mail) { n.events.push_back(.Datagram { conn: conn_id(n, c), peer: peer.clone(), bytes: bytes.clone() }) }
+    if n.rules.identify.auto { let _ = ask_identity(mut n, c, peer) }
+    if is_gossiping(n) { gossip_meet(mut n, c, peer) }
+    if !n.errands.is_empty() && has_rendezvous() { errands_met(mut n, c, peer) }
+    rank_met(mut n, c, peer)
+    if n.conns[c].via is .Some(_) {
+        if caller is .Some((id, _)) && find_dial(n, id) is .Some(d) && n.dials[d].relayed_too { n.dials[d].reached = true }
+        if caller is .Some((id, addr)) && find_dial(n, id) is .Some(_) && has_transports() && ask_call(mut n, c, id, addr) is .Some(why) { dial_failed(mut n, id, addr, why) }
+        return
+    }
+    kad_connected(mut n, c, peer)
+    if has_transports() {
+        relay_reached(mut n, c, peer)
+        punch_met(mut n, peer)
+    }
+}
+
+priv fn describe(n: Node, c: u64, peer: p2p.peer.PeerId) -> Connection {
+    Connection {
+        conn: conn_id(n, c)
+        peer: peer.clone()
+        side: n.conns[c].side
+        addr: n.conns[c].addr.clone()
+        relayed: n.conns[c].via is .Some(_)
+        limit: if n.conns[c].via is .Some(v) { v.limit } else { .None }
+        security: match n.conns[c].quic {
+            .Some(q) => match q.kind {
+                .Quic => p2p.tls.PROTOCOL
+                .WebRtc => if p2p.proto.addr.is_relayed(n.conns[c].addr) { "/dtls" } else { p2p.noise.PROTOCOL_ID }
+                .WebTransport => p2p.noise.PROTOCOL_ID
+            }
+            .None => n.conns[c].link.security()
+        }
+        muxer: match n.conns[c].quic {
+            .Some(q) => match q.kind {
+                .Quic => "/quic-v1"
+                .WebRtc => "/webrtc"
+                .WebTransport => "/webtransport"
+            }
+            .None => n.conns[c].link.muxer()
+        }
+        early_muxer: n.conns[c].link.early_muxer()
+        dial: .None
+    }
+}
+
+/// Stops taking new work and closes once everything queued has gone out.
+priv fn start_drain(mut n: Node, c: u64, why: Reason) {
+    if n.conns[c].quic is .None { n.conns[c].link.go_away() }
+    n.conns[c].ending = .Some(why)
+    n.conns[c].drain_by = n.now.saturating_add(DRAIN_NS)
+    forget_peer(mut n, c, why)
+    n.conns[c].state = .Draining
+    wake(mut n, c)
+}
+
+/// Takes the connection off its peer's list, so that nothing new starts on it.
+priv fn forget_peer(mut n: Node, c: u64, why: Reason) {
+    if !(n.conns[c].state is .Open) || n.conns[c].hidden { return }
+    let .Some(peer) = n.conns[c].peer.clone() else { return }
+    let id: ConnId = conn_id(n, c)
+    let left: Vec<ConnId> = [x for x in n.connections(peer) if x != id]
+    if left.is_empty() { let _ = n.peers.remove(peer.to_bytes()) } else { n.peers.insert(peer.to_bytes(), left.clone()) }
+    if left.is_empty() {
+        if !n.errands.is_empty() && has_rendezvous() { errands_left(mut n, peer, why) }
+        rank_left(mut n, peer)
+        known_left(mut n, peer)
+    }
+    if n.conns[c].via is .Some(_) {
+        if has_transports() { climb_left(mut n, id) }
+        return
+    }
+    let near: Vec<ConnId> = [x for x in left if n.conns[x.raw & SLOT_MASK].via is .None]
+    if is_gossiping(n) { gossip_move(mut n, id, peer, near) }
+    if near.is_empty() {
+        kad_disconnected(mut n, peer)
+        if has_transports() {
+            relay_left(mut n, peer)
+            forget_witness(mut n, peer)
+        }
+    }
+}
+
+/// Ends a connection at once, whatever state it is in, and frees its slot.
+priv fn close_conn(mut n: Node, c: u64, why: Reason) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    let state: ConnState = n.conns[c].state
+    if state is .Free { return }
+    saw_close(mut n, c, why)
+    forget_peer(mut n, c, why)
+    if state is .Draining && n.conns[c].quic is .None {
+        n.conns[c].link.say_goodbye()
+        send(mut n, c)
+    }
+    watch(mut n, c, 0)
+    if n.conns[c].quic is .Some(q) {
+        if !n.conns[c].gone { Quic.hang_up(q.engine, q.conn, n.now) }
+        let _ = n.udp[q.socket].by_conn.remove(q.conn)
+    } else if n.conns[c].via is .Some(_) {
+        if has_transports() { leave_tunnel(mut n, c, why) }
+    } else {
+        if n.conns[c].wss != 0 {
+            SockCalls.wss_close(n.conns[c].wss, mut n.conns[c].wire_tx.data)
+            send_wire(mut n, c)
+            n.conns[c].wss = 0
+        }
+        sock_close(n.conns[c].fd)
+    }
+    n.timers.set(c, .None)
+    if n.cfg.outside_keys { SockCalls.unask(conn_id(n, c).raw) }
+    if n.conns[c].call is .Some(_) && has_transports() { call_failed(mut n, c) }
+    for s in 0..n.conns[c].streams.len() {
+        if n.conns[c].streams[s].live { lose_stream(mut n, c, s, false) }
+    }
+    if n.conns[c].side is .Listener {
+        n.inbound -= 1
+        if state is .Upgrading { n.upgrading -= 1 }
+    }
+    if state is .Open | .Draining && !n.conns[c].hidden {
+        if n.conns[c].peer.clone() is .Some(peer) {
+            n.events.push_back(.Disconnected { conn: conn_id(n, c), peer, why })
+        }
+    }
+    let dial: u64 = n.conns[c].dial
+    let addr: p2p.multi.Multiaddr = n.conns[c].addr.clone()
+    // The place may stay empty for long, so it keeps nothing: what is left there isn't counted.
+    n.conns[c].link.clear()
+    n.conns[c].wire_rx = std.bytes.Bytes.new()
+    n.conns[c].wire_tx = Outbox {}
+    n.conns[c].streams = []
+    n.conns[c].free_streams = []
+    n.conns[c].active = []
+    n.conns[c].small = []
+    n.conns[c].choked = []
+    n.conns[c].waiting = std.VecDeque.new()
+    n.conns[c].by_id = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0; 16]))
+    n.conns[c].inbox = std.VecDeque.new()
+    n.conns[c].resets = []
+    n.conns[c].info = .None
+    n.conns[c].record = []
+    n.conns[c].said = 0
+    n.conns[c].quic = .None
+    n.conns[c].live = 0
+    n.used -= n.conns[c].used
+    n.conns[c].used = 0
+    n.conns[c].grown = 0
+    n.conns[c].uncounted = 0
+    n.conns[c].state = .Free
+    n.free.push(c)
+    if dial != 0 { dial_failed(mut n, dial, addr, why) }
+}

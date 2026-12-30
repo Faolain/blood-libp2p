@@ -1,0 +1,281 @@
+/// The rules follow the tests of rust-libp2p's `query/peers/closest.rs`: bounded parallelism,
+/// ending after `k` answers, failures skipped.
+namespace p2p.kad
+
+priv fn some_contacts(mut rng: p2p.multi.Prng, n: u64) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    for i in 0..n { out.push(Contact { peer: random_peer(mut rng), addrs: [addr_of(i)] }) }
+    out
+}
+
+test "no more than alpha peers are asked at once, nearest first" {
+    let rng = seeded(1)
+    let target = Key.of(b"t")
+    let me = random_peer(mut rng)
+    let l = Lookup.new(target, me, 20, 3, 10, some_contacts(mut rng, 15))
+    let asked: Vec<Contact> = []
+    while l.next(0) is .Some(c) { asked.push(c.clone()) }
+    assert asked.len() == 3
+    assert !l.finished()
+    assert target.nearer(asked[0].key(), asked[1].key()) == .Less
+    assert target.nearer(asked[1].key(), asked[2].key()) == .Less
+    assert l.failed(asked[1].peer)
+    assert l.next(0).is_some()
+    assert l.next(0).is_none()
+}
+
+test "answers from peers that were not asked, or twice, change nothing" {
+    let rng = seeded(2)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 20, 1, 10, some_contacts(mut rng, 5))
+    let stranger = random_peer(mut rng)
+    assert !l.answered(stranger, some_contacts(mut rng, 3))
+    let .Some(first) = l.next(0) else { assert false; return }
+    assert l.answered(first.peer, [])
+    assert !l.answered(first.peer, some_contacts(mut rng, 3))
+    assert !l.failed(first.peer)
+    assert l.get(stranger).is_none()
+}
+
+test "a timed-out peer frees its slot and is not in the result" {
+    let rng = seeded(3)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 20, 1, 10, some_contacts(mut rng, 2))
+    let .Some(a) = l.next(100) else { assert false; return }
+    assert l.deadline() == .Some(103)
+    assert l.expire(103).is_empty()
+    assert l.deadline() == .Some(110)
+    assert l.expire(109).is_empty()
+    assert l.expire(110) == [a.peer.clone()]
+    let .Some(b) = l.next(110) else { assert false; return }
+    assert l.answered(b.peer, [])
+    assert l.next(111).is_none()
+    assert l.finished()
+    assert l.result() == [b.clone()]
+}
+
+test "it ends once the k nearest have answered, without asking the rest" {
+    let rng = seeded(4)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 4, 2, 10, some_contacts(mut rng, 30))
+    let asked: u64 = 0
+    while l.next(0) is .Some(c) {
+        asked += 1
+        assert l.answered(c.peer, [])
+    }
+    assert l.finished()
+    assert asked == 4
+    assert l.result().len() == 4
+}
+
+test "the asking node itself is never a candidate" {
+    let rng = seeded(5)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 4, 2, 10, [Contact { peer: me.clone() }])
+    assert l.next(0).is_none()
+    assert l.finished()
+}
+
+test "a peer that invents others without end cannot grow a lookup without bound" {
+    let rng = seeded(6)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 20, 10, 10, some_contacts(mut rng, 20))
+    for _ in 0u64..100 {
+        let .Some(c) = l.next(0) else { break }
+        let _ = l.answered(c.peer, some_contacts(mut rng, 40))
+    }
+    assert l.peers.len() <= MAX_CANDIDATES
+}
+
+test "a lookup that knows many peers still takes a nearer one" {
+    let rng = seeded(31)
+    let target = Key.of(b"some key")
+    let all: Vec<Contact> = []
+    for i in 0..700u64 { all.push(Contact { peer: random_peer(mut rng), addrs: [addr_of(i)] }) }
+    all.sort_by { a, b => target.nearer(b.key(), a.key()) }
+    let me = random_peer(mut rng)
+    let l = Lookup.new(target, me, 20, 10, 10 * SECOND, all.slice(0, 20))
+    // Honest answers: every peer asked names the next forty, each a little nearer.
+    let next: u64 = 20
+    for _ in 0..13 {
+        let .Some(c) = l.next(0) else { break }
+        let _ = l.answered(c.peer, all.slice(next, next + 40))
+        next += 40
+    }
+    assert l.peers.len() == MAX_CANDIDATES
+    // The nearest of all is named last.
+    let best = all[699].clone()
+    let .Some(c) = l.next(0) else { assert false; return }
+    let _ = l.answered(c.peer, [best.clone()])
+    assert l.get(best.peer).is_some()
+}
+
+/// The answer of an honest peer whose buckets are full: twenty of those that share more bits with
+/// the target than it does itself, or the nearest twenty when there are no more than that.
+priv fn honest_answer(all: Vec<Contact>, keys: Vec<Key>, target: Key, who: Key, mut rng: p2p.multi.Prng) -> Vec<Contact> {
+    let at = target.common_prefix(who)
+    // `all` is sorted nearest first, so those that share more bits come before the rest.
+    let n: u64 = 0
+    while n < keys.len() && target.common_prefix(keys[n]) > at { n += 1 }
+    let out: Vec<Contact> = []
+    if n <= 20 {
+        for i in 0..20u64 { out.push(all[i].clone()) }
+        return out
+    }
+    for _ in 0..20 { out.push(all[rng.below(n)].clone()) }
+    out
+}
+
+test "a lookup in an honest network of 20000 finds the nearest" {
+    let rng = seeded(32)
+    let all: Vec<Contact> = []
+    for i in 0..20_000u64 { all.push(Contact { peer: random_peer(mut rng), addrs: [addr_of(i % 60_000)] }) }
+    let worst: u64 = 0
+    let missed: u64 = 0
+    for round in 0..20u64 {
+        let target = Key.of(std.bytes.of_str("key $round"))
+        all.sort_by { a, b => target.nearer(a.key(), b.key()) }
+        let keys: Vec<Key> = [c.key() for c in all]
+        let me = random_peer(mut rng)
+        // The table's nearest twenty share about one bit more than this node does.
+        let l = Lookup.new(target, me, 20, 10, 10 * SECOND, honest_answer(all, keys, target, Key.of(me.to_bytes()), mut rng))
+        let open: Vec<Contact> = []
+        while !l.finished() {
+            while l.next(0) is .Some(c) { open.push(c) }
+            if open.is_empty() { break }
+            let .Some(c) = open.try_remove(rng.below(open.len())) else { break }
+            let _ = l.answered(c.peer, honest_answer(all, keys, target, c.key(), mut rng))
+        }
+        worst = std.num.max(worst, l.peers.len())
+        let got = l.result()
+        for i in 0..20u64 { if got.len() <= i || got[i].peer != all[i].peer { missed += 1 } }
+    }
+    // Far from the limit of candidates
+    assert worst < 400 && missed == 0
+}
+
+test "addresses are ranked by place, then by how many name them" {
+    let named: Vec<Named> = []
+    let lies: Vec<p2p.multi.Multiaddr> = [addr_of(1000 + i) for i in 0..16u64]
+    name_addrs(mut named, lies, 16)
+    for _ in 0..2 { name_addrs(mut named, [addr_of(1), addr_of(2)], 16) }
+    assert best_addrs(named, 4) == [addr_of(1), addr_of(1000), addr_of(2), addr_of(1001)]
+    for n in 0..50u64 { name_addrs(mut named, [addr_of(5000 + n)], 16) }
+    assert named.len() == 32 && best_addrs(named, 1) == [addr_of(1)]
+}
+
+/// What `who` answers if everyone came to its table in a random order.
+priv fn limited_answer(all: Vec<Contact>, keys: Vec<Key>, target: Key, who: Key, mut rng: p2p.multi.Prng) -> Vec<Contact> {
+    let t = Table.new(who, 20, SECOND)
+    t.limit_ranges(2, 3)
+    let n: u64 = all.len()
+    let at: u64 = rng.below(n)
+    // Odd and no multiple of five, so with a round `n` it meets everyone once.
+    let step: u64 = rng.below(n / 10) * 10 + 7
+    for _ in 0..n {
+        at = (at + step) % n
+        let b: u64 = who.common_prefix(keys[at])
+        if b < KEY_BITS && t.bucket_len(b) < 20 { let _ = t.heard(all[at].clone(), .Some(range_at(all[at].addrs[0])), true, 0) }
+    }
+    t.closest(target, 20, .None)
+}
+
+test "a lookup among 20000 finds the nearest though tables hold three peers of a range" {
+    let rng = seeded(33)
+    let all: Vec<Contact> = []
+    for _ in 0..20_000u64 { all.push(Contact { peer: random_peer(mut rng), addrs: [public_addr(mut rng)] }) }
+    let missed: u64 = 0
+    for round in 0..20u64 {
+        let target = Key.of(std.bytes.of_str("key $round"))
+        all.sort_by { a, b => target.nearer(a.key(), b.key()) }
+        let keys: Vec<Key> = [c.key() for c in all]
+        let me = random_peer(mut rng)
+        let l = Lookup.new(target, me, 20, 10, 10 * SECOND, limited_answer(all, keys, target, Key.of(me.to_bytes()), mut rng))
+        let open: Vec<Contact> = []
+        while !l.finished() {
+            while l.next(0) is .Some(c) { open.push(c) }
+            if open.is_empty() { break }
+            let .Some(c) = open.try_remove(rng.below(open.len())) else { break }
+            let _ = l.answered(c.peer, limited_answer(all, keys, target, c.key(), mut rng))
+        }
+        let got = l.result()
+        for i in 0..20u64 { if !got.any({ g => g.peer == all[i].peer }) { missed += 1 } }
+    }
+    assert "$missed" == "0"
+}
+
+test "a silent peer near the key doesn't make a lookup ask those beyond the k nearest" {
+    let rng = seeded(41)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 20, 10, 10 * SECOND, some_contacts(mut rng, 300))
+    let .Some(silent) = l.next(0) else { assert false; return }
+    let asked: u64 = 1
+    while l.next(0) is .Some(c) {
+        asked += 1
+        assert l.answered(c.peer, [])
+    }
+    assert asked == 20
+    assert !l.finished()
+    // After a third of its time, the next nearest takes its place.
+    let at: u64 = l.deadline() ?? 0
+    assert at == 10 * SECOND / 3
+    assert l.expire(at).is_empty()
+    assert l.waiting() == [silent.peer.clone()]
+    let .Some(last) = l.next(at) else { assert false; return }
+    assert l.answered(last.peer, [])
+    assert l.next(at).is_none()
+    assert l.finished()
+    assert l.result().len() == 20
+}
+
+test "the answer of a slow peer still counts" {
+    let rng = seeded(42)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 4, 2, 10 * SECOND, some_contacts(mut rng, 8))
+    let .Some(slow) = l.next(0) else { assert false; return }
+    assert l.expire(4 * SECOND).is_empty()
+    assert l.answered(slow.peer, [])
+    while l.next(4 * SECOND) is .Some(c) { assert l.answered(c.peer, []) }
+    assert l.finished()
+    assert l.result()[0].peer == slow.peer
+    assert l.result().len() == 4
+}
+
+test "a search gets past alpha silent peers after a third of their time" {
+    let rng = seeded(43)
+    let target = Key.of(b"t")
+    let me = random_peer(mut rng)
+    let all = some_contacts(mut rng, 60)
+    all.sort_by { a, b => target.nearer(a.key(), b.key()) }
+    let l = Lookup.new(target, me, 20, 10, 9 * SECOND, all.slice(0, 60))
+    let silent: Vec<p2p.peer.PeerId> = []
+    while l.next(0) is .Some(c) { silent.push(c.peer.clone()) }
+    assert silent.len() == 10
+    assert l.expire(3 * SECOND).is_empty()
+    let more: Vec<Contact> = []
+    while l.next(3 * SECOND) is .Some(c) { more.push(c.clone()) }
+    assert more.len() == 10
+    // These answer, and it ends with the silent ones still to be called off.
+    for c in more { assert l.answered(c.peer, []) }
+    while l.next(3 * SECOND) is .Some(c) { assert l.answered(c.peer, []) }
+    assert l.finished()
+    assert l.result().len() == 20
+    assert l.waiting() == silent
+}
+
+test "a search among dead peers has at most three times k requests under way" {
+    let rng = seeded(44)
+    let me = random_peer(mut rng)
+    let l = Lookup.new(Key.of(b"t"), me, 20, 10, 9 * SECOND, some_contacts(mut rng, 200))
+    l.patience_ns = SECOND
+    let (now, most): (u64, u64) = (0, 0)
+    while !l.finished() && now < 200 * SECOND {
+        while l.next(now) is .Some(_) {}
+        most = std.num.max(most, l.waiting().len())
+        now = l.deadline() ?? now
+        let _ = l.expire(now)
+    }
+    assert most == 60
+    assert l.finished()
+    assert l.result().is_empty()
+}

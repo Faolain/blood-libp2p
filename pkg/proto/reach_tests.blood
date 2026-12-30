@@ -1,0 +1,19 @@
+namespace p2p.proto.reach
+
+priv fn id(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519([n; 32]).peer_id() }
+
+test "three peers and a majority make a verdict" {
+    let t = Tally.new()
+    for _ in 0..5 { t.vote(id(1), true) }
+    t.vote(id(2), true)
+    assert t.verdict() is .Unknown
+    t.vote(id(3), true)
+    assert t.verdict() is .Public
+    for n in 4u8..7 { t.vote(id(n), false) }
+    assert t.verdict() is .Unknown
+    t.vote(id(1), false)
+    assert t.verdict() is .Private
+    t = Tally.new()
+    for n in 1u8..40 { t.vote(id(n), false) }
+    assert t.votes.len() == MAX_VOTES && t.verdict() is .Private
+}

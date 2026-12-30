@@ -1,0 +1,7 @@
+/// The records of the DHT
+namespace p2p.examples.dht
+
+test "only the hash of a value can be its key" {
+    let key = key_of(b"some words")
+    assert is_genuine(key, b"some words", 0) && !is_genuine(key, b"other words", 0) && !is_genuine(b"/sha256/", b"some words", 0)
+}

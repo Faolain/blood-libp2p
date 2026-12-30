@@ -1,0 +1,133 @@
+/// Every value of every header byte, in every state a stream can be in. A peer picks these bytes, so
+/// nothing here may trap or upset the accounting.
+namespace p2p.yamux
+
+priv const STATES: u64 = 14
+
+/// A session with streams 1 and 2 (one of them the peer's) in state `n`, the clock running and a ping
+/// outstanding.
+priv fn in_state(role: Role, n: u64) -> Session fails { Error } {
+    let s: Session = Session.new(role, Config { keepalive_ns: 1000, ping_timeout_ns: 100_000 })
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let theirs: u32 = if role is .Dialer { 2 } else { 1 }
+    s.tick(5000, mut tx)?
+    if n == 0 { return s }
+    let ours: u32 = s.open(mut tx)?
+    feed(mut s, data_frame(FLAG_SYN, theirs, b"unread"))?
+    if n == 1 { return s }
+    while s.poll() is .Some(_) {}
+    for id in [theirs, ours] {
+        if n == 3 { s.close_write(id, mut tx)? }
+        if n == 4 { feed(mut s, data_frame(FLAG_FIN, id, b"last"))? }
+        if n == 5 {
+            // Both FINs, with data still unread.
+            feed(mut s, data_frame(FLAG_FIN, id, b"last"))?
+            s.close_write(id, mut tx)?
+        }
+        if n == 6 {
+            // The end was reported, our side is open.
+            s.read(id, mut into, 100, mut tx)?
+            feed(mut s, frame(TYPE_WINDOW, FLAG_FIN, id, 0))?
+        }
+        if n == 7 {
+            // Reset after FIN, with data still unread.
+            feed(mut s, data_frame(FLAG_FIN, id, b"last"))?
+            feed(mut s, frame(TYPE_WINDOW, FLAG_RST, id, 3))?
+        }
+        if n == 8 { s.reset(id, mut tx)? }
+        if n == 9 { feed(mut s, frame(TYPE_DATA, FLAG_RST, id, 0))? }
+        if n == 10 {
+            // No room to send, and a writer waiting.
+            s.write(id, Vec.zeroed_u8(262_145), mut tx)?
+        }
+        if n == 11 {
+            // No credit left for the peer.
+            let slot: u64 = find_slot(s, id)
+            feed(mut s, data_frame(0, id, Vec.zeroed_u8(s.slots[slot].credit)))?
+        }
+        if n == 12 {
+            // The largest window a peer can have built up.
+            let slot: u64 = find_slot(s, id)
+            s.slots[slot].send_window = MAX_SEND_WINDOW
+        }
+    }
+    if n == 13 { s.go_away(CODE_NORMAL, mut tx) }
+    s
+}
+
+/// Feeds one frame, then uses the session in every way. Any outcome is fine except a trap.
+priv fn exercise(mut s: Session, head: std.bytes.Bytes) {
+    let rx: std.bytes.Bytes = head.clone()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_bytes(b"body!")
+    let _ = try s.receive(mut rx, mut tx)
+    assert_sound(s)
+    for id in [1u32, 2] {
+        let _ = try s.read(id, mut into, 3, mut tx)
+        let _ = try s.write(id, b"abc", mut tx)
+    }
+    while s.poll() is .Some(_) {}
+    let _ = try s.tick(200_000, mut tx)
+    let _ = try s.open(mut tx)
+    let _ = try s.receive(mut rx, mut tx)
+    for id in [1u32, 2] {
+        let _ = try s.read(id, mut into, 1000, mut tx)
+        let _ = try s.close_write(id, mut tx)
+        let _ = try s.reset(id, mut tx)
+    }
+    while s.poll() is .Some(_) {}
+    assert_sound(s)
+}
+
+/// Tries all other values of each header byte of a `kind` frame. Returns how many it tried.
+priv fn mutate_all(kind: u8, role: Role) -> u64 fails { Error } {
+    let tried: u64 = 0
+    for n in 0u64..STATES {
+        let base: Session = in_state(role, n)?
+        for length in [0u32, 5, 262_144] {
+            for id in [1u32, 2] {
+                let good: std.bytes.Bytes = frame(kind, 0, id, length)
+                for at in 0u64..HEADER_LEN {
+                    for step in 1u64..256 {
+                        let head: std.bytes.Bytes = good.clone()
+                        head.set(at, ((good.byte(at).to_u64() + step) % 256).to_u8())
+                        let s: Session = base.clone()
+                        exercise(mut s, head)
+                        tried += 1
+                    }
+                }
+            }
+        }
+    }
+    tried
+}
+
+test "no byte of a data header traps a dialer" { assert mutate_all(TYPE_DATA, .Dialer)? == 257_040 }
+test "no byte of a data header traps a listener" { assert mutate_all(TYPE_DATA, .Listener)? == 257_040 }
+test "no byte of a window header traps a dialer" { assert mutate_all(TYPE_WINDOW, .Dialer)? == 257_040 }
+test "no byte of a window header traps a listener" { assert mutate_all(TYPE_WINDOW, .Listener)? == 257_040 }
+test "no byte of a ping header traps" { assert mutate_all(TYPE_PING, .Dialer)? == 257_040 }
+test "no byte of a go-away header traps" { assert mutate_all(TYPE_GO_AWAY, .Listener)? == 257_040 }
+
+test "every pair of frame kinds and flags in a row is safe" {
+    // Kinds 0-3 with all 16 flag sets, followed by the same, on both streams and both roles.
+    for role in [Role.Dialer, Role.Listener] {
+        for n in 0u64..STATES {
+            let base: Session = in_state(role, n)?
+            for a in 0u32..128 {
+                let once: Session = base.clone()
+                let rx: std.bytes.Bytes = frame((a % 4).to_u8(), (a / 4 % 16).to_u16(), a / 64 + 1, 5)
+                if a % 4 == 0 { rx.push_bytes(b"12345") }
+                let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+                let _ = try once.receive(mut rx, mut tx)
+                assert_sound(once)
+                for b in 0u32..128 {
+                    let s: Session = once.clone()
+                    exercise(mut s, frame((b % 4).to_u8(), (b / 4 % 16).to_u16(), b / 64 + 1, 5))
+                }
+            }
+        }
+    }
+}

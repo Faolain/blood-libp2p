@@ -1,0 +1,378 @@
+/// Restarts of calls, on the network of `call_tests.blood`.
+namespace p2p.webrtc
+
+/// Two that can restart their calls, for which the program has to be told
+priv fn patient() -> Config {
+    let cfg = near()
+    cfg.restarts = true
+    cfg
+}
+
+/// A call from the first to the second that is up, as the IDs of its connections
+priv fn up(mut s: Scene) -> [u64; 2] needs { Native, std.sys.Clock } fails { Error } {
+    let w = ring(mut s, 0)?
+    go(mut s, 5000)
+    assert connected(mut s, w, 0)
+    for q in mut s.events { q.clear() }
+    s.wires[w].conns
+}
+
+priv fn count(mut s: Scene, i: u64, what: Event) -> u64 {
+    let n: u64 = 0
+    for k in 0..s.events[i].len() { if s.events[i].get(k) == .Some(what) { n += 1 } }
+    n
+}
+
+/// Lets time pass until an event comes, and answers how long that took in milliseconds.
+priv fn until(mut s: Scene, i: u64, what: Event, most: u64) -> u64 needs { Native, std.sys.Clock } {
+    let from = s.now
+    while count(mut s, i, what) == 0 {
+        assert s.now < from + most * MS
+        go(mut s, 10)
+    }
+    (s.now - from) / MS
+}
+
+/// A stream each way with some data under way.
+priv struct Load { ids: [u64; 2], data: Vec<u8>, got: Vec<std.bytes.Bytes>, sent: [u64; 2], at: [Option<u64>; 2] }
+
+priv fn load(mut s: Scene, x: [u64; 2], size: u64) -> Load needs { Native } fails { Error } {
+    Load { ids: [s.ends[0].open(x[0], s.now)?, s.ends[1].open(x[1], s.now)?], data: std.rand.stream_bytes(size, size), got: [std.bytes.Bytes.new(), std.bytes.Bytes.new()], sent: [0, 0], at: [.None, .None] }
+}
+
+/// Writes what goes, reads what has come, for `ms`.
+priv fn haul(mut s: Scene, x: [u64; 2], mut l: Load, ms: u64) needs { Native, std.sys.Clock } fails { Error } {
+    let end = s.now + ms * MS
+    while s.now < end {
+        for i in 0u64..2 {
+            if l.sent[i] < l.data.len() { l.sent[i] += s.ends[i].write(x[i], l.ids[i], l.data[l.sent[i]..], s.now)? }
+        }
+        go(mut s, 5)
+        for i in 0u64..2 {
+            for k in 0..s.events[i].len() { if s.events[i].get(k) is .Some(.Stream { event: .Opened(id), .. }) { l.at[i] = .Some(id) } }
+            if l.at[i] is .Some(id) { while s.ends[i].read(x[i], id, mut l.got[i], 1 << 20, s.now)? > 0 {} }
+        }
+    }
+}
+
+priv fn hauled(l: Load) -> bool { std.bytes.eq(l.got[0], l.data) && std.bytes.eq(l.got[1], l.data) }
+
+/// Nothing is left of any restart.
+priv fn is_clean(s: Scene) -> bool {
+    for i in 0u64..2 {
+        let e = s.ends[i].links.len_linear()
+        if e != 1 || s.ends[i].links[0].call[0].talks.len() != 1 || s.ends[i].calls.names.len() != 1 { return false }
+        if s.ends[i].links[0].others.len() > 3 || s.ends[i].routes.len() > 3 { return false }
+    }
+    true
+}
+
+test "both get other addresses during a transfer, and a restart brings all of it over in order" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 100 + seed % 1000)?
+        defer scene_end(move s)
+        let x = up(mut s)?
+        let l = load(mut s, x, 3_000_000)?
+        haul(mut s, x, mut l, 100)?
+        assert l.got[0].len() > 0 && l.got[1].len() > 0 && !hauled(l)
+        s.moves = [1, 1]
+        let began = s.now
+        let from = seed % 2
+        while count(mut s, from, .Quiet { conn: x[from] }) == 0 {
+            assert s.now < began + 5000 * MS
+            haul(mut s, x, mut l, 20)?
+        }
+        let _ = again(mut s, from, x)?
+        haul(mut s, x, mut l, 700)?
+        for i in 0u64..2 {
+            assert count(mut s, i, .Restarted { conn: x[i] }) == 1
+            assert s.ends[i].path(x[i]) == .Some(Path { local: home(i), remote: spot(s, 1 - i) })
+        }
+        // At once, and not when a timer of the old path says so
+        let before = [l.got[0].len(), l.got[1].len()]
+        haul(mut s, x, mut l, 200)?
+        for i in 0u64..2 { assert l.got[i].len() > before[i] || l.got[i].len() == l.data.len() }
+        haul(mut s, x, mut l, 6000)?
+        assert hauled(l) && is_clean(s)
+        go(mut s, 90_000)
+        for q in mut s.events { q.clear() }
+        s.wires[0].conns = x
+        talk(mut s, 0, 0)?
+        talk(mut s, 0, 1)?
+    }
+}
+
+test "a restart needs no broken path, and nothing is lost or stops meanwhile" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 3)?
+        defer scene_end(move s)
+        let x = up(mut s)?
+        let l = load(mut s, x, 4_000_000)?
+        for n in 0u64..12 {
+            let _ = again(mut s, n % 2, x)?
+            let before = [l.got[0].len(), l.got[1].len()]
+            haul(mut s, x, mut l, 400)?
+            for i in 0u64..2 {
+                assert count(mut s, i, .Restarted { conn: x[i] }) == 1 && count(mut s, i, .RestartFailed { conn: x[i] }) == 0
+                assert l.got[i].len() > before[i] || l.got[i].len() == l.data.len()
+                s.events[i].clear()
+            }
+            assert is_clean(s)
+            // The peer may begin one every thirty seconds.
+            go(mut s, 30_000)
+            for q in mut s.events { q.clear() }
+        }
+        assert hauled(l)
+    }
+}
+
+test "when both begin a restart at once, one goes on" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 200 + seed % 1000)?
+        defer scene_end(move s)
+        let x = up(mut s)?
+        if seed % 2 == 1 {
+            s.moves = [2, 2]
+            go(mut s, 3000)
+        }
+        let first = seed / 2 % 2
+        let _ = again(mut s, first, x)?
+        // The second hears of the first after 40 ms.
+        go(mut s, seed / 4 % 60)
+        if (try again(mut s, 1 - first, x)) is .Err(why) { assert why == Error.Calling }
+        go(mut s, 1500)
+        for i in 0u64..2 { assert count(mut s, i, .Restarted { conn: x[i] }) == 1 && count(mut s, i, .Closed { conn: x[i], reason: .Timeout }) == 0 }
+        assert is_clean(s)
+        for q in mut s.events { q.clear() }
+        s.wires[0].conns = x
+        talk(mut s, 0, 0)?
+    }
+}
+
+test "a restart that nobody answers, or that is answered with nonsense, leaves the call as it was" {
+    provide { Native, std.sys.Clock.Live } {
+        let forged: Vec<(str, str)> = [
+            ("a=setup:actpass", "a=setup:active"), ("a=setup:active", "a=setup:actpass"), ("a=mid:0", "a=mid:1"), ("a=fingerprint:sha-256 ", "a=fingerprint:sha-256 00:"), ("v=0", "v=1")
+        ]
+        for n in 0..forged.len() + 2 {
+            let s = scene(patient(), 5 + n)?
+            defer scene_end(move s)
+            let x = up(mut s)?
+            // The caller is the DTLS server, so the one it called says `active`, also if it is the one who answers now.
+            if n < forged.len() { s.forged = forged[n].clone() }
+            if n == forged.len() { s.forged = ("a=ice-ufrag:", "a=ice-ufrag:~") }
+            let k = again(mut s, 0, x)?
+            // Or the wire leads nowhere.
+            if n > forged.len() { s.wires[k].again = .Some([x[0], 99]) }
+            let took = until(mut s, 0, .RestartFailed { conn: x[0] }, 31_000)
+            assert (n > forged.len()) || took < 1000
+            go(mut s, 31_000)
+            assert is_clean(s) && count(mut s, 0, .Restarted { conn: x[0] }) == 0 && count(mut s, 1, .Restarted { conn: x[1] }) == 0
+            for q in mut s.events { q.clear() }
+            s.wires[0].conns = x
+            talk(mut s, 0, 0)?
+            talk(mut s, 0, 1)?
+            // And the next one may work, also if the one asked names the wrong part in DTLS, as Firefox does.
+            s.forged = ("a=setup:passive", "a=setup:active")
+            let _ = again(mut s, 1, x)?
+            let _ = until(mut s, 1, .Restarted { conn: x[1] }, 2000)
+        }
+    }
+}
+
+test "after a restart nothing signed with the old passwords is answered or moves the call" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 6)?
+        defer scene_end(move s)
+        s.taping = true
+        let x = up(mut s)?
+        go(mut s, 20_000)
+        let old = std.mem.take(mut s.tape)
+        let names = [s.ends[0].names(x[0]), s.ends[1].names(x[1])]
+        let _ = again(mut s, 0, x)?
+        // Until then they count, on both sides.
+        for i in 0u64..2 { assert s.ends[i].calls.names.contains((names[i] ?? ([], [])).0) }
+        go(mut s, 1000)
+        s.taping = false
+        for i in 0u64..2 { assert s.ends[i].names(x[i]) != names[i] && !s.ends[i].calls.names.contains((names[i] ?? ([], [])).0) }
+        go(mut s, 1000)
+        let out = std.bytes.Bytes.new()
+        let checks: u64 = 0
+        for l in old {
+            if !is_stun(l.bytes[0]) { continue }
+            checks += 1
+            let path = s.ends[l.to].path(x[l.to])
+            // Late, from where it came, and from somewhere else
+            for from in [l.path.remote, addr(66, 6666)] {
+                s.ends[l.to].receive(l.bytes, Path { local: l.path.local, remote: from }, s.now)
+                assert s.ends[l.to].transmit(mut out) is .None && s.ends[l.to].poll() is .None
+            }
+            assert s.ends[l.to].path(x[l.to]) == path && !s.ends[l.to].routes.contains(address_key(addr(66, 6666)))
+        }
+        assert checks > 10 && is_clean(s)
+    }
+}
+
+test "a stranger can't restart a call or bring it elsewhere" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 7)?
+        defer scene_end(move s)
+        let x = up(mut s)?
+        let here = [base(1)]
+        // Somebody else, over a connection of their own
+        assert (try s.ends[1].take_restart(x[1], key_of(3).peer_id(), here, s.now)) is .Err(.NoCall)
+        assert (try s.ends[1].take_restart(x[1] + 5, key_of(1).peer_id(), here, s.now)) is .Err(.NoConnection)
+        assert (try s.ends[1].take_restart(x[1], key_of(1).peer_id(), [], s.now)) is .Err(.NoAddress)
+        assert is_clean(s)
+        // The peer may only name itself: with another's certificate it would be a new connection.
+        s.ends[1].take_restart(x[1], key_of(1).peer_id(), here, s.now)?
+        let rx = std.bytes.Bytes.new()
+        let d = Description { ufrag: "abcdefgh", pwd: "0123456789012345678901", certs: [[1; 32]], setup: .Either, mid: "0" }
+        rx.push_bytes(word_frame(WORD_OFFER, sdp_write(d, 1, 2)))
+        s.ends[1].signal(x[1], mut rx, s.now)?
+        go(mut s, 10)
+        assert count(mut s, 1, .RestartFailed { conn: x[1] }) == 1 && is_clean(s)
+        // Without a name of its own it is no restart.
+        s.ends[1].take_restart(x[1], key_of(1).peer_id(), here, s.now)?
+        d.certs = s.ends[1].links[0].certs.clone()
+        d.ufrag = std.text.from_utf8_lossy(s.ends[0].links[0].call[0].talks[0].ice.ufrag())
+        rx.clear()
+        rx.push_bytes(word_frame(WORD_OFFER, sdp_write(d, 1, 2)))
+        s.ends[1].signal(x[1], mut rx, s.now)?
+        go(mut s, 10)
+        assert count(mut s, 1, .RestartFailed { conn: x[1] }) == 2 && is_clean(s)
+        // Five in a row, and then one every thirty seconds
+        let taken: u64 = 0
+        for _ in 0u64..50 { if (try s.ends[1].take_restart(x[1], key_of(1).peer_id(), here, s.now)) is .Ok(_) { taken += 1 } }
+        assert taken == 2
+        go(mut s, 31_000)
+        assert (try s.ends[1].take_restart(x[1], key_of(1).peer_id(), here, s.now)) is .Ok(_)
+        assert (try s.ends[1].take_restart(x[1], key_of(1).peer_id(), here, s.now)) is .Err(.TooManyCalls)
+        s.ends[1].signal_ended(x[1], s.now)
+        go(mut s, 10)
+        for q in mut s.events { q.clear() }
+        s.wires[0].conns = x
+        talk(mut s, 0, 0)?
+    }
+}
+
+test "a connection that was no call has nothing to restart" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 8)?
+        defer scene_end(move s)
+        let hash = p2p.multi.Multihash.sha256(b"x").to_bytes()
+        let conn = s.ends[0].dial(Path { local: home(0), remote: home(1) }, [hash], .None, s.now)?
+        assert (try s.ends[0].restart(conn, [base(0)], s.now)) is .Err(.NotReady)
+        assert s.ends[0].names(conn) is .None && (try s.ends[0].restart(77, [base(0)], s.now)) is .Err(.NoConnection)
+    }
+}
+
+test "one that moves alone needs no restart if the other can be reached" {
+    provide { Native, std.sys.Clock.Live } {
+        for mover in 0u64..2 {
+            let s = scene(near(), 9 + mover)?
+            defer scene_end(move s)
+            let x = up(mut s)?
+            let l = load(mut s, x, 3_000_000)?
+            haul(mut s, x, mut l, 100)?
+            for _ in 0u64..3 {
+                s.moves[mover] += 1
+                haul(mut s, x, mut l, 5000)?
+                assert s.ends[1 - mover].path(x[1 - mover]) == .Some(Path { local: home(1 - mover), remote: spot(s, mover) })
+            }
+            haul(mut s, x, mut l, 5000)?
+            assert hauled(l) && count(mut s, 0, .Closed { conn: x[0], reason: .Timeout }) == 0
+        }
+    }
+}
+
+test "a TURN server that has lost its memory is asked again by a restart" {
+    provide { Native, std.sys.Clock.Live } {
+        let cfg = patient()
+        cfg.turn_servers.push(lender())
+        let s = scene(cfg, 12)?
+        defer scene_end(move s)
+        s.apart = true
+        let x = up(mut s)?
+        s.bench.seats_clear()
+        let quiet = until(mut s, 0, .Quiet { conn: x[0] }, 12_000)
+        let _ = again(mut s, 0, x)?
+        let back = until(mut s, 0, .Restarted { conn: x[0] }, 8000)
+        assert quiet < 9700 && back < 5000
+        go(mut s, 1000)
+        for q in mut s.events { q.clear() }
+        s.wires[0].conns = x
+        talk(mut s, 0, 0)?
+        talk(mut s, 0, 1)?
+        // Nothing but what is in use stays at the server.
+        go(mut s, 60_000)
+        assert s.bench.seat_count() <= 2
+    }
+}
+
+test "a call with no path left lives on for a restart only if the program can do that" {
+    provide { Native, std.sys.Clock.Live } {
+        for can in [true, false] {
+            let cfg = if can { patient() } else { near() }
+            let s = scene(cfg, 13)?
+            defer scene_end(move s)
+            let x = up(mut s)?
+            s.moves = [3, 3]
+            go(mut s, 20_000)
+            for i in 0u64..2 { assert count(mut s, i, .Quiet { conn: x[i] }) == (if can { 1 } else { 0 }) }
+            // Nobody restarts it, so it ends as ever.
+            go(mut s, 20_000)
+            for i in 0u64..2 { assert count(mut s, i, .Closed { conn: x[i], reason: .Timeout }) == 1 && s.ends[i].calls.names.is_empty() && s.ends[i].routes.is_empty() }
+        }
+    }
+}
+
+test "a path on which only checks get through is told of once, and a restart ends that" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 17)?
+        defer scene_end(move s)
+        let x = up(mut s)?
+        let l = load(mut s, x, 3_000_000)?
+        haul(mut s, x, mut l, 200)?
+        s.mute = true
+        haul(mut s, x, mut l, 4500)?
+        assert count(mut s, 0, .Quiet { conn: x[0] }) == 0
+        haul(mut s, x, mut l, 6000)?
+        for i in 0u64..2 { assert count(mut s, i, .Quiet { conn: x[i] }) == 1 }
+        s.mute = false
+        let _ = again(mut s, 0, x)?
+        haul(mut s, x, mut l, 6000)?
+        assert hauled(l) && is_clean(s)
+        for i in 0u64..2 { assert count(mut s, i, .Quiet { conn: x[i] }) == 1 && count(mut s, i, .Restarted { conn: x[i] }) == 1 }
+    }
+}
+
+test "random words during a restart never harm the call" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(patient(), 300 + seed % 100)?
+        defer scene_end(move s)
+        let x = up(mut s)?
+        let rng = std.rand.seeded(seed)
+        for n in 0u64..40 {
+            let i = n % 2
+            if rng.below(2) == 0 { let _ = try s.ends[i].restart(x[i], [base(i)], s.now) } else { let _ = try s.ends[i].take_restart(x[i], key_of(2 - i).peer_id(), [base(i)], s.now) }
+            let tx = std.bytes.Bytes.new()
+            s.ends[1 - i].signals(x[1 - i], mut tx)
+            if rng.below(3) == 0 { tx.push_bytes(word_frame(rng.below(4), std.text.from_utf8_lossy(std.rand.stream_bytes(rng.next(), rng.below(300))))) }
+            for _ in 0..rng.below(3) {
+                if tx.is_empty() { break }
+                let at = rng.below(tx.len())
+                let b = tx.slice_mut(at, at + 1)
+                b[0] = rng.below(256).to_u8()
+            }
+            let _ = try s.ends[i].signal(x[i], mut tx, s.now)
+            if rng.below(4) == 0 { s.ends[i].signal_ended(x[i], s.now) }
+            go(mut s, rng.below(3000))
+        }
+        go(mut s, 31_000)
+        assert is_clean(s)
+        for q in mut s.events { q.clear() }
+        s.wires[0].conns = x
+        talk(mut s, 0, 0)?
+    }
+}

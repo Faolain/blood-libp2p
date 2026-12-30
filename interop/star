@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Gossipsub through a hub: every leaf must get every other leaf's message once. Set BLOOD_PEER.
+
+A leaf stays for a few seconds only, so on a busy machine one can publish before another has joined or
+after it has left. Those pairs are counted as "apart" and prove nothing. Any other miss is a failure,
+and so is a run where more than half of the pairs were apart."""
+import subprocess,json,os,sys,collections,threading,time
+from concurrent.futures import ThreadPoolExecutor
+R=os.path.join(os.path.dirname(os.path.abspath(__file__)),'peers'); env=dict(os.environ,NODE_ENV='production')
+I=['blood','go','rust','js']
+def start(i,seed,tr,*x): return subprocess.Popen(['sh',f'{R}/{i}/peer.sh','--do','gossipsub','--transport',tr,'--security','noise','--seed',f'{seed:02x}'*32,'--timeout','14','--message',f'm{seed}',*x],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env=env)
+def ev(t): return [json.loads(l) for l in t.splitlines() if l.startswith('{')]
+class Leaf:
+    """Reads a leaf's events as they come, with the time of each."""
+    def __init__(self,p):
+        self.p=p; self.events=[]; self.end=None; self.t=threading.Thread(target=self.read); self.t.start()
+    def read(self):
+        for l in self.p.stdout:
+            if l.startswith('{'): self.events.append(json.loads(l)|{'at':time.monotonic()})
+        self.end=time.monotonic(); self.p.wait()
+    def at(self,name): return next((e['at'] for e in self.events if e['event']==name),None)
+HEARTBEAT=1.2 # until a new subscriber is in the hub's mesh
+def together(src,dst):
+    """Whether `dst` was in the mesh when `src` published, and stayed long enough to hear it."""
+    p,s=src.at('published'),dst.at('subscribed')
+    return p is None or s is None or s+HEARTBEAT<=p<=dst.end-0.3
+def one(a):
+    hub,tr,_=a; H=start(hub,1,tr,'--mode','listen'); pre=[]
+    for line in H.stdout:
+        e=json.loads(line); pre.append(e)
+        if e['event']=='listening': addr=e['addr']; break
+    # js takes five new connections a second from one address
+    kinds=['blood','blood','go','js','js'] if hub=='js' else I*2
+    leaves=[(i,Leaf(start(i,10+k,tr,'--mode','dial','--peer',addr))) for k,i in enumerate(kinds)]
+    for _,l in leaves: l.t.join()
+    outs=[(i,l.events) for i,l in leaves]
+    H.terminate(); h=ev(H.communicate()[0])
+    names={f'm{10+k}':i for k,(i,_) in enumerate(outs)}
+    done=sum(any(e['event']=='done' for e in o) for _,o in outs)
+    hubgot={e.get('data') for e in h if e['event']=='message'}
+    pair=collections.Counter(); miss=collections.Counter(); apart=0; dup=0
+    for k,(i,o) in enumerate(outs):
+        got=[e.get('data') for e in o if e['event']=='message']; dup+=len(got)-len(set(got))
+        for m,src in names.items():
+            if m==f'm{10+k}': continue
+            pair[src,i]+=1
+            if m in got: continue
+            if together(leaves[int(m[1:])-10][1],leaves[k][1]): miss[src,i]+=1
+            else: apart+=1
+    return hub,tr,len(leaves),done,len(hubgot&set(names)),sum(pair.values()),miss,apart,dup
+bad=0
+with ThreadPoolExecutor(4) as ex:
+    for hub,tr,n,done,hg,total,miss,apart,dup in ex.map(one,[(h,t,0) for _ in range(2) for t in ('tcp','quic') for h in I]):
+        print(f'hub {hub:5} {tr:4}: done {done}/{n}, hub got {hg}/{n}, forwarded {total-apart-sum(miss.values())}/{total-apart}, apart {apart}, duplicates {dup}',dict((f'{a}->{b}',c) for (a,b),c in miss.items()) or '',flush=True)
+        bad+=done<n or hg<n or bool(miss) or dup>0 or 2*apart>total
+sys.exit(bad>0)

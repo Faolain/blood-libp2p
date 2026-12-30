@@ -1,0 +1,205 @@
+namespace p2p.web
+
+priv fn service_event(mut s: State, e: p2p.swarm.Event) needs { Host } {
+    match e {
+        .GossipMessage { peer, id, message } => if p2p.swarm.has_gossipsub() {
+            fields(message)
+            Host.result(id)
+            emit("message $peer ${std.json.encode(message.topic)}")
+        }
+        .GossipValidate { peer, id, message } => if p2p.swarm.has_gossipsub() {
+            fields(message)
+            Host.result(id)
+            emit("validate $peer ${std.json.encode(message.topic)}")
+        }
+        .GossipPeer { peer, addrs, .. } => emit("gossipPeer $peer ${std.json.encode([a.to_text() for a in addrs])}")
+        .GossipSubscribed { peer, topic } => emit("subscribe $peer ${std.json.encode(topic)}")
+        .GossipUnsubscribed { peer, topic } => emit("unsubscribe $peer ${std.json.encode(topic)}")
+        .GossipMet(peer) => emit("met $peer ")
+        .GossipGrafted { peer, topic, ours } => emit("graft $peer ${if ours { "outbound" } else { "inbound" }} ${std.json.encode(topic)}")
+        .GossipPruned { peer, topic, ours } => emit("prune $peer ${if ours { "outbound" } else { "inbound" }} ${std.json.encode(topic)}")
+        .GossipHeartbeat => emit("heartbeat - ")
+        .GossipHosted { peer, rpc } => {
+            Host.result(rpc)
+            emit("rpc $peer ")
+        }
+        .FetchAsked { ask, key, .. } => {
+            Host.result(key)
+            emit("lookup ${track(mut s, ask)}")
+        }
+        .Fetched { fetch, answer } => {
+            let k = track(mut s, fetch)
+            let _ = s.streams.remove(k)
+            match answer {
+                .Found(b) => { Host.result(b); emit("fetched $k") }
+                .NotFound => emit("fetched $k absent")
+                .Error(text) => { Host.result(text); emit("fetchError $k Said") }
+            }
+        }
+        .FetchFailed { fetch, why } => {
+            let k = track(mut s, fetch)
+            let _ = s.streams.remove(k)
+            emit("fetchError $k $why")
+        }
+        .Reach { peer, reachable, .. } => emit("reach $peer $reachable")
+        .ReachUnknown { peer, .. } => emit("reach $peer unknown")
+        _ => ()
+    }
+}
+
+/// The longest value that fetch passes: js-libp2p takes messages of 4 MiB.
+priv const MAX_FETCHED: u64 = 4_194_304 - 32
+
+priv fn counts(data: [u8]) -> Option<Vec<u64>> {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { return .None }
+    let a: Vec<str> = std.json.decode(text) catch { _ => { return .None } }
+    let out: Vec<u64> = []
+    for x in a {
+        let n: Option<u64> = try std.num.parse_u64(x)
+        let .Some(v) = n else { return .None }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+/// The settings of a protocol of the swarm's own, or what identify says about the page's software. An empty name leaves ours.
+priv fn rules(mut s: State, op: u32, id: u32, data: [u8]) -> i32 needs { Host } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { return -1 }
+    let a: Vec<str> = std.json.decode(text) catch { _ => { return -1 } }
+    if a.is_empty() { return -1 }
+    let name: str = a.remove(0) catch { std.NotFound {} => return -1 }
+    if op == 53 {
+        if a.len() != 1 { return -1 }
+        let agent: str = if a[0].is_empty() { p2p.swarm.AGENT.clone() } else { a[0].clone() }
+        s.node.set_versions(name, agent)
+        emit(agent)
+        return 0
+    }
+    let .Some(v) = counts(std.bytes.of_str(std.json.encode(a))) else { return -1 }
+    if v.len() != 12 { return -1 }
+    let of: p2p.swarm.Builtin = match id {
+        0 => .Identify
+        1 => .Push
+        2 => .Ping
+        3 => .Fetch
+        4 => .AutoNat
+        5 => .DcUtR
+        _ => return -1
+    }
+    let r = p2p.swarm.ProtocolRules {
+        name
+        timeout_ns: v[0].saturating_mul(1_000_000)
+        inbound: v[1]
+        limited: v[2] == 1
+        auto: v[3] == 1
+        max_message: v[4]
+        max_addrs: v[5]
+        parallel: v[6]
+        every_ns: v[7].saturating_mul(1_000_000)
+        settle_ns: v[8].saturating_mul(1_000_000)
+        attempts: v[9]
+        full_percent: v[10]
+        served: v[11] == 1
+    }
+    if (try s.node.set_rules(of, r)).is_ok() { 0 } else { -1 }
+}
+
+/// Settings for the connections to come: how many a relay may bring us, and what yamux and Noise do.
+priv fn upgrades(mut s: State, op: u32, id: u32, data: [u8]) -> i32 needs { Host } {
+    if op == 86 {
+        s.node.set_per_relay(id.to_u64())
+        return 0
+    }
+    if op == 87 {
+        let .Some(cfg) = yamux_settings(data) else { return -1 }
+        s.node.set_yamux(cfg)
+        return 0
+    }
+    if op != 88 || id != 0 && id != 32 || data.len() < id.to_u64() { return -1 }
+    let options = p2p.noise.Options { prologue: data[id.to_u64()..].to_vec() }
+    if id == 32 {
+        let key: [u8; 32] = [0; 32]
+        for i in 0..32 { key[i] = data[i] }
+        options.static_key = .Some(key)
+    }
+    s.node.set_noise(move options)
+    0
+}
+
+/// The most streams in and out, the time between pings in milliseconds, the largest frame, and the first and largest window
+priv fn yamux_settings(data: [u8]) -> Option<p2p.yamux.Config> {
+    let v: Vec<u64> = counts(data)?
+    if v.len() != 6 || v[3] < 1024 || v[3] > 1_048_576 || v[4] > v[5] || v[5] > 268_435_456 { return .None }
+    .Some(p2p.yamux.Config {
+        max_inbound: v[0]
+        max_outbound: v[1]
+        keepalive_ns: v[2].saturating_mul(1_000_000)
+        max_frame: v[3].to_u32()
+        initial_window: v[4].to_u32()
+        max_window: v[5].to_u32()
+    })
+}
+
+priv fn service(mut s: State, op: u32, id: u32, data: [u8]) -> i32 needs { Host } {
+    if op == 49 {
+        // A signed peer record from GossipSub is still a third-party address.
+        let n = id.to_u64()
+        if n >= data.len() { return -1 }
+        let .Some(peer) = parse_peer(data[0..n], true) else { return -1 }
+        let .Some(addr) = parse_addr(data[n..], true) else { return -1 }
+        if (try s.node.dial_public(peer, [addr])).is_ok() { return 0 }
+        return -1
+    }
+    if op == 70 || op == 71 {
+        if !has_dht() { return -1 }
+        return if op == 70 { dht_new(mut s, data) } else { dht_call(mut s, id, data) }
+    }
+    if op == 52 || op == 53 { return rules(mut s, op, id, data) }
+    if op == 54 || op == 55 {
+        let .Some(conn) = s.conns.lookup(id) else { return -1 }
+        return if (try s.node.identified(conn, data, op == 55)).is_ok() { 0 } else { -1 }
+    }
+    if op >= 86 { return upgrades(mut s, op, id, data) }
+    if op >= 37 { return if p2p.swarm.has_gossipsub() { pubsub(mut s, op, id, data) } else { -1 } }
+    if op == 36 {
+        let .Some(conn) = s.conns.lookup(id) else { return -1 }
+        if (try s.node.identify(conn)).is_ok() { return 0 }
+    } else if op <= 15 {
+        let n = id.to_u64()
+        if n > data.len() || n > 4096 { return -1 }
+        let .Ok(topic) = try std.text.from_utf8_slice(data[0..n]) else { return -1 }
+        if op == 13 && (try s.node.subscribe(topic)).is_ok() { return 0 }
+        if op == 14 && (try s.node.unsubscribe(topic)).is_ok() { return 0 }
+    } else if op == 16 {
+        let .Some(a) = counts(data) else { return -1 }
+        if a.len() != 2 { return -1 }
+        s.node.serve_fetch(p2p.swarm.FetchConfig { prefixes: [""], max_value: MAX_FETCHED, per_peer: a[0], timeout_ns: a[1].saturating_mul(1_000_000) })
+        return 0
+    } else if op == 17 {
+        let .Some(conn) = s.conns.lookup(id) else { return -1 }
+        let .Some(peer) = s.node.peer_of(conn) else { return -1 }
+        if (try s.node.fetch(peer, data, MAX_FETCHED)) is .Ok(st) { return track(mut s, st).to_i32() }
+    } else if op <= 20 {
+        let .Some(st) = s.streams.remove(id) else { return -1 }
+        let answer: p2p.proto.fetch.Answer = if op == 18 { .Found(data.to_vec()) } else if op == 19 { .NotFound } else { .Error(data.to_vec()) }
+        match try s.node.answer_fetch(st, answer) {
+            .Ok(_) => return 0
+            // Another answer can still be given.
+            .Err(.Limit) => { s.streams.insert(id, st) }
+            .Err(_) => {}
+        }
+    } else if op == 31 {
+        // It looks after addresses that only the other transports give us.
+        if !p2p.swarm.has_transports() || !p2p.swarm.has_autonat() { return -1 }
+        reach(mut s)
+        return 0
+    }
+    -1
+}
+
+// Only called once the page has configured autoNAT, as below.
+priv fn reach(mut s: State) {
+    s.node.check_reach(false)
+    let policy = p2p.proto.addr.DialPolicy { transports: [p2p.multi.Transport.Ws, .Wss, .WebTransport, .WebRtcDirect] }
+    s.node.serve_autonat(p2p.proto.autonat2.Config { policy })
+}

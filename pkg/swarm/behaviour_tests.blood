@@ -1,0 +1,187 @@
+/// What a node does for well-behaved peers, one rule at a time.
+namespace p2p.swarm
+
+test "an old stream ID doesn't reach the stream that took its place" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let g: Siege = Siege.new(Limits {})?
+        g.node.handle("/any/1")?
+        let old: StreamId = g.honest.open_stream(g.node.peer_id(), ["/any/1"])?
+        for _ in 0..5 { g.turn(MS)? }
+        g.honest.reset(old)?
+        let new: StreamId = g.honest.open_stream(g.node.peer_id(), ["/any/1"])?
+        for _ in 0..5 { g.turn(MS)? }
+        assert old.slot == new.slot && old != new
+        assert (try g.honest.write(old, [1, 2, 3])) is .Err(Error.NoStream)
+        assert (try g.honest.reset(old)) is .Err(Error.NoStream)
+        assert g.honest.write(new, [1, 2, 3])? == 3
+        // The same for connections.
+        let conn: ConnId = g.wh.conns[0]
+        g.honest.disconnect(conn)?
+        for _ in 0..5 { g.turn(MS)? }
+        g.honest.dial_peer(g.node.peer_id(), [g.at.clone()])?
+        for _ in 0..10 { g.turn(MS)? }
+        assert g.wh.conns.len() == 2 && g.wh.conns[1] != conn
+        assert (try g.honest.ping(conn)) is .Err(Error.NotConnected)
+        assert (try g.honest.write(new, [1])) is .Err(Error.NoStream)
+    }
+}
+
+test "a connection without streams is closed after a while, and one with a stream is not" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(2)
+        let g: Siege = Siege.new(Limits {})?
+        g.node.handle("/any/1")?
+        let s: StreamId = g.honest.open_stream(g.node.peer_id(), ["/any/1"])?
+        for _ in 0..700 { g.turn(1000 * MS)? }
+        assert g.node.connection_count() == 1
+        g.honest.reset(s)?
+        for _ in 0..290 { g.turn(1000 * MS)? }
+        assert g.node.connection_count() == 1
+        for _ in 0..20 { g.turn(1000 * MS)? }
+        assert g.node.connection_count() == 0 && g.honest.connection_count() == 0
+        assert g.wh.log.contains("disconnected Reason.Idle") || g.wn.log.contains("disconnected Reason.Idle")
+    }
+}
+
+test "a dial goes on past dead and lying addresses, and takes in more of them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let g: Siege = Siege.new(Limits {})?
+        let third: Node = sim_node(3, Limits {})?
+        let w: Watch = new_watch()
+        let dead: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?
+        // The honest node doesn't listen; the besieged one has the wrong identity for this dial.
+        let real: p2p.multi.Multiaddr = g.honest.listen(loopback()?)?
+        let first: DialId = third.dial_peer(g.honest.peer_id(), [dead.clone(), g.at.clone()])?
+        let again: DialId = third.dial_peer(g.honest.peer_id(), [real.clone()])?
+        assert first == again
+        for _ in 0..1000 {
+            spin(mut third, mut w)?
+            g.turn(MS)?
+        }
+        assert w.conns.len() == 1 && third.connections(g.honest.peer_id()).len() == 1
+        assert third.dials.is_empty() && third.attempts.is_empty() && third.connection_count() == 1
+        assert (try third.dial_peer(g.honest.peer_id(), [real.clone()])) is .Err(Error.AlreadyConnected)
+        // Every address dead: one report with every failure.
+        third.dial_peer(g.node.peer_id(), [dead, real])?
+        for _ in 0..1000 {
+            spin(mut third, mut w)?
+            g.turn(MS)?
+        }
+        assert w.log.contains("dial failed 2 Reason.ConnectFailed")
+        assert third.connection_count() == 1
+    }
+}
+
+test "streams beyond what the peer takes at once wait for their turn" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        let limits: Limits = roomy()
+        limits.per_protocol = 1000
+        let g: Siege = Siege.new(limits)?
+        for _ in 0..900 { let _ = g.honest.perf(g.wh.conns[0], 10, 10)? }
+        for _ in 0..300 { g.turn(MS)? }
+        assert [l.clone() for l in g.wh.log if l == "perf 10 10"].len() == 900
+        assert g.alive()?
+    }
+}
+
+test "what a peer pushes about itself is reported" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(5)
+        let g: Siege = Siege.new(roomy())?
+        let r: Rogue = insider(mut g, 1)?
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let d = p2p.mss.Dialer.new([p2p.proto.identify.PUSH_PROTOCOL.clone()])
+        d.start(mut body)
+        let local = p2p.proto.identify.Local {
+            public_key: p2p.peer.Keypair.ed25519(test_seed(200)).public_key()
+            protocol_version: "x"
+            agent_version: "pusher"
+            listen_addrs: []
+            protocols: ["/a", "/b"]
+            signed_peer_record: .None
+        }
+        let _ = p2p.proto.identify.Sender.start(local.answer(g.at), mut body, 0, 1000)
+        r.link.plain_tx.push_bytes(yamux_frame(0, 1, 101, body.len().to_u32(), body))
+        r.link.plain_tx.push_bytes(yamux_frame(1, 4, 101, 0, []))
+        for _ in 0..5 {
+            r.run()
+            g.turn(MS)?
+        }
+        assert g.wn.log.contains("identified pusher 2 false")
+        assert g.alive()?
+    }
+}
+
+test "nodes meet over IPv6 and see each other's IPv6 address" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = test_node(1)?
+        let b: Node = test_node(2)?
+        let at: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip6/::1/tcp/0")?)?
+        a.dial_peer(b.peer_id(), [at])?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 3 true", "identified blood-libp2p/0.1.0 3 false")?
+        assert b.conns[0].addr.to_text().starts_with("/ip6/::1/tcp/")
+        a.kill()
+        b.kill()
+    }
+}
+
+test "two ping streams of a peer that serves no protocol at all are answered" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(21)
+        let g: Siege = Siege.new(Limits {})?
+        // It never answers a stream of ours, our identify included.
+        let r: Rogue = insider(mut g, 1)?
+        let hello: std.bytes.Bytes = std.bytes.Bytes.new()
+        let talk = p2p.mss.Dialer.new([p2p.proto.ping.PROTOCOL])
+        talk.start(mut hello)
+        let ids: Vec<u32> = []
+        for i in 0..2 {
+            let id: u32 = r.link.open()?
+            let first: std.bytes.Bytes = hello.clone()
+            first.resize(hello.len() + 32, (10 + i).to_u8())
+            assert r.link.write(id, first)? == first.len()
+            ids.push(id)
+        }
+        // The peer's own hello comes back first, then an echo for each ping, well past the time
+        // after which our unanswered identify fails.
+        for round in 0..5 {
+            for i in 0..2 {
+                if round > 0 { assert r.link.write(ids[i], [(10 * round + i).to_u8(); 32])? == 32 }
+            }
+            for _ in 0..10 {
+                r.run()
+                g.turn(MS)?
+            }
+            for i in 0..2 {
+                let got: std.bytes.Bytes = std.bytes.Bytes.new()
+                r.link.read(ids[i], mut got, 1000)?
+                let want: u8 = if round == 0 { (10 + i).to_u8() } else { (10 * round + i).to_u8() }
+                let start: u64 = if round == 0 { hello.len() } else { 0 }
+                assert got.len() == start + 32
+                for k in start..got.len() { assert got.byte(k) == want }
+            }
+            for _ in 0..8 {
+                r.run()
+                g.turn(1000 * MS)?
+            }
+        }
+        // A third is one too many, and the two go on.
+        let extra: u32 = r.link.open()?
+        assert r.link.write(extra, hello)? == hello.len()
+        assert r.link.write(ids[0], [99u8; 32])? == 32
+        for _ in 0..10 {
+            r.run()
+            g.turn(MS)?
+        }
+        let (reset, echo): (bool, std.bytes.Bytes) = (false, std.bytes.Bytes.new())
+        while r.link.poll() is .Some(e) {
+            if e is .Reset(id) && id == extra { reset = true }
+        }
+        r.link.read(ids[0], mut echo, 1000)?
+        assert reset && echo.len() == 32
+    }
+}

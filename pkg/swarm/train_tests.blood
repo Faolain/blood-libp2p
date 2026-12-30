@@ -1,0 +1,171 @@
+/// Several datagrams in one call, on systems that can. Elsewhere the same test sends them one by one.
+namespace p2p.swarm
+
+/// Lengths and receivers in the order they are sent. Trains have to end at every change.
+priv fn mail() -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for _ in 0..5 { out.push((0, 1200)) }
+    for one in [(0u64, 700u64), (0, 1200), (0, 1200), (1, 1200), (0, 1200), (0, 1200), (0, 1452), (0, 1200), (1, 100), (1, 100), (1, 99), (1, 101), (0, 1), (0, 1)] { out.push(one) }
+    for _ in 0..100 { out.push((0, 1452)) }
+    for _ in 0..70 { out.push((1, 40)) }
+    out
+}
+
+priv fn letter(i: u64, len: u64) -> Vec<u8> { [((i * 7 + k * 13 + k / 256) & 255).to_u8() for k in 0..len] }
+
+priv fn at_home(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port) }
+
+@derive(Copy)
+priv struct Post {
+    /// How many of [[mail]] went out
+    at: u64
+    /// How many may go at once, or 0 for an engine that knows no trains. `tick` sets it, for want of another way in.
+    together: u64
+    right: u64
+    wrong: u64
+}
+
+/// An engine that has only [[mail]] to send, to these two ports. It counts what comes from `ports[0]` and is the
+/// next letter as right, and all else as wrong.
+priv layer Postman(ports: [u16; 2]): Quic {
+    let post: std.sync.Mutex<Post> = std.sync.Mutex.new(Post { at: 0, together: 0, right: 0, wrong: 0 })
+
+    fn counts(_engine: u64) -> Vec<(str, u64)> { post.with { mut c => [("right", c.right), ("wrong", c.wrong)] } }
+    fn start(_key: p2p.peer.Keypair, _limits: QuicLimits, _seed: [u8; 32], _now: u64, _unix_s: u64) -> Option<u64> { .Some(1) }
+    fn stop(_engine: u64) {}
+    fn receive(_engine: u64, data: [u8], size: u64, _local: std.sys.SocketAddr, remote: std.sys.SocketAddr, _now: u64) {
+        post.with { mut c =>
+            let all: Vec<(u64, u64)> = mail()
+            let at: u64 = 0
+            while at < data.len() {
+                let end: u64 = std.num.min(at + size, data.len())
+                let i: u64 = c.right
+                if remote == at_home(ports[0]) && i < all.len() && data[at..end] == letter(i, all[i].1)[..] { c.right += 1 } else { c.wrong += 1 }
+                at = end
+            }
+        }
+    }
+    fn transmit(_engine: u64, mut out: std.bytes.Bytes, _now: u64) -> Option<std.sys.SocketAddr> {
+        post.with { mut c =>
+            let all: Vec<(u64, u64)> = mail()
+            out.clear()
+            if c.at < all.len() {
+                out.push_bytes(letter(c.at, all[c.at].1))
+                let to = at_home(ports[all[c.at].0])
+                c.at += 1
+                .Some(to)
+            } else { .None }
+        }
+    }
+    fn transmit_train(_engine: u64, mut out: std.bytes.Bytes, most: u64, room: u64, _now: u64) -> Option<QuicTrain> {
+        post.with { mut c =>
+            let all: Vec<(u64, u64)> = mail()
+            if c.together == 0 || c.at >= all.len() { return .None }
+            let (to, size): (u64, u64) = all[c.at]
+            // As an engine may, it leaves more behind the datagrams than it says.
+            if out.len() < room { out.resize(room, 7) }
+            let (len, count): (u64, u64) = (0, 0)
+            while c.at < all.len() && count < std.num.min(most, c.together) && all[c.at].0 == to && all[c.at].1 <= size && len + size <= room {
+                out.copy_from_slice(len, letter(c.at, all[c.at].1), 0, all[c.at].1)
+                len += all[c.at].1
+                count += 1
+                c.at += 1
+                if all[c.at - 1].1 < size { break }
+            }
+            .Some(QuicTrain { to: at_home(ports[to]), len, size })
+        }
+    }
+    fn deadline(_engine: u64) -> u64 { std.u64.MAX }
+    fn tick(_engine: u64, now: u64, _unix_s: u64) { post.with { mut c => c.together = now } }
+    fn poll(_engine: u64, _now: u64, _unix_s: u64) -> Option<QuicEvent> { .None }
+    fn dial(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> { .None }
+    fn punch(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _now: u64) {}
+    fn hang_up(_engine: u64, _conn: u64, _now: u64) {}
+    fn remote(_engine: u64, _conn: u64) -> Option<std.sys.SocketAddr> { .None }
+    fn held(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn stream_held(_engine: u64, _conn: u64, _id: u64) -> u64 { 0 }
+    fn unsent(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn owed(_engine: u64, _conn: u64, _but: Vec<u64>) -> u64 { 0 }
+    fn room(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn open(_engine: u64, _conn: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn write(_engine: u64, _conn: u64, _id: u64, _data: [u8], _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn close_write(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+    fn read(_engine: u64, _conn: u64, _id: u64, mut _into: std.bytes.Bytes, _max: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn reset(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+}
+
+test "datagrams sent together arrive as they are, whatever their sizes and receivers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        for (forced, together) in [(false, 0u64), (true, 0), (false, 30), (true, 30), (false, 1)] {
+            let home: std.sys.SocketAddr = at_home(0)
+            let ends: Vec<i32> = [sock_udp(home)?, sock_udp(home)?]
+            for fd in ends { SockCalls.widen(fd) }
+            provide { Postman([sock_port(ends[0])?, sock_port(ends[1])?]) } {
+                let n: Node = test_node(1)?
+                let u: u64 = open_udp(mut n, home, true) ?? 99
+                assert n.udp[u].trains == std.os.linux()
+                Quic.tick(n.udp[u].engine, together, 0)
+                // As if the device had refused every train.
+                if forced { n.udp[u].trains = false }
+                // One turn sends about as many as it did one by one.
+                send_udp(mut n)
+                assert n.udp_busy
+                for _ in 0..4 { send_udp(mut n) }
+                assert n.udp[u].to is .None && n.udp[u].spare_to is .None
+                let all: Vec<(u64, u64)> = mail()
+                let got: std.bytes.Bytes = std.bytes.Bytes.new()
+                for i in 0..all.len() {
+                    got.clear()
+                    assert sock_recv_from(ends[all[i].0], mut got, MAX_DATAGRAM) is .Some(_)
+                    assert got.view_of() == letter(i, all[i].1)[..]
+                }
+                for fd in ends { assert sock_recv_from(fd, mut got, MAX_DATAGRAM) is .None }
+                n.kill()
+            }
+            for fd in ends { sock_close(fd) }
+        }
+    }
+}
+
+/// How many datagrams the engine of a socket got as they were sent, and how many otherwise
+priv fn come(n: Node, u: u64) -> (u64, u64) needs { Quic } {
+    let all: Vec<(str, u64)> = Quic.counts(n.udp[u].engine)
+    (all[0].1, all[1].1)
+}
+
+test "datagrams that come joined reach the engine one by one, whatever their sizes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        for joined in [true, false] {
+            let from: i32 = sock_udp(at_home(0))?
+            SockCalls.widen(from)
+            provide { Postman([sock_port(from)?, 0]) } {
+                let n: Node = test_node(1)?
+                let u: u64 = open_udp(mut n, at_home(0), true) ?? 99
+                assert (n.udp[u].joined != 0) == std.os.linux()
+                if !joined && n.udp[u].joined != 0 {
+                    // Datagrams that were joined already have to be taken the same way, so none may wait here.
+                    SockCalls.gather_end(n.udp[u].joined)
+                    n.udp[u].joined = 0
+                }
+                let to: std.sys.SocketAddr = at_home(sock_port(n.udp[u].fd)?)
+                let all: Vec<(u64, u64)> = mail()
+                let i: u64 = 0
+                while i < all.len() {
+                    // As many of one size as follow each other go in one call where the system can.
+                    let size: u64 = all[i].1
+                    let load: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let cut: bool = joined && SockCalls.segment(from, size)
+                    while i < all.len() && load.len() + size <= 60_000 && all[i].1 == size && (cut || load.len() == 0) {
+                        load.push_bytes(letter(i, size))
+                        i += 1
+                    }
+                    assert sock_send_to(from, to, load) is .Moved(_)
+                }
+                for _ in 0..8 { receive_udp(mut n, u) }
+                assert come(n, u) == (all.len(), 0)
+                n.kill()
+            }
+            sock_close(from)
+        }
+    }
+}

@@ -1,0 +1,294 @@
+/// Two sessions joined by in-memory pipes that deliver bytes in random pieces, with an application
+/// on each side that opens, writes, reads, closes and resets at random.
+namespace p2p.yamux
+
+/// One application's view of one stream.
+@derive(Copy)
+priv struct Flow {
+    id: u32
+    /// Bytes this side means to send, and has sent.
+    goal: u64
+    sent: u64
+    got: u64
+    closed: bool
+    /// The peer's end of stream was reported.
+    ended: bool
+    reset: bool
+}
+
+priv struct End {
+    s: Session
+    flows: Vec<Flow>
+    rx: std.bytes.Bytes
+    /// Sent but still in the pipe to the other side.
+    tx: std.bytes.Bytes
+    /// Streams this side has opened.
+    opened: u64
+}
+
+priv fn End.new(role: Role, cfg: Config) -> End {
+    End { s: Session.new(role, cfg), flows: [], rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), opened: 0 }
+}
+
+/// The byte a side sends at `at` on stream `id`. Differs by direction, stream and offset.
+priv fn pattern(from: Role, id: u32, at: u64) -> u8 {
+    let side: u64 = if from is .Dialer { 17 } else { 91 }
+    ((side + id.to_u64() * 31 + at * 7 + at / 256) % 251).to_u8()
+}
+
+priv fn flow_of(e: End, id: u32) -> Option<u64> {
+    for i in 0u64..e.flows.len() {
+        if e.flows[i].id == id && !e.flows[i].reset { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_flow(mut e: End, id: u32, goal: u64) {
+    e.flows.push(Flow { id, goal, sent: 0, got: 0, closed: false, ended: false, reset: false })
+}
+
+/// Moves up to `n` bytes from one side's `tx` to the other's session.
+priv fn deliver(mut from: End, mut to: End, n: u64) fails { Error } {
+    let take: u64 = std.num.min(n, from.tx.len())
+    to.rx.push_bytes(from.tx.view_range(0, take))
+    from.tx.consume(take)
+    to.s.receive(mut to.rx, mut to.tx)?
+}
+
+priv fn write_some(mut e: End, i: u64, max: u64) fails { Error } {
+    let id: u32 = e.flows[i].id
+    let at: u64 = e.flows[i].sent
+    // Offer one byte more than fits, so that short writes happen without building megabytes in vain.
+    let n: u64 = std.num.min(std.num.min(max, e.flows[i].goal - at), e.s.writable(id) + 1)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for k in 0u64..n { chunk.push_byte(pattern(e.s.role, id, at + k)) }
+    // A reset after FIN ends writing while data is still unread. The `Reset` event comes later.
+    e.flows[i].sent += e.s.write(id, chunk, mut e.tx) catch {
+        Error.WriteClosed => 0,
+        _ => ?,
+    }
+}
+
+priv fn other(role: Role) -> Role { if role is .Dialer { .Listener } else { .Dialer } }
+
+priv fn read_some(mut e: End, i: u64, max: u64) fails { Error } {
+    let id: u32 = e.flows[i].id
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = e.s.read(id, mut into, max, mut e.tx)?
+    assert into.len() == n && n <= max
+    let at: u64 = e.flows[i].got
+    for k in 0u64..n {
+        if into.byte(k) != pattern(other(e.s.role), id, at + k) { assert false }
+    }
+    e.flows[i].got += n
+}
+
+/// Applies every queued event to the application's records.
+priv fn drain_events(mut e: End, mut rng: std.rand.Rng, max_goal: u64) {
+    while e.s.poll() is .Some(event) {
+        match event {
+            .Opened(id) => {
+                assert flow_of(e, id) is .None
+                add_flow(mut e, id, rng.below(max_goal + 1))
+            },
+            .Reset(id) => {
+                let .Some(i) = flow_of(e, id) else { continue }
+                e.flows[i].reset = true
+            },
+            .RemoteClosed(id) => {
+                let .Some(i) = flow_of(e, id) else { continue }
+                assert !e.flows[i].ended
+                e.flows[i].ended = true
+            },
+            .Readable(id) => { assert e.s.readable(id) > 0 },
+            .Writable(id) => { assert e.s.stream_count() > 0 && id > 0 },
+            .GoAway(_) => { assert false },
+        }
+    }
+}
+
+priv fn active(e: End, i: u64) -> bool { !e.flows[i].reset && !(e.flows[i].closed && e.flows[i].ended) }
+
+priv fn act(mut e: End, mut rng: std.rand.Rng, max_goal: u64, resets: bool) fails { Error } {
+    if e.opened < 40 && rng.below(6) == 0 && e.s.can_open() {
+        let id: u32 = e.s.open(mut e.tx)?
+        e.opened += 1
+        add_flow(mut e, id, rng.below(max_goal + 1))
+    }
+    if e.flows.is_empty() { return }
+    let i: u64 = rng.below(e.flows.len())
+    if !active(e, i) { return }
+    let id: u32 = e.flows[i].id
+    let dice: u64 = rng.below(100)
+    if resets && dice == 0 {
+        // The peer's reset may be waiting in the pipe, but this side doesn't know yet.
+        e.s.reset(id, mut e.tx)?
+        e.flows[i].reset = true
+    } else if dice < 50 {
+        if !e.flows[i].closed { write_some(mut e, i, rng.below(max_goal) + 1)? }
+    } else if dice < 90 {
+        if !e.flows[i].ended { read_some(mut e, i, rng.below(max_goal) + 1)? }
+    } else if !e.flows[i].closed && e.flows[i].sent == e.flows[i].goal {
+        e.s.close_write(id, mut e.tx)?
+        e.flows[i].closed = true
+    }
+}
+
+/// Accounting that must hold at every step.
+priv fn assert_sound(s: Session) {
+    let window: u64 = 0
+    let unacked: u64 = 0
+    for i in 0u64..s.ids.len() {
+        assert i == 0 || s.ids[i - 1] < s.ids[i]
+        let slot: u64 = s.at[i]
+        assert s.slots[slot].live
+        assert s.slots[slot].credit + unread(s, slot) <= s.slots[slot].window
+        window += s.slots[slot].window
+        if s.slots[slot].unacked { unacked += 1 }
+    }
+    assert window == s.total_window && window <= s.cfg.max_total_window
+    assert unacked == s.unacked_in + s.unacked_out
+    assert s.inbound + s.outbound == s.ids.len()
+    assert s.slots.len() == s.ids.len() + s.free.len()
+}
+
+/// With the pipes empty, what one side may send is what the other will take.
+priv fn assert_windows_agree(a: Session, b: Session) {
+    for id in a.ids {
+        let x: u64 = find_slot(a, id)
+        let y: u64 = find_slot(b, id)
+        if y == NO_SLOT { continue }
+        if !a.slots[x].local_fin { assert a.slots[x].send_window == b.slots[y].credit }
+        if !b.slots[y].local_fin { assert b.slots[y].send_window == a.slots[x].credit }
+    }
+}
+
+priv fn settle(mut d: End, mut l: End, mut rng: std.rand.Rng, max_goal: u64) fails { Error } {
+    while d.tx.len() + l.tx.len() > 0 {
+        deliver(mut d, mut l, std.u64.MAX)?
+        deliver(mut l, mut d, std.u64.MAX)?
+    }
+    drain_events(mut d, mut rng, max_goal)
+    drain_events(mut l, mut rng, max_goal)
+}
+
+/// Finishes what every live stream on this side still has to do, without waiting.
+priv fn wrap_up(mut e: End) fails { Error } {
+    for i in 0u64..e.flows.len() {
+        if !active(e, i) { continue }
+        if !e.flows[i].closed {
+            write_some(mut e, i, std.u64.MAX)?
+            if e.flows[i].sent == e.flows[i].goal {
+                e.s.close_write(e.flows[i].id, mut e.tx)?
+                e.flows[i].closed = true
+            }
+        }
+        if !e.flows[i].ended { read_some(mut e, i, std.u64.MAX)? }
+    }
+}
+
+/// Runs one random exchange to the end. Returns the bytes that completed streams carried.
+priv fn run_pair(seed: u64, steps: u64, cfg: Config, max_goal: u64, max_piece: u64, resets: bool) -> u64 fails { Error } {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let d: End = End.new(.Dialer, cfg)
+    let l: End = End.new(.Listener, cfg)
+    let now: u64 = 0
+    for step in 0u64..steps {
+        now += rng.below(1000)
+        d.s.tick(now, mut d.tx)?
+        l.s.tick(now, mut l.tx)?
+        act(mut d, mut rng, max_goal, resets)?
+        act(mut l, mut rng, max_goal, resets)?
+        if rng.below(2) == 0 { deliver(mut d, mut l, rng.below(max_piece) + 1)? }
+        if rng.below(2) == 0 { deliver(mut l, mut d, rng.below(max_piece) + 1)? }
+        drain_events(mut d, mut rng, max_goal)
+        drain_events(mut l, mut rng, max_goal)
+        assert_sound(d.s)
+        assert_sound(l.s)
+        if step % 64 == 63 {
+            settle(mut d, mut l, mut rng, max_goal)?
+            assert_windows_agree(d.s, l.s)
+        }
+    }
+    let rounds: u64 = 0
+    while d.s.stream_count() + l.s.stream_count() > 0 {
+        settle(mut d, mut l, mut rng, max_goal)?
+        wrap_up(mut d)?
+        wrap_up(mut l)?
+        rounds += 1
+        assert rounds < 10_000
+    }
+    settle(mut d, mut l, mut rng, max_goal)?
+    assert d.s.total_window == 0 && l.s.total_window == 0
+    assert d.s.unacked_out == 0 && l.s.unacked_out == 0
+    let total: u64 = 0
+    for f in d.flows {
+        if f.reset { continue }
+        // The listener can still reset a stream with unread data that the dialer is done with. The
+        // dialer has freed it by then and rightly hears nothing.
+        let .Some(i) = flow_of(l, f.id) else {
+            assert resets && f.closed && f.ended
+            continue
+        }
+        assert f.ended && l.flows[i].ended
+        assert f.sent == f.goal && l.flows[i].got == f.sent
+        assert l.flows[i].sent == l.flows[i].goal && f.got == l.flows[i].sent
+        total += f.sent + f.got
+    }
+    total
+}
+
+test "small streams in random pieces lose nothing" (seed: u64) {
+    assert run_pair(seed, 800, Config { keepalive_ns: 5000, ping_timeout_ns: 0 }, 2000, 40, false)? > 0
+}
+
+test "large streams under backpressure lose nothing" (seed: u64) {
+    let cfg: Config = Config { max_frame: 9000, keepalive_ns: 5000, ping_timeout_ns: 0, max_total_window: 24_000_000 }
+    assert run_pair(seed, 100, cfg, 400_000, 150_000, false)? > 1_000_000
+}
+
+test "random resets leave the other streams intact" (seed: u64) {
+    let cfg: Config = Config { max_inbound: 10, ack_backlog: 8, keepalive_ns: 5000, ping_timeout_ns: 0 }
+    assert run_pair(seed, 1000, cfg, 3000, 300, true)? > 0
+}
+
+test "random bytes never trap or break the accounting" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0u64..100 {
+        let s: Session = Session.new(.Listener, Config { keepalive_ns: 0, max_inbound: 4 })
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0u64..60 {
+            // Mostly plausible frames, so that runs get past the first header.
+            let flags: u16 = rng.below(16).to_u16()
+            let id: u32 = if flags & FLAG_SYN != 0 { rng.below(6).to_u32() * 2 + 1 } else { rng.below(13).to_u32() + 1 }
+            let length: u32 = rng.below(30).to_u32()
+            let kind: u8 = rng.below(4).to_u8()
+            rx.push_bytes(frame(kind, flags, id, length))
+            if kind == TYPE_DATA { rx.push_bytes(std.rand.stream_bytes(rng.next(), length.to_u64())) }
+            if rng.below(200) == 0 { rx.push_bytes(std.rand.stream_bytes(rng.next(), rng.below(40))) }
+            let r: Result<(), Error> = try s.receive(mut rx, mut tx)
+            assert_sound(s)
+            if r.is_err() {
+                assert s.dead && rx.is_empty()
+                break
+            }
+            assert rx.len() < HEADER_LEN
+            let into: std.bytes.Bytes = std.bytes.Bytes.new()
+            while s.poll() is .Some(e) {
+                if e is .Readable(at) { s.read(at, mut into, 7, mut tx)? }
+                if e is .RemoteClosed(at) && s.stream_count() > 2 {
+                    let _ = try s.close_write(at, mut tx)
+                }
+            }
+            assert_sound(s)
+        }
+    }
+}
+
+test "the benchmarks move what they claim" {
+    let chunk: Vec<u8> = Vec.zeroed_u8(65_536)
+    assert transfer(.Dialer, 67_108_864, chunk, Config.default())? == 67_108_864
+    assert transfer(.Listener, 1_000_001, chunk[..64], Config.default())? == 1_000_001
+    assert churn(200)? == 200
+}

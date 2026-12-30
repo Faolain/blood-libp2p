@@ -1,0 +1,170 @@
+/// Certificates: vectors made by the other implementations, our own, and damaged ones.
+namespace p2p.tls
+
+const T_NOW: u64 = 1_800_000_000
+
+fn t_hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+fn t_seed(n: u8) -> [u8; 32] {
+    let s: [u8; 32] = [n; 32]
+    s
+}
+
+/// The peer ID a certificate proves, or the reason it is refused.
+fn t_verdict(der: [u8], unix_s: u64) -> str {
+    try { PeerCertificate.verify(der, unix_s)?.peer_id().to_text() } catch { fault => "$fault" }
+}
+
+fn t_read(cert: str) -> str { t_verdict(t_hex(cert), T_NOW) }
+
+test "the valid certificates of the libp2p TLS spec prove their peer IDs" {
+    assert t_read(SPEC_ED25519) == "12D3KooWM6CgA9iBFZmcYAHA6A2qvbAxqfkmrYiRQuz3XEsk4Ksv"
+    assert t_read(SPEC_ECDSA) == "QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE"
+    assert t_read(SPEC_SECP256K1) == "16Uiu2HAkutTMoTzDw1tCvSRtu6YoixJwS46S1ZFxW8hSx9fWHiPs"
+}
+
+test "the invalid certificate of the libp2p TLS spec is refused for its host signature" {
+    assert t_read(SPEC_INVALID) == "${CertFault.BadHostSignature}"
+}
+
+test "js-libp2p's and rust-libp2p's certificate vectors get the verdicts those projects expect" {
+    assert t_read(JS_ED25519) == "12D3KooWJRSrypvnpHgc6ZAgyCni4KcSmbV7uGRaMw5LgMKT18fq"
+    assert t_read(JS_ECDSA) == "QmZcrvr3r4S3QvwFdae3c2EWTfo792Y14UpzCZurhmiWeX"
+    assert t_read(JS_SECP256K1) == "16Uiu2HAm2dSCBFxuge46aEt7U1oejtYuBUZXxASHqmcfVmk4gsbx"
+    assert t_read(JS_WRONG_HOST) == "${CertFault.BadHostSignature}"
+    // Refused earlier than there: its notAfter has a fraction, which RFC 5280 §4.1.2.5.2 forbids.
+    assert t_read(JS_BAD_SELF_SIGNATURE) == "${CertFault.BadEncoding}"
+}
+
+test "every certificate key and signature type rust-libp2p accepts verifies" {
+    // The host key did not sign these, so getting that far means the self-signature was good.
+    let then: u64 = 1_640_000_000 // inside the month they were valid, December 2021
+    let host = "${CertFault.BadHostSignature}"
+    assert t_verdict(t_hex(RUST_ED25519), then) == host
+    assert t_verdict(t_hex(RUST_NISTP256_SHA256), then) == host
+    assert t_verdict(t_hex(RUST_NISTP384_SHA384), then) == host
+    assert t_verdict(t_hex(RUST_RSA_PKCS1_SHA256), then) == host
+    assert t_verdict(t_hex(RUST_RSA_PKCS1_SHA384), then) == host
+    assert t_verdict(t_hex(RUST_RSA_PKCS1_SHA512), then) == host
+    // This one is good throughout.
+    assert t_read(RUST_RSA_PSS_SHA384).starts_with("12D3KooW")
+    // P-384 under SHA-256: rust-libp2p refuses the pairing, TLS and go-libp2p do not.
+    assert t_verdict(t_hex(RUST_NISTP384_SHA256), then) == host
+    assert t_verdict(t_hex(RUST_ED25519), T_NOW) == "${CertFault.Expired}"
+    // Neither rust-libp2p nor this package can check these two.
+    assert t_verdict(t_hex(RUST_NISTP521_SHA512), then) == "${CertFault.UnsupportedKey}"
+    assert t_verdict(t_hex(RUST_ED448), then) == "${CertFault.UnsupportedSignature}"
+}
+
+test "a certificate made here proves the host key and is the one go-libp2p would read" {
+    let key = p2p.peer.Keypair.ed25519(t_seed(7))
+    let id = Identity.generate(key, t_seed(1), T_NOW)?
+    assert t_verdict(id.cert_der(), T_NOW) == key.public_key().peer_id().to_text()
+    // Anomaly's strict web-profile parser agrees on everything but the extension it does not know.
+    let web = tls.Cert.parse(id.cert_der())?
+    assert web.not_before == T_NOW.to_i64() - 3600
+    assert web.not_after == T_NOW.to_i64() + 3_153_600_000
+    assert web.key is tls.PublicKey.P256
+    // Same seed, same bytes; another seed, another key.
+    assert id.cert_der().eq(Identity.generate(key, t_seed(1), T_NOW)?.cert_der())
+    assert !id.cert_der().eq(Identity.generate(key, t_seed(2), T_NOW)?.cert_der())
+}
+
+test "certificates carry ECDSA and secp256k1 host keys" {
+    let ec = p2p.peer.Keypair.ecdsa(t_seed(9))?
+    assert t_verdict(Identity.generate(ec, t_seed(1), T_NOW)?.cert_der(), T_NOW) == ec.peer_id().to_text()
+    let k1 = p2p.peer.Keypair.secp256k1(t_seed(9))?
+    assert t_verdict(Identity.generate(k1, t_seed(1), T_NOW)?.cert_der(), T_NOW) == k1.peer_id().to_text()
+}
+
+test "validity is inclusive at both ends and enforced past them" {
+    let key = p2p.peer.Keypair.ed25519(t_seed(7))
+    let id = Identity.generate(key, t_seed(1), T_NOW)?
+    let who = key.public_key().peer_id().to_text()
+    let from = T_NOW - 3600
+    let to = T_NOW + 3_153_600_000
+    assert t_verdict(id.cert_der(), from) == who
+    assert t_verdict(id.cert_der(), from - 1) == "${CertFault.NotYetValid}"
+    assert t_verdict(id.cert_der(), to) == who
+    assert t_verdict(id.cert_der(), to + 1) == "${CertFault.Expired}"
+    assert t_verdict(id.cert_der(), std.u64.MAX) == "${CertFault.Expired}"
+    // A machine with no clock still makes a certificate, and a broken clock does not trap.
+    assert t_verdict(Identity.generate(key, t_seed(1), 0)?.cert_der(), 0) == who
+    let _ = Identity.generate(key, t_seed(1), std.u64.MAX)?
+}
+
+/// A certificate like ours with the extensions `list`, each already encoded.
+fn t_with_extensions(list: [u8]) -> Vec<u8> {
+    let scalar: [u8; 32] = [0; 32]
+    expand_scalar(t_seed(1), "p2p cert key", mut scalar)
+    certificate_with(scalar, t_seed(1), T_NOW, p256_spki(scalar), list)
+}
+
+fn t_extension(oid: [u8], critical: bool, value: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    der_put(mut body, DER_OID_TAG, oid)
+    if critical { der_put(mut body, 0x01, [0xff]) }
+    der_put(mut body, DER_OCTETS, value)
+    der_wrap(DER_SEQ, body)
+}
+
+test "extensions: ours may be critical, others may not, none may repeat, ours must be there" {
+    let key = p2p.peer.Keypair.ed25519(t_seed(7))
+    let who = key.public_key().peer_id().to_text()
+    let scalar: [u8; 32] = [0; 32]
+    expand_scalar(t_seed(1), "p2p cert key", mut scalar)
+    let signed = signed_key(key, p256_spki(scalar))?
+    let ours = t_extension(OID_LIBP2P, false, signed)
+    let unknown = t_extension([0x2a, 0x03, 0x04], false, [1, 2, 3])
+    let unknown_critical = t_extension([0x2a, 0x03, 0x04], true, [1, 2, 3])
+    fn_check(ours, [], who)
+    fn_check(t_extension(OID_LIBP2P, true, signed), [], who)
+    fn_check(unknown, ours, who)
+    fn_check(ours, unknown, who)
+    fn_check(ours, unknown_critical, "${CertFault.UnknownCriticalExtension}")
+    fn_check(ours, ours, "${CertFault.BadEncoding}")
+    fn_check(unknown, [], "${CertFault.MissingHostKey}")
+    // SignedKey with something after it, cut short, and with a key that is no key.
+    let longer = signed.clone()
+    longer.push_bytes([0x05, 0x00])
+    fn_check(t_extension(OID_LIBP2P, false, longer), [], "${CertFault.BadHostKey}")
+    fn_check(t_extension(OID_LIBP2P, false, signed.view_range(0, 20)), [], "${CertFault.BadHostKey}")
+    let pair: Vec<u8> = []
+    der_put(mut pair, DER_OCTETS, [8, 1, 0x12, 1, 0])
+    der_put(mut pair, DER_OCTETS, [0])
+    fn_check(t_extension(OID_LIBP2P, false, der_wrap(DER_SEQ, pair)), [], "${CertFault.BadHostKey}")
+}
+
+fn fn_check(first: [u8], second: [u8], want: str) needs { std.test.Asserts } {
+    let list = std.slice.to_vec(first)
+    list.push_bytes(second)
+    assert t_verdict(t_with_extensions(list), T_NOW) == want
+}
+
+test "a host signature over another certificate's key is refused" {
+    let key = p2p.peer.Keypair.ed25519(t_seed(7))
+    let other: [u8; 32] = [0; 32]
+    expand_scalar(t_seed(2), "p2p cert key", mut other)
+    let stolen = t_extension(OID_LIBP2P, false, signed_key(key, p256_spki(other))?)
+    assert t_verdict(t_with_extensions(stolen), T_NOW) == "${CertFault.BadHostSignature}"
+}
+
+test "a certificate cut short at any byte, or with bytes after it, is refused" {
+    let good = t_hex(SPEC_ED25519)
+    let accepted: u64 = 0
+    for i in 0..good.len() { if t_verdict(good.view_range(0, i), T_NOW) != "${CertFault.BadEncoding}" { accepted += 1 } }
+    assert accepted == 0
+    good.push(0)
+    assert t_verdict(good, T_NOW) == "${CertFault.BadEncoding}"
+}
+
+test "the certificate key comes out as PKCS#8 that Anomaly's TLS server accepts for the certificate" {
+    let key = p2p.peer.Keypair.ed25519(t_seed(7))
+    let id = Identity.generate(key, t_seed(1), T_NOW)?
+    let pem: Vec<u8> = std.bytes.of_str("-----BEGIN PRIVATE KEY-----\n${std.enc.base64_str(id.key_pkcs8()?, .Standard)}\n-----END PRIVATE KEY-----\n")
+    let loaded = tls.ServerIdentity.from_pem(tls.cert_pem(id.cert_der()), pem, [])?
+    loaded.wipe()
+    let peer = verify_peer_certificate(id.cert_der(), T_NOW)?
+    assert peer.key == key.public_key()
+    assert peer.id == key.public_key().peer_id()
+}

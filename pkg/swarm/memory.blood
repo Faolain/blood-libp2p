@@ -1,0 +1,147 @@
+/// Memory that peers make the node hold: received data nobody has read, data waiting to go out, and what
+/// they say of themselves in identify.
+/// Each connection has a limit and all of them together have one. Whoever holds the most pays.
+namespace p2p.swarm
+
+/// Bytes buffered for one stream, here and in the muxer.
+priv fn stream_bytes(n: Node, c: u64, s: u64) -> u64 needs { Quic } {
+    if !n.conns[c].streams[s].live { return 0 }
+    n.conns[c].streams[s].io.rx.len() + n.conns[c].streams[s].io.tx.len() + mux_stream_held(n, c, n.conns[c].streams[s].id)
+}
+
+priv fn conn_bytes(n: Node, c: u64) -> u64 needs { Quic } {
+    if n.conns[c].state is .Free { return 0 }
+    if n.conns[c].quic is .Some(q) {
+        // The engine knows its total, streams that have only acknowledgements to come included.
+        let all: u64 = Quic.held(q.engine, q.conn) + n.conns[c].said
+        for st in n.conns[c].streams { if st.live { all += st.io.rx.len() + st.io.tx.len() } }
+        return all
+    }
+    let sum: u64 = n.conns[c].said + n.conns[c].link.held() + n.conns[c].wire_rx.len() + n.conns[c].wire_tx.data.len()
+    for s in 0..n.conns[c].streams.len() { sum += stream_bytes(n, c, s) }
+    sum
+}
+
+/// New data that makes a count worth its while: it looks at every stream.
+priv const RECOUNT: u64 = 262_144
+
+/// Adds what is new to the books after a connection's turn. Until the next count they can only show
+/// too much: what has been read or sent since is still in them.
+priv fn tally(mut n: Node, c: u64) needs { Quic } {
+    if n.conns[c].quic is .Some(_) {
+        // What arrives doesn't pass through here, so time decides.
+        if n.count_at == 0 { n.count_at = n.now.saturating_add(COUNT_EVERY_NS) }
+        return
+    }
+    let sum: u64 = n.conns[c].used + n.conns[c].grown
+    n.conns[c].uncounted += n.conns[c].grown
+    if n.conns[c].uncounted >= RECOUNT || sum > n.cfg.limits.conn_memory { return account(mut n, c) }
+    n.conns[c].used = sum
+    n.used += n.conns[c].grown
+    n.conns[c].grown = 0
+}
+
+/// How often QUIC connections are counted while anything goes on. What can come in between is bounded by
+/// how fast we take datagrams.
+priv const COUNT_EVERY_NS: u64 = 10_000_000
+
+/// Counts every QUIC connection if it is time.
+priv fn count_quic(mut n: Node) needs { Quic } {
+    if n.count_at == 0 || n.now < n.count_at { return }
+    n.count_at = 0
+    for c in 0..n.conns.len() {
+        if n.conns[c].quic is .Some(_) && !(n.conns[c].state is .Free) { account(mut n, c) }
+    }
+}
+
+/// What a connection without data may take beyond its limit: TLS, and pools of the engine,
+/// which keep a megabyte or so after many streams.
+priv const CONN_SPARE: u64 = 2_097_152
+
+/// Counts what a connection holds, and holds it to its own limit. Ends it if that takes more than resetting
+/// its streams, unless the rest is what we send: that is limited where it is queued.
+priv fn account(mut n: Node, c: u64) needs { Quic } {
+    send_resets(mut n, c)
+    let now: u64 = conn_bytes(n, c)
+    while now > n.cfg.limits.conn_memory {
+        let freed: u64 = drop_largest(mut n, c)
+        if freed == 0 { break }
+        now = conn_bytes(n, c)
+    }
+    if now.saturating_sub(unsent(n, c)) > n.cfg.limits.conn_memory.saturating_add(CONN_SPARE) {
+        if n.conns[c].ending is .None { n.conns[c].ending = .Some(.Memory) }
+        n.conns[c].drain_by = 0
+        wake(mut n, c)
+    }
+    n.used = n.used - n.conns[c].used + now
+    n.conns[c].used = now
+    n.conns[c].grown = 0
+    n.conns[c].uncounted = 0
+}
+
+/// Bytes of ours that the peer has yet to take, as far as they have left their streams
+priv fn unsent(n: Node, c: u64) -> u64 needs { Quic } {
+    if n.conns[c].quic is .Some(q) { Quic.unsent(q.engine, q.conn) } else { backlog(n, c) }
+}
+
+/// Resets the stream that holds the most, and answers how much that was.
+priv fn drop_largest(mut n: Node, c: u64) -> u64 needs { Quic } {
+    let (worst, most): (u64, u64) = (0, 0)
+    for s in 0..n.conns[c].streams.len() {
+        let bytes: u64 = stream_bytes(n, c, s)
+        if bytes > most {
+            worst = s
+            most = bytes
+        }
+    }
+    if most > 0 {
+        saw_memory_reset(mut n)
+        fail_stream(mut n, c, worst)
+        send_resets(mut n, c)
+        // The reset has to go out.
+        wake(mut n, c)
+    }
+    most
+}
+
+/// Frees memory until the node keeps to its limit. The peer with the most pays, counting all its
+/// connections, so that opening more of them doesn't help.
+priv fn enforce_memory(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    while n.used > n.cfg.limits.memory {
+        let c: u64 = greediest(n)
+        if n.conns[c].used == 0 { return }
+        // Some of it may be gone since the last count.
+        let counted: u64 = n.conns[c].used
+        account(mut n, c)
+        if n.conns[c].used < counted { continue }
+        if drop_largest(mut n, c) == 0 {
+            close_conn(mut n, c, .Memory)
+        } else {
+            account(mut n, c)
+        }
+    }
+}
+
+/// The largest connection of the peer that holds the most.
+priv fn greediest(n: Node) -> u64 {
+    let (worst, most, own): (u64, u64, u64) = (0, 0, 0)
+    for c in 0..n.conns.len() {
+        if n.conns[c].used == 0 { continue }
+        let sum: u64 = peer_bytes(n, c)
+        if sum > most || (sum == most && n.conns[c].used > own) {
+            worst = c
+            most = sum
+            own = n.conns[c].used
+        }
+    }
+    worst
+}
+
+/// What the peer of a connection holds on all its connections.
+priv fn peer_bytes(n: Node, c: u64) -> u64 {
+    let .Some(peer) = n.conns[c].peer.clone() else { return n.conns[c].used }
+    let sum: u64 = 0
+    for id in n.connections(peer) { sum += n.conns[id.raw & SLOT_MASK].used }
+    // A connection that is still upgrading or winding down isn't on its peer's list.
+    std.num.max(sum, n.conns[c].used)
+}

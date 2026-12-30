@@ -1,0 +1,288 @@
+/// QUIC with several threads, over real sockets. `interop/cores/threaded.sh` runs all the other tests with threads as well.
+namespace p2p.engines
+
+priv struct Seen { reads: u64, writes: u64 }
+
+priv fn forget(move cell: std.sync.Mutex<Seen>) { let _ = std.sync.Mutex.into_inner(move cell) }
+
+/// Counts the jobs that an engine has handed out several at a time, to read and to write.
+priv layer Counted(): p2p.swarm.Quic needs { p2p.swarm.Quic } {
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(move Seen { reads: 0, writes: 0 })
+    defer forget(move seen)
+
+    fn lend_reads(engine: u64, buffers: Vec<std.bytes.Bytes>, parts: Vec<p2p.swarm.QuicPart>, local: std.sys.SocketAddr, now: u64) -> (Vec<p2p.swarm.QuicWork>, Vec<p2p.swarm.QuicPart>) {
+        let (work, rest) = p2p.swarm.Quic.lend_reads(engine, buffers, parts, local, now)
+        if work.len() > 1 { seen.with { mut s => s.reads += work.len() } }
+        (work, rest)
+    }
+    fn lend_writes(engine: u64, count: u64, most: u64, room: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<p2p.swarm.QuicWork> {
+        let work = p2p.swarm.Quic.lend_writes(engine, count, most, room, mut spare, now)
+        if work.len() > 1 { seen.with { mut s => s.writes += work.len() } }
+        work
+    }
+    fn counts(_engine: u64) -> Vec<(str, u64)> { seen.with { mut s => [("reads", s.reads), ("writes", s.writes)] } }
+    ..
+}
+
+priv fn own_byte(who: u64, at: u64) -> u8 { ((at * 31 + at / 251 + who * 7) & 255).to_u8() }
+
+/// `count` dialers of one listener, which knows the protocol `/any/1`
+priv fn crowd(count: u64, limits: p2p.swarm.Limits) -> (Side, Vec<Side>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError, p2p.swarm.Error, p2p.multi.AddrError } {
+    let a: Side = side(1, limits)?
+    a.node.handle("/any/1")?
+    let at: p2p.multi.Multiaddr = quic_at(mut a)?
+    let all: Vec<Side> = []
+    for i in 0..count {
+        let s: Side = side((10 + i).to_u8(), p2p.swarm.Limits {})?
+        s.node.dial_peer(a.node.peer_id(), [at.clone()])?
+        all.push(move s)
+    }
+    (move a, move all)
+}
+
+test "with threads every QUIC connection still gets its own bytes in order, both ways" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.swarm.SockCalls.Threaded(4), p2p.quic.Native, p2p.webrtc.Native, QuicEngines(), Counted(), QuicThreads(4) } {
+        let (a, all): (Side, Vec<Side>) = crowd(6, p2p.swarm.Limits {})?
+        let total: u64 = 3_000_000
+        let (sent, got): (Vec<u64>, Vec<u64>) = ([0u64; 6].to_vec(), [0u64; 6].to_vec())
+        let back: Vec<std.bytes.Bytes> = []
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        let end: u64 = std.sys.Clock.now() + 100_000_000_000
+        while got.any({ g => g < total }) && std.sys.Clock.now() < end {
+            step(mut a)?
+            while back.len() < a.streams.len() { back.push(std.bytes.Bytes.new()) }
+            for i in 0..a.streams.len() {
+                if back[i].len() < 100_000 { let _ = try a.node.read(a.streams[i], mut back[i], 100_000) }
+                let took: u64 = a.node.write(a.streams[i], back[i]) ?? 0
+                back[i].consume(took)
+            }
+            for i in 0..all.len() {
+                step(mut all[i])?
+                if all[i].conns.is_empty() { continue }
+                if all[i].streams.is_empty() { if (try all[i].node.open_stream(a.node.peer_id(), ["/any/1"])) is .Ok(s) { all[i].streams.push(s) } }
+                if all[i].streams.is_empty() { continue }
+                let s: p2p.swarm.StreamId = all[i].streams[0]
+                if sent[i] < total { sent[i] += all[i].node.write(s, [own_byte(i, sent[i] + k) for k in 0..std.num.min(20_000, total - sent[i])]) ?? 0 }
+                into.clear()
+                let _ = try all[i].node.read(s, mut into, 1_000_000)
+                for b in into.view_of() { assert b == own_byte(i, got[i]); got[i] += 1 }
+            }
+        }
+        for g in got { assert g == total }
+        assert a.node.connection_count() == 6
+        for (what, count) in a.node.counts() { if what == "reads" || what == "writes" { assert count > 100 } }
+        a.node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}
+
+test "limits and strangers' datagrams with threads" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.swarm.SockCalls.Threaded(4), p2p.quic.Native, p2p.webrtc.Native, QuicEngines(), QuicThreads(4) } {
+        let (a, all): (Side, Vec<Side>) = crowd(8, p2p.swarm.Limits { per_ip: 3, limit_loopback: true, conn_memory: 200_000 })?
+        let .Some(to) = a.node.addresses()[0].socket_addr() else { fail p2p.swarm.Error.BadAddress }
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let rng = p2p.multi.Prng.new([5; 32])
+        let part: Vec<u8> = [1u8 for _ in 0..60_000]
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        let refused: u64 = 0
+        while (refused < 5 || times(a, "reset") == 0) && std.sys.Clock.now() < end {
+            // In the shape of an Initial, of another version, of a short header, and none
+            for shape in [0xc3u8, 0xff, 0x43, 0x00] {
+                let junk: Vec<u8> = [0u8; 1200].to_vec()
+                rng.fill(mut junk)
+                junk[0] = shape
+                if shape == 0xc3 {
+                    // Version 1, an ID of 8 bytes and none
+                    for (i, b) in [(1u64, 0u8), (2, 0), (3, 0), (4, 1), (5, 8), (14, 0), (15, 0)] { junk[i] = b }
+                }
+                let _ = try std.sys.Net.send_to(fd, to, junk)
+            }
+            step(mut a)?
+            refused = 0
+            for i in 0..all.len() {
+                step(mut all[i])?
+                if all[i].log.any({ l => l.contains("Reason.Remote") }) { refused += 1; continue }
+                if all[i].conns.is_empty() { continue }
+                if all[i].streams.is_empty() { if (try all[i].node.open_stream(a.node.peer_id(), ["/any/1"])) is .Ok(s) { all[i].streams.push(s) } }
+                for s in all[i].streams { let _ = try all[i].node.write(s, part) }
+            }
+        }
+        // Whoever never gets read loses its stream, and not the connection.
+        assert refused == 5 && a.node.connection_count() == 3 && times(a, "reset") > 0
+        a.node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}
+
+test "a node with threads stops in the middle of transfers over QUIC" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.swarm.SockCalls.Threaded(4), p2p.quic.Native, p2p.webrtc.Native, QuicEngines(), QuicThreads(4) } {
+        let (a, all): (Side, Vec<Side>) = crowd(5, p2p.swarm.Limits {})?
+        let part: Vec<u8> = [1u8 for _ in 0..60_000]
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (read, end): (u64, u64) = (0, std.sys.Clock.now() + 60_000_000_000)
+        while read < 5_000_000 && std.sys.Clock.now() < end {
+            step(mut a)?
+            into.clear()
+            for s in a.streams { let _ = try a.node.read(s, mut into, 100_000) }
+            read += into.len()
+            for i in 0..all.len() {
+                step(mut all[i])?
+                if all[i].conns.is_empty() { continue }
+                if all[i].streams.is_empty() { if (try all[i].node.open_stream(a.node.peer_id(), ["/any/1"])) is .Ok(s) { all[i].streams.push(s) } }
+                for s in all[i].streams { let _ = try all[i].node.write(s, part) }
+            }
+        }
+        let start: u64 = std.sys.Clock.now()
+        a.node.stop(500_000_000)?
+        assert read >= 5_000_000 && a.node.connection_count() == 0 && std.sys.Clock.now() - start < 5_000_000_000
+        while !all.all({ s => s.log.any({ l => l.contains("disconnected") }) }) && std.sys.Clock.now() < end { for i in 0..all.len() { step(mut all[i])? } }
+        for i in 0..all.len() {
+            assert times(all[i], "disconnected Reason.Remote") == 1
+            all[i].node.kill()
+        }
+    }
+}
+
+test "with threads a blocked peer is out over QUIC, then a blocked address, and the others go on until then" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.swarm.SockCalls.Threaded(4), p2p.quic.Native, p2p.webrtc.Native, QuicEngines(), QuicThreads(4) } {
+        let (a, all): (Side, Vec<Side>) = crowd(5, p2p.swarm.Limits {})?
+        let here: p2p.multi.Multiaddr = a.node.addresses()[0].clone()
+        let part: Vec<u8> = [1u8 for _ in 0..60_000]
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (read, mark): (u64, u64) = (0, std.u64.MAX)
+        let end: u64 = std.sys.Clock.now() + 60_000_000_000
+        while (mark == std.u64.MAX || read < mark || a.node.connection_count() > 4) && std.sys.Clock.now() < end {
+            step(mut a)?
+            into.clear()
+            for s in a.streams { let _ = try a.node.read(s, mut into, 100_000) }
+            read += into.len()
+            if read > 5_000_000 && mark == std.u64.MAX {
+                a.node.block(.Peer(all[0].node.peer_id()))
+                mark = read + 5_000_000
+            }
+            for i in 0..all.len() {
+                step(mut all[i])?
+                if all[i].conns.is_empty() || times(all[i], "disconnected") > 0 { continue }
+                if all[i].streams.is_empty() { if (try all[i].node.open_stream(a.node.peer_id(), ["/any/1"])) is .Ok(s) { all[i].streams.push(s) } }
+                for s in all[i].streams { let _ = try all[i].node.write(s, part) }
+            }
+        }
+        assert read >= mark && a.node.connection_count() == 4 && a.node.connections(all[0].node.peer_id()).is_empty() && times(a, "disconnected Reason.Blocked") == 1
+        a.node.block(p2p.swarm.Who.parse("127.0.0.0/8")?)
+        while a.node.connection_count() > 0 && std.sys.Clock.now() < end {
+            step(mut a)?
+            for i in 0..all.len() { step(mut all[i])? }
+        }
+        assert times(a, "disconnected Reason.Blocked") == 5
+        let late: Side = side(99, p2p.swarm.Limits {})?
+        late.node.dial_peer(a.node.peer_id(), [here])?
+        for _ in 0..500 {
+            step(mut a)?
+            step(mut late)?
+            assert a.node.connection_count() == 0 && late.conns.is_empty()
+        }
+        a.node.kill()
+        late.node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}
+
+test "no threads at all are one" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.swarm.SockCalls.Threaded(0), p2p.quic.Native, p2p.webrtc.Native, QuicEngines(), QuicThreads(0) } {
+        let (a, all): (Side, Vec<Side>) = crowd(2, p2p.swarm.Limits {})?
+        let end: u64 = std.sys.Clock.now() + 10_000_000_000
+        while a.node.connection_count() < 2 && std.sys.Clock.now() < end {
+            step(mut a)?
+            for i in 0..all.len() { step(mut all[i])? }
+        }
+        assert a.node.connection_count() == 2
+        a.node.kill()
+        for i in 0..all.len() { all[i].node.kill() }
+    }
+}
+
+/// A system that can't cut and join datagrams, if `on`, as only Linux can
+priv layer Apart(on: bool): p2p.swarm.SockCalls needs { p2p.swarm.SockCalls } {
+    fn segment(fd: i32, size: u64) -> bool { !on && p2p.swarm.SockCalls.segment(fd, size) }
+    fn gather(fd: i32) -> u64 { if on { 0 } else { p2p.swarm.SockCalls.gather(fd) } }
+    ..
+}
+
+/// What was refused, and how many more times it will be
+priv struct Refused { bytes: Vec<u8>, more: u64 }
+
+/// `least` is how long something has to be to be refused.
+priv struct Refusals { least: u64, calls: u64, waiting: Vec<Refused>, refused: u64 }
+
+priv fn let_go(move cell: std.sync.Shared<std.sync.Mutex<Refusals>>) { std.sync.Shared.release_mutex(move cell) }
+
+/// A socket that has no room for one long train or datagram in seven, not even when it's tried again at once, and says how many
+/// of those have not come again.
+priv layer Crammed(move cell: std.sync.Shared<std.sync.Mutex<Refusals>>): std.sys.Net needs { std.sys.Net } {
+    defer let_go(move cell)
+
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let full: bool = std.sync.Shared.with_mutex(cell) { mut r =>
+            // The rest of a train may go out in pieces.
+            for i in 0..r.waiting.len() {
+                if r.waiting[i].bytes.len() >= bytes.len() && r.waiting[i].bytes.view_of()[0..bytes.len()] == bytes {
+                    if r.waiting[i].more > 0 {
+                        r.waiting[i].more -= 1
+                        return true
+                    }
+                    let _ = try r.waiting.swap_remove(i)
+                    return false
+                }
+            }
+            r.calls += 1
+            if bytes.len() < r.least || r.calls % 7 != 0 { return false }
+            r.waiting.push(Refused { bytes: bytes.to_vec(), more: 2 })
+            r.refused += 1
+            true
+        }
+        if full { fail std.sys.IoError { kind: .WouldBlock, path: "crammed" } }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "what a thread can't send, as the socket is full, goes out later" {
+    for apart in [false, true] {
+        if !apart && !std.os.linux() { continue }
+        let cell: std.sync.Shared<std.sync.Mutex<Refusals>> = std.sync.Shared.new_mutex(Refusals { least: if apart { 1000 } else { 5000 }, calls: 0, waiting: [], refused: 0 })
+        defer let_go(move cell)
+        provide { std.tasks.PoolTasks, std.sys.Net.Live, Crammed(move cell.share()), std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, Apart(apart), p2p.swarm.SockCalls.Threaded(4), p2p.quic.Native, p2p.webrtc.Native, QuicEngines(), QuicThreads(4) } {
+            let (a, all): (Side, Vec<Side>) = crowd(6, p2p.swarm.Limits {})?
+            let (sent, got): (Vec<u64>, Vec<u64>) = ([0u64; 6].to_vec(), [0u64; 6].to_vec())
+            let total: u64 = 3_000_000
+            let part: Vec<u8> = [1u8 for _ in 0..60_000]
+            let into: std.bytes.Bytes = std.bytes.Bytes.new()
+            let end: u64 = std.sys.Clock.now() + 100_000_000_000
+            while got.any({ g => g < total }) && std.sys.Clock.now() < end {
+                step(mut a)?
+                for i in 0..a.streams.len() { if sent[i] < total { sent[i] += a.node.write(a.streams[i], part.view_of()[0..std.num.min(60_000, total - sent[i])]) ?? 0 } }
+                for i in 0..all.len() {
+                    step(mut all[i])?
+                    if all[i].conns.is_empty() { continue }
+                    if all[i].streams.is_empty() { if (try all[i].node.open_stream(a.node.peer_id(), ["/any/1"])) is .Ok(s) { all[i].streams.push(s) } }
+                    if all[i].streams.is_empty() { continue }
+                    into.clear()
+                    got[i] += all[i].node.read(all[i].streams[0], mut into, 1_000_000) ?? 0
+                }
+            }
+            for g in got { assert g == total }
+            // The data may be there while something that was refused last still waits.
+            let soon: u64 = std.sys.Clock.now() + 5_000_000_000
+            while std.sync.Shared.with_mutex(cell, { mut r => !r.waiting.is_empty() }) && std.sys.Clock.now() < soon {
+                step(mut a)?
+                for i in 0..all.len() { step(mut all[i])? }
+            }
+            let (refused, lost): (u64, u64) = std.sync.Shared.with_mutex(cell) { mut r => (r.refused, r.waiting.len()) }
+            assert refused > 5
+            assert lost == 0
+            a.node.kill()
+            for i in 0..all.len() { all[i].node.kill() }
+        }
+    }
+}

@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Run the programs of docs/GETTING-STARTED.md (pkg/examples) against each other, on loopback.
+
+  interop/examples                          build them in a mirror, and run every pair
+  interop/examples --bin DIR                the same with programs that are built already
+  interop/examples --bin DIR --against go,rust,js    only against these peers of interop/peers, in the VM
+  sudo interop/examples --bin DIR --routers          only `nat`, behind the simulated routers of webrtc/routers.py, in the VM
+
+Exit code 0 when everything passed.
+"""
+import argparse, json, os, pathlib, stat, subprocess, sys, tempfile, threading, time, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PEERS = ROOT / "interop" / "peers"
+NAMES = ["node", "ping", "upper", "chat", "dht", "state", "nat", "http", "guard", "watched"]
+LIMIT = 40
+bad = []
+
+
+def build(into):
+    iso = ["sh", str(ROOT / "tools/iso"), "examples", "check", "pkg/examples"]
+    if subprocess.run(iso).returncode:
+        sys.exit("pkg/examples has errors")
+    mirror = subprocess.run(iso, env=os.environ | {"ISO_MIRROR_ONLY": "1"}, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    path = f"{pathlib.Path.home()}/.blood/bin:{os.environ['PATH']}"
+    for name in NAMES:
+        subprocess.run(["blood", "build", f"p2p.examples.{name}.main", "--dev", "-o", str(into / name)], cwd=mirror, env=os.environ | {"PATH": path}, check=True)
+
+
+class Run:
+    """A program whose lines are read as they come."""
+    def __init__(self, *cmd):
+        self.lines, self.new = [], threading.Condition()
+        self.proc = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.proc.stdout:
+            with self.new:
+                self.lines.append(line.rstrip("\n"))
+                self.new.notify_all()
+
+    def wait(self, text):
+        """The first line with `text` in it."""
+        end = time.time() + LIMIT
+        with self.new:
+            while time.time() < end:
+                for line in self.lines:
+                    if text in line:
+                        return line
+                self.new.wait(0.2)
+        raise AssertionError(f"no {text!r} from {self.proc.args[0]} in {self.lines}")
+
+    def type(self, line):
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def __enter__(self): return self
+
+    def __exit__(self, *_):
+        self.proc.terminate()
+        self.proc.wait(10)
+
+
+def once(*cmd, code=0):
+    """All that a program prints, which has to end by itself with this exit code."""
+    done = subprocess.run([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=LIMIT)
+    assert done.returncode == code, f"{cmd} ended with {done.returncode}: {done.stdout}"
+    return done.stdout
+
+
+def case(what, run):
+    start = time.time()
+    try:
+        run()
+        print(f"ok   {what} ({time.time() - start:.1f} s)", flush=True)
+    except (AssertionError, subprocess.TimeoutExpired) as e:
+        bad.append(what)
+        print(f"FAIL {what}: {e}", flush=True)
+
+
+def peer(impl, *args): return Run("sh", PEERS / impl / "peer.sh", "--timeout", LIMIT, *args)
+
+
+def heard(text): return json.loads(text)
+
+
+def order(g, rules, *lines):
+    """Gives the program `guard` new rules, and waits until it has them."""
+    g.lines.clear()
+    new = rules.with_suffix(".new")
+    new.write_text("".join(f"{line}\n" for line in lines))
+    new.rename(rules)
+    g.wait(f"{len(lines)} rules")
+
+
+def guard(b, tmp, dial, listen):
+    """`dial(at)` runs a program that connects and pings for long, `listen(kind, at)` one that says where it is, at `at` if it has been there before."""
+    rules = tmp / "rules.txt"
+
+    def refused(at):
+        with dial(at) as d:
+            assert d.proc.wait(LIMIT) != 0 and not any("rtt_us" in line or " us" in line for line in d.lines), d.lines
+
+    for kind, at in (("tcp", "/ip4/127.0.0.1/tcp/0"), ("quic", "/ip4/127.0.0.1/udp/0/quic-v1")):
+        rules.write_text("")
+        with Run(b / "guard", tmp / "guard.key", rules, at) as g:
+            to = g.wait("/p2p/")
+            with dial(to) as d:
+                who = g.wait("connected to").split()[2]
+                order(g, rules, f"block {who}")
+                g.wait(f"disconnected {who}: Reason.Blocked")
+                assert d.proc.wait(LIMIT) != 0
+            refused(to)
+            order(g, rules, "block 127.0.0.0/8")
+            refused(to)
+            order(g, rules, "only")
+            refused(to)
+            order(g, rules, "only", f"allow {who}")
+            with dial(to):
+                g.wait(f"connected to {who}")
+            g.wait(f"disconnected {who}")
+            order(g, rules)
+            with listen(kind, None) as l:
+                away = heard(l.wait('"listening"'))["addr"]
+                other = away.split("/p2p/")[1]
+                order(g, rules, f"keep {away}")
+                g.wait(f"connected to {other}")
+            g.lines.clear()
+            with listen(kind, away) as l:
+                g.wait(f"connected to {other}")
+                order(g, rules, f"keep {away}", f"block {other}")
+                g.wait(f"disconnected {other}: Reason.Blocked")
+                time.sleep(3)
+                assert not any(line.startswith("connected") for line in g.lines), g.lines
+                order(g, rules, f"keep {away}")
+                g.wait(f"connected to {other}")
+
+
+def own(b, tmp):
+    def node_and_ping():
+        key = tmp / "node.key"
+        with Run(b / "node", key, "/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1") as n:
+            tcp, quic = n.wait("/tcp/"), n.wait("/quic-v1/")
+            for at in (tcp, quic):
+                assert once(b / "ping", at).count(" us") == 3
+            n.wait("disconnected")
+        assert stat.S_IMODE(key.stat().st_mode) == 0o600
+        with Run(b / "node", key, "/ip4/127.0.0.1/tcp/0") as n:
+            assert n.wait("/tcp/").split("/p2p/")[1] == tcp.split("/p2p/")[1], "another identity"
+        assert "can't connect" in once(b / "ping", tcp, code=1)
+
+    def upper():
+        with Run(b / "upper", "serve", "/ip4/127.0.0.1/udp/0/quic-v1") as s, Run(b / "node", tmp / "other.key", "/ip4/127.0.0.1/tcp/0") as n:
+            at = s.wait("/p2p/")
+            assert once(b / "upper", "ask", at, "some words") == "SOME WORDS\n"
+            assert once(b / "upper", "ask", at, "x" * 32_768) == "X" * 32_768 + "\n"
+            assert "TooLong" in once(b / "upper", "ask", at, "x" * 32_769, code=1)
+            assert "doesn't speak" in once(b / "upper", "ask", n.wait("/p2p/"), "some words", code=1)
+
+    def chat():
+        with Run(b / "chat", "/ip4/127.0.0.1/tcp/0") as one:
+            at = one.wait("/p2p/")
+            with Run(b / "chat", "/ip4/127.0.0.1/tcp/0", at) as two, Run(b / "chat", "/ip4/127.0.0.1/udp/0/quic-v1", at) as three:
+                two.wait("is here"), three.wait("is here")
+                time.sleep(2)  # until the mesh has formed
+                two.type("hello from two")
+                name = two.lines[0][-6:]
+                assert one.wait("hello") == three.wait("hello") == f"{name}: hello from two"
+                two.proc.stdin.close()
+                assert two.proc.wait(10) == 0
+                one.wait(f"{name} is gone")
+
+    def dht():
+        serve = lambda *to: Run(b / "dht", "serve", "/ip4/127.0.0.1/tcp/0", *to)
+        with serve() as one:
+            first = one.wait("/p2p/")
+            with serve(first) as two:
+                second = two.wait("/p2p/")
+                with serve(second) as three:
+                    third = three.wait("/p2p/")
+                    time.sleep(2)  # until they have identified each other
+                    key = once(b / "dht", "put", first, "some words").strip()
+                    assert once(b / "dht", "get", third, key) == "some words\n"
+                    where, who = third.split("/p2p/")
+                    assert where in once(b / "dht", "find", first, who)
+                    assert "nothing found" in once(b / "dht", "get", third, key[:-2] + "00", code=1)
+
+    def state():
+        homes = [tmp / "one", tmp / "two"]
+        for h in homes: h.mkdir()
+        serve = lambda home, *to: Run(b / "state", home, "/ip4/127.0.0.1/tcp/0", *to)
+        with serve(homes[0]) as one:
+            assert one.wait("entries of the last run") == "0 entries of the last run, and 0 known peers"
+            with serve(homes[1], one.wait("/p2p/")) as two:
+                who = two.wait("/p2p/").split("/p2p/")[1]
+                time.sleep(3)  # until they know each other and one has the record of two
+                two.proc.stdin.close()
+                assert two.proc.wait(10) == 0
+            time.sleep(6)  # one writes every five seconds, and then has no chance to say goodbye
+            one.proc.kill()
+        for h in homes:
+            with serve(h) as again:
+                said = again.wait("entries of the last run")
+                assert not said.startswith("0 ") and said.endswith("and 1 known peers"), said
+                assert (h != homes[1]) or again.wait("/p2p/").endswith(who), "another identity"
+
+    def nat():
+        for kind in ("udp/0/quic-v1", "tcp/0"):
+            with Run(b / "nat", "local", "relay", f"/ip4/127.0.0.1/{kind}") as relay, Run(b / "nat", "local", "wait", relay.wait("/p2p/")) as waiting:
+                said = once(b / "nat", "local", "call", waiting.wait("/p2p-circuit/p2p/")).splitlines()
+                assert said[0] == "connected through the relay" and "connected directly" in said and said[-1].endswith(" us"), said
+                waiting.wait("direct connection to")
+
+    def http():
+        with Run(b / "http", "serve", "/ip4/127.0.0.1/tcp/0") as s:
+            at = s.wait("/p2p/")
+            got = once(b / "http", "get", at, "/guide/hello/1.0.0/you")
+            assert got.startswith("200\nhello you, you are 12D3KooW"), got
+            assert once(b / "http", "get", at, "/other").startswith("404\n")
+
+    def guard():
+        rules = tmp / "rules.txt"
+        rules.write_text("")
+        with Run(b / "guard", tmp / "guard.key", rules, "/ip4/127.0.0.1/tcp/0") as g:
+            at = g.wait("/p2p/")
+            assert once(b / "ping", at).count(" us") == 3
+            order(g, rules, "block 127.0.0.1")
+            once(b / "ping", at, code=1)
+            with Run(b / "node", tmp / "node.key", "/ip4/127.0.0.1/tcp/0") as n:
+                away = n.wait("/p2p/")
+                where, who = away.split("/p2p/")
+                order(g, rules, f"keep {away}")
+                g.wait(f"connected to {who}")
+            g.lines.clear()
+            with Run(b / "node", tmp / "node.key", where):
+                g.wait(f"connected to {who}")
+                order(g, rules, f"keep {away}", f"block {who}")
+                g.wait(f"disconnected {who}: Reason.Blocked")
+
+    def watched():
+        with Run(b / "watched", "/ip4/127.0.0.1/tcp/0", "127.0.0.1:0") as w:
+            once(b / "ping", w.wait("/p2p/"))
+            time.sleep(1.1)  # the same text answers for a second
+            with urllib.request.urlopen(w.wait("metrics at").split()[-1], timeout=5) as r:
+                text = r.read().decode()
+            assert 'example_events_total{kind="connected"} 1' in text and "libp2p_ping" in text, text
+        assert "usage" in once(b / "watched", code=1)
+
+    for run in (node_and_ping, upper, chat, dht, state, nat, http, guard, watched):
+        case(run.__name__.replace("_", " "), run)
+
+
+def against(b, tmp, impl):
+    def ping():
+        for transport in ("tcp", "quic"):
+            with peer(impl, "--transport", transport) as p:
+                at = heard(p.wait('"listening"'))["addr"]
+                assert once(b / "ping", at).count(" us") == 3
+        with Run(b / "node", tmp / "node.key", "/ip4/127.0.0.1/tcp/0") as n:
+            with peer(impl, "--mode", "dial", "--peer", n.wait("/p2p/")) as p:
+                p.wait('"done"')
+            n.wait("disconnected")
+
+    def chat():
+        with peer(impl, "--do", "gossipsub", "--topic", "guide-chat", "--message", f"hello from {impl}") as p:
+            at = heard(p.wait('"listening"'))["addr"]
+            with Run(b / "chat", "/ip4/127.0.0.1/tcp/0", at) as c:
+                assert c.wait(f"hello from {impl}").split(":")[0] == at[-6:]
+                c.type("hello from Blood")
+                said = heard(p.wait('"message"'))
+                assert said["data"] == "hello from Blood" and said["from"].endswith(c.lines[0][-6:]), said
+
+    def upper():
+        js = ["node", PEERS / "js" / "upper.js"]
+        with Run(b / "upper", "serve", "/ip4/127.0.0.1/tcp/0") as s:
+            assert once(*js, "ask", s.wait("/p2p/"), "some words") == "SOME WORDS\n"
+        with Run(*js, "serve") as s:
+            assert once(b / "upper", "ask", s.wait("/p2p/"), "some words") == "SOME WORDS\n"
+
+    def guarded():
+        # A timeout of its own, as the peer with rust doesn't end when its connection does.
+        guard(b, tmp, lambda at: peer(impl, "--timeout", 12, "--transport", "quic" if "quic" in at else "tcp", "--mode", "dial", "--peer", at, "--count", "1000"),
+              lambda kind, at: peer(impl, "--transport", kind, "--seed", "07" * 32, *(["--listen", at.split("/p2p/")[0]] if at else [])))
+
+    for run in (ping, chat, guarded, *([upper] if impl == "js" else [])):
+        case(f"{run.__name__} with {impl}", run)
+
+
+def routers(b):
+    sys.path.insert(0, str(ROOT / "interop" / "webrtc"))
+    from routers import Net
+    net = Net(7)
+
+    def punch(kinds, listen):
+        with Run(*net.inside("net"), b / "nat", "relay", listen) as relay, \
+             Run(*net.inside("a"), b / "nat", "wait", relay.wait("/11.0.0.1/")) as waiting:
+            said = once(*net.inside("b"), b / "nat", "call", waiting.wait("/p2p-circuit/p2p/")).splitlines()
+            assert said[0] == "connected through the relay" and "connected directly" in said, said
+
+    for kinds in (("port", "port"), ("near", "port"), ("port", "near")):
+        for listen in ("/ip4/0.0.0.0/udp/4001/quic-v1", "/ip4/0.0.0.0/tcp/4001"):
+            net.build(kinds)
+            try:
+                case(f"nat with routers {kinds[0]} and {kinds[1]}, relay at {listen}", lambda: punch(kinds, listen))
+            finally:
+                net.remove()
+
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+p.add_argument("--bin", type=pathlib.Path)
+p.add_argument("--against", default="")
+p.add_argument("--routers", action="store_true")
+a = p.parse_args()
+with tempfile.TemporaryDirectory() as t:
+    tmp = pathlib.Path(t)
+    if not a.bin:
+        build(tmp)
+    where = a.bin or tmp
+    if a.routers:
+        routers(where)
+    elif a.against:
+        if sys.platform != "linux":
+            sys.exit("the other implementations run only in the VM")
+        for impl in a.against.split(","):
+            against(where, tmp, impl)
+    else:
+        own(where, tmp)
+print("all passed" if not bad else f"failed: {', '.join(bad)}")
+sys.exit(bool(bad))

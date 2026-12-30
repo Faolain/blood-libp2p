@@ -1,0 +1,72 @@
+/// Multihash: a digest that names its hash function.
+namespace p2p.multi
+
+/// Multicodec values of the hash functions this package computes.
+pub const HASH_IDENTITY: u64 = 0x00
+pub const HASH_SHA2_256: u64 = 0x12
+pub const HASH_SHA2_512: u64 = 0x13
+
+@derive(Copy, Eq, Show)
+pub enum MultihashError {
+    /// Ends before the code, the length or the digest does.
+    Truncated
+    /// The code or the length is not a valid varint.
+    BadVarint
+    /// Bytes follow the digest.
+    Trailing
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Multihash {
+    pub code: u64
+    pub digest: Vec<u8>
+}
+
+/// `data` itself as the digest.
+pub fn Multihash.identity(data: [u8]) -> Multihash {
+    Multihash { code: HASH_IDENTITY, digest: data.to_vec() }
+}
+
+pub fn Multihash.sha256(data: [u8]) -> Multihash {
+    Multihash { code: HASH_SHA2_256, digest: std.crypto.sha256(data)[..].to_vec() }
+}
+
+pub fn Multihash.sha512(data: [u8]) -> Multihash {
+    Multihash { code: HASH_SHA2_512, digest: std.crypto.sha512(data)[..].to_vec() }
+}
+
+pub fn Multihash.to_bytes(m: Multihash) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m.digest.len() + 4)
+    put_uvarint(mut out, m.code)
+    put_frame(mut out, m.digest)
+    out.into_vec()
+}
+
+/// Reads a multihash that fills all of `src`. Any hash code is accepted, and the digest length is
+/// only checked against `src`: a short (truncated) digest is legal in the format.
+pub fn Multihash.from_bytes(src: [u8]) -> Multihash fails { MultihashError } {
+    let code: Uvarint = hash_varint(src, 0)?
+    let size: Uvarint = hash_varint(src, code.next)?
+    let have: u64 = src.len() - size.next
+    if size.value > have { fail .Truncated }
+    if size.value < have { fail .Trailing }
+    Multihash { code: code.value, digest: src[size.next..].to_vec() }
+}
+
+/// Whether `m` is the full digest of `data`. False for a truncated digest and for a hash function
+/// this package doesn't compute.
+pub fn Multihash.matches(m: Multihash, data: [u8]) -> bool {
+    match m.code {
+        HASH_IDENTITY => std.crypto.ct_eq(m.digest, data)
+        HASH_SHA2_256 => std.crypto.ct_eq(m.digest, std.crypto.sha256(data))
+        HASH_SHA2_512 => std.crypto.ct_eq(m.digest, std.crypto.sha512(data))
+        _ => false
+    }
+}
+
+priv fn hash_varint(src: [u8], at: u64) -> Uvarint fails { MultihashError } {
+    read_uvarint(src, at) catch {
+        VarintError.Truncated => { fail MultihashError.Truncated }
+        VarintError.Overflow | VarintError.NotMinimal => { fail MultihashError.BadVarint }
+    }
+}

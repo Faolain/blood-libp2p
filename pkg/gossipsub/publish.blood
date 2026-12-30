@@ -1,0 +1,178 @@
+/// Publishing: whom a message goes to, and in what order several go out.
+namespace p2p.gossipsub
+
+pub struct PublishOptions {
+    /// Takes the place of `flood_publish`.
+    pub flood: Option<bool> = .None
+    /// Fail with `FewPeers`, and send nothing, unless the message goes to at least so many.
+    pub min_peers: u64 = 0
+    /// Write and sign the message as the owner of this key instead of as ourselves.
+    pub author: Option<p2p.peer.Keypair> = .None
+}
+
+/// Publishes to a topic, whether or not we are subscribed to it. In a topic of [[Router.set_partial]],
+/// peers that want parts don't get the whole message: [[Router.offer_partial]] is for them.
+pub fn Router.publish(mut r: Router, topic: str, data: [u8], now_ns: u64) -> Published fails { PublishError } {
+    r.publish_with(topic, data, PublishOptions {}, now_ns)?
+}
+
+pub fn Router.publish_with(mut r: Router, topic: str, data: [u8], o: PublishOptions, now_ns: u64) -> Published fails { PublishError } {
+    let m = prepare(mut r, topic, data, o.author)?
+    let id = id_of(r, m)
+    let (done, _) = dispatch(mut r, m, move id, now_ns, false, true, o.min_peers, o.flood)?
+    done
+}
+
+/// Publishes several messages, each with its topic, so that all of them are out in the world early: every peer gets
+/// them in another order, and what one hasn't sent yet, others have. For blocks that are cut into pieces, on a slow line.
+/// If this fails, nothing was sent. A message that was published before goes to nobody.
+pub fn Router.publish_batch(mut r: Router, items: [(str, Vec<u8>)], o: PublishOptions, now_ns: u64) -> Vec<Published> fails { PublishError } {
+    let ready: Vec<Aimed> = []
+    for x in items {
+        let m = prepare(mut r, x.0, x.1, o.author)?
+        let id = id_of(r, m)
+        ready.push(aim(mut r, m, move id, now_ns, o.min_peers, o.flood)?)
+    }
+    let out: Vec<Published> = []
+    // The messages for each peer, by the peer's row
+    let queues: Vec<Vec<u64>> = [[] for _ in 0..r.peers.rows.len()]
+    for k in 0..ready.len() {
+        out.push(Published { id: ready[k].id.clone(), peers: 0 })
+        // The same message may be in here twice.
+        if !commit(mut r, ready[k], now_ns) { continue }
+        for h in ready[k].targets { queues[row(r, h)].push(k) }
+    }
+    let (busy, turn): (u64, u64) = (queues.count { q => !q.is_empty() }, 0)
+    for i in 0..queues.len() {
+        let n: u64 = queues[i].len()
+        if n == 0 { continue }
+        let from: u64 = turn * n / busy
+        turn += 1
+        for j in 0..n {
+            let k: u64 = queues[i][(from + j) % n]
+            if hand_out(mut r, i, ready[k]) { out[k].peers += 1 }
+        }
+    }
+    flush(mut r)
+    out
+}
+
+/// A signed or anonymous publication held across a host message-ID request.
+pub struct Draft { priv message: Message }
+pub fn Draft.view(d: Draft) -> Message { d.message.clone() }
+/// How many bytes of data it carries
+pub fn Draft.len(d: Draft) -> u64 { d.message.payload().len() }
+pub fn Router.draft(mut r: Router, topic: str, data: [u8]) -> Draft fails { PublishError } {
+    Draft { message: prepare(mut r, topic, data, .None)? }
+}
+
+priv fn prepare(mut r: Router, topic: str, data: [u8], author: Option<p2p.peer.Keypair>) -> Message fails { PublishError } {
+    let m = Message { topic: topic.clone(), data: .Some(data.to_vec()) }
+    if !rules_at(r, topic_row(r, topic), topic).policy.signs() { return m }
+    r.seqno += 1
+    let n = std.bytes.Bytes.new()
+    n.push_u64_be(r.seqno)
+    m.seqno = .Some(n.into_vec())
+    if author is .Some(key) {
+        m.author = .Some(key.peer_id().to_bytes())
+        m.sign(key) catch { _ => { fail PublishError.SignFailed } }
+    } else {
+        m.author = .Some(r.me.clone())
+        m.sign(r.cfg.key) catch { _ => { fail PublishError.SignFailed } }
+    }
+    m
+}
+
+/// `flood` takes the place of `Config.flood_publish` for this message.
+pub fn Router.send_draft(mut r: Router, d: Draft, custom: [u8], now: u64, allow_empty: bool, flood: Option<bool>) -> (Published, Vec<p2p.peer.PeerId>) fails { PublishError } {
+    if custom.len() > MAX_ID_BYTES || is_ticket(custom) || r.deferred_ids != !custom.is_empty() { fail .TooLarge }
+    let id = if custom.is_empty() { id_of(r, d.message) } else { custom.to_vec() }
+    dispatch(mut r, d.message, move id, now, true, allow_empty, 0, flood)?
+}
+
+/// A message on its way out
+priv struct Aimed {
+    id: Vec<u8>
+    topic: str
+    wire: Vec<u8>
+    targets: Vec<u64>
+    /// Long enough for an IDONTWANT ahead of it
+    announce: bool
+    /// Whoever wants parts of messages in its topic gets them from us.
+    parts: bool
+}
+
+/// Chooses the peers. Nothing is sent or remembered yet.
+priv fn aim(mut r: Router, m: Message, move id: Vec<u8>, now: u64, min_peers: u64, flood: Option<bool>) -> Aimed fails { PublishError } {
+    if cache_has(r.seen, id) && !cache_has(r.ignored, id) { fail .Duplicate }
+    let rules: Rules = rules_at(r, topic_row(r, m.topic), m.topic)
+    let wire: Vec<u8> = m.encode()
+    if wire.len() + RPC_OVERHEAD > r.cfg.limits.rpc_bytes || m.payload().len() > rules.max_bytes { fail .TooLarge }
+    let targets = publish_targets(mut r, m.topic, now, flood ?? rules.flood_publish, rules.mesh.d)
+    if targets.len() < min_peers { fail .FewPeers }
+    let announce: bool = r.cfg.idontwant_on_publish && m.payload().len() >= rules.idontwant_threshold
+    Aimed { id, topic: m.topic.clone(), wire, targets, announce, parts: sends_parts(r, topic_row(r, m.topic)) }
+}
+
+/// False if it was published in the meantime.
+priv fn commit(mut r: Router, a: Aimed, now: u64) -> bool {
+    if cache_take(mut r.ignored, a.id).is_none() && cache_has(r.seen, a.id) { return false }
+    r.clock = now
+    let _ = cache_add(mut r.seen, a.id, (), now)
+    let _ = r.promises.remove(a.id)
+    mcache_put(mut r.mcache, a.id, a.topic, a.wire)
+    r.by_topic.counts[tally_of(r, a.topic)].published += 1
+    trace_publication(mut r, a.topic, a.id)
+    true
+}
+
+priv fn hand_out(mut r: Router, i: u64, a: Aimed) -> bool {
+    if a.parts && wants_parts(r, i, a.topic) { return false }
+    if !send_message(mut r, i, a.id, a.wire) { return false }
+    if a.announce && r.peers.rows[i].protocol >= .V12 { r.peers.rows[i].out.idontwant.push(a.id.clone()) }
+    true
+}
+
+priv fn dispatch(mut r: Router, m: Message, move id: Vec<u8>, now_ns: u64, report: bool, allow_empty: bool, min_peers: u64, flood: Option<bool>) -> (Published, Vec<p2p.peer.PeerId>) fails { PublishError } {
+    let a: Aimed = aim(mut r, m, move id, now_ns, min_peers, flood)?
+    let recipients: Vec<p2p.peer.PeerId> = []
+    if a.targets.is_empty() && !allow_empty { return (Published { id: a.id.clone(), peers: 0 }, []) }
+    let _ = commit(mut r, a, now_ns)
+    let peers: u64 = 0
+    for h in a.targets {
+        let i: u64 = row(r, h)
+        if !hand_out(mut r, i, a) { continue }
+        peers += 1
+        if report { recipients.push(r.peers.rows[i].id.clone()) }
+    }
+    flush(mut r)
+    (Published { id: a.id.clone(), peers }, recipients)
+}
+
+/// Everyone in the topic when flood publishing; otherwise explicit and floodsub peers and `d` of
+/// the mesh or fanout.
+priv fn publish_targets(mut r: Router, topic: str, now: u64, flood: bool, d: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..r.peers.rows.len() {
+        let h: u64 = r.peers.keys[i]
+        if !takes_topic(r, i, topic) { continue }
+        let explicit: bool = r.explicit.contains(h)
+        if !explicit && live_score(r, h) < r.limits.publish { continue }
+        if explicit || flood || r.peers.rows[i].protocol == .Floodsub { out.push(h) } else { rest.push(h) }
+    }
+    if flood { return out }
+    let t: u64 = topic_or_new(mut r, topic)
+    let joined: bool = r.topics[t].subscribed
+    let base: Vec<u64> = if joined { r.topics[t].mesh.clone() } else { r.topics[t].fanout.clone() }
+    let chosen: Vec<u64> = []
+    let spare: Vec<u64> = []
+    for h in rest { if base.contains(h) { chosen.push(h) } else { spare.push(h) } }
+    if chosen.len() < d { chosen.append_move(choose(mut r, move spare, d - chosen.len())) }
+    if !joined {
+        r.topics[t].fanout = chosen.clone()
+        r.topics[t].fanout_used = std.num.max(now, 1)
+    }
+    out.append_move(move chosen)
+    out
+}

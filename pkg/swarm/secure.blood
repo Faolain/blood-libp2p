@@ -1,0 +1,112 @@
+/// The secure channel of a link: Noise or TLS, whichever multistream-select settled on. Or none at all, for a test that asked for that.
+namespace p2p.swarm
+
+/// One of them is in use. They sit in a `Vec` because Blood can't edit an `Option`'s or an
+/// enum's payload in place.
+pub struct Secure {
+    priv noise: Vec<p2p.noise.Channel> = []
+    priv tls: Vec<p2p.tls.Channel> = []
+    priv bare: Vec<p2p.plaintext.Channel> = []
+}
+
+pub fn Secure.is_none(c: Secure) -> bool { c.noise.is_empty() && c.tls.is_empty() && !c.is_bare() }
+
+/// Browsers do without our own TLS.
+priv fn Secure.is_noise(c: Secure) -> bool { !has_sockets() || c.tls.is_empty() }
+
+/// Whether there is no encryption and no proof of who is there
+priv fn Secure.is_bare(c: Secure) -> bool { has_sockets() && !c.bare.is_empty() }
+
+/// Starts the handshake of the protocol called `name`. `config` still holds the keys for it.
+pub fn Secure.start(mut c: Secure, name: str, side: Side, config: LinkConfig, seed: [u8; 32], unix_s: u64, mut tx: std.bytes.Bytes) fails { LinkError } {
+    let muxers: Vec<str> = muxers_of(config)
+    if has_sockets() && config.insecure is .Some(_) {
+        c.bare.push(p2p.plaintext.Channel.new(config.expect))
+        c.bare[0].start(config.key.public_key(), mut tx)
+        return
+    }
+    if has_sockets() && name == p2p.tls.PROTOCOL && config.identity is .Some(id) {
+        let role: p2p.tls.Role = if side is .Dialer { .Dialer } else { .Listener }
+        c.tls.push(p2p.tls.Channel.with_identity(role, move id.duplicate(), config.expect.clone(), move muxers, seed, unix_s))
+        c.tls[0].start(mut tx) catch { e => fail LinkError.Tls(e) }
+        return
+    }
+    if name != p2p.noise.PROTOCOL_ID { fail .NoIdentity }
+    let role: p2p.noise.Role = if side is .Dialer { .Dialer } else { .Listener }
+    let noise = p2p.noise.Config { key: config.key.clone(), expect: config.expect.clone(), muxers }
+    let options = config.noise.clone()
+    options.outside = config.outside
+    c.noise.push(p2p.noise.Channel.with_options(role, move noise, move options, seed))
+    c.noise[0].start(mut tx) catch { e => fail LinkError.Noise(e) }
+}
+
+/// Goes on with the handshake. True once it is done.
+pub fn Secure.handshake(mut c: Secure, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { LinkError } {
+    if c.is_bare() { return c.bare[0].handshake(mut rx) catch { e => fail LinkError.Plaintext(e) } }
+    if c.is_noise() {
+        c.noise[0].handshake(mut rx, mut tx) catch { e => fail LinkError.Noise(e) }
+    } else {
+        c.tls[0].handshake(mut rx, mut tx) catch { e => fail LinkError.Tls(e) }
+    }
+}
+
+/// What the owner has to sign or check before the handshake goes on
+pub fn Secure.question(c: Secure) -> Option<p2p.noise.Question> { if c.noise.is_empty() { .None } else { c.noise[0].question() } }
+
+pub fn Secure.answer(mut c: Secure, signature: [u8]) fails { LinkError } {
+    if !c.noise.is_empty() { c.noise[0].answer(signature) catch { e => fail LinkError.Noise(e) } }
+}
+
+pub fn Secure.remote_peer(c: Secure) -> Option<p2p.peer.PeerId> {
+    if c.is_none() { return .None }
+    if c.is_bare() { return c.bare[0].claimed_peer() }
+    if c.is_noise() { c.noise[0].remote_peer() } else { c.tls[0].remote_peer() }
+}
+
+/// The muxer the handshake settled, if it did.
+pub fn Secure.muxer(c: Secure) -> Option<str> {
+    if c.is_none() || c.is_bare() { return .None }
+    if c.is_noise() { c.noise[0].muxer() } else { c.tls[0].muxer() }
+}
+
+/// Decrypts what is whole in `rx`. TLS may have an answer or an alert to send, also on failure.
+pub fn Secure.open(mut c: Secure, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, mut tx: std.bytes.Bytes) fails { LinkError } {
+    if c.is_bare() {
+        out.push_bytes(rx)
+        rx.clear()
+        return
+    }
+    if c.is_noise() {
+        c.noise[0].open(mut rx, mut out) catch { e => fail LinkError.Noise(e) }
+        return
+    }
+    let done: Result<(), p2p.tls.Error> = try c.tls[0].open(mut rx, mut out)
+    c.tls[0].flush(mut tx)
+    if done is .Err(e) { fail .Tls(e) }
+}
+
+pub fn Secure.seal(mut c: Secure, plain: [u8], mut tx: std.bytes.Bytes) fails { LinkError } {
+    if c.is_bare() {
+        tx.push_bytes(plain)
+        return
+    }
+    if c.is_noise() {
+        c.noise[0].seal(plain, mut tx) catch { e => fail LinkError.Noise(e) }
+    } else {
+        c.tls[0].seal(plain, mut tx) catch { e => fail LinkError.Tls(e) }
+    }
+}
+
+/// Whether the peer said that nothing more comes. Noise has no such message.
+pub fn Secure.is_peer_closed(c: Secure) -> bool { !c.is_noise() && c.tls[0].is_peer_closed() }
+
+/// Says that nothing more comes, where the protocol can.
+pub fn Secure.close(mut c: Secure, mut tx: std.bytes.Bytes) {
+    if !c.is_noise() { c.tls[0].close(mut tx) }
+}
+
+/// Clears the keys. The channel can't be used any more.
+pub fn Secure.wipe(mut c: Secure) {
+    if !c.noise.is_empty() { c.noise[0].close() }
+    if !c.is_noise() { c.tls[0].wipe() }
+}

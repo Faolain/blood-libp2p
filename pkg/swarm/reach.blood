@@ -1,0 +1,370 @@
+/// Can others reach us at our addresses? Peers that serve AutoNAT dial them back: version 2 tests one
+/// address, version 1 the node as a whole, and it is for peers that know nothing newer. This node does the
+/// same for others if [[Node.serve_autonat]] turns it on.
+namespace p2p.swarm
+
+/// Addresses asked about, and peers remembered for each.
+priv const MAX_PLACES: u64 = 16
+priv const MAX_ASKED: u64 = 64
+/// The pause between questions about an address without a verdict
+priv const REACH_EVERY_NS: u64 = 5_000_000_000
+/// How soon a peer that gave no useful answer is asked again.
+priv const REASK_NS: u64 = 120_000_000_000
+/// How long a dial for a peer may take.
+priv const BACK_DIAL_NS: u64 = 5_000_000_000
+
+/// One of our addresses and what peers found.
+priv struct Place {
+    /// `.None` is the whole node, for version 1.
+    addr: Option<p2p.multi.Multiaddr>
+    tally: p2p.proto.reach.Tally
+    /// A question is under way.
+    busy: bool
+    next_at: u64
+    /// Peers asked, and when each may be asked again
+    asked: Vec<(p2p.peer.PeerId, u64)>
+}
+
+priv struct Reach {
+    client: p2p.proto.autonat2.Client
+    allow_private: bool
+    places: Vec<Place>
+    next_at: u64
+}
+
+/// A dial that a peer asked us for: the stream it waits on, and version 2's number that proves the dial.
+@derive(Copy)
+priv struct Back { ask: StreamId, nonce: Option<u64> }
+
+/// Lets connected peers test whether the addresses of this node can be reached. Each answer makes an
+/// [[Event.Reach]]. Private addresses are tested only if `private_addrs` is set, for closed networks.
+pub fn Node.check_reach(mut n: Node, private_addrs: bool) {
+    if !n.reach.is_empty() { return }
+    n.reach.push(Reach { client: p2p.proto.autonat2.Client.new(), allow_private: private_addrs, places: [], next_at: n.now })
+    changed(mut n)
+}
+
+/// Dials peers back that want to know whether they can be reached. `config.policy` says which
+/// addresses; the default is public ones over TCP. Version 1 gets the same policy and its own, lower
+/// limits, and dials only the IP address that the peer is seen at.
+pub fn Node.serve_autonat(mut n: Node, move config: p2p.proto.autonat2.Config) {
+    n.reach_server1 = [p2p.proto.autonat1.Server.new(p2p.proto.autonat1.Config { policy: config.policy.clone() })]
+    n.reach_server = [p2p.proto.autonat2.Server.new(config)]
+    changed(mut n)
+}
+
+// Asking
+
+priv fn reach_due(n: Node) -> u64 { if n.reach.is_empty() || n.down { std.u64.MAX } else { n.reach[0].next_at } }
+
+priv fn reach_tick(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if n.now < reach_due(n) { return }
+    n.reach[0].next_at = n.now.saturating_add(REACH_EVERY_NS)
+    let ours: Vec<Option<p2p.multi.Multiaddr>> = [.Some(a.clone()) for a in own_places(n, .None, own_policy(n, n.reach[0].allow_private))]
+    ours.truncate(MAX_PLACES)
+    if !whole_node(n).is_empty() { ours.push(.None) }
+    let kept: Vec<Place> = []
+    for p in std.mem.replace(mut n.reach[0].places, []) { if ours.contains(p.addr) { kept.push(p.clone()) } }
+    n.reach[0].places = kept
+    for a in ours {
+        if find_place(n, a) is .None {
+            n.reach[0].places.push(Place { addr: a.clone(), tally: p2p.proto.reach.Tally.new(), busy: false, next_at: n.now, asked: [] })
+        }
+    }
+    let full: bool = n.connection_count() * 100 > n.cfg.limits.connections * n.rules.autonat.full_percent
+    for i in 0..n.reach[0].places.len() {
+        if full || n.reach[0].places[i].busy || n.now < n.reach[0].places[i].next_at { continue }
+        if pick_server(mut n, i) is .Some(c) { ask_reach(mut n, i, c) }
+    }
+    autotls_look(mut n)
+}
+
+/// What to tell a server of version 1. It puts the IP address it sees in place of ours, so the port is
+/// what counts.
+priv fn whole_node(n: Node) -> Vec<p2p.multi.Multiaddr> {
+    let known: Vec<p2p.multi.Transport> = own_policy(n, true).transports
+    [a.clone() for a in n.addresses() if !p2p.proto.addr.is_relayed(a) && known.contains(a.transport())]
+}
+
+priv fn find_place(n: Node, addr: Option<p2p.multi.Multiaddr>) -> Option<u64> {
+    for i in 0..n.reach[0].places.len() { if n.reach[0].places[i].addr == addr { return .Some(i) } }
+    .None
+}
+
+/// A connected peer that serves AutoNAT and hasn't been asked about this address lately. Any of them,
+/// so that nobody decides by being first, but rather one that is connected over the same version of IP: many others
+/// have only the other one and can't say anything.
+priv fn pick_server(mut n: Node, i: u64) -> Option<u64> {
+    let able: Vec<u64> = []
+    let old: bool = n.reach[0].places[i].addr is .None
+    for c in 0..n.conns.len() {
+        if !(n.conns[c].state is .Open) || n.conns[c].via is .Some(_) { continue }
+        let .Some(info) = n.conns[c].info else { continue }
+        let new: bool = info.protocols.contains(p2p.proto.autonat2.REQUEST_PROTOCOL)
+        if old == new || (old && !info.protocols.contains(n.rules.autonat.name)) { continue }
+        let lately: bool = false
+        for a in n.reach[0].places[i].asked { if a.0 == info.peer && n.now < a.1 { lately = true } }
+        if !lately { able.push(c) }
+    }
+    if able.is_empty() { return .None }
+    if n.reach[0].places[i].addr is .Some(a) && a.ip() is .Some(ip) {
+        let same: Vec<u64> = [c for c in able if n.conns[c].addr.ip() is .Some(other) && (other is .V6(_)) == (ip is .V6(_))]
+        if !same.is_empty() { able = same }
+    }
+    let at: u64 = n.rng.below(able.len())
+    .Some(able[at])
+}
+
+priv fn ask_reach(mut n: Node, i: u64, c: u64) {
+    let .Some(addr) = n.reach[0].places[i].addr.clone() else { return ask_reach1(mut n, i, c) }
+    let .Some(s) = start_stream(mut n, c, [p2p.proto.autonat2.REQUEST_PROTOCOL], .Drain) else { return }
+    let what = p2p.proto.autonat2.Candidate { addr: addr.clone() }
+    let m = p2p.proto.autonat2.Request.start([what], n.rng.next_seed(), mut n.reach[0].client, mut n.conns[c].streams[s].io.tx, n.now)
+    n.conns[c].streams[s].handler = .ReachAsk { m: move m, addr }
+    n.reach[0].places[i].busy = true
+}
+
+priv fn ask_reach1(mut n: Node, i: u64, c: u64) {
+    let .Some(s) = start_stream(mut n, c, [n.rules.autonat.name.clone()], .Drain) else { return }
+    let m = p2p.proto.autonat1.Client.start(n.me, whole_node(n), mut n.conns[c].streams[s].io.tx, n.now, n.rules.autonat.timeout_ns)
+    m.max_message = n.rules.autonat.max_message
+    n.conns[c].streams[s].handler = .ReachAsk1(move m)
+    n.reach[0].places[i].busy = true
+}
+
+priv fn reach_asked1(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat1.Client) {
+    run_machine(mut m, mut n.conns[c].streams[s].io, n.now)
+    let answer: Option<p2p.proto.autonat1.Event> = m.poll()
+    n.conns[c].streams[s].handler = .ReachAsk1(move m)
+    let .Some(e) = answer else { return }
+    let found: Option<bool> = match e {
+        .Reachable(_) => .Some(true)
+        .Unreachable => .Some(false)
+        _ => .None
+    }
+    if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .None, found) }
+}
+
+priv fn reach_asked(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat2.Request, addr: p2p.multi.Multiaddr) {
+    m.receive(mut n.reach[0].client, mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx, n.now)
+    if n.conns[c].streams[s].io.ended { m.remote_closed(mut n.reach[0].client) }
+    m.expired(mut n.reach[0].client, n.now)
+    // The nonce may have come in since the last turn.
+    m.settle(mut n.reach[0].client)
+    let answer: Option<p2p.proto.autonat2.Event> = m.poll()
+    n.conns[c].streams[s].io.next = m.next()
+    n.conns[c].streams[s].io.deadline = m.deadline()
+    n.conns[c].streams[s].handler = .ReachAsk { m: move m, addr: addr.clone() }
+    let .Some(e) = answer else { return }
+    let found: Option<bool> = match e {
+        .Reachable { .. } => .Some(true)
+        .Unreachable { .. } => .Some(false)
+        _ => .None
+    }
+    if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .Some(addr.clone()), found) }
+}
+
+/// What a peer found about an address, or `.None` if it said nothing useful.
+priv fn reach_told(mut n: Node, peer: p2p.peer.PeerId, addr: Option<p2p.multi.Multiaddr>, found: Option<bool>) {
+    // The address may have gone while the question was under way.
+    let .Some(i) = find_place(n, addr) else { return }
+    n.reach[0].places[i].busy = false
+    let again: u64 = if found is .Some(_) { n.rules.autonat.every_ns } else { REASK_NS }
+    n.reach[0].places[i].asked.retain { a => a.0 != peer }
+    if n.reach[0].places[i].asked.len() == MAX_ASKED { n.reach[0].places[i].asked.remove(0) catch { std.NotFound {} => return } }
+    n.reach[0].places[i].asked.push((peer.clone(), n.now.saturating_add(again)))
+    // The next tick may ask somebody else.
+    n.reach[0].places[i].next_at = n.now
+    let .Some(reachable) = found else {
+        n.events.push_back(.ReachUnknown { addr: addr.clone(), peer: peer.clone() })
+        return
+    }
+    n.reach[0].places[i].tally.vote(peer, reachable)
+    let verdict = n.reach[0].places[i].tally.verdict()
+    let agreed: bool = verdict == if reachable { p2p.proto.reach.Verdict.Public } else { p2p.proto.reach.Verdict.Private }
+    // An answer against the verdict may mean that things have changed, so the next question follows soon.
+    if agreed { n.reach[0].places[i].next_at = n.now.saturating_add(n.rules.autonat.every_ns) }
+    n.events.push_back(.Reach { addr: addr.clone(), peer: peer.clone(), reachable, verdict })
+}
+
+/// A dial-back brings its number, which belongs to a question of ours on another connection.
+priv fn back_came(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat2.BackIn) {
+    m.receive(mut n.reach[0].client, mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx, n.now)
+    if n.conns[c].streams[s].io.ended { m.remote_closed() }
+    m.expired(n.now)
+    let got: Option<p2p.proto.autonat2.BackEvent> = m.poll()
+    n.conns[c].streams[s].io.next = m.next()
+    n.conns[c].streams[s].io.deadline = m.deadline()
+    n.conns[c].streams[s].handler = .BackIn(move m)
+    let .Some(.Verified(nonce)) = got else { return }
+    for k in 0..n.conns.len() {
+        for t in 0..n.conns[k].streams.len() {
+            let mine: bool = n.conns[k].streams[t].live && n.conns[k].streams[t].handler is .ReachAsk { m: question, .. } && question.nonce == nonce
+            if mine { wake_stream(mut n, k, t) }
+        }
+    }
+}
+
+// Serving
+
+priv fn reach_served(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat2.Serve) {
+    let ask: StreamId = stream_id(n, c, s)
+    m.receive(mut n.reach_server[0], mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx, n.now)
+    if n.conns[c].streams[s].io.ended { m.remote_closed(mut n.reach_server[0]) }
+    if m.expired(mut n.reach_server[0], n.now) { stop_back(mut n, ask) }
+    n.conns[c].streams[s].io.next = m.next()
+    if m.poll() is .Some(.Dial { peer, addr, nonce, at_ns }) {
+        // The answer has to go out before the peer gives up.
+        let until: u64 = m.deadline().saturating_sub(1_000_000_000)
+        if !dial_back(mut n, Back { ask, nonce: .Some(nonce) }, peer, [addr], at_ns, until) {
+            // We can't tell, and saying that the address is dead would be a lie.
+            m.release(mut n.reach_server[0])
+            n.conns[c].streams[s].io.next = .Reset
+        }
+    }
+    n.conns[c].streams[s].io.deadline = m.deadline()
+    n.conns[c].streams[s].handler = .ReachServe(move m)
+}
+
+/// The same for version 1.
+priv fn reach_served1(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat1.Serve) {
+    let ask: StreamId = stream_id(n, c, s)
+    m.receive(mut n.reach_server1[0], mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx, n.now)
+    if n.conns[c].streams[s].io.ended { m.remote_closed() }
+    if m.expired(n.now) { stop_back(mut n, ask) }
+    n.conns[c].streams[s].io.next = m.next()
+    n.conns[c].streams[s].io.deadline = m.deadline()
+    if m.poll() is .Some(.Dial { peer, addrs, until_ns }) {
+        if !dial_back(mut n, Back { ask, nonce: .None }, peer, addrs, n.now, until_ns) { n.conns[c].streams[s].io.next = .Reset }
+    }
+    n.conns[c].streams[s].handler = .ReachServe1(move m)
+}
+
+priv fn dial_back(mut n: Node, back: Back, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, at: u64, until: u64) -> bool {
+    // All of them have the same IP address.
+    if addrs.is_empty() || quiet_full(n) || !knows_family(n, addrs[0]) { return false }
+    if (try start_dial(mut n, .Some(peer.clone()), addrs, Named {})).is_err() { return false }
+    let d: u64 = n.dials.len() - 1
+    n.dials[d].quiet = true
+    n.dials[d].back = .Some(back)
+    n.dials[d].next_at = at
+    n.dials[d].deadline = std.num.min(at.saturating_add(BACK_DIAL_NS), until)
+    true
+}
+
+/// Whether this node is known to get through to others over IPv4, or IPv6. Without that, a failed dial
+/// says more about us than about the peer.
+priv fn knows_family(n: Node, addr: p2p.multi.Multiaddr) -> bool {
+    let .Some(to) = addr.socket_addr() else { return false }
+    for conn in n.conns {
+        if !(conn.state is .Open) || conn.via is .Some(_) { continue }
+        let .Some(at) = conn.addr.socket_addr() else { continue }
+        if at.is_v4() == to.is_v4() && is_loopback(at.ip()) == is_loopback(to.ip()) { return true }
+    }
+    false
+}
+
+/// Whether a dial for a peer really tried its address.
+priv fn was_tried(d: Dial) -> bool {
+    d.queue.is_empty() && !d.failures.any { f => f.why is .Unsupported | .Limit | .Memory | .Local | .Blocked }
+}
+
+/// Tells the peer how the dial for it went. With `.None` it gets no answer, because we don't know.
+priv fn back_done(mut n: Node, ask: StreamId, outcome: Option<p2p.proto.autonat2.DialStatus>) {
+    let .Some((c, s)) = stream_at(n, ask) else { return }
+    saw_back(mut n, outcome)
+    if n.conns[c].streams[s].handler is .ReachServe1(_) { return back_done1(mut n, ask, outcome is .Some(_), .None) }
+    if !(n.conns[c].streams[s].handler is .ReachServe(_)) { return }
+    if move std.mem.replace(mut n.conns[c].streams[s].handler, .Drain) is .ReachServe(m) {
+        if outcome is .Some(how) {
+            m.dialed(mut n.reach_server[0], how, mut n.conns[c].streams[s].io.tx)
+            n.conns[c].streams[s].handler = .ReachServe(move m)
+            wake_stream(mut n, c, s)
+        } else {
+            m.release(mut n.reach_server[0])
+            reset_stream(mut n, c, s)
+            wake(mut n, c)
+        }
+    }
+}
+
+/// Version 1 hears which address worked. Of a failure it hears only once the time for dialing is over,
+/// which the stream's own timer takes care of.
+priv fn back_done1(mut n: Node, ask: StreamId, known: bool, works: Option<p2p.multi.Multiaddr>) {
+    let .Some((c, s)) = stream_at(n, ask) else { return }
+    if !(n.conns[c].streams[s].handler is .ReachServe1(_)) { return }
+    if move std.mem.replace(mut n.conns[c].streams[s].handler, .Drain) is .ReachServe1(m) {
+        m.dialed(works, mut n.conns[c].streams[s].io.tx)
+        n.conns[c].streams[s].handler = .ReachServe1(move m)
+        if !known { reset_stream(mut n, c, s) }
+        wake_stream(mut n, c, s)
+    }
+}
+
+/// The peer no longer waits for this dial.
+priv fn stop_back(mut n: Node, ask: StreamId) {
+    for d in 0..n.dials.len() {
+        if n.dials[d].back is .Some(b) && b.ask == ask { n.dials[d].deadline = n.now }
+    }
+}
+
+/// The address works. The connection serves only to hand over the number: nothing else uses it, and the
+/// application doesn't hear of it.
+priv fn back_open(mut n: Node, c: u64, back: Back) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    let dial: u64 = n.conns[c].dial
+    n.conns[c].state = .Open
+    n.conns[c].idle_since = n.now
+    n.conns[c].dial = 0
+    n.conns[c].hidden = true
+    end_dial(mut n, dial)
+    let .Some(nonce) = back.nonce else {
+        let at: p2p.multi.Multiaddr = n.conns[c].addr.clone()
+        back_done1(mut n, back.ask, true, .Some(at))
+        start_drain(mut n, c, .Local)
+        return
+    }
+    let .Some(s) = start_stream(mut n, c, [p2p.proto.autonat2.BACK_PROTOCOL], .Drain) else {
+        back_done(mut n, back.ask, .Some(.BackError))
+        start_drain(mut n, c, .Local)
+        return
+    }
+    let m = p2p.proto.autonat2.BackOut.start(nonce, mut n.conns[c].streams[s].io.tx, n.now)
+    n.conns[c].streams[s].handler = .BackOut { m: move m, ask: back.ask }
+}
+
+priv fn back_sent(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat2.BackOut, ask: StreamId) {
+    run_machine(mut m, mut n.conns[c].streams[s].io, n.now)
+    let answer: Option<p2p.proto.autonat2.BackEvent> = m.poll()
+    n.conns[c].streams[s].handler = .BackOut { m: move m, ask }
+    let .Some(e) = answer else { return }
+    back_done(mut n, ask, .Some(if e is .Delivered { .Ok } else { .BackError }))
+    if n.conns[c].state is .Open { start_drain(mut n, c, .Local) }
+}
+
+/// Whose stream this is
+priv fn is_for_reach(h: Handler) -> bool { h is .ReachAsk { .. } | .ReachAsk1(_) | .ReachServe(_) | .ReachServe1(_) | .BackIn(_) | .BackOut { .. } }
+
+/// A stream of these is gone without our doing.
+priv fn reach_stream_lost(mut n: Node, move h: Handler, c: u64, id: StreamId, heard: bool) {
+    match move h {
+        .ReachAsk { m, addr } => {
+            m.abandon(mut n.reach[0].client)
+            if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .Some(addr), .None) }
+        }
+        .ReachAsk1(_) => if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .None, .None) }
+        .ReachServe1(_) => stop_back(mut n, id)
+        .ReachServe(m) => {
+            m.release(mut n.reach_server[0])
+            stop_back(mut n, id)
+        }
+        .BackOut { ask, .. } => {
+            // rust answers and drops the stream, which resets it, and a reset takes what is unread with it:
+            // the answer, and even the word that it speaks the protocol. So a reset after the number has
+            // gone out passes for the answer. Should it have meant no, the peer is the one that is told OK,
+            // and it knows whether it got the number. go doesn't look at the answer at all.
+            back_done(mut n, ask, .Some(if heard { .Ok } else { .BackError }))
+            if n.conns[c].state is .Open { start_drain(mut n, c, .Local) }
+        }
+        _ => {}
+    }
+}

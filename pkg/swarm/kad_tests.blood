@@ -1,0 +1,409 @@
+/// The DHT between whole nodes over the simulated network.
+namespace p2p.swarm
+
+priv const KAD_TEST: str = "/test/kad/1.0.0"
+
+priv fn any_record(key: [u8], value: [u8], _unix_s: u64) -> bool { !value.is_empty() && value[0] != 'x' && !key.is_empty() }
+priv fn longer(_key: [u8], old: [u8], new: [u8]) -> bool { new.len() > old.len() }
+
+priv fn kad_node(n: u8, server: bool) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let node: Node = sim_node(n, Limits {})?
+    let cfg = p2p.kad.Config { server, bootstrap_interval_ns: 0, validators: [p2p.kad.Validator { name: "t", check: any_record, better: longer }] }
+    node.start_kad(KAD_TEST, move cfg, true)?
+    node
+}
+
+/// Servers in a line, each connected to the next, and the queries' last events.
+priv fn kad_line(count: u64) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0..count {
+        let n: Node = kad_node((i + 1).to_u8(), true)?
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    for i in 1..count { w.join(i - 1, i)? }
+    w
+}
+
+/// Runs everybody until node `i` reports the end of query `id`.
+pub fn Crowd.kad_end(mut w: Crowd, i: u64, id: u64) -> Option<p2p.kad.Event> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    let mine: u64 = i
+    for _ in 0..9000 {
+        for k in 0..w.nodes.len() {
+            while w.nodes[k].poll(.Some(0))? is .Some(e) {
+                if k != mine { continue }
+                if e is .Kad(ev) {
+                    let done: bool = match ev {
+                        .Closest { query, .. } | .PeerFound { query, .. } | .Value { query, .. } | .Stored { query, .. } | .Providers { query, .. } | .Provided { query, .. } | .Bootstrapped { query, .. } => query == id
+                        _ => false
+                    }
+                    if done { return .Some(ev.clone()) }
+                }
+            }
+            assert sound(w.nodes[k]) == "ok"
+        }
+        std.sim.Env.advance_ns(10 * MS)
+    }
+    .None
+}
+
+test "a record put at one end of a line of nodes is found from the other" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = kad_line(6)?
+        w.run(1000)?
+        let id: u64 = w.nodes[0].ask_kad(.Put { key: b"/t/one", value: b"first" })?
+        let stored = w.kad_end(0, id)?
+        assert stored is .Some(.Stored { peers, .. }) && peers.len() == 5
+        // The first node had to dial the others to do that.
+        assert w.nodes[0].connection_count() > 1
+        // One answer is its own; the rest come from others.
+        let get: u64 = w.nodes[5].ask_kad(.Get { key: b"/t/one", quorum: 4 })?
+        assert w.kad_end(5, get)? is .Some(.Value { value: .Some(v), seen, .. }) && v == b"first" && seen >= 4
+        let none: u64 = w.nodes[5].ask_kad(.Get { key: b"/t/two", quorum: 0 })?
+        assert w.kad_end(5, none)? is .Some(.Value { value: .None, .. })
+        let bad: Option<u64> = try w.nodes[0].ask_kad(.Put { key: b"/t/bad", value: b"x" })
+        assert bad is .None
+        for n in w.nodes { assert n.kad[0].jobs.is_empty() }
+    }
+}
+
+test "providers and peers are found through others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = kad_line(5)?
+        w.run(1000)?
+        let key: Vec<u8> = p2p.multi.Multihash.sha256(b"content").to_bytes()
+        let tell: u64 = w.nodes[0].ask_kad(.Provide { key: key.clone() })?
+        assert w.kad_end(0, tell)? is .Some(.Provided { peers, .. }) && !peers.is_empty()
+        let find: u64 = w.nodes[4].ask_kad(.FindProviders { key, want: 0 })?
+        let got = w.kad_end(4, find)?
+        assert got is .Some(.Providers { providers, .. }) && providers.len() == 1 && providers[0].peer == w.nodes[0].peer_id()
+        let who: u64 = w.nodes[4].ask_kad(.FindPeer(w.nodes[1].peer_id()))?
+        assert w.kad_end(4, who)? is .Some(.PeerFound { addrs, .. }) && addrs.contains(w.at[1])
+        assert w.kad_end(4, w.nodes[4].ask_kad(.Bootstrap)?)? is .Some(.Bootstrapped { peers, .. }) && peers == 4
+    }
+}
+
+test "a client asks but isn't asked, and seeds that aren't there end a query" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = kad_line(2)?
+        w.nodes.push(kad_node(9, false)?)
+        w.seen.push(new_watch())
+        w.nodes[2].add_kad_seed(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        // Nobody is at this address.
+        w.nodes[2].add_kad_seed(p2p.peer.Keypair.ed25519(test_seed(77)).peer_id(), [p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?])?
+        w.run(1000)?
+        let id: u64 = w.nodes[2].ask_kad(.Put { key: b"/t/one", value: b"v" })?
+        assert w.kad_end(2, id)? is .Some(.Stored { peers, .. }) && peers.len() == 2
+        assert w.nodes[2].kad[0].jobs.is_empty() && w.nodes[2].dials.is_empty()
+        assert w.nodes[0].kad_peers() == 1 && w.nodes[1].kad_peers() == 1
+    }
+}
+
+test "rubbish on a DHT stream costs its sender that stream, and a silent one ends" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = kad_line(2)?
+        w.nodes.push(sim_node(9, Limits {})?)
+        w.seen.push(new_watch())
+        w.nodes[2].dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        w.run(500)?
+        let huge: std.bytes.Bytes = std.bytes.Bytes.new()
+        p2p.multi.put_uvarint(mut huge, p2p.kad.MAX_MESSAGE + 1)
+        let broken: Vec<u8> = [3u8, 255, 255, 255].to_vec()
+        for junk in [broken, huge.into_vec()] {
+            let s: StreamId = w.nodes[2].open_stream(w.nodes[0].peer_id(), [KAD_TEST])?
+            let _ = w.nodes[2].write(s, junk)?
+        }
+        w.run(500)?
+        assert w.count(2, "reset") + w.count(2, "stream failed") == 2
+        let _ = w.nodes[2].open_stream(w.nodes[0].peer_id(), [KAD_TEST])?
+        w.run(58_000)?
+        assert w.count(2, "reset") + w.count(2, "stream failed") == 2
+        w.run(4000)?
+        assert w.count(2, "reset") + w.count(2, "stream failed") == 3
+        // The others still work.
+        let id: u64 = w.nodes[1].ask_kad(.Put { key: b"/t/one", value: b"v" })?
+        assert w.kad_end(1, id)? is .Some(.Stored { peers, .. }) && peers.len() == 1
+    }
+}
+
+test "a peer that starts or stops serving the DHT while connected is noticed, and one that failed gets another chance" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(5)
+        let w: Crowd = kad_line(2)?
+        w.run(500)?
+        assert w.nodes[0].kad_peers() == 1
+        for _ in 0..2 {
+            w.nodes[1].serve_kad(false)?
+            w.run(1500)?
+            assert w.nodes[0].kad_peers() == 0 && w.nodes[1].kad_peers() == 1
+            w.nodes[1].serve_kad(true)?
+            w.run(1500)?
+            assert w.nodes[0].kad_peers() == 1
+        }
+        // A push that only brings an address takes nothing away.
+        let c: u64 = direct(w.nodes[0], w.nodes[1].peer_id()) ?? 0
+        let part = w.nodes[0].conns[c].info.clone()
+        assert part is .Some(info) && info.protocols.contains(KAD_TEST)
+        let small = p2p.proto.identify.Message { listen_addrs: [p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/5")?.to_bytes()] }
+        let there: u64 = direct(w.nodes[1], w.nodes[0].peer_id()) ?? 0
+        let s: u64 = start_stream(mut w.nodes[1], there, [p2p.proto.identify.PUSH_PROTOCOL], .Drain) ?? 0
+        let sender = p2p.proto.identify.Sender.start(small, mut w.nodes[1].conns[there].streams[s].io.tx, w.nodes[1].now, CLOSE_NS)
+        w.nodes[1].conns[there].streams[s].handler = .IdentifySend(sender)
+        w.run(500)?
+        assert w.nodes[0].kad_peers() == 1 && w.count(0, "identified blood-libp2p/0.1.0 5 false") == 1
+        // Two failures in a row cost it its place, but not for good.
+        for _ in 0..2 {
+            for i in 0..2 { w.nodes[1].handled = [] }
+            w.nodes[1].kad[0].dht.set_server(false)
+            let id: u64 = w.nodes[0].ask_kad(.Get { key: b"/t/one", quorum: 0 })?
+            let _ = w.kad_end(0, id)?
+        }
+        w.nodes[1].kad[0].dht.set_server(true)
+        assert w.nodes[0].kad_peers() == 0
+        w.run(61_000)?
+        assert w.nodes[0].kad_peers() == 1
+        // And one that turns the DHT on after connecting learns of its peers.
+        w.nodes.push(sim_node(9, Limits {})?)
+        w.seen.push(new_watch())
+        w.nodes[2].dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        w.run(500)?
+        w.nodes[2].start_kad(KAD_TEST, p2p.kad.Config { server: true, bootstrap_interval_ns: 0 }, true)?
+        w.run(1500)?
+        assert w.nodes[2].kad_peers() == 1 && w.nodes[0].kad_peers() == 2
+    }
+}
+
+/// What node 1 does with an announcement that node 0 sends it.
+@derive(Copy, Eq)
+priv enum Manner { Closes, Resets, Leaves, Chatters }
+
+test "an announcement counts once the peer has closed its side" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(6)
+        for manner in [Manner.Closes, .Resets, .Leaves, .Chatters] {
+            let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+            w.nodes.push(kad_node(1, true)?)
+            // An application plays the server, and answers only the lookup.
+            w.nodes.push(sim_node(2, Limits {})?)
+            for _ in 0..2 { w.seen.push(new_watch()) }
+            w.nodes[1].handle(KAD_TEST)?
+            w.at.push(w.nodes[0].listen(loopback()?)?)
+            w.at.push(w.nodes[1].listen(loopback()?)?)
+            w.join(0, 1)?
+            w.run(500)?
+            assert w.nodes[0].kad_peers() == 1
+            let key: Vec<u8> = p2p.multi.Multihash.sha256(b"content").to_bytes()
+            let id: u64 = w.nodes[0].ask_kad(.Provide { key })?
+            w.run(300)?
+            let nobody: std.bytes.Bytes = std.bytes.Bytes.new()
+            let asked: StreamId = w.seen[1].streams[0]
+            // The question itself is an answer that names no peers.
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            w.nodes[1].read(asked, mut raw, 10_000)?
+            let ask = (try p2p.multi.take_frame(mut raw, 10_000)).ok() ?? .None
+            let .Some(question) = ask else {
+                assert false
+                return
+            }
+            p2p.multi.put_frame(mut nobody, question)
+            let _ = w.nodes[1].write(asked, nobody)?
+            w.run(500)?
+            assert w.seen[1].streams.len() == 2
+            let told: StreamId = w.seen[1].streams[1]
+            // It has everything, and still nothing is known.
+            assert w.nodes[0].kad[0].jobs.len() == 1
+            let start: u64 = w.nodes[0].now
+            match manner {
+                .Closes => w.nodes[1].close_write(told)?
+                .Resets => w.nodes[1].reset(told)?
+                .Leaves => w.nodes[1].disconnect(told.conn)?
+                .Chatters => {}
+            }
+            let end: Option<p2p.kad.Event> = .None
+            for _ in 0..700 {
+                if manner is .Chatters { let _ = try w.nodes[1].write(told, [7u8; 5000].to_vec()) }
+                for k in 0..2 {
+                    while w.nodes[k].poll(.Some(0))? is .Some(e) {
+                        if k == 0 && e is .Kad(ev) { end = .Some(ev.clone()) }
+                    }
+                    assert sound(w.nodes[k]) == "ok"
+                }
+                if end.is_some() { break }
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            let count: u64 = if manner is .Closes { 1 } else { 0 }
+            assert end is .Some(.Provided { query, peers, .. }) && query == id && peers.len() == count
+            let took: u64 = w.nodes[0].now - start
+            if manner is .Chatters { assert took >= 4000 * MS && took <= KAD_CLOSE_NS + 100 * MS } else { assert took < 200 * MS }
+            assert w.nodes[0].kad[0].jobs.is_empty()
+            for i in 0..2 { w.nodes[i].kill() }
+        }
+    }
+}
+
+test "the table takes few peers of one address range, unless it is our own network" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for private_addrs in [true, false] {
+            std.sim.Env.seed(9)
+            let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+            for i in 0..8 {
+                let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+                n.start_kad(KAD_TEST, p2p.kad.Config { bootstrap_interval_ns: 0 }, private_addrs)?
+                w.at.push(n.listen(loopback()?)?)
+                w.nodes.push(move n)
+                w.seen.push(new_watch())
+            }
+            // Both ways, as where a connection comes from counts as much as where it goes
+            for i in 1..5 { w.join(i, 0)? }
+            for i in 5..8 { w.join(0, i)? }
+            w.run(1000)?
+            assert w.nodes[0].kad_peers() == (if private_addrs { 7 } else { 3 })
+        }
+    }
+}
+
+test "a peer behind a relay enters the table once it is reached directly" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(10)
+        let w: Crowd = relayed(0, 0)?
+        for i in 1..3 { w.nodes[i].start_kad(KAD_TEST, p2p.kad.Config { bootstrap_interval_ns: 0 }, true)? }
+        w.nodes[2].dial(w.through())?
+        w.run(1000)?
+        assert w.circuit() is .Some(_) && w.nodes[1].kad_peers() == 0 && w.nodes[2].kad_peers() == 0
+        w.join(2, 1)?
+        w.run(1000)?
+        assert w.nodes[1].kad_peers() == 1 && w.nodes[2].kad_peers() == 1
+    }
+}
+
+test "a search with more peers to ask than the node may dial at once asks them all" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(11)
+        let w: Crowd = kad_line(9)?
+        w.nodes.push(sim_node(30, Limits { dials: 4 })?)
+        w.seen.push(new_watch())
+        w.nodes[9].start_kad(KAD_TEST, p2p.kad.Config { server: false, bootstrap_interval_ns: 0 }, true)?
+        for i in 0..9 { w.nodes[9].add_kad_seed(w.nodes[i].peer_id(), [w.at[i].clone()])? }
+        let id: u64 = w.nodes[9].ask_kad(.Closest { key: b"any" })?
+        // One place stays free for the application.
+        assert w.nodes[9].dials.len() == 3 && w.nodes[9].kad[0].jobs.len() == 9
+        assert w.kad_end(9, id)? is .Some(.Closest { peers, .. }) && peers.len() == 9
+        assert w.nodes[9].kad[0].jobs.is_empty() && !w.nodes[9].kad[0].held
+    }
+}
+
+test "a search that is over leaves no dials behind, except those that others want too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(12)
+        let n: Node = kad_node(1, false)?
+        let (a, b): (p2p.peer.PeerId, p2p.peer.PeerId) = (p2p.peer.Keypair.ed25519(test_seed(77)).peer_id(), p2p.peer.Keypair.ed25519(test_seed(78)).peer_id())
+        let at: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?
+        for x in [a.clone(), b.clone()] { n.add_kad_seed(x, [at.clone()])? }
+        let (one, two): (u64, u64) = (n.ask_kad(.Closest { key: b"one" })?, n.ask_kad(.Closest { key: b"two" })?)
+        assert n.dials.len() == 2
+        n.kad[0].dht.cancel(one)
+        pump_kad(mut n)
+        // The other search still waits for both.
+        assert n.dials.all({ d => !d.dropped })
+        let _ = n.dial_peer(b, [at.clone()])?
+        n.kad[0].dht.cancel(two)
+        pump_kad(mut n)
+        assert n.dials.all({ d => d.dropped == (d.peer == .Some(a.clone())) })
+        run_dials(mut n)
+        // Nobody hears of the dropped one. The other has failed, as there is nobody at that address.
+        assert n.dials.is_empty() && n.events.len() == 1
+        assert n.events.pop_front() is .Some(.DialFailed { peer, .. }) && peer == .Some(b.clone())
+    }
+}
+
+/// Two connected servers whose applications judge the records under `/app/`. The first leaves its table to the application.
+priv fn judging_pair() -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0u64..2 {
+        let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+        n.start_kad(KAD_TEST, p2p.kad.Config { bootstrap_interval_ns: 0, outside_names: ["app"] }, true)?
+        n.limit_kad(KadLimits { ask_first: i == 0, idle_ns: 10_000 * MS })?
+        n.watch_kad()
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    w.join(0, 1)?
+    w
+}
+
+/// Runs the pair for `ms`, or until query `id` of the first node has ended. Peers come into its table if `admit`, and the
+/// second one's verdict on every record is `good`, if it gives one.
+priv fn judge_for(mut w: Crowd, ms: u64, id: u64, admit: bool, good: Option<bool>, mut log: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error } {
+    for _ in 0..ms / 10 {
+        for k in 0u64..2 {
+            while w.nodes[k].poll(.Some(0))? is .Some(e) {
+                match e {
+                    .KadMet { peer, addrs } => {
+                        log.push("met ${addrs.is_empty()}")
+                        let with: Vec<p2p.multi.Multiaddr> = if admit { addrs.clone() } else { [] }
+                        w.nodes[k].admit_kad(peer, with)?
+                    }
+                    .KadPeers(n) => log.push("$k knows $n")
+                    .KadJudge { ask, key, value, .. } => {
+                        log.push("judge ${key.len()} ${value.len()}")
+                        if good is .Some(v) { w.nodes[k].judge_kad(ask, v)? }
+                    }
+                    .Kad(.Stored { query, peers, .. }) => {
+                        log.push("stored ${peers.len()}")
+                        if query == id { return }
+                    }
+                    _ => {}
+                }
+            }
+            assert sound(w.nodes[k]) == "ok"
+        }
+        std.sim.Env.advance_ns(10 * MS)
+    }
+}
+
+test "the application judges records of outside names, and says who comes into the table" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(11)
+        let w: Crowd = judging_pair()?
+        let log: Vec<str> = []
+        judge_for(mut w, 1000, 0, false, .Some(true), mut log)?
+        assert log.contains("met false") && log.contains("1 knows 1") && !log.contains("0 knows 1")
+        let nobody: u64 = w.nodes[0].ask_kad(.Put { key: b"/app/a", value: b"one" })?
+        judge_for(mut w, 1000, nobody, true, .Some(true), mut log)?
+        assert log[log.len() - 1] == "stored 0"
+        // It is asked again when it looks for servers that the table lacks.
+        judge_for(mut w, 61_000, 0, true, .Some(true), mut log)?
+        assert log.contains("0 knows 1")
+        let id: u64 = w.nodes[0].ask_kad(.Put { key: b"/app/a", value: b"one" })?
+        judge_for(mut w, 1000, id, true, .Some(true), mut log)?
+        assert log[log.len() - 2] == "judge 6 3" && log[log.len() - 1] == "stored 1"
+        assert w.nodes[1].kad_held(b"/app/a") == .Some(b"one")
+        let bad: u64 = w.nodes[0].ask_kad(.Put { key: b"/app/a", value: b"other" })?
+        judge_for(mut w, 1000, bad, true, .Some(false), mut log)?
+        assert log[log.len() - 1] == "stored 0" && w.nodes[1].kad_held(b"/app/a") == .Some(b"one")
+        let fix: u64 = w.nodes[0].ask_kad(.Correct { key: b"/app/a", value: b"best", peers: [w.nodes[1].peer_id()] })?
+        judge_for(mut w, 1000, fix, true, .Some(true), mut log)?
+        assert log[log.len() - 1] == "stored 1" && w.nodes[1].kad_held(b"/app/a") == .Some(b"best")
+    }
+}
+
+test "a record without a verdict costs its stream when that has been quiet for too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(12)
+        let w: Crowd = judging_pair()?
+        let log: Vec<str> = []
+        judge_for(mut w, 1000, 0, true, .None, mut log)?
+        let id: u64 = w.nodes[0].ask_kad(.Put { key: b"/app/a", value: b"one" })?
+        w.nodes[1].limit_kad(KadLimits { idle_ns: 2000 * MS })?
+        judge_for(mut w, 1000, id, true, .None, mut log)?
+        assert log[log.len() - 1] == "judge 6 3"
+        judge_for(mut w, 2000, id, true, .None, mut log)?
+        assert log[log.len() - 1] == "stored 0" && w.nodes[1].kad_held(b"/app/a").is_none()
+    }
+}

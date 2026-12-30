@@ -1,0 +1,172 @@
+/// Go's peer gater: while more messages arrive than we can validate, those of peers that have sent little of use are dropped
+/// before their signatures are checked. It judges addresses, not peers, so a new identity doesn't help.
+namespace p2p.gossipsub
+
+/// The defaults are go-libp2p-pubsub's. Times are in nanoseconds.
+pub struct GaterConfig {
+    /// It works once this share of the messages found no room to be validated in,
+    pub threshold: f64 = 0.33
+    /// and stops when that hasn't happened for so long.
+    pub quiet: u64 = 60_000_000_000
+    /// What is left of the counts after each `decay_interval`: of all messages, and of those from one address
+    pub global_decay: f64 = 0.9623506263980885
+    pub source_decay: f64 = 0.998721616903889
+    pub decay_interval: u64 = 1_000_000_000
+    pub decay_to_zero: f64 = 0.01
+    /// How long an address without connections is remembered, and how many of them.
+    pub retain: u64 = 21_600_000_000_000
+    pub max_retained: u64 = 10_000
+    pub duplicate_weight: f64 = 0.125
+    pub ignore_weight: f64 = 1.0
+    pub reject_weight: f64 = 16.0
+    /// What a message counts for that was accepted; 1 in other topics.
+    pub topic_weights: Map<str, f64> = Map.new()
+}
+
+pub fn GaterConfig.check(c: GaterConfig) fails { ConfigError } {
+    need(c.threshold > 0.0, "gater.threshold")?
+    need(c.quiet >= SECOND, "gater.quiet")?
+    need(is_decay(c.global_decay), "gater.global_decay")?
+    need(is_decay(c.source_decay), "gater.source_decay")?
+    need(c.decay_interval >= SECOND, "gater.decay_interval")?
+    need(is_decay(c.decay_to_zero), "gater.decay_to_zero")?
+    need(c.duplicate_weight > 0.0, "gater.duplicate_weight")?
+    need(c.ignore_weight >= 1.0, "gater.ignore_weight")?
+    need(c.reject_weight >= 1.0, "gater.reject_weight")?
+    for w in c.topic_weights.values_view() { need(w > 0.0, "gater.topic_weights")? }
+}
+
+/// What became of a message.
+@derive(Copy, Eq)
+priv enum Fate { Delivered, Duplicate, Ignored, Rejected }
+
+/// An address, and what came from there.
+priv struct Source {
+    connected: u64 = 0
+    expires: u64 = 0
+    delivered: f64 = 0.0
+    duplicate: f64 = 0.0
+    ignored: f64 = 0.0
+    rejected: f64 = 0.0
+}
+
+priv struct Gater {
+    config: GaterConfig
+    validated: f64 = 0.0
+    throttled: f64 = 0.0
+    last_throttle: u64 = 0
+    next_decay: u64
+    sources: std.SecureMap<Vec<u8>, Source>
+    /// Where each connected peer is
+    of: Map<u64, Vec<u8>>
+    /// Messages dropped so far
+    dropped: u64 = 0
+}
+
+priv fn gater_new(move config: GaterConfig, key: std.crypto.SipKey, now: u64) -> Gater {
+    Gater { next_decay: add_time(now, config.decay_interval), config, sources: std.SecureMap.with_key(key), of: Map.new() }
+}
+
+/// A peer without an address, such as one behind a relay, stands for itself. Of IPv6 only the network counts, all of which
+/// one machine can have.
+priv fn source_key(ip: [u8], id: [u8]) -> Vec<u8> {
+    let found: Vec<Vec<u8>> = score_ips(ip)
+    if found.is_empty() { id.to_vec() } else { found[found.len() - 1].clone() }
+}
+
+priv fn gater_join(mut g: Gater, h: u64, ip: [u8], id: [u8]) {
+    let key: Vec<u8> = source_key(ip, id)
+    if !g.sources.contains(key) { g.sources.insert(key.clone(), Source {}) }
+    with_source(mut g, key) { s => s.connected += 1 }
+    g.of.insert(h, key)
+}
+
+priv fn with_source(mut g: Gater, key: [u8], f: |mut Source| -> ()) {
+    if g.sources.index_of_slice_opt(key) is .Some(i) { g.sources.with_value_mut(i) { s => f(mut s) } }
+}
+
+priv fn gater_leave(mut g: Gater, h: u64, now: u64) {
+    let .Some(key) = g.of.remove(h) else { return }
+    let expires: u64 = add_time(now, g.config.retain)
+    let forget: bool = false
+    with_source(mut g, key) { s =>
+        s.connected -= 1
+        s.expires = expires
+        forget = s.connected == 0 && s.delivered + s.duplicate + s.ignored + s.rejected == 0.0
+    }
+    if forget { let _ = g.sources.remove(key) }
+    if g.sources.len() > g.of.len() + g.config.max_retained { forget_oldest(mut g) }
+}
+
+priv fn forget_oldest(mut g: Gater) {
+    let (at, soonest): (u64, u64) = (NONE, std.u64.MAX)
+    for i in 0..g.sources.len() {
+        let s: view Source = g.sources.values_view()[i]
+        if s.connected == 0 && s.expires <= soonest {
+            at = i
+            soonest = s.expires
+        }
+    }
+    if at != NONE {
+        let key: Vec<u8> = g.sources.keys_view()[at].clone()
+        let _ = g.sources.remove(key)
+    }
+}
+
+priv fn gater_note(mut g: Gater, h: u64, topic: str, what: Fate) {
+    let .Some(key) = g.of.get_cloned(h) else { return }
+    let weight: f64 = if what == .Delivered { g.config.topic_weights.get_cloned(topic) ?? 1.0 } else { 1.0 }
+    with_source(mut g, key) { s =>
+        match what {
+            .Delivered => s.delivered += weight
+            .Duplicate => s.duplicate += 1.0
+            .Ignored => s.ignored += 1.0
+            .Rejected => s.rejected += 1.0
+        }
+    }
+}
+
+priv fn gater_throttled(mut g: Gater, now: u64) {
+    g.throttled += 1.0
+    g.last_throttle = now
+}
+
+/// How likely a peer's messages are to be taken; 1 unless we have too many.
+priv fn gater_chance(g: Gater, h: u64, now: u64) -> f64 {
+    if g.throttled == 0.0 || now > add_time(g.last_throttle, g.config.quiet) { return 1.0 }
+    if g.validated != 0.0 && g.throttled / g.validated < g.config.threshold { return 1.0 }
+    let .Some(key) = g.of.get_cloned(h) else { return 1.0 }
+    let .Some(s) = g.sources.get_view(key) else { return 1.0 }
+    let bad: f64 = g.config.duplicate_weight * s.duplicate + g.config.ignore_weight * s.ignored + g.config.reject_weight * s.rejected
+    (1.0 + s.delivered) / (1.0 + s.delivered + bad)
+}
+
+/// Whether to take the messages of an RPC.
+priv fn gate_opens(mut r: Router, h: u64, messages: u64, now: u64) -> bool {
+    if !r.gating || r.explicit.contains(h) { return true }
+    let chance: f64 = gater_chance(r.gater, h, now)
+    if chance >= 1.0 || r.rng.below(1 << 53).to_f64() < chance * 9_007_199_254_740_992.0 { return true }
+    r.gater.dropped += messages
+    r.peers.rows[row(r, h)].gated = now
+    false
+}
+
+priv fn gater_tick(mut g: Gater, now: u64) {
+    if now < g.next_decay { return }
+    g.next_decay = add_time(now, g.config.decay_interval)
+    let zero: f64 = g.config.decay_to_zero
+    g.validated = decay(g.validated, g.config.global_decay, zero)
+    g.throttled = decay(g.throttled, g.config.global_decay, zero)
+    let factor: f64 = g.config.source_decay
+    for i in 0..g.sources.len() {
+        g.sources.with_value_mut(i) { s =>
+            if s.connected > 0 {
+                s.delivered = decay(s.delivered, factor, zero)
+                s.duplicate = decay(s.duplicate, factor, zero)
+                s.ignored = decay(s.ignored, factor, zero)
+                s.rejected = decay(s.rejected, factor, zero)
+            }
+        }
+    }
+    g.sources.retain { _, s => s.connected > 0 || s.expires >= now }
+}

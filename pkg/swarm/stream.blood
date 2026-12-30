@@ -1,0 +1,941 @@
+/// Streams: agreeing on a protocol, then passing bytes between the muxer and whoever owns the
+/// stream, the application or one of the node's own protocols.
+namespace p2p.swarm
+
+/// How long a stream we have finished with may take to wind down.
+priv const CLOSE_NS: u64 = 30_000_000_000
+
+/// Who a stream belongs to.
+priv enum Handler {
+    App
+    /// Nobody any more. What arrives is dropped until both sides have closed.
+    Drain
+    PingServer(p2p.proto.ping.Server)
+    PingClient(p2p.proto.ping.Client)
+    /// Sending what we say about ourselves
+    IdentifySend(p2p.proto.identify.Sender)
+    IdentifyReceive { reader: p2p.proto.identify.Receiver, push: bool }
+    PerfServer(p2p.proto.perf.Server)
+    PerfClient(p2p.proto.perf.Client)
+    /// Pubsub: ours to send on, and the peer's
+    GossipOut
+    GossipIn
+    /// A question to a DHT server, and a peer's questions to us
+    KadAsk { query: u64, reply: bool }
+    /// `judging` is a record that waits for the application's verdict.
+    KadServe { judging: Option<p2p.kad.Record> }
+    /// The bytes of a relayed connection, whose ID is 0 until it is set up
+    Tunnel(ConnId)
+    /// Arranging a WebRTC connection, whose ID is 0 until it is begun
+    Signaling(ConnId)
+    /// Asking a relay for a connection, and for a slot
+    RelayDial { m: p2p.proto.relay.Connect, dial: u64, target: Target }
+    SlotAsk(p2p.proto.relay.Reserve)
+    /// A relay bringing a connection to us
+    StopAsked(p2p.proto.relay.Accept)
+    /// As the relay: a peer's request, our question to its target, and the streams once joined
+    HopAsked(p2p.proto.relay.Hop)
+    StopAsk { m: p2p.proto.relay.Stop, hop: StreamId }
+    Relayed(u64)
+    /// Agreeing on a moment to dial, as the one that asks and the one that answers
+    PunchLead(p2p.proto.dcutr.Initiator)
+    PunchFollow(p2p.proto.dcutr.Responder)
+    /// Whether an address of ours works: our question, and the dial-back that proves it
+    ReachAsk { m: p2p.proto.autonat2.Request, addr: p2p.multi.Multiaddr }
+    BackIn(p2p.proto.autonat2.BackIn)
+    ReachAsk1(p2p.proto.autonat1.Client)
+    /// The same for a peer, whose question waits on stream `ask`
+    ReachServe(p2p.proto.autonat2.Serve)
+    ReachServe1(p2p.proto.autonat1.Serve)
+    BackOut { m: p2p.proto.autonat2.BackOut, ask: StreamId }
+    /// A request over HTTP and its answer, by number
+    Http(u64)
+    /// Asking for the value of a key, in at most `most` bytes, and answering that
+    FetchAsk { m: p2p.proto.fetch.Client, most: u64 }
+    FetchServe(p2p.proto.fetch.Server)
+    /// A request to a rendezvous point, one that has no answer, and being the point
+    MeetAsk { m: p2p.proto.rendezvous.Client, errand: u64 }
+    MeetLeave
+    MeetServe(p2p.proto.rendezvous.Serve)
+}
+
+priv struct Stream {
+    live: bool
+    gen: u32
+    /// The muxer's ID, or 0 while the stream waits for the muxer to have room.
+    id: u64
+    side: Side
+    /// The protocol is settled and `handler` is at work.
+    agreed: bool
+    /// We proposed a single protocol, so what we write can follow the proposal at once.
+    eager: bool
+    protocol: str
+    dialer: p2p.mss.Dialer
+    listener: p2p.mss.Listener
+    handler: Handler
+    io: Io
+    /// The limit for agreeing on a protocol, or for winding down.
+    deadline: u64
+    /// Finish our side once `io.tx` is empty, and whether that's done.
+    closing: bool
+    closed: bool
+    /// The application waits for room to write.
+    blocked: bool
+    told_readable: bool
+    /// On the connection's `active` list.
+    queued: bool
+    /// See [[mark_small]].
+    small: bool
+    /// Pings asked for and not yet sent.
+    pings: u64
+    /// What to say if it is lost now
+    why: p2p.proto.Error
+    /// Bytes that came and went, and where they count: see [[saw_stream]].
+    got: u64 = 0
+    sent: u64 = 0
+    row: u32 = 0
+}
+
+priv fn stream_id(n: Node, c: u64, s: u64) -> StreamId {
+    StreamId { conn: conn_id(n, c), slot: s.to_u32(), gen: n.conns[c].streams[s].gen }
+}
+
+priv fn stream_deadline(st: Stream) -> u64 {
+    if st.agreed && !(st.handler is .Drain) { st.io.deadline } else { st.deadline }
+}
+
+/// Puts a stream in line for work, and its connection too.
+priv fn wake_stream(mut n: Node, c: u64, s: u64) {
+    queue_stream(mut n, c, s)
+    wake(mut n, c)
+}
+
+priv fn queue_stream(mut n: Node, c: u64, s: u64) {
+    if n.conns[c].streams[s].queued { return }
+    n.conns[c].streams[s].queued = true
+    n.conns[c].active.push(s)
+}
+
+priv fn add_stream(mut n: Node, c: u64, id: u64, side: Side, protocols: Vec<str>, move handler: Handler) -> u64 {
+    let none: Vec<str> = []
+    let st: Stream = Stream {
+        live: true
+        gen: 1
+        id
+        side
+        agreed: false
+        eager: side is .Dialer && protocols.len() == 1
+        protocol: ""
+        dialer: if side is .Dialer { p2p.mss.Dialer.new(protocols) } else { p2p.mss.Dialer.new(none) }
+        listener: if side is .Dialer { p2p.mss.Listener.new(none) } else { p2p.mss.Listener.new(protocols) }
+        handler
+        io: Io {}
+        deadline: n.now.saturating_add(n.cfg.stream_timeout_ns)
+        closing: false
+        closed: false
+        blocked: false
+        told_readable: false
+        queued: false
+        small: false
+        pings: 0
+        why: .Closed
+    }
+    if side is .Dialer { st.dialer.start(mut st.io.tx) } else { st.listener.start(mut st.io.tx) }
+    let s: u64 = n.conns[c].free_streams.try_pop() ?? n.conns[c].streams.len()
+    if s == n.conns[c].streams.len() {
+        n.conns[c].streams.push(move st)
+    } else {
+        st.gen = n.conns[c].streams[s].gen.wrapping_add(1)
+        // The slot may still be on the active list from its last stream.
+        st.queued = n.conns[c].streams[s].queued
+        n.conns[c].streams[s] = move st
+    }
+    if id != 0 { n.conns[c].by_id.insert(id, s) }
+    n.conns[c].live += 1
+    queue_stream(mut n, c, s)
+    s
+}
+
+/// Opens a stream of ours, or lets it wait until the peer takes more. `.None` when too many wait.
+priv fn start_stream(mut n: Node, c: u64, protocols: Vec<str>, move handler: Handler) -> Option<u64> {
+    if !(n.conns[c].state is .Open) || n.conns[c].live >= 2 * n.cfg.limits.streams { return .None }
+    let s: u64 = add_stream(mut n, c, 0, .Dialer, protocols, move handler)
+    n.conns[c].waiting.push_back(s)
+    wake(mut n, c)
+    .Some(s)
+}
+
+/// Marks a stream of identify or ping. It is of use only while the connection lives, so
+/// closing doesn't wait for it as it does for everything else.
+priv fn mark_small(mut n: Node, c: u64, s: u64) {
+    n.conns[c].streams[s].small = true
+    // One of ours gets its ID, and comes here again, when it opens.
+    if n.conns[c].quic is .None || n.conns[c].streams[s].id == 0 { return }
+    if n.conns[c].small.len() == MAX_SMALL { let _ = n.conns[c].small.remove(0) ?? 0 }
+    n.conns[c].small.push(n.conns[c].streams[s].id)
+}
+
+/// Opens the streams that wait, oldest first, as far as the muxer has room.
+priv fn open_waiting(mut n: Node, c: u64) needs { Quic } {
+    while !n.conns[c].waiting.is_empty() && mux_can_open(n, c) {
+        let .Some(s) = n.conns[c].waiting.pop_front() else { return }
+        // It may have timed out or been given up since, and its slot used again.
+        if !n.conns[c].streams[s].live || n.conns[c].streams[s].id != 0 { continue }
+        let .Some(id) = mux_open(mut n, c) else {
+            lose_stream(mut n, c, s, false)
+            continue
+        }
+        n.conns[c].streams[s].id = id
+        n.conns[c].by_id.insert(id, s)
+        if n.conns[c].streams[s].small { mark_small(mut n, c, s) }
+        queue_stream(mut n, c, s)
+    }
+}
+
+priv fn inbound_protocols(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.rules.identify.served { out.push(n.rules.identify.name.clone()) }
+    if n.rules.push.served { out.push(n.rules.push.name.clone()) }
+    if n.rules.ping.served { out.push(n.rules.ping.name.clone()) }
+    if n.cfg.serve_perf > 0 { out.push(p2p.proto.perf.PROTOCOL.clone()) }
+    if !n.gossip.is_empty() {
+        for p in n.gossip[0].names { out.push(p.clone()) }
+    }
+    if runs_kad(n) && n.kad[0].dht.is_server() { out.push(n.kad[0].protocol.clone()) }
+    if has_two(n) && n.lan.kad[0].dht.is_server() { out.push(n.lan.kad[0].protocol.clone()) }
+    if !n.relay.is_empty() { out.push(p2p.proto.relay.HOP_PROTOCOL.clone()) }
+    if !n.reach.is_empty() { out.push(p2p.proto.autonat2.BACK_PROTOCOL.clone()) }
+    if !n.reach_server.is_empty() {
+        out.push(p2p.proto.autonat2.REQUEST_PROTOCOL.clone())
+        out.push(n.rules.autonat.name.clone())
+    }
+    if is_punching(n) { out.push(n.rules.dcutr.name.clone()) }
+    if !n.held.is_empty() { out.push(p2p.proto.relay.STOP_PROTOCOL.clone()) }
+    if is_callable(n) { out.push(SIGNALING_PROTOCOL.clone()) }
+    if is_restarting(n) { out.push(RESTART_PROTOCOL.clone()) }
+    if is_serving(n) { out.push(p2p.http.PROTOCOL.clone()) }
+    if !n.fetch.is_empty() { out.push(n.rules.fetch.name.clone()) }
+    if !n.meeting.is_empty() { out.push(p2p.proto.rendezvous.PROTOCOL.clone()) }
+    for p in n.handled { if !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Asks the peer who it is, as every implementation does on a new connection.
+priv fn ask_identity(mut n: Node, c: u64, peer: p2p.peer.PeerId) -> bool {
+    let r: ProtocolRules = n.rules.identify.clone()
+    if !rules_allow(n, r, c) { return false }
+    let .Some(s) = start_stream(mut n, c, [r.name.clone()], .IdentifyReceive { reader: identity_reader(n, r, peer), push: false }) else { return false }
+    n.conns[c].streams[s].small = true
+    hurry(mut n, c, s, r.timeout_ns)
+    true
+}
+
+/// Agreeing on the protocol may not take longer than what comes after it.
+priv fn hurry(mut n: Node, c: u64, s: u64, timeout_ns: u64) {
+    n.conns[c].streams[s].deadline = std.num.min(n.conns[c].streams[s].deadline, n.now.saturating_add(timeout_ns))
+}
+
+priv fn identity_reader(n: Node, r: ProtocolRules, peer: p2p.peer.PeerId) -> p2p.proto.identify.Receiver {
+    let reader = p2p.proto.identify.Receiver.new(peer, n.now, r.timeout_ns)
+    reader.max_message = r.max_message
+    reader.max_addrs = r.max_addrs
+    reader.outside = n.cfg.outside_keys
+    reader
+}
+
+/// Requests fresh Identify information on an established connection. If the peer is being asked already, its answer will do.
+pub fn Node.identify(mut n: Node, conn: ConnId) fails { Error } {
+    let .Some(c) = conn_slot(n, conn) else { fail .NotConnected }
+    if n.conns[c].streams.any({ s => s.live && s.handler is .IdentifyReceive { push: false, .. } }) { return }
+    let .Some(peer) = n.conns[c].peer.clone() else { fail .NotConnected }
+    if !ask_identity(mut n, c, peer) { fail .Limit }
+}
+
+/// Pings on the stream that is open for it, or on a new one.
+priv fn start_ping(mut n: Node, c: u64) -> bool {
+    for s in 0..n.conns[c].streams.len() {
+        let mine: bool = n.conns[c].streams[s].live && n.conns[c].streams[s].handler is .PingClient(_)
+        if mine && !n.conns[c].streams[s].closing {
+            n.conns[c].streams[s].pings += 1
+            wake_stream(mut n, c, s)
+            return true
+        }
+    }
+    if !rules_allow(n, n.rules.ping, c) { return false }
+    let client = p2p.proto.ping.Client.new(n.rng.next_seed(), n.rules.ping.timeout_ns)
+    let .Some(s) = start_stream(mut n, c, [n.rules.ping.name.clone()], .PingClient(client)) else { return false }
+    n.conns[c].streams[s].small = true
+    n.conns[c].streams[s].pings = 1
+    hurry(mut n, c, s, n.rules.ping.timeout_ns)
+    true
+}
+
+/// Opens a perf stream. Its first bytes go out along with the protocol's name.
+priv fn start_perf(mut n: Node, c: u64, upload: u64, download: u64) -> Option<u64> {
+    let .Some(s) = start_stream(mut n, c, [p2p.proto.perf.PROTOCOL], .Drain) else { return .None }
+    let client = p2p.proto.perf.Client.start(upload, download, mut n.conns[c].streams[s].io.tx, n.now, p2p.proto.perf.TIMEOUT_NS)
+    n.conns[c].streams[s].handler = .PerfClient(move client)
+    .Some(s)
+}
+
+/// Works through the muxer's events and the streams they concern.
+priv fn run_streams(mut n: Node, c: u64) needs { SockCalls, Quic } {
+    take_events(mut n, c)
+    open_waiting(mut n, c)
+    let batch: Vec<u64> = std.mem.replace(mut n.conns[c].active, [])
+    for s in batch {
+        n.conns[c].streams[s].queued = false
+        if n.conns[c].streams[s].live { drive(mut n, c, s) }
+    }
+    open_waiting(mut n, c)
+}
+
+priv fn take_events(mut n: Node, c: u64) {
+    while mux_poll(mut n, c) is .Some(e) {
+        match e {
+            .Opened(id) => on_opened(mut n, c, id)
+            .Readable(id) | .Writable(id) => if slot_of(n, c, id) is .Some(s) { queue_stream(mut n, c, s) }
+            .RemoteClosed(id) => if slot_of(n, c, id) is .Some(s) {
+                n.conns[c].streams[s].io.ended = true
+                queue_stream(mut n, c, s)
+            }
+            .Stopped(id) => if slot_of(n, c, id) is .Some(s) { hush(mut n, c, s) }
+            .Reset(id) => if slot_of(n, c, id) is .Some(s) { lose_stream(mut n, c, s, true) }
+            // go and rust end the session here too.
+            .GoAway(code) => if n.conns[c].ending is .None { start_drain(mut n, c, if code == 0 { .Remote } else { .Aborted }) }
+        }
+    }
+}
+
+priv fn slot_of(n: Node, c: u64, id: u64) -> Option<u64> { n.conns[c].by_id.get_cloned(id) }
+
+priv fn on_opened(mut n: Node, c: u64, id: u64) {
+    if n.conns[c].state is .Open {
+        let _ = add_stream(mut n, c, id, .Listener, inbound_protocols(n), .Drain)
+    } else {
+        mux_reset(mut n, c, id)
+    }
+}
+
+/// Gives a turn to every stream whose time is up.
+priv fn expire_streams(mut n: Node, c: u64) {
+    for s in 0..n.conns[c].streams.len() {
+        if n.conns[c].streams[s].live && n.now >= stream_deadline(n.conns[c].streams[s]) { queue_stream(mut n, c, s) }
+    }
+}
+
+/// Lets one stream do everything it can now.
+priv fn drive(mut n: Node, c: u64, s: u64) needs { SockCalls, Quic } {
+    let id: u64 = n.conns[c].streams[s].id
+    let timed: bool = !n.conns[c].streams[s].agreed || n.conns[c].streams[s].handler is .Drain
+    if timed && n.now >= n.conns[c].streams[s].deadline {
+        n.conns[c].streams[s].why = .TimedOut
+        fail_stream(mut n, c, s)
+        return
+    }
+    if id == 0 { return }
+    let room: u64 = rx_limit(n, c, s).saturating_sub(n.conns[c].streams[s].io.rx.len())
+    if room > 0 && !n.conns[c].streams[s].io.ended {
+        mux_read(mut n, c, s, room)
+        // Reading the last byte makes an event.
+        take_events(mut n, c)
+        if !n.conns[c].streams[s].live { return }
+    }
+    if !n.conns[c].streams[s].agreed { negotiate(mut n, c, s) }
+    if n.conns[c].streams[s].live && n.conns[c].streams[s].agreed {
+        let before: u64 = n.conns[c].streams[s].io.tx.len()
+        handle(mut n, c, s)
+        n.conns[c].grown += n.conns[c].streams[s].io.tx.len().saturating_sub(before)
+    }
+    if n.conns[c].streams[s].live { push_out(mut n, c, s) }
+    slim_stream(mut n, c, s)
+}
+
+/// The most received data kept for a stream. An RPC has to fit in whole.
+priv fn rx_limit(n: Node, c: u64, s: u64) -> u64 {
+    let most: u64 = n.cfg.limits.stream_buffer
+    match n.conns[c].streams[s].handler {
+        .GossipIn => std.num.max(most, n.gossip[0].max_rpc + 10)
+        .Signaling(_) => std.num.max(most, SIGNALING_BUFFER)
+        .KadAsk { .. } | .KadServe { .. } => std.num.max(most, p2p.kad.MAX_MESSAGE + 10)
+        .FetchAsk { most: answer, .. } => std.num.max(most, answer + 10)
+        .MeetAsk { .. } => std.num.max(most, p2p.proto.rendezvous.MAX_MESSAGE + 10)
+        _ => most
+    }
+}
+
+priv fn negotiate(mut n: Node, c: u64, s: u64) {
+    let r: Result<Option<str>, p2p.mss.Error> = if n.conns[c].streams[s].side is .Dialer {
+        try n.conns[c].streams[s].dialer.step(mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx)
+    } else {
+        try n.conns[c].streams[s].listener.step(mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx)
+    }
+    match r {
+        .Err(e) => {
+            if e is .NoMatch { n.conns[c].streams[s].why = .Refused }
+            fail_stream(mut n, c, s)
+        }
+        .Ok(.None) => if n.conns[c].streams[s].io.ended { fail_stream(mut n, c, s) }
+        .Ok(.Some(name)) => agree(mut n, c, s, name)
+    }
+}
+
+/// The protocol is settled: an inbound stream gets its handler, and the application hears of its own.
+priv fn agree(mut n: Node, c: u64, s: u64, name: str) {
+    n.conns[c].streams[s].agreed = true
+    n.conns[c].streams[s].protocol = name.clone()
+    saw_stream(mut n, c, s)
+    n.conns[c].streams[s].deadline = std.u64.MAX
+    let .Some(peer) = n.conns[c].peer.clone() else { return }
+    if n.conns[c].streams[s].side is .Listener {
+        let handler: Option<Handler> = serve(mut n, c, s, name, peer)
+        let .Some(h) = handler else {
+            saw_stream_refused(mut n, c, s)
+            reset_stream(mut n, c, s)
+            return
+        }
+        n.conns[c].streams[s].handler = move h
+        if n.conns[c].streams[s].handler is .GossipIn && has_gossipsub() { gossip_met(mut n, c, peer) }
+    }
+    if n.conns[c].streams[s].handler is .GossipOut && has_gossipsub() { gossip_ready(mut n, c, s, name, peer) }
+    if n.conns[c].streams[s].handler is .App {
+        let side: Side = n.conns[c].streams[s].side
+        n.events.push_back(.StreamOpened { stream: stream_id(n, c, s), peer, protocol: name.clone(), side })
+    }
+}
+
+/// Whether the peer has more streams open for this protocol than it may, the newest included. What each connection needs for itself, such
+/// as the pings that keep it alive, is counted on connection `c`. The rest, which costs more, counts over all connections of the peer.
+priv fn crowded(n: Node, c: u64, name: str, peer: p2p.peer.PeerId) -> bool {
+    let most: u64 = if is_gossip(n, name) {
+        n.gossip[0].links.inbound
+    } else if is_kad(n, name) {
+        n.kad[0].limits.inbound
+    } else if name == p2p.proto.relay.HOP_PROTOCOL {
+        MAX_HOP
+    } else if name == p2p.proto.relay.STOP_PROTOCOL {
+        n.cfg.per_relay
+    } else if (name == SIGNALING_PROTOCOL && is_callable(n)) || (name == RESTART_PROTOCOL && is_restarting(n)) {
+        MAX_CALLS
+    } else if name == p2p.http.PROTOCOL && is_serving(n) {
+        n.http[0].cfg.per_peer
+    } else if name == p2p.proto.rendezvous.PROTOCOL && !n.meeting.is_empty() {
+        MAX_MEET
+    } else if name == n.rules.fetch.name && !n.fetch.is_empty() {
+        n.fetch[0].cfg.per_peer
+    } else if rules_of(n, name) is .Some(r) {
+        return serving(n, c, name) > r.inbound
+    } else {
+        n.cfg.limits.per_protocol
+    }
+    let open: u64 = 0
+    for id in n.connections(peer) { open += serving(n, id.raw & SLOT_MASK, name) }
+    open > most
+}
+
+/// The streams for this protocol that the other side has open on connection `c`
+priv fn serving(n: Node, c: u64, name: str) -> u64 {
+    let open: u64 = 0
+    for st in n.conns[c].streams {
+        if st.live && st.agreed && st.side is .Listener && st.protocol == name { open += 1 }
+    }
+    open
+}
+
+priv fn is_gossip(n: Node, name: str) -> bool { !n.gossip.is_empty() && n.gossip[0].names.contains(name) }
+
+/// The handler for an inbound stream, or `.None` to refuse it.
+priv fn serve(mut n: Node, c: u64, s: u64, name: str, peer: p2p.peer.PeerId) -> Option<Handler> {
+    if crowded(n, c, name, peer) { return .None }
+    if n.conns[c].hidden && name != n.rules.ping.name && name != n.rules.identify.name { return .None }
+    if rules_of(n, name) is .Some(r) && !rules_allow(n, r, c) { return .None }
+    // Those that every node speaks, an application can answer itself.
+    if (name == n.rules.ping.name || name == n.rules.identify.name || name == n.rules.push.name) && n.handled.contains(name) { return .Some(.App) }
+    if name == n.rules.ping.name {
+        mark_small(mut n, c, s)
+        return .Some(.PingServer(p2p.proto.ping.Server.new(n.now, p2p.proto.ping.IDLE_NS)))
+    }
+    if name == n.rules.identify.name {
+        mark_small(mut n, c, s)
+        let remote: p2p.multi.Multiaddr = n.conns[c].addr.clone()
+        let m: p2p.proto.identify.Message = about_us(mut n, remote)
+        return .Some(.IdentifySend(p2p.proto.identify.Sender.start(m, mut n.conns[c].streams[s].io.tx, n.now, n.rules.identify.timeout_ns)))
+    }
+    if name == n.rules.push.name {
+        mark_small(mut n, c, s)
+        return .Some(.IdentifyReceive { reader: identity_reader(n, n.rules.push, peer), push: true })
+    }
+    if name == p2p.proto.perf.PROTOCOL && n.cfg.serve_perf > 0 && has_perf() {
+        return .Some(.PerfServer(p2p.proto.perf.Server.new(n.cfg.serve_perf, n.now, p2p.proto.perf.TIMEOUT_NS)))
+    }
+    if is_kad(n, name) {
+        n.conns[c].streams[s].io.deadline = n.now.saturating_add(n.kad[0].limits.idle_ns)
+        return .Some(.KadServe { judging: .None })
+    }
+    if name == p2p.proto.relay.HOP_PROTOCOL && !n.relay.is_empty() && has_relaying() {
+        if n.conns[c].via is .Some(_) { return .None }
+        return .Some(.HopAsked(p2p.proto.relay.Hop.new(n.relay[0], peer, n.conns[c].addr, n.now)))
+    }
+    if name == p2p.proto.autonat2.REQUEST_PROTOCOL && !n.reach_server.is_empty() && has_autonat() {
+        if n.conns[c].via is .Some(_) { return .None }
+        return .Some(.ReachServe(p2p.proto.autonat2.Serve.new(peer, n.conns[c].addr, n.rng.next_seed(), n.now)))
+    }
+    if name == n.rules.autonat.name && !n.reach_server1.is_empty() && has_autonat() {
+        if n.conns[c].via is .Some(_) { return .None }
+        let m = p2p.proto.autonat1.Serve.new(peer, n.conns[c].addr, n.now)
+        m.max_message = n.rules.autonat.max_message
+        m.hurry(n.now, n.rules.autonat.timeout_ns)
+        return .Some(.ReachServe1(m))
+    }
+    if name == p2p.proto.autonat2.BACK_PROTOCOL && !n.reach.is_empty() {
+        if n.conns[c].via is .Some(_) || n.conns[c].side is .Dialer { return .None }
+        return .Some(.BackIn(p2p.proto.autonat2.BackIn.new(n.conns[c].addr, n.now)))
+    }
+    if name == n.rules.dcutr.name && is_punching(n) {
+        if n.conns[c].via is .None || n.conns[c].side is .Listener || !may_lead(n, c, peer) { return .None }
+        return .Some(punch_follow(n, c, peer))
+    }
+    if name == p2p.proto.relay.STOP_PROTOCOL && !n.held.is_empty() && has_transports() {
+        if n.conns[c].via is .Some(_) || find_held(n, peer) is .None { return .None }
+        return .Some(.StopAsked(p2p.proto.relay.Accept.new(n.now, n.cfg.stream_timeout_ns)))
+    }
+    if name == SIGNALING_PROTOCOL && is_callable(n) {
+        return if has_transports() && may_call(mut n, c, s) { .Some(.Signaling(ConnId { raw: 0 })) } else { .None }
+    }
+    if name == RESTART_PROTOCOL && is_restarting(n) {
+        return if may_restart(mut n, c, s) { .Some(.Signaling(ConnId { raw: 0 })) } else { .None }
+    }
+    if name == p2p.http.PROTOCOL && is_serving(n) { return http_accept(mut n, c, s) }
+    if name == n.rules.fetch.name && !n.fetch.is_empty() {
+        return .Some(.FetchServe(p2p.proto.fetch.Server.new(n.now, n.fetch[0].cfg.timeout_ns)))
+    }
+    if name == p2p.proto.rendezvous.PROTOCOL && !n.meeting.is_empty() && has_rendezvous() {
+        return .Some(.MeetServe(p2p.proto.rendezvous.Serve.new(peer, source_of(n, c), n.now, p2p.proto.rendezvous.IDLE_NS)))
+    }
+    if is_gossip(n, name) { return if gossip_may(n, c) { .Some(.GossipIn) } else { .None } }
+    .Some(.App)
+}
+
+priv fn about_us(mut n: Node, remote: p2p.multi.Multiaddr) -> p2p.proto.identify.Message {
+    let addrs: Vec<p2p.multi.Multiaddr> = n.addresses()
+    if n.record is .None && !addrs.is_empty() {
+        let rec = p2p.peer.PeerRecord { peer: n.me.clone(), seq: n.unix_s, addrs: addrs.clone() }
+        if (try rec.seal(n.cfg.key)) is .Ok(sealed) { n.record = .Some(sealed.to_bytes()) }
+    }
+    let local = p2p.proto.identify.Local {
+        public_key: n.cfg.key.public_key()
+        protocol_version: n.cfg.protocol_version.clone()
+        agent_version: n.cfg.agent_version.clone()
+        listen_addrs: move addrs
+        protocols: inbound_protocols(n)
+        signed_peer_record: n.record.clone()
+    }
+    local.answer(remote)
+}
+
+/// Runs whoever owns the stream, then does what its protocol asks for. Without the code for that, which nothing but a mistake of ours
+/// could bring about, the stream stays with nobody.
+priv fn handle(mut n: Node, c: u64, s: u64) needs { SockCalls, Quic } {
+    let conn: ConnId = conn_id(n, c)
+    let now: u64 = n.now
+    let h: Handler = std.mem.replace(mut n.conns[c].streams[s].handler, .Drain)
+    match move h {
+        .App => {
+            n.conns[c].streams[s].handler = .App
+            tell_app(mut n, c, s)
+            return
+        }
+        .Drain => {
+            n.conns[c].streams[s].io.rx.clear()
+            return
+        }
+        .GossipOut => {
+            // The peer has nothing to say here.
+            n.conns[c].streams[s].handler = .GossipOut
+            n.conns[c].streams[s].io.rx.clear()
+            return
+        }
+        .GossipIn => if has_gossipsub() {
+            n.conns[c].streams[s].handler = .GossipIn
+            gossip_read(mut n, c, s)
+            return
+        }
+        .KadAsk { query, reply } => if has_kad() {
+            n.conns[c].streams[s].handler = .KadAsk { query, reply }
+            kad_ask(mut n, c, s, query, reply)
+            return
+        }
+        .KadServe { judging } => if has_kad() {
+            n.conns[c].streams[s].handler = .KadServe { judging: move judging }
+            kad_serve(mut n, c, s)
+            return
+        }
+        .Tunnel(inner) => if has_transports() {
+            n.conns[c].streams[s].handler = .Tunnel(inner)
+            tunnel(mut n, c, s, inner)
+            return
+        }
+        .Signaling(to) => if has_transports() {
+            n.conns[c].streams[s].handler = .Signaling(to)
+            signal(mut n, c, s, to)
+            return
+        }
+        .Relayed(id) => if has_relaying() {
+            n.conns[c].streams[s].handler = .Relayed(id)
+            pass_on(mut n, c, s, id)
+            return
+        }
+        .Http(id) => if has_http() {
+            n.conns[c].streams[s].handler = .Http(id)
+            http_stream(mut n, c, s, id)
+            return
+        }
+        .RelayDial { m, dial, target } => if has_transports() { relay_dialing(mut n, c, s, move m, dial, move target) }
+        .SlotAsk(m) => if has_transports() { slot_asked(mut n, c, s, move m) }
+        .StopAsked(m) => if has_transports() { stop_asked(mut n, c, s, move m) }
+        .HopAsked(m) => if has_relaying() { hop_asked(mut n, c, s, move m) }
+        .PunchLead(m) => if has_punching() { punch_leading(mut n, c, s, move m) }
+        .PunchFollow(m) => if has_punching() { punch_following(mut n, c, s, move m) }
+        .ReachAsk { m, addr } => if has_autonat() { reach_asked(mut n, c, s, move m, addr) }
+        .BackIn(m) => if has_autonat() { back_came(mut n, c, s, move m) }
+        .ReachServe(m) => if has_autonat() { reach_served(mut n, c, s, move m) }
+        .ReachAsk1(m) => if has_autonat() { reach_asked1(mut n, c, s, move m) }
+        .ReachServe1(m) => if has_autonat() { reach_served1(mut n, c, s, move m) }
+        .BackOut { m, ask } => if has_autonat() { back_sent(mut n, c, s, move m, ask) }
+        .StopAsk { m, hop } => if has_relaying() { target_asked(mut n, c, s, move m, hop) }
+        .FetchAsk { m, most } => fetch_asked(mut n, c, s, move m, most)
+        .FetchServe(m) => fetch_served(mut n, c, s, move m)
+        .MeetAsk { m, errand } => if has_rendezvous() { point_asked(mut n, c, s, move m, errand) }
+        .MeetLeave => if has_rendezvous() { point_left(mut n, c, s) }
+        .MeetServe(m) => if has_rendezvous() { point_served(mut n, c, s, move m) }
+        .PingServer(m) => {
+            run_machine(mut m, mut n.conns[c].streams[s].io, now)
+            n.conns[c].streams[s].handler = .PingServer(move m)
+        }
+        .PingClient(m) => {
+            run_machine(mut m, mut n.conns[c].streams[s].io, now)
+            while m.poll() is .Some(e) {
+                match e {
+                    .Pong(rtt_ns) => n.events.push_back(.Pong { conn, rtt_ns })
+                    .Failed(why) => n.events.push_back(.PingFailed { conn, why })
+                }
+            }
+            if n.conns[c].streams[s].pings > 0 && m.ping(mut n.conns[c].streams[s].io.tx, now) {
+                n.conns[c].streams[s].pings -= 1
+                n.conns[c].streams[s].io.deadline = m.deadline()
+            }
+            n.conns[c].streams[s].handler = .PingClient(move m)
+        }
+        .IdentifySend(m) => {
+            run_machine(mut m, mut n.conns[c].streams[s].io, now)
+            n.conns[c].streams[s].handler = .IdentifySend(move m)
+        }
+        .IdentifyReceive { reader, push } => {
+            run_machine(mut reader, mut n.conns[c].streams[s].io, now)
+            if reader.question() is .Some(q) {
+                let got = SockCalls.check(conn.raw, q.key, q.text, q.signature)
+                if got == 0 {
+                    n.conns[c].streams[s].io.deadline = now
+                } else {
+                    reader.answer(got > 0)
+                    n.conns[c].streams[s].io.next = reader.next()
+                }
+            }
+            while reader.poll() is .Some(e) {
+                match e {
+                    .Received(info) => heard(mut n, c, info, push)
+                    .Failed(why) => n.events.push_back(.IdentifyFailed { conn, why })
+                }
+            }
+            n.conns[c].streams[s].handler = .IdentifyReceive { reader: move reader, push }
+        }
+        .PerfServer(m) => if has_perf() {
+            run_machine(mut m, mut n.conns[c].streams[s].io, now)
+            n.conns[c].streams[s].handler = .PerfServer(move m)
+        }
+        .PerfClient(m) => if has_perf() {
+            run_machine(mut m, mut n.conns[c].streams[s].io, now)
+            let stream: StreamId = stream_id(n, c, s)
+            while m.poll() is .Some(e) {
+                match e {
+                    .Finished(report) => n.events.push_back(.PerfDone { stream, report })
+                    .Failed(why) => n.events.push_back(.PerfFailed { stream, why })
+                }
+            }
+            n.conns[c].streams[s].handler = .PerfClient(move m)
+        }
+    }
+    match n.conns[c].streams[s].io.next {
+        .Open | .Raw => {}
+        .CloseWrite => n.conns[c].streams[s].closing = true
+        .Done => abandon(mut n, c, s)
+        .Reset => reset_stream(mut n, c, s)
+    }
+}
+
+/// Acts on what a peer has said of itself.
+priv fn heard(mut n: Node, c: u64, info: p2p.proto.identify.Info, push: bool) {
+    know_agent(mut n, c, info.agent_version ?? "")
+    if has_transports() { note_end(mut n, c, info) }
+    let before: Option<p2p.proto.identify.Info> = n.conns[c].info.clone()
+    let all: p2p.proto.identify.Info = learn(mut n, c, info, push)
+    if has_transports() && (n.cfg.hole_punching || n.cfg.webrtc || !n.reach.is_empty()) { note_seen(mut n, c, all) }
+    if is_gossiping(n) {
+        gossip_record(mut n, c, all)
+        gossip_identified(mut n, c, all)
+    }
+    kad_identified(mut n, c, all)
+    known_met(mut n, c, all)
+    // A push may have nothing new for a direct connection.
+    if is_punching(n) && (!push || punch_places(n, before) != punch_places(n, .Some(all.clone()))) { start_climb(mut n, c, all) }
+    if n.conns[c].owed { push_to(mut n, c) }
+    n.events.push_back(.Identified { conn: conn_id(n, c), info: all, push })
+}
+
+/// Takes the messages of an identify stream, or of a push, that the application has read by itself.
+pub fn Node.identified(mut n: Node, conn: ConnId, messages: [u8], push: bool) fails { Error } {
+    let .Some(c) = conn_slot(n, conn) else { fail .NotConnected }
+    let .Some(peer) = n.conns[c].peer.clone() else { fail .NotConnected }
+    let reader = identity_reader(n, if push { n.rules.push.clone() } else { n.rules.identify.clone() }, peer)
+    // Nobody would hear the answer to a question here.
+    reader.outside = false
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    rx.push_bytes(messages)
+    reader.receive(mut rx, mut tx, n.now)
+    reader.remote_closed()
+    let .Some(.Received(info)) = reader.poll() else { fail .BadProtocol }
+    heard(mut n, c, info, push)
+}
+
+/// Adds what a peer says to what it said before. A push may hold only what has changed.
+priv fn learn(mut n: Node, c: u64, info: p2p.proto.identify.Info, push: bool) -> p2p.proto.identify.Info {
+    let all: p2p.proto.identify.Info = info.clone()
+    if push && n.conns[c].info is .Some(old) {
+        all = old.clone()
+        all.update(info.clone())
+        if all.listen_addrs != old.listen_addrs { relay_moved(mut n, info.peer) }
+    }
+    // It holds for the peer, whichever connection it came on.
+    let size: u64 = info_bytes(all)
+    for id in n.connections(info.peer) { keep_info(mut n, id.raw & SLOT_MASK, all, size) }
+    keep_info(mut n, c, all, size)
+    all
+}
+
+/// Up to 80 KB that stay as long as the connection, so they count as memory. Whatever is no longer there goes
+/// from the books with the next count.
+priv fn keep_info(mut n: Node, c: u64, info: p2p.proto.identify.Info, size: u64) {
+    let more: u64 = size.saturating_sub(n.conns[c].said)
+    n.conns[c].info = .Some(info.clone())
+    n.conns[c].said = size
+    n.conns[c].used += more
+    n.used += more
+}
+
+/// About what `info` takes, with the copy of its record that is kept for pubsub
+priv fn info_bytes(info: p2p.proto.identify.Info) -> u64 {
+    let sum: u64 = 2 * (info.signed_peer_record ?? []).len() + (info.agent_version ?? "").len() + (info.protocol_version ?? "").len()
+    for a in info.listen_addrs { sum += a.to_bytes().len() + VALUE_BYTES }
+    for p in info.protocols { sum += p.len() + VALUE_BYTES }
+    sum
+}
+
+/// What a string or a list takes besides its contents
+priv const VALUE_BYTES: u64 = 24
+
+/// Schedule an identify push to connected peers, subject to the normal rate limit.
+pub fn Node.identify_push(mut n: Node) {
+    n.changed = true
+    if n.rules.push.settle_ns > 0 { n.push_at = n.now.saturating_add(n.rules.push.settle_ns) }
+}
+
+/// Our protocols or addresses are different now.
+priv fn changed(mut n: Node) {
+    n.record = .None
+    if n.rules.push.auto { n.identify_push() }
+    n.moved = true
+    if !n.mdns.is_empty() { n.mdns[0].stale = true }
+}
+
+/// Tells every peer that we have changed, if we have.
+priv fn push_changes(mut n: Node) {
+    if n.changed && n.now >= n.push_at {
+        n.changed = false
+        n.owing = true
+        n.push_at = n.now.saturating_add(n.rules.push.every_ns)
+        // One that hasn't identified itself yet hears of it afterwards.
+        for c in 0..n.conns.len() { if n.conns[c].state is .Open { n.conns[c].owed = true } }
+    }
+    if !n.owing { return }
+    n.owing = false
+    let room: u64 = n.rules.push.parallel
+    for c in 0..n.conns.len() { if pushes(n, c) { room = room.saturating_sub(1) } }
+    for c in 0..n.conns.len() {
+        if !(n.conns[c].state is .Open) || !n.conns[c].owed || n.conns[c].info is .None { continue }
+        if room == 0 || pushes(n, c) {
+            n.owing = true
+            continue
+        }
+        push_to(mut n, c)
+        if pushes(n, c) { room -= 1 }
+    }
+}
+
+/// Whether a push of ours is on its way on this connection.
+priv fn pushes(n: Node, c: u64) -> bool {
+    n.conns[c].streams.any({ s => s.live && s.side is .Dialer && s.handler is .IdentifySend(_) })
+}
+
+priv fn push_to(mut n: Node, c: u64) {
+    let .Some(info) = n.conns[c].info else { return }
+    n.conns[c].owed = false
+    if n.rules.push.parallel == 0 || !info.protocols.contains(n.rules.push.name) || !rules_allow(n, n.rules.push, c) { return }
+    let remote: p2p.multi.Multiaddr = n.conns[c].addr.clone()
+    let m: p2p.proto.identify.Message = about_us(mut n, remote)
+    let .Some(s) = start_stream(mut n, c, [n.rules.push.name.clone()], .Drain) else { return }
+    n.conns[c].streams[s].small = true
+    n.conns[c].streams[s].handler = .IdentifySend(p2p.proto.identify.Sender.start(m, mut n.conns[c].streams[s].io.tx, n.now, n.rules.push.timeout_ns))
+}
+
+/// go and js allow a thousand streams. A default rust peer drops the connection above 512, so only
+/// those known to be something else get more than the muxer's cautious default.
+priv fn know_agent(mut n: Node, c: u64, agent: str) {
+    for name in ["go-libp2p", "kubo", "js-libp2p", "blood-libp2p"] {
+        if agent.contains(name) { n.conns[c].link.set_peer_streams(1000) }
+    }
+}
+
+priv fn tell_app(mut n: Node, c: u64, s: u64) {
+    let id: StreamId = stream_id(n, c, s)
+    if !n.conns[c].streams[s].io.rx.is_empty() {
+        if !n.conns[c].streams[s].told_readable {
+            n.conns[c].streams[s].told_readable = true
+            n.events.push_back(.Readable(id))
+        }
+    } else if n.conns[c].streams[s].io.ended && !n.conns[c].streams[s].io.told_ended {
+        n.conns[c].streams[s].io.told_ended = true
+        n.events.push_back(.RemoteClosed(id))
+    }
+}
+
+/// Hands queued bytes to the muxer, then finishes our side or the whole stream if it's time.
+priv fn push_out(mut n: Node, c: u64, s: u64) needs { Quic } {
+    let id: u64 = n.conns[c].streams[s].id
+    let waiting: u64 = n.conns[c].streams[s].io.tx.len()
+    if waiting > 0 {
+        if n.conns[c].quic is .None && n.conns[c].link.backlog() >= n.cfg.limits.backlog {
+            queue_stream(mut n, c, s)
+            return
+        }
+        let r: Result<u64, MuxError> = try mux_write(mut n, c, s)
+        let .Ok(sent) = r else {
+            lose_stream(mut n, c, s, false)
+            return
+        }
+        n.conns[c].streams[s].io.tx.consume(sent)
+        n.conns[c].streams[s].sent += sent
+        if sent > 0 { made_room(mut n, c, s) }
+        // Full pieces only: a shorter one means that the peer's window is used up.
+        if sent == n.cfg.limits.stream_buffer && sent < waiting && n.conns[c].quic is .None { queue_stream(mut n, c, s) }
+    }
+    if n.conns[c].streams[s].closing && !n.conns[c].streams[s].closed && n.conns[c].streams[s].io.tx.is_empty() {
+        n.conns[c].streams[s].closed = true
+        mux_close_write(mut n, c, id)
+    }
+    let over: bool = n.conns[c].streams[s].closed && n.conns[c].streams[s].io.ended
+    let heard: bool = n.conns[c].streams[s].handler is .Drain || n.conns[c].streams[s].io.told_ended
+    if over && heard { free_stream(mut n, c, s) }
+}
+
+/// The peer reads no more of a stream, which go says whenever it closes one. What it sent still counts.
+priv fn hush(mut n: Node, c: u64, s: u64) {
+    n.conns[c].streams[s].io.tx.clear()
+    n.conns[c].streams[s].closing = true
+    n.conns[c].streams[s].closed = true
+    // Trying to write tells the application.
+    made_room(mut n, c, s)
+    queue_stream(mut n, c, s)
+}
+
+/// The muxer took some of `tx`: whoever filled it can go on.
+priv fn made_room(mut n: Node, c: u64, s: u64) {
+    if n.conns[c].streams[s].handler is .App {
+        if !n.conns[c].streams[s].blocked { return }
+        n.conns[c].streams[s].blocked = false
+        n.events.push_back(.Writable(stream_id(n, c, s)))
+    } else if n.conns[c].streams[s].agreed && !(n.conns[c].streams[s].handler is .Drain) {
+        // A protocol with much to say stops while `tx` is full.
+        queue_stream(mut n, c, s)
+    }
+}
+
+/// Finishes with a stream in an orderly way: send what is queued, close, drop what still comes.
+priv fn abandon(mut n: Node, c: u64, s: u64) {
+    n.conns[c].streams[s].handler = .Drain
+    n.conns[c].streams[s].closing = true
+    n.conns[c].streams[s].deadline = n.now.saturating_add(CLOSE_NS)
+    // Before the protocol is settled, `rx` holds the peer's answer.
+    if n.conns[c].streams[s].agreed { n.conns[c].streams[s].io.rx.clear() }
+}
+
+/// Negotiation or winding down went wrong or took too long.
+priv fn fail_stream(mut n: Node, c: u64, s: u64) {
+    mux_reset(mut n, c, n.conns[c].streams[s].id)
+    lose_stream(mut n, c, s, false)
+}
+
+priv fn reset_stream(mut n: Node, c: u64, s: u64) {
+    mux_reset(mut n, c, n.conns[c].streams[s].id)
+    free_stream(mut n, c, s)
+}
+
+/// The stream is gone without our doing, or `by_peer` with a reset. Tells whoever was using it.
+priv fn lose_stream(mut n: Node, c: u64, s: u64, by_peer: bool) {
+    let conn: ConnId = conn_id(n, c)
+    let id: StreamId = stream_id(n, c, s)
+    let why: p2p.proto.Error = n.conns[c].streams[s].why
+    let agreed: bool = n.conns[c].streams[s].agreed
+    let waiting: bool = n.conns[c].streams[s].pings > 0 || n.conns[c].streams[s].io.deadline != std.u64.MAX
+    let asked: Option<u64> = .None
+    let http: Option<u64> = .None
+    let going: Option<u64> = .None
+    let other: Option<Handler> = .None
+    // It came after all we had to say had gone out.
+    let heard: bool = by_peer && n.conns[c].streams[s].io.tx.is_empty()
+    let h: Handler = std.mem.replace(mut n.conns[c].streams[s].handler, .Drain)
+    match move h {
+        .App => n.events.push_back(if agreed { .StreamReset(id) } else { .StreamFailed(id) })
+        .PingClient(_) => if waiting { n.events.push_back(.PingFailed { conn, why }) }
+        .PerfClient(_) => n.events.push_back(.PerfFailed { stream: id, why })
+        .IdentifyReceive { push, .. } => if !push { n.events.push_back(.IdentifyFailed { conn, why }) }
+        .KadAsk { query, .. } => asked = .Some(query)
+        .Http(call) => http = .Some(call)
+        .FetchAsk { .. } => n.events.push_back(.FetchFailed { fetch: id, why })
+        .MeetAsk { errand, .. } => going = .Some(errand)
+        .App | .Drain | .PingServer(_) | .IdentifySend(_) | .PerfServer(_) | .GossipOut | .GossipIn | .KadServe { .. } | .FetchServe(_) | .MeetLeave | .MeetServe(_) => {}
+        rest => other = .Some(rest)
+    }
+    free_stream(mut n, c, s)
+    if move other is .Some(rest) {
+        if is_for_reach(rest) {
+            if has_autonat() { reach_stream_lost(mut n, move rest, c, id, heard) }
+        } else if has_transports() { relay_stream_lost(mut n, move rest, c) }
+    }
+    if asked is .Some(query) && has_kad() { kad_lost(mut n, c, query) }
+    if http is .Some(call) && has_http() { http_lost(mut n, call, id) }
+    if going is .Some(errand) && has_rendezvous() { point_lost(mut n, errand, c, agreed || by_peer) }
+}
+
+priv fn free_stream(mut n: Node, c: u64, s: u64) {
+    if !n.conns[c].streams[s].live { return }
+    if is_gossiping(n) { gossip_lost(mut n, c, s) }
+    saw_stream_end(mut n, c, s)
+    let _ = n.conns[c].by_id.remove(n.conns[c].streams[s].id)
+    n.conns[c].streams[s].live = false
+    n.conns[c].streams[s].handler = .Drain
+    n.conns[c].streams[s].io = Io {}
+    n.conns[c].free_streams.push(s)
+    n.conns[c].live -= 1
+    if n.conns[c].live == 0 { n.conns[c].idle_since = n.now }
+}

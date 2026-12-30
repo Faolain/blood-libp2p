@@ -1,0 +1,196 @@
+/// Multiaddr: a network address as a list of protocol components, in text and in binary.
+namespace p2p.multi
+
+/// The longest address read, in bytes. Real ones take under 200, and a dialer goes over an address
+/// many times.
+pub const MAX_ADDR: u64 = 1024
+/// The longest text read. The most any known component takes is 10 characters for each byte.
+const MAX_ADDR_TEXT: u64 = 10 * MAX_ADDR
+
+@derive(Copy, Eq, Show)
+pub enum AddrError {
+    /// Over `MAX_ADDR` bytes, or a text that must be.
+    TooLong
+    /// No components.
+    Empty
+    /// The text does not start with `/`.
+    NoSlash
+    /// The text names a protocol this package does not know.
+    UnknownName
+    /// The bytes hold a protocol code this package does not know.
+    UnknownCode(u64)
+    /// The text ends where the protocol with this code needs a value.
+    MissingValue(u64)
+    /// The value does not fit the protocol with this code.
+    BadValue(u64)
+    /// A code or a length is not a valid varint.
+    BadVarint
+    /// The bytes end inside a component.
+    Truncated
+}
+
+/// One component. `value` is the wire value without its length prefix: big-endian port bytes,
+/// address octets, the multihash of a peer ID, the text of a DNS name.
+@derive(Eq, Ord, Hash, Show)
+pub struct Part {
+    pub code: u64
+    pub value: Vec<u8>
+}
+
+/// A valid address, held in its binary form, which is unique for an address. Only
+/// `decapsulate`, `split_peer` and `split_circuit` can give one with no components (text `/`).
+@derive(Eq, Ord, Hash)
+pub struct Multiaddr {
+    priv raw: Vec<u8>
+}
+
+impl std.Show for Multiaddr {
+    fn show(x: Self, mut s: str) { s.push(x.to_text()) }
+}
+
+/// Reads the text form, of at most `MAX_ADDR` bytes in binary. Trailing slashes are ignored and `/ipfs/` is read as `/p2p/`.
+pub fn Multiaddr.parse(text: str) -> Multiaddr fails { AddrError } {
+    if text.is_empty() { fail .Empty }
+    if text.len() > MAX_ADDR_TEXT { fail .TooLong }
+    if text.byte(0) != '/' { fail .NoSlash }
+    let end: u64 = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { fail .Empty }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    // `at` is always the index of a slash.
+    let at: u64 = 0
+    while at < end {
+        let name_end: u64 = segment_end(text, at + 1, end)
+        let .Some(proto) = proto_named(text[at + 1..name_end]) else { fail .UnknownName }
+        at = name_end
+        put_uvarint(mut out, proto.code)
+        if proto.size == 0 { continue }
+        if at >= end { fail .MissingValue(proto.code) }
+        let from: u64 = at + 1
+        at = segment_end(text, from, end)
+        let .Some(value) = value_of_text(proto.code, text[from..at]) else { fail .BadValue(proto.code) }
+        if !value_ok(proto.code, value) { fail .BadValue(proto.code) }
+        if proto.size == VARIABLE { put_uvarint(mut out, value.len()) }
+        out.push_bytes(value)
+        if out.len() > MAX_ADDR { fail .TooLong }
+    }
+    if out.len() > MAX_ADDR { fail .TooLong }
+    Multiaddr { raw: out.into_vec() }
+}
+
+/// Reads the binary form, which must fill all of `src` and take at most `MAX_ADDR` bytes.
+pub fn Multiaddr.from_bytes(src: [u8]) -> Multiaddr fails { AddrError } {
+    if src.is_empty() { fail .Empty }
+    if src.len() > MAX_ADDR { fail .TooLong }
+    let at: u64 = 0
+    while at < src.len() {
+        let s: Step = next_step(src, at)?
+        if !value_ok(s.code, src[s.from..s.to]) { fail .BadValue(s.code) }
+        at = s.to
+    }
+    Multiaddr { raw: src.to_vec() }
+}
+
+pub fn Multiaddr.to_bytes(a: Multiaddr) -> Vec<u8> { a.raw.clone() }
+
+/// The binary form, borrowed.
+pub fn Multiaddr.view_bytes(a: Multiaddr) -> [u8] { a.raw.view_of() }
+
+/// The canonical text form.
+pub fn Multiaddr.to_text(a: Multiaddr) -> str {
+    if a.raw.is_empty() { return "/" }
+    let out: str = ""
+    for p in a.parts() { out.push(p.to_text()) }
+    out
+}
+
+pub fn Multiaddr.parts(a: Multiaddr) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let at: u64 = 0
+    while at < a.raw.len() {
+        let .Ok(s) = try next_step(a.raw, at) else { break }
+        out.push(Part { code: s.code, value: a.raw.view_of()[s.from..s.to].to_vec() })
+        at = s.to
+    }
+    out
+}
+
+/// Builds an address from components, checking each one. Like `encapsulate`, it may give one longer
+/// than `MAX_ADDR`, which nobody could read back.
+pub fn Multiaddr.from_parts(parts: [Part]) -> Multiaddr fails { AddrError } {
+    if parts.is_empty() { fail .Empty }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in parts { put_part(mut out, p)? }
+    Multiaddr { raw: out.into_vec() }
+}
+
+/// `/name` or `/name/value`.
+pub fn Part.to_text(p: Part) -> str {
+    let .Some(proto) = proto_coded(p.code) else { return "/${p.code}" }
+    if proto.size == 0 { return "/${proto.name}" }
+    "/${proto.name}/${text_of_value(p.code, p.value)}"
+}
+
+/// Where one component lies: its value is `from..to` and the next component starts at `to`.
+@derive(Copy)
+priv struct Step {
+    code: u64
+    from: u64
+    to: u64
+}
+
+priv fn next_step(src: [u8], at: u64) -> Step fails { AddrError } {
+    let head: Uvarint = addr_varint(src, at)?
+    let .Some(proto) = proto_coded(head.value) else { fail .UnknownCode(head.value) }
+    let from: u64 = head.next
+    let size: u64 = proto.size
+    if size == VARIABLE {
+        let n: Uvarint = addr_varint(src, from)?
+        from = n.next
+        size = n.value
+    }
+    if size > src.len() - from { fail .Truncated }
+    Step { code: proto.code, from, to: from + size }
+}
+
+priv fn addr_varint(src: [u8], at: u64) -> Uvarint fails { AddrError } {
+    read_uvarint(src, at) catch {
+        VarintError.Truncated => { fail AddrError.Truncated }
+        VarintError.Overflow | VarintError.NotMinimal => { fail AddrError.BadVarint }
+    }
+}
+
+priv fn put_part(mut out: std.bytes.Bytes, p: Part) fails { AddrError } {
+    let .Some(proto) = proto_coded(p.code) else { fail .UnknownCode(p.code) }
+    if proto.size != VARIABLE && proto.size != p.value.len() { fail .BadValue(p.code) }
+    if !value_ok(p.code, p.value) { fail .BadValue(p.code) }
+    put_uvarint(mut out, p.code)
+    if proto.size == VARIABLE { put_uvarint(mut out, p.value.len()) }
+    out.push_bytes(p.value)
+}
+
+priv fn segment_end(text: str, from: u64, end: u64) -> u64 {
+    let i: u64 = from
+    while i < end && text.byte(i) != '/' { i += 1 }
+    i
+}
+
+/// Wraps bytes already known to be whole, valid components.
+priv fn addr_of_valid(raw: [u8]) -> Multiaddr { Multiaddr { raw: raw.to_vec() } }
+
+/// Where each component of a valid address starts.
+priv fn part_starts(raw: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        out.push(at)
+        let .Ok(s) = try next_step(raw, at) else { break }
+        at = s.to
+    }
+    out
+}
+
+priv fn code_at(raw: [u8], at: u64) -> Option<u64> {
+    let .Ok(v) = try read_uvarint(raw, at) else { return .None }
+    .Some(v.value)
+}

@@ -1,0 +1,389 @@
+/// WebTransport for libp2p (specs/webtransport/README.md): one session over one HTTP/3 connection, whose
+/// first stream carries a Noise handshake that says who both sides are. After that the session's
+/// streams are libp2p's, with no other security or muxer.
+namespace p2p.webtransport
+
+/// Where a listener answers. Dialers add `?type=noise`.
+pub const PATH: str = "/.well-known/libp2p-webtransport"
+
+/// Streams that may wait for the handshake to end
+priv const MAX_EARLY: u64 = 16
+/// Datagrams that may do the same, and the bytes of all of them
+priv const MAX_EARLY_DATAGRAMS: u64 = 16
+priv const MAX_EARLY_BYTES: u64 = 16_384
+/// The longest message of the Noise handshake to take. One with an RSA key of 8192 bits fits.
+priv const MAX_NOISE: u64 = 8192
+/// What an opaque end of a session says to QUIC
+priv const CLOSE_CODE: u64 = p2p.h3.NO_ERROR
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A call out of order, or after the end
+    BadState
+    /// Our own certificate's key is of no use.
+    BadKey
+    /// The server's certificate is no valid one, is valid for over 14 days, or has an RSA key.
+    BadCertificate
+    /// The server's certificate isn't valid now.
+    Expired
+    /// The peer takes no datagrams.
+    NoDatagrams
+}
+
+/// Why a session ended
+@derive(Eq, Show)
+pub enum Reason {
+    /// The peer closed it, with its reasons.
+    Remote { code: u32, reason: str }
+    /// The peer broke the rules of HTTP/3.
+    Http { code: u64, reason: str }
+    /// The server doesn't offer WebTransport.
+    Unsupported
+    /// The server refused the session with this HTTP status, or without one (0).
+    Refused { status: u16 }
+    /// The Noise handshake failed.
+    Noise { error: p2p.noise.Error }
+    /// The stream of the Noise handshake ended too early.
+    Cut
+}
+
+/// What the caller has to do, or to know. `stream` is always the number of a QUIC stream.
+@derive(Eq, Show)
+pub enum Event {
+    /// Write these bytes to the stream, and with `fin` end our side of it.
+    Write { stream: u64, bytes: Vec<u8>, fin: bool }
+    /// Reset the stream in both directions with this code.
+    Reset { stream: u64, code: u64 }
+    /// The stream may be read again: see `want`.
+    Read { stream: u64 }
+    /// The peer has proven who it is, and streams can be opened.
+    Connected { peer: p2p.peer.PeerId, key: p2p.peer.PublicKey }
+    /// The peer opened a stream. From now on it is the caller's. `ended`: the peer's side of it has
+    /// ended already, and there is nothing to read.
+    Opened { stream: u64, ended: bool }
+    /// A datagram of the peer's, after `Connected`
+    Datagram { bytes: Vec<u8> }
+    /// It is over. Close the QUIC connection with this code, an application's one.
+    Closed { code: u64, reason: Reason }
+}
+
+/// What both sides need
+pub struct Config {
+    pub key: p2p.peer.Keypair
+    /// A dialer: fail unless the server is this peer.
+    pub expect: Option<p2p.peer.PeerId>
+    /// A dialer: `Target.certhashes`. A listener: `Certificates.valid`.
+    pub certhashes: Vec<Vec<u8>>
+}
+
+/// What a dialer opens before anything else, in this order: a unidirectional stream for HTTP/3, and two
+/// bidirectional ones, for the request and for the Noise handshake.
+@derive(Copy)
+pub struct Streams { pub control: u64, pub request: u64, pub handshake: u64 }
+
+@derive(Copy, Eq)
+priv enum Phase { Starting, Noise, Open, Over }
+
+/// One session. The caller owns the QUIC connection. It passes on what happens there to the streams that
+/// `owns` names, and does what `poll` says after every call. It also sets the time limit, until
+/// `is_settled`.
+pub struct Session {
+    priv dialer: bool
+    priv http: p2p.h3.Conn
+    priv noise: p2p.noise.Channel
+    priv phase: Phase
+    priv authority: str
+    priv request: u64
+    /// The stream of the Noise handshake, once known, and until it has ended
+    priv shake: Option<u64>
+    priv rx: std.bytes.Bytes
+    /// Streams that the peer opened before the handshake was over, and whether they have ended
+    priv early: Vec<(u64, bool)>
+    /// Its datagrams from before that
+    priv early_datagrams: Vec<Vec<u8>>
+    priv events: std.VecDeque<Event>
+}
+
+/// The client's side. `seed` must be fresh random bytes for every session.
+pub fn Session.dial(move config: Config, streams: Streams, authority: str, seed: [u8; 32]) -> Session {
+    let Config { key, expect, certhashes } = move config
+    let options = p2p.noise.Options { expect_certhashes: certhashes }
+    let noise = p2p.noise.Channel.with_options(.Dialer, p2p.noise.Config { key, expect, muxers: [] }, options, seed)
+    let s = Session.new(true, streams.control, move noise)
+    s.authority = authority.clone()
+    s.request = streams.request
+    s.shake = .Some(streams.handshake)
+    s.pump()
+    s
+}
+
+/// The server's side. `control` is a unidirectional stream that we opened.
+pub fn Session.listen(move config: Config, control: u64, seed: [u8; 32]) -> Session {
+    let Config { key, certhashes, .. } = move config
+    let options = p2p.noise.Options { certhashes }
+    let noise = p2p.noise.Channel.with_options(.Listener, p2p.noise.Config { key, expect: .None, muxers: [] }, options, seed)
+    let s = Session.new(false, control, move noise)
+    s.pump()
+    s
+}
+
+priv fn Session.new(dialer: bool, control: u64, move noise: p2p.noise.Channel) -> Session {
+    Session {
+        dialer, noise, http: p2p.h3.Conn.new(!dialer, control), phase: .Starting, authority: "", request: 0
+        shake: .None, rx: std.bytes.Bytes.new(), early: [], early_datagrams: [], events: std.VecDeque.new<Event>()
+    }
+}
+
+pub fn Session.poll(mut s: Session) -> Option<Event> { s.events.pop_front() }
+
+/// Whether the peer is known, so that streams can be opened
+pub fn Session.is_open(s: Session) -> bool { s.phase == Phase.Open }
+
+/// Whether there is nothing left to wait for. A dialer's session is open as soon as the peer is known, which
+/// can be before the server answers the request. Until then nothing that the server opens is let through,
+/// and it may still refuse.
+pub fn Session.is_settled(s: Session) -> bool { s.is_open() && s.http.is_open() }
+
+// ---- what happens on the streams ----
+
+/// Whether the stream is the session's own business and not (yet) the application's
+pub fn Session.owns(s: Session, stream: u64) -> bool {
+    if s.phase == Phase.Over || s.is_shake(stream) || s.early_at(stream) is .Some(_) || s.http.owns(stream) { return true }
+    // HTTP/3 hears of a dialer's request only once the server's settings are there.
+    s.dialer && s.phase == Phase.Starting && stream == s.request
+}
+
+priv fn Session.is_shake(s: Session, stream: u64) -> bool { s.shake is .Some(k) && k == stream }
+
+priv fn Session.early_at(s: Session, stream: u64) -> Option<u64> { s.early.find_index({ e => e.0 == stream }) }
+
+/// The peer opened a stream. Nothing is known about it yet.
+pub fn Session.opened(mut s: Session, stream: u64) { if s.phase != Phase.Over { s.http.opened(stream) } }
+
+/// How many bytes to read from a stream that the session `owns`, at most
+pub fn Session.want(s: Session, stream: u64) -> u64 {
+    if s.phase == Phase.Over { return 0 }
+    if !s.is_shake(stream) { return s.http.want(stream) }
+    // Nothing may follow the handshake, and what does is thrown away.
+    if s.phase == Phase.Open { return 256 }
+    let have = s.rx.len()
+    if have < 2 { 2 - have } else { 2 + noise_len(s.rx) - have }
+}
+
+priv fn noise_len(rx: std.bytes.Bytes) -> u64 { std.bytes.load_u16_be(rx.view_of(), 0).to_u64() }
+
+/// Takes the next bytes of a stream, no more of them than `want` said.
+pub fn Session.receive(mut s: Session, stream: u64, bytes: [u8]) {
+    if s.phase == Phase.Over { return }
+    if !s.is_shake(stream) {
+        let _ = s.http.receive(stream, bytes)
+        s.pump()
+        return
+    }
+    if s.phase == Phase.Open { return }
+    s.rx.push_bytes(bytes)
+    if s.rx.len() < 2 { return }
+    let len = noise_len(s.rx)
+    if len > MAX_NOISE { s.end(CLOSE_CODE, .Noise { error: .MessageTooLarge }); return }
+    if s.rx.len() - 2 >= len { s.shake_hands(stream) }
+}
+
+/// The peer's side of a stream ended, and all its bytes were received.
+pub fn Session.receive_end(mut s: Session, stream: u64) {
+    if s.phase == Phase.Over { return }
+    if s.is_shake(stream) {
+        if s.phase == Phase.Open { s.shake = .None } else { s.end(CLOSE_CODE, .Cut) }
+        return
+    }
+    if s.early_at(stream) is .Some(i) { s.early[i].1 = true; return }
+    s.http.receive_end(stream)
+    s.pump()
+}
+
+/// The peer reads no more of the stream. go-libp2p says so whenever it closes a stream before our end
+/// of it arrived, so what it sent there still counts.
+pub fn Session.receive_stopped(mut s: Session, stream: u64) {
+    if s.phase == Phase.Over || s.early_at(stream) is .Some(_) { return }
+    if s.is_shake(stream) { s.receive_reset(stream); return }
+    s.http.receive_stopped(stream)
+    s.pump()
+}
+
+/// The peer reset the stream.
+pub fn Session.receive_reset(mut s: Session, stream: u64) {
+    if s.phase == Phase.Over { return }
+    if s.is_shake(stream) {
+        // Some peers drop the stream once they have all they need.
+        if s.phase != Phase.Open { s.end(CLOSE_CODE, .Cut) }
+        return
+    }
+    if s.early_at(stream) is .Some(i) { let _ = s.early.remove(i) ?? return; return }
+    s.http.receive_reset(stream)
+    s.pump()
+}
+
+/// A QUIC DATAGRAM frame came with this payload. libp2p has no use for datagrams, but an application may. One that
+/// overtakes the end of the handshake waits for it, if there is room.
+pub fn Session.receive_datagram(mut s: Session, bytes: [u8]) {
+    if s.phase == Phase.Over { return }
+    s.http.receive_datagram(bytes)
+    s.pump()
+}
+
+priv fn Session.datagram(mut s: Session, move bytes: Vec<u8>) {
+    if s.phase == Phase.Open { s.events.push_back(.Datagram { bytes }); return }
+    let held = bytes.len()
+    for b in s.early_datagrams { held += b.len() }
+    if s.early_datagrams.len() < MAX_EARLY_DATAGRAMS && held <= MAX_EARLY_BYTES { s.early_datagrams.push(move bytes) }
+}
+
+/// The bytes that must come first in a datagram of ours
+pub fn Session.datagram_head(s: Session) -> Vec<u8> fails { Error } {
+    if !s.is_open() { fail .BadState }
+    s.http.datagram_head() catch {
+        p2p.h3.Error.Unsupported => fail Error.NoDatagrams
+        _ => fail Error.BadState
+    }
+}
+
+// ---- our own streams ----
+
+/// The bytes that must come first on a stream that we just opened in the session
+pub fn Session.stream_head(s: Session) -> Vec<u8> fails { Error } {
+    if !s.is_open() { fail .BadState }
+    s.http.stream_head() catch { _ => fail Error.BadState }
+}
+
+/// The stream of the request, on which `close` writes. `.None` before the session stands.
+pub fn Session.request_stream(s: Session) -> Option<u64> { if s.is_open() { .Some(s.request) } else { .None } }
+
+/// Ends the session, with an application's code and a reason of 1024 bytes at most. Close the QUIC
+/// connection once the peer has had the time to read that, or at once if it needn't know. There is nothing
+/// to read unless the session `is_settled`.
+pub fn Session.close(mut s: Session, code: u32, reason: str) {
+    if s.phase == Phase.Over { return }
+    s.http.close(code, reason)
+    s.pump()
+    s.phase = .Over
+    s.noise.close()
+}
+
+// ---- inside ----
+
+priv fn Session.end(mut s: Session, code: u64, move reason: Reason) {
+    if s.phase == Phase.Over { return }
+    s.phase = .Over
+    s.noise.close()
+    s.early.clear()
+    s.early_datagrams.clear()
+    s.events.push_back(.Closed { code, reason })
+}
+
+/// Does what HTTP/3 says, until it's quiet.
+priv fn Session.pump(mut s: Session) {
+    while s.phase != Phase.Over && s.http.poll() is .Some(ev) {
+        match ev {
+            .Write { stream, bytes, fin } => s.events.push_back(.Write { stream, bytes, fin })
+            .Reset { stream, code } => s.events.push_back(.Reset { stream, code })
+            .Read { stream } => s.events.push_back(.Read { stream })
+            .Settings { webtransport } => s.settled(webtransport)
+            .Request { stream, path, .. } => s.asked(stream, path)
+            // A dialer doesn't wait for the answer to start the Noise handshake.
+            .Opened => if !s.dialer { s.phase = .Noise }
+            .Refused { status } => s.end(CLOSE_CODE, .Refused { status })
+            .Stream { stream, ended } => s.joined(stream, ended)
+            .Datagram { bytes } => s.datagram(bytes)
+            .SessionClosed { code, reason } => s.end(CLOSE_CODE, .Remote { code, reason })
+            .Failed { code, reason } => s.end(code, .Http { code, reason })
+        }
+    }
+}
+
+/// The peer's settings are there: a dialer asks for the session, and at once begins the Noise handshake.
+priv fn Session.settled(mut s: Session, webtransport: bool) {
+    // go-libp2p v0.43 doesn't say it as a client. Its request says enough.
+    if !s.dialer { return }
+    if !webtransport { s.end(CLOSE_CODE, .Unsupported); return }
+    let head = try {
+        s.http.connect(s.request, s.authority, "$PATH?type=noise")?
+        s.http.stream_head()?
+    } catch {
+        // An authority with line breaks in it, from a broken address, counts as well.
+        p2p.h3.Error.BadState | p2p.h3.Error.Unsupported | p2p.h3.Error.BadTarget => { s.end(CLOSE_CODE, .Unsupported); return }
+    }
+    let tx = std.bytes.Bytes.from_vec(head)
+    s.noise.start(mut tx) catch { error => { s.end(CLOSE_CODE, .Noise { error }); return } }
+    s.phase = .Noise
+    // The request goes out first: `connect` left it in the queue of HTTP/3.
+    s.pump()
+    if s.shake is .Some(stream) { s.events.push_back(.Write { stream, bytes: tx.into_vec(), fin: false }) }
+}
+
+/// A client asks for a session.
+priv fn Session.asked(mut s: Session, stream: u64, path: str) {
+    let status = path_status(path)
+    if status != 200 {
+        // HTTP/3 has just told us of the request, so it takes the answer.
+        s.http.refuse(stream, status) catch {
+            p2p.h3.Error.BadState | p2p.h3.Error.Unsupported | p2p.h3.Error.BadTarget => s.end(CLOSE_CODE, .Unsupported)
+        }
+        return
+    }
+    let tx = std.bytes.Bytes.new()
+    s.noise.start(mut tx) catch { error => { s.end(CLOSE_CODE, .Noise { error }); return } }
+    s.request = stream
+    s.http.accept(stream) catch {
+        p2p.h3.Error.BadState | p2p.h3.Error.Unsupported | p2p.h3.Error.BadTarget => s.end(CLOSE_CODE, .Unsupported)
+    }
+}
+
+/// The HTTP status for a request to `path`, whose query must say `type=noise`, once
+priv fn path_status(path: str) -> u16 {
+    let parts = path.split("?")
+    if parts[0] != PATH { return 404 }
+    if parts.len() != 2 { return 400 }
+    let types: u64 = 0
+    for pair in parts[1].split("&") {
+        if !pair.starts_with("type=") { continue }
+        if pair != "type=noise" { return 400 }
+        types += 1
+    }
+    if types == 1 { 200 } else { 400 }
+}
+
+/// The peer opened a stream in the session. A client's first one is for the handshake.
+priv fn Session.joined(mut s: Session, stream: u64, ended: bool) {
+    if s.phase == Phase.Open { s.events.push_back(.Opened { stream, ended }); return }
+    if s.shake is .None {
+        if ended { s.end(CLOSE_CODE, .Cut); return }
+        s.shake = .Some(stream)
+        s.events.push_back(.Read { stream })
+        return
+    }
+    if s.early.len() >= MAX_EARLY {
+        s.events.push_back(.Reset { stream, code: p2p.h3.WT_STREAM_REJECTED })
+        return
+    }
+    s.early.push((stream, ended))
+}
+
+/// A whole message of the Noise handshake has come.
+priv fn Session.shake_hands(mut s: Session, stream: u64) {
+    let tx = std.bytes.Bytes.new()
+    let done = s.noise.handshake(mut s.rx, mut tx) catch { error => { s.end(CLOSE_CODE, .Noise { error }); return } }
+    if tx.len() > 0 || done { s.events.push_back(.Write { stream, bytes: tx.into_vec(), fin: done }) }
+    if !done { return }
+    let (peer, key) = (s.noise.remote_peer(), s.noise.remote_key())
+    let (.Some(id), .Some(public)) = (peer, key) else { s.end(CLOSE_CODE, .Noise { error: .BadIdentity }); return }
+    s.phase = .Open
+    s.events.push_back(.Connected { peer: id, key: public })
+    let early = std.mem.take(mut s.early)
+    for (id, ended) in early { s.events.push_back(.Opened { stream: id, ended }) }
+    for bytes in std.mem.take(mut s.early_datagrams) { s.events.push_back(.Datagram { bytes: bytes.clone() }) }
+}
+
+/// The code to reset one of the session's streams with, for an application's `code`
+pub fn wire_code(code: u64) -> u64 { p2p.h3.wire_code(std.num.min(code, 0xffff_ffff).to_u32()) }
+
+/// The application's code in a reset of one of the session's streams, or 0 if it was no application's
+pub fn app_code(wire: u64) -> u64 { if p2p.h3.app_code(wire) is .Some(code) { code.to_u64() } else { 0 } }

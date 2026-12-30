@@ -1,0 +1,100 @@
+/// Pre-shared keys for private networks.
+namespace p2p.pnet
+
+@derive(Copy, Eq, Show)
+pub enum KeyError {
+    /// Fewer than the two header lines and a key.
+    BadFile
+    /// The first line isn't `/key/swarm/psk/1.0.0/`.
+    BadType
+    /// The second line isn't `/base16/`, `/base64/` or `/bin/`.
+    BadEncoding
+    /// The key isn't valid in its encoding, or isn't exactly 32 bytes.
+    BadKey
+}
+
+/// A 32-byte pre-shared key. It has no `Show`, so it can't be printed by accident: log
+/// `fingerprint()` instead.
+pub struct Psk {
+    priv key: [u8; 32]
+}
+
+pub fn Psk.new(key: [u8; 32]) -> Psk { Psk { key } }
+
+/// Splits off the line at `at` and moves `at` past it. Like go-libp2p, drops every trailing CR.
+priv fn header(file: [u8], mut at: u64) -> (u64, u64) fails { KeyError } {
+    let start = at
+    let end = file.find_byte(start, file.len(), '\n')
+    if end == file.len() { fail .BadFile }
+    at = end + 1
+    while end > start && file[end - 1] == '\r' { end -= 1 }
+    (start, end)
+}
+
+/// Reads a `swarm.key` file. Lines after a base16 or base64 key are ignored, as in go-libp2p and
+/// rust-libp2p; a `/bin/` key may be followed only by line endings.
+pub fn Psk.parse(file: [u8]) -> Psk fails { KeyError } {
+    let at: u64 = 0
+    let kind = header(file, mut at)?
+    if !file[kind.0..kind.1].eq("/key/swarm/psk/1.0.0/") { fail .BadType }
+    let line = header(file, mut at)?
+    let encoding = file[line.0..line.1]
+    let psk = Psk { key: [0; 32] }
+    if encoding.eq("/bin/") {
+        if file.len() - at < 32 { fail .BadKey }
+        for i in at + 32..file.len() {
+            if file[i] != '\n' && file[i] != '\r' { fail .BadKey }
+        }
+        let _ = std.slice.copy_bytes(mut psk.key, file[at..at + 32])
+        return psk
+    }
+    let end = file.find_byte(at, file.len(), '\n')
+    while end > at && (file[end - 1] == '\r' || file[end - 1] == ' ' || file[end - 1] == '\t') { end -= 1 }
+    let text = file[at..end]
+    if encoding.eq("/base16/") {
+        if text.len() != 64 { fail .BadKey }
+        for i in 0..32 {
+            let high = std.enc.hex_nibble(text[2 * i]) ?? 255
+            let low = std.enc.hex_nibble(text[2 * i + 1]) ?? 255
+            if high > 15 || low > 15 { fail .BadKey }
+            psk.key[i] = (high << 4) | low
+        }
+        return psk
+    }
+    if encoding.eq("/base64/") {
+        // 32 bytes are always 43 digits and one `=`.
+        if text.len() != 44 { fail .BadKey }
+        let n = std.enc.base64_decode_into(text, .Standard, mut psk.key) catch {
+            std.Malformed { .. } => fail KeyError.BadKey
+        }
+        if n != 32 { fail .BadKey }
+        return psk
+    }
+    fail .BadEncoding
+}
+
+/// The key file go-libp2p and rust-libp2p read. It holds the secret in the clear.
+pub fn Psk.to_key_file(p: Psk) -> str {
+    let digits = std.enc.hex_str(p.key)
+    "/key/swarm/psk/1.0.0/\n/base16/\n$digits\n"
+}
+
+/// The same 32 hex digits that go-libp2p and rust-libp2p print, for checking that two nodes share
+/// a key without showing it.
+pub fn Psk.fingerprint(p: Psk) -> str {
+    let zeros: [u8; 64] = [0; 64]
+    let stream = Stream.salsa20(p.key, b"finprint")
+    defer stream.wipe()
+    let block = std.bytes.Bytes.with_capacity(64)
+    stream.apply(zeros, mut block)
+    let out: [u8; 16] = [0; 16]
+    std.crypto.shake128_into(block, mut out)
+    block.zeroize()
+    std.enc.hex_str(out)
+}
+
+/// Compares in constant time.
+pub fn Psk.equals(a: Psk, b: Psk) -> bool { std.crypto.ct_eq(a.key, b.key) }
+
+/// Overwrites the key with zeros, which is itself a usable key: drop the value afterwards.
+pub fn Psk.wipe(mut p: Psk) { std.mem.volatile_zero(mut p.key) }

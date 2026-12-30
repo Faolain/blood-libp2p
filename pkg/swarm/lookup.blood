@@ -1,0 +1,282 @@
+/// Names in addresses. A dial that comes to one starts a `Lookup`, which asks a DNS server over UDP
+/// without holding up the reactor, and adds the addresses it finds to the dial's queue.
+namespace p2p.swarm
+
+/// How long to wait for a reply before asking again, and for the other half of an answer once one
+/// address family is there (RFC 8305).
+priv const DNS_TRY_NS: u64 = 2_000_000_000
+priv const DNS_REST_NS: u64 = 50_000_000
+/// How often each server is asked, and how many are.
+priv const DNS_ROUNDS: u64 = 2
+priv const DNS_SERVERS: u64 = 3
+/// How deep a `/dnsaddr` may lead to others, and the most names looked up in one dial.
+priv const DNS_DEPTH: u64 = 4
+priv const DNS_NAMES: u64 = 32
+
+/// One address of a dial.
+priv struct Target {
+    /// Without the peer ID
+    addr: p2p.multi.Multiaddr
+    expect: Option<p2p.peer.PeerId>
+    /// What to ask a WebSocket server for, which takes the name that was dialed.
+    web: Option<p2p.ws.Config>
+    /// The name on the certificate, if there is TLS below the WebSocket
+    secure: Option<str>
+    /// How many `/dnsaddr` led here.
+    depth: u64
+    /// The dial whose names it counts against, or 0 for the one it is in.
+    root: u64
+    /// It may only lead to the public internet.
+    public: bool
+}
+
+priv fn target_of(addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, from: Named) -> Target {
+    Target { addr: addr.split_peer().0.clone(), expect: expect.clone(), web: p2p.ws.Config.for_addr(addr), secure: wss_name(addr), depth: from.depth, root: from.root, public: from.public }
+}
+
+/// One question, on a socket of its own so that its port is hard to guess.
+@derive(Copy)
+priv struct Ask { kind: u16, id: u16, fd: i32 }
+
+priv struct Lookup {
+    id: u64
+    /// 0 for one of `autotls.blood`, which has no target
+    dial: u64
+    target: Target
+    /// In the form of a DNS message
+    name: Vec<u8>
+    /// Kinds without an answer yet
+    left: Vec<u16>
+    asks: Vec<Ask>
+    ips: Vec<std.sys.IpAddr>
+    texts: Vec<Vec<u8>>
+    /// Rounds over all servers together
+    tries: u64
+    due: u64
+}
+
+/// Starts on a target whose address begins with a name. Answers why if that fails at once.
+priv fn start_lookup(mut n: Node, dial: u64, t: Target, name: str, which: p2p.multi.DnsKind) -> Option<Reason> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    // Once the dial that a relay was for is over, nobody needs its name.
+    let .Some(d) = find_dial(n, if t.root == 0 { dial } else { t.root }) else { return .Some(.Unresolved) }
+    let texts: bool = which is .Addr
+    let full: str = if texts { "_dnsaddr.$name" } else { name.clone() }
+    let .Some(raw) = dns_name(full) else { return .Some(.Unresolved) }
+    if t.depth > DNS_DEPTH || n.dials[d].names >= DNS_NAMES { return .Some(.Unresolved) }
+    n.dials[d].names += 1
+    let left: Vec<u16> = match which {
+        .Any => [DNS_AAAA, DNS_A]
+        .V4 => [DNS_A]
+        .V6 => [DNS_AAAA]
+        .Addr => [DNS_TXT]
+    }
+    let l: Lookup = Lookup { id: next_id(mut n), dial, target: t.clone(), name: raw, left, asks: [], ips: [], texts: [], tries: 0, due: n.now }
+    if begin_lookup(mut n, move l) { .None } else { .Some(.Unresolved) }
+}
+
+/// Asks, or knows the answer. False if there is nobody to ask.
+priv fn begin_lookup(mut n: Node, move l: Lookup) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return false }
+    if !l.left.contains(DNS_TXT) && is_localhost(l.name) {
+        // RFC 6761: never a question for a server.
+        for kind in l.left {
+            l.ips.push(if kind == DNS_A { .V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])) } else { .V6(std.sys.Ipv6Addr.LOCALHOST) })
+        }
+        finish_lookup(mut n, l)
+        return true
+    }
+    if n.cfg.dns_servers.is_empty() { return false }
+    n.lookups.push(move l)
+    let i: u64 = n.lookups.len() - 1
+    ask(mut n, i)
+    true
+}
+
+/// `localhost` and every name under it, in the form of a DNS message.
+priv fn is_localhost(name: [u8]) -> bool {
+    let own: Vec<u8> = dns_name("localhost") ?? []
+    name.len() >= own.len() && std.bytes.eq(name[name.len() - own.len()..], own)
+}
+
+/// Puts what is still open to the next server, from fresh ports and with fresh IDs.
+priv fn ask(mut n: Node, i: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    hang_up(mut n, i)
+    let servers: u64 = std.num.min(n.cfg.dns_servers.len(), DNS_SERVERS)
+    let to: std.sys.SocketAddr = n.cfg.dns_servers[n.lookups[i].tries % servers]
+    n.lookups[i].tries += 1
+    n.lookups[i].due = n.now.saturating_add(DNS_TRY_NS)
+    let kinds: Vec<u16> = n.lookups[i].left.clone()
+    for k in 0..kinds.len() {
+        let .Some(dice) = fresh_seed() else { continue }
+        let id: u16 = (dice[0].to_u16() << 8) | dice[1].to_u16()
+        let fd: i32 = random_port(wildcard(to), dice)
+        if fd < 0 { continue }
+        let tag: std.sys.Token = token(TOKEN_DNS, n.lookups[i].id * 2 + k)
+        if (try std.sys.Poll.register(mut n.poller, fd, tag, std.sys.Interest.of(.Readable))).is_err() {
+            sock_close(fd)
+            continue
+        }
+        // One that can't be sent now is sent again when its time is up.
+        let _ = sock_send_to(fd, to, dns_query(id, n.lookups[i].name, kinds[k]))
+        n.lookups[i].asks.push(Ask { kind: kinds[k], id, fd })
+    }
+}
+
+/// A UDP socket on a port of our own choosing, since some systems hand them out in order.
+priv fn random_port(any: std.sys.SocketAddr, dice: [u8; 32]) -> i32 needs { std.sys.Net, SockCalls } {
+    for i in 1..8 {
+        let port: u16 = ((dice[2 * i].to_u16() << 8) | dice[2 * i + 1].to_u16()) | 0x4000
+        if (try sock_udp(any.with_port(port))) is .Ok(fd) { return fd }
+    }
+    sock_udp(any) ?? -1
+}
+
+priv fn hang_up(mut n: Node, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..n.lookups[i].asks.len() { hush_ask(mut n, i, k) }
+    n.lookups[i].asks = []
+}
+
+priv fn hush_ask(mut n: Node, i: u64, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd: i32 = n.lookups[i].asks[k].fd
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut n.poller, fd) ?? ()
+    sock_close(fd)
+    n.lookups[i].asks[k].fd = -1
+}
+
+/// A socket of lookup `raw / 2` has something to read.
+priv fn on_dns(mut n: Node, raw: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !has_sockets() { return }
+    let i: u64 = 0
+    while i < n.lookups.len() && n.lookups[i].id != raw / 2 { i += 1 }
+    if i >= n.lookups.len() { return }
+    let servers: u64 = std.num.min(n.cfg.dns_servers.len(), DNS_SERVERS)
+    let from: std.sys.SocketAddr = n.cfg.dns_servers[(n.lookups[i].tries - 1) % servers]
+    let failed: bool = false
+    for k in 0..n.lookups[i].asks.len() {
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..16 {
+            if n.lookups[i].asks[k].fd < 0 { break }
+            into.clear()
+            let .Some(info) = sock_recv_from(n.lookups[i].asks[k].fd, mut into, DNS_MAX_REPLY) else { break }
+            if info.addr.port() != from.port() || plain_ip(info.addr.ip()) != plain_ip(from.ip()) { continue }
+            let kind: u16 = n.lookups[i].asks[k].kind
+            match dns_read(into.view_of(), n.lookups[i].asks[k].id, n.lookups[i].name, kind) {
+                .Foreign => {}
+                .Failed => {
+                    failed = true
+                    hush_ask(mut n, i, k)
+                }
+                .Found { ips, texts } => {
+                    hush_ask(mut n, i, k)
+                    n.lookups[i].left = [x for x in n.lookups[i].left if x != kind]
+                    for ip in ips { n.lookups[i].ips.push(ip) }
+                    for t in texts { n.lookups[i].texts.push(t.clone()) }
+                }
+            }
+        }
+    }
+    if n.lookups[i].left.is_empty() {
+        n.lookups[i].due = n.now
+    } else if !n.lookups[i].ips.is_empty() {
+        n.lookups[i].due = std.num.min(n.lookups[i].due, n.now.saturating_add(DNS_REST_NS))
+    } else if failed {
+        // Straight on to the next server
+        n.lookups[i].due = n.now
+    }
+}
+
+/// Finishes lookups that have their answers, and asks again where the time is up.
+priv fn run_lookups(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    let most: u64 = std.num.min(n.cfg.dns_servers.len(), DNS_SERVERS) * DNS_ROUNDS
+    let i: u64 = 0
+    while i < n.lookups.len() {
+        if n.now < n.lookups[i].due {
+            i += 1
+            continue
+        }
+        let done: bool = n.lookups[i].left.is_empty() || !n.lookups[i].ips.is_empty()
+        if !done && n.lookups[i].tries < most {
+            ask(mut n, i)
+            i += 1
+            continue
+        }
+        hang_up(mut n, i)
+        let .Ok(l) = try n.lookups.remove(i) else { return }
+        finish_lookup(mut n, l)
+    }
+}
+
+/// Adds what was found to the dial, IPv6 first.
+priv fn finish_lookup(mut n: Node, l: Lookup) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if l.dial == 0 { return name_found(mut n, l) }
+    let .Some(d) = find_dial(n, l.dial) else { return }
+    let found: Vec<Target> = if l.texts.is_empty() { with_ips(l) } else { with_texts(l) }
+    let room: u64 = MAX_DIAL_ADDRS.saturating_sub(n.dials[d].queue.len())
+    let count: u64 = std.num.min(found.len(), room)
+    for k in 0..count { queue_up(mut n.dials[d], found[k].clone()) }
+    if count == 0 { n.dials[d].failures.push(AddrFailure { addr: l.target.addr.clone(), why: .Unresolved }) }
+    n.dials[d].running -= 1
+    n.dials[d].next_at = n.now
+}
+
+priv fn with_ips(l: Lookup) -> Vec<Target> {
+    let out: Vec<Target> = []
+    let rest: Vec<p2p.multi.Part> = after_name(l.target.addr)
+    for six in [true, false] {
+        for ip in l.ips {
+            if (ip is .V6(_)) != six { continue }
+            let addr: p2p.multi.Multiaddr = p2p.multi.Multiaddr.from_ip(ip)
+            if (try p2p.multi.Multiaddr.from_parts(rest)) is .Ok(tail) { addr = addr.encapsulate(tail) }
+            out.push(Target { addr, expect: l.target.expect.clone(), web: l.target.web.clone(), secure: l.target.secure.clone(), depth: l.target.depth, root: l.target.root, public: l.target.public })
+        }
+    }
+    out
+}
+
+/// The addresses of a `/dnsaddr` that end in whatever followed the name, and lead to the peer we
+/// want if there is one.
+priv fn with_texts(l: Lookup) -> Vec<Target> {
+    let out: Vec<Target> = []
+    let rest: Vec<p2p.multi.Part> = after_name(l.target.addr)
+    for t in l.texts {
+        let .Ok(text) = try std.text.from_utf8(t) else { continue }
+        let .Ok(entry) = try text.strip_prefix("dnsaddr=") else { continue }
+        let .Ok(addr) = try p2p.multi.Multiaddr.parse(entry) else { continue }
+        let expect: Option<p2p.peer.PeerId> = l.target.expect.clone()
+        if addr.peer_id_bytes() is .Some(raw) {
+            let .Ok(peer) = try p2p.peer.PeerId.from_bytes(raw) else { continue }
+            if expect is .Some(want) && want != peer { continue }
+            expect = .Some(peer)
+        }
+        if ends_with(addr.split_peer().0.parts(), rest) { out.push(target_of(addr, expect, Named { public: l.target.public, depth: l.target.depth + 1, root: l.target.root })) }
+    }
+    out
+}
+
+priv fn after_name(addr: p2p.multi.Multiaddr) -> Vec<p2p.multi.Part> {
+    let parts: Vec<p2p.multi.Part> = addr.parts()
+    [parts[i].clone() for i in 1..parts.len()]
+}
+
+priv fn ends_with(parts: Vec<p2p.multi.Part>, tail: Vec<p2p.multi.Part>) -> bool {
+    if tail.len() > parts.len() { return false }
+    let from: u64 = parts.len() - tail.len()
+    for i in 0..tail.len() {
+        if parts[from + i].code != tail[i].code || parts[from + i].value != tail[i].value { return false }
+    }
+    true
+}
+
+priv fn stop_lookups(mut n: Node, dial: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < n.lookups.len() {
+        if n.lookups[i].dial != dial {
+            i += 1
+            continue
+        }
+        hang_up(mut n, i)
+        if (try n.lookups.remove(i)).is_err() { return }
+    }
+}

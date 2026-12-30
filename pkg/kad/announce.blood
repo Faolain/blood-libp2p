@@ -1,0 +1,577 @@
+/// Announcing many keys: that this node provides them, now and then again in every `provide_interval_ns`.
+///
+/// `start_provide` searches once for each key. Here, what one search finds also serves the keys near its target
+/// (`known.blood`), so that a node with many keys needs a search for about every twelve peers of the network, and never
+/// more than one for each key. All keys for a peer go to it together, a hundred on one stream.
+///
+/// The interval goes by the wall clock. A key's place in the key space says when it is its turn, seen from this node's ID,
+/// so that neighbouring keys come together, the work spreads over the interval, and nodes don't all do the same at
+/// the same time. Whatever couldn't be done in its turn waits until it can.
+namespace p2p.kad
+
+/// Whether this program can announce keys. Always, but in a browser: no page does it with the code in here, so web/link leaves that out
+/// and has this say no.
+@inline(never)
+priv fn has_announcing() -> bool { true.black_box() }
+
+@derive(Copy)
+pub struct AnnounceLimits {
+    /// Keys, each of which takes about 200 bytes here
+    pub keys: u64 = 1_000_000
+    /// Searches at once. Together with the application's they never fill more than half of `max_queries`.
+    pub searches: u64 = 8
+    /// Peers that are told at once
+    pub peers: u64 = 64
+}
+
+/// What has become of the keys to announce
+@derive(Copy, Eq, Show)
+pub struct Announcing {
+    pub keys: u64 = 0
+    /// Keys whose nearest peers are still to be found, and those that are being told to them
+    pub waiting: u64 = 0
+    pub under_way: u64 = 0
+    /// Keys that have been announced since the start, each time counted
+    pub told: u64 = 0
+}
+
+/// A key to announce, for whoever saves them
+@derive(Eq, Show)
+pub struct Announcement {
+    pub key: Vec<u8>
+    /// When its nearest peers were last told, or 0
+    pub told_unix_s: u64 = 0
+}
+
+/// A key on its way to its nearest peers
+priv struct Flight {
+    at: Spot
+    key: Vec<u8>
+    /// The places of all peers it was meant for, how many of them haven't been heard of yet, and how many have been told
+    to: Vec<u64> = []
+    open: u64 = 0
+    told: u64 = 0
+    /// One of them failed, and who should have it instead isn't certain.
+    again: bool = false
+}
+
+@derive(Copy)
+priv struct Search {
+    query: u64
+    target: Spot
+    /// How many peers it is to find: `k`, and one more for each that is of no use to us
+    want: u64
+}
+
+/// Keys for one peer on one stream
+priv struct Sending {
+    query: u64
+    to: Spot
+    peer: p2p.peer.PeerId
+    flights: Vec<u64>
+    until_ns: u64
+}
+
+priv struct Announcer {
+    limits: AnnounceLimits
+    keys: std.BTreeMap<Spot, Announcement> = std.BTreeMap.new()
+    waiting: std.BTreeSet<Spot> = std.BTreeSet.new()
+    /// Where the next search looks for work
+    next: u64 = 0
+    known: Known = Known {}
+    /// When to look for what is out of date in it
+    sweep_ns: u64 = 0
+    /// Peers that couldn't be told, and until when they aren't tried again
+    failed: Vec<(Spot, u64)> = []
+    searches: Vec<Search> = []
+    /// How far the `k`-th nearest peer is from a key, on average, or 0
+    reach: u64 = 0
+    flights: Vec<Flight> = []
+    free: Vec<u64> = []
+    /// Peers with a parcel, in the order in which they got it
+    ready: std.VecDeque<Spot> = std.VecDeque.new()
+    sending: Vec<Sending> = []
+    /// Everything in front of this place has had its turn in this round of the clock.
+    round: u64 = 0
+    place: u64 = 0
+    pause_ns: u64 = 0
+    paused_until: u64 = 0
+    /// How many peers the table had at the beginning of the pause
+    paused_at: u64 = 0
+    told: u64 = 0
+    /// What `told` was when `Announced` was last reported
+    reported: u64 = 0
+    /// Something has happened that `announce_step` hasn't seen yet.
+    awake: bool = false
+    due_ns: u64 = std.u64.MAX
+}
+
+/// Keys that one stream takes. A peer that refuses one costs us the rest of its stream.
+priv const PARCEL: u64 = 100
+/// Keys on their way at once
+priv const MAX_FLIGHTS: u64 = 4096
+/// How long the peers and the space that a search has found count as known
+priv const KNOWN_NS: u64 = 600_000_000_000
+priv const SWEEP_NS: u64 = 60_000_000_000
+priv const SEND_NS: u64 = 30_000_000_000
+/// The first pause after nothing worked, and the longest
+priv const PAUSE_NS: u64 = 10_000_000_000
+priv const MAX_PAUSE_NS: u64 = 300_000_000_000
+priv const MAX_FAILED: u64 = 4096
+
+/// Announces these keys, content multihashes, until `stop_announcing`. Those that it has already it leaves as they are.
+/// Reports `Announced` when none are waiting any more, and `announcing` tells how far it is. For a key that has to be found
+/// at once, `start_provide` is as fast and says which peers have it. Gives how many keys are new, or fails and takes none.
+pub fn Dht.announce(mut d: Dht, keys: [Vec<u8>]) -> u64 fails { StartError } {
+    let fresh: Vec<Announcement> = [Announcement { key: k.clone() } for k in keys]
+    d.resume_announcing(fresh)?
+}
+
+/// Goes on with the keys that `announcements` gave in an earlier run. Only those that have missed their turn are announced
+/// at once.
+pub fn Dht.resume_announcing(mut d: Dht, saved: [Announcement]) -> u64 fails { StartError } {
+    let fresh = new_ones(d, saved)?
+    if d.announcer.keys.is_empty() {
+        let (round, place) = turn_of(d, unix_ns(d))
+        d.announcer.round = round
+        d.announcer.place = place
+    }
+    let count = fresh.len()
+    while fresh.pop_first() is .Some(x) {
+        if x.1.told_unix_s == 0 || missed_turn(d, x.0.a, x.1.told_unix_s) { let _ = d.announcer.waiting.insert(x.0) }
+        note_announced(mut d.store, x.1.key, x.1.told_unix_s)
+        d.announcer.keys.insert(x.0, x.1)
+    }
+    d.announcer.awake = true
+    count
+}
+
+/// Fails if `resume_announcing` would, and does nothing.
+pub fn Dht.may_resume(d: Dht, saved: [Announcement]) fails { StartError } { let _ = new_ones(d, saved)? }
+
+/// Those that aren't announced yet
+priv fn new_ones(d: Dht, saved: [Announcement]) -> std.BTreeMap<Spot, Announcement> fails { StartError } {
+    let fresh: std.BTreeMap<Spot, Announcement> = std.BTreeMap.new()
+    for s in saved {
+        if s.key.is_empty() || s.key.len() > MAX_PROVIDER_KEY { fail .BadKey }
+        let at = spot_of(d.store, s.key)
+        if !d.announcer.keys.contains(at) { fresh.insert(at, s.clone()) }
+    }
+    if d.announcer.keys.len() + fresh.len() > d.announcer.limits.keys { fail .StoreFull }
+    fresh
+}
+
+/// Stops announcing these keys. What other peers have of them expires by itself.
+pub fn Dht.stop_announcing(mut d: Dht, keys: [Vec<u8>]) {
+    for k in keys {
+        let at = spot_of(d.store, k)
+        if d.announcer.keys.remove(at) is .Some(_) { note_announced(mut d.store, k, STOPPED) }
+        let _ = d.announcer.waiting.remove(at)
+    }
+    d.announcer.awake = true
+}
+
+pub fn Dht.announcing(d: Dht) -> Announcing {
+    Announcing { keys: d.announcer.keys.len(), waiting: d.announcer.waiting.len(), under_way: in_flight(d.announcer), told: d.announcer.told }
+}
+
+/// All keys, and when each was last announced. This is all that has to be saved for a restart, and [[Dht.changes]] has it as well.
+pub fn Dht.announcements(d: Dht) -> Vec<Announcement> { [x.1.clone() for x in d.announcer.keys.entries_cloned()] }
+
+priv fn in_flight(a: Announcer) -> u64 { a.flights.len() - a.free.len() }
+
+priv fn unix_ns(d: Dht) -> u64 { d.start_unix_s.saturating_mul(SECOND).saturating_add(d.now_ns.saturating_sub(d.start_ns)) }
+
+/// Which places have their turn at a time: the round, and the first place behind them
+priv fn turn_of(d: Dht, at_ns: u64) -> (u64, u64) {
+    let every = d.cfg.provide_interval_ns
+    if every == 0 { return (0, 0) }
+    let last = at_ns % every * (std.u64.MAX / every) | (block_size(d.announcer) - 1)
+    if last == std.u64.MAX { (at_ns / every + 1, 0) } else { (at_ns / every, last + 1) }
+}
+
+/// When a place has its turn in a round, in nanoseconds of the wall clock
+priv fn time_of(d: Dht, round: u64, place: u64) -> u64 {
+    let every = d.cfg.provide_interval_ns
+    let block = block_size(d.announcer)
+    let (from, step): (u64, u64) = (place / block * block, std.u64.MAX / every)
+    round.saturating_mul(every).saturating_add(from / step + if from % step > 0 { 1 } else { 0 })
+}
+
+/// Whether a key's turn has come and gone since it was announced
+priv fn missed_turn(d: Dht, place: u64, told_unix_s: u64) -> bool {
+    let every = d.cfg.provide_interval_ns
+    if every == 0 { return false }
+    let now = unix_ns(d)
+    let last = time_of(d, now / every, place)
+    if last > now { last = last.saturating_sub(every) }
+    told_unix_s.saturating_mul(SECOND) < last
+}
+
+/// The keys whose turn comes together: about as many as one search serves
+priv fn block_size(a: Announcer) -> u64 {
+    if a.reach == 0 { return 1 << 57 }
+    1u64 << (63 - std.num.max(a.reach.leading_zeros(), 1))
+}
+
+/// Has every key wait whose turn has come.
+priv fn take_turns(mut d: Dht) {
+    let (round, place) = turn_of(d, unix_ns(d))
+    let a = std.mem.replace(mut d.announcer.round, round)
+    let from = std.mem.replace(mut d.announcer.place, place)
+    // The clock may have been put back, or a peer's turn have grown shorter.
+    if (round, place) <= (a, from) {
+        d.announcer.round = a
+        d.announcer.place = from
+        return
+    }
+    if round == a { return enlist(mut d, from, place - 1) }
+    enlist(mut d, from, std.u64.MAX)
+    if round > a + 1 { return enlist(mut d, 0, std.u64.MAX) }
+    if place > 0 { enlist(mut d, 0, place - 1) }
+}
+
+priv fn first_spot(place: u64) -> Spot { Spot { a: place, b: 0, c: 0, d: 0 } }
+priv fn spot_after(place: u64) -> Spot { Spot { a: place, b: std.u64.MAX, c: std.u64.MAX, d: std.u64.MAX } }
+
+priv fn enlist(mut d: Dht, from: u64, to: u64) {
+    let due: Vec<Spot> = []
+    d.announcer.keys.for_each_range(.Included(first_spot(from)), .Included(spot_after(to)), { at, _ => due.push(at) })
+    for at in due { let _ = d.announcer.waiting.insert(at) }
+    for f in d.announcer.flights { if f.open > 0 { let _ = d.announcer.waiting.remove(f.at) } }
+}
+
+/// Found one
+@derive(Copy)
+priv struct Here { at: Spot }
+
+/// The first waiting key at `place` or behind it
+priv fn first_waiting(a: Announcer, place: u64) -> Option<Spot> {
+    try { a.waiting.for_each_range(.Included(first_spot(place)), .Unbounded, { at => fail Here { at } }) } catch { Here { at } => { return .Some(at) } }
+    .None
+}
+
+/// The next key that has its turn, if there is any
+priv fn next_turn(d: Dht) -> u64 {
+    if d.cfg.provide_interval_ns == 0 { return std.u64.MAX }
+    let a = d.announcer.round
+    let at = first_key(d.announcer, d.announcer.place)
+    if at is .None {
+        a += 1
+        at = first_key(d.announcer, 0)
+    }
+    let .Some(s) = at else { return std.u64.MAX }
+    d.now_ns.saturating_add(time_of(d, a, s.a).saturating_sub(unix_ns(d)))
+}
+
+priv fn first_key(a: Announcer, place: u64) -> Option<Spot> {
+    try { a.keys.for_each_range(.Included(first_spot(place)), .Unbounded, { at, _ => fail Here { at } }) } catch { Here { at } => { return .Some(at) } }
+    .None
+}
+
+/// Does what there is to do. `poll` calls this after something has happened, and `tick` when it is time.
+priv fn announce_step(mut d: Dht) {
+    d.announcer.awake = false
+    d.announcer.due_ns = std.u64.MAX
+    if d.announcer.keys.is_empty() && d.announcer.sending.is_empty() {
+        let (limits, told): (AnnounceLimits, u64) = (d.announcer.limits, d.announcer.told)
+        d.announcer = Announcer { limits, told, reported: told }
+        return
+    }
+    give_up_silent(mut d)
+    if d.now_ns >= d.announcer.sweep_ns {
+        expire_known(mut d.announcer.known, d.now_ns)
+        d.announcer.failed.retain { f => d.now_ns < f.1 }
+        d.announcer.sweep_ns = d.now_ns.saturating_add(SWEEP_NS)
+    }
+    if d.cfg.provide_interval_ns > 0 { take_turns(mut d) }
+    seek(mut d)
+    hand_out(mut d)
+    if d.announcer.waiting.is_empty() && in_flight(d.announcer) == 0 && d.announcer.told > d.announcer.reported {
+        d.events.push_back(.Announced { keys: d.announcer.told - d.announcer.reported })
+        d.announcer.reported = d.announcer.told
+    }
+    d.announcer.due_ns = when_next(d)
+}
+
+priv fn when_next(d: Dht) -> u64 {
+    let at = next_turn(d)
+    for s in d.announcer.sending { at = std.num.min(at, s.until_ns) }
+    if d.announcer.waiting.is_empty() {
+        if !d.announcer.known.peers.is_empty() { at = std.num.min(at, d.announcer.sweep_ns) }
+    } else if d.now_ns < d.announcer.paused_until {
+        at = std.num.min(at, d.announcer.paused_until)
+    } else if d.announcer.searches.len() < d.announcer.limits.searches {
+        // Something else is in the way, such as the application's own searches.
+        at = std.num.min(at, d.now_ns.saturating_add(SECOND))
+    }
+    at
+}
+
+/// After a failure that isn't one peer's: nobody answers, or nobody takes what we tell them.
+priv fn pause(mut d: Dht) {
+    if d.now_ns < d.announcer.paused_until { return }
+    d.announcer.pause_ns = std.num.clamp(d.announcer.pause_ns * 2, PAUSE_NS, MAX_PAUSE_NS)
+    d.announcer.paused_until = d.now_ns.saturating_add(d.announcer.pause_ns)
+    d.announcer.paused_at = d.table.len()
+}
+
+/// A pause is over early when we get to know more peers.
+priv fn announcer_due(d: Dht) -> bool {
+    d.now_ns >= d.announcer.due_ns || d.now_ns < d.announcer.paused_until && d.table.len() > d.announcer.paused_at
+}
+
+/// Finds the nearest peers of waiting keys, by a search where it takes one.
+priv fn seek(mut d: Dht) {
+    if d.now_ns < d.announcer.paused_until {
+        if d.table.len() <= d.announcer.paused_at { return }
+        d.announcer.paused_until = 0
+    }
+    if d.addrs.is_empty() && !d.cfg.id_only_provider { return }
+    // After a restart the first few peers would be taken for the whole network.
+    if !may_announce(d) {
+        if d.now_ns >= d.keep.hold_ns { pause(mut d) }
+        return
+    }
+    let block = block_size(d.announcer)
+    let start = d.announcer.next
+    let (at, wrapped): (u64, bool) = (start, false)
+    while in_flight(d.announcer) < MAX_FLIGHTS && d.now_ns >= d.announcer.paused_until {
+        let found = first_waiting(d.announcer, at)
+        if found is .None && !wrapped {
+            at = 0
+            wrapped = true
+            continue
+        }
+        let .Some(key) = found else { break }
+        if wrapped && key.a >= start { break }
+        let target = match look(d.announcer.known, key.a, d.cfg.k) {
+            .Clear(near) => {
+                take_off(mut d, key, near)
+                continue
+            }
+            .Gap(g) => key_in(d.announcer, g, block) ?? key
+            .Dark => key
+        }
+        if d.announcer.searches.len() >= d.announcer.limits.searches || d.queries.len() * 2 >= d.cfg.max_queries { break }
+        // What a search nearby finds may be enough.
+        if !d.announcer.searches.any({ s => (s.target.a ^ target.a) < block }) { search_at(mut d, target) }
+        let last = key.a | (block - 1)
+        if last == std.u64.MAX && wrapped { break }
+        wrapped = wrapped || last == std.u64.MAX
+        at = if last == std.u64.MAX { 0 } else { last + 1 }
+    }
+    d.announcer.next = at
+}
+
+/// One of our keys in the middle of a gap, if that isn't larger than one search can fill
+priv fn key_in(a: Announcer, g: Span, block: u64) -> Option<Spot> {
+    if g.to - g.from >= block { return .None }
+    let all: Vec<Spot> = []
+    a.keys.for_each_range(.Included(first_spot(g.from)), .Included(spot_after(g.to)), { at, _ => all.push(at) })
+    all.get_cloned(all.len() / 2)
+}
+
+priv fn search_at(mut d: Dht, target: Spot) {
+    let .Some(a) = d.announcer.keys.get_view(target) else { return }
+    let key = a.key.clone()
+    let q = start_lookup(mut d, .Survey, key, .FindNode)
+    // What the searches nearby have found saves most of the way.
+    for i in nearest_met(d.announcer.known, target.a, d.cfg.k) { let _ = insert_candidate(mut q.lookup, d.announcer.known.peers[i].contact.clone()) }
+    let block = block_size(d.announcer)
+    for f in d.announcer.failed { if (f.0.a ^ target.a) / 2 < block && q.lookup.k < d.cfg.k * 2 { q.lookup.k += 1 } }
+    d.announcer.searches.push(Search { query: q.id, target, want: q.lookup.k })
+    let _ = launch(mut d, move q)
+}
+
+/// Has a search find one more for each peer that doesn't answer. Where many are gone, the answers may name none of them that
+/// lead to one of the nearest, and it would be missed for all keys around, not only for one.
+priv fn widen(mut d: Dht, i: u64) {
+    let .Some(n) = d.announcer.searches.find_index({ s => s.query == d.queries[i].id }) else { return }
+    let gone: u64 = 0
+    for p in d.queries[i].lookup.peers { if p.state is .Failed | .Slow(_) { gone += 1 } }
+    d.queries[i].lookup.k = d.announcer.searches[n].want + std.num.min(gone, d.cfg.k)
+}
+
+/// A search has ended.
+// By itself, so that the build for browsers can leave it out.
+@inline(never)
+priv fn searched(mut d: Dht, query: u64, found: Vec<Contact>) {
+    let .Some(n) = d.announcer.searches.find_index({ s => s.query == query }) else { return }
+    let .Some(s) = d.announcer.searches.try_remove(n) else { return }
+    d.announcer.awake = true
+    let (centre, k): (u64, u64) = (s.target.a, d.cfg.k)
+    // A small network has fewer than `k`, but then we don't know more either.
+    if found.is_empty() || found.len() < std.num.min(k, d.table.len()) { return pause(mut d) }
+    d.announcer.pause_ns = 0
+    let now = d.now_ns
+    d.announcer.failed.retain { f => now < f.1 }
+    let until = now.saturating_add(KNOWN_NS)
+    let (radius, reach, useful): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..found.len() {
+        let c = found[i].clone()
+        let at = spot_of(d.store, c.peer.view_bytes())
+        if i < s.want { radius = at.a ^ centre }
+        if i + 1 == k { reach = radius }
+        if d.announcer.failed.any({ f => f.0 == at }) { continue }
+        note_met(mut d.announcer.known, at, c, until)
+        useful += 1
+    }
+    if found.len() < s.want { radius = std.u64.MAX }
+    if reach > 0 { d.announcer.reach = if d.announcer.reach == 0 { reach } else { d.announcer.reach - d.announcer.reach / 8 + reach / 8 } }
+    cover(mut d.announcer.known, centre, radius, until)
+    // What is covered is rounded down, which the target itself doesn't need.
+    if useful >= k && d.announcer.waiting.contains(s.target) && in_flight(d.announcer) < MAX_FLIGHTS {
+        let near = nearest_met(d.announcer.known, centre, k)
+        take_off(mut d, s.target, near)
+    }
+    serve_around(mut d, centre, radius)
+}
+
+/// Sends off the waiting keys around the target of a search whose nearest peers are all known now.
+priv fn serve_around(mut d: Dht, centre: u64, radius: u64) {
+    // Twice the block that has everything found
+    let zeros = radius.leading_zeros()
+    let rest = if zeros < 2 { std.u64.MAX } else { (1u64 << (65 - zeros)) - 1 }
+    let around: Vec<Spot> = d.announcer.waiting.range_cloned(.Included(first_spot((centre | rest) ^ rest)), .Included(spot_after(centre | rest)))
+    for at in around {
+        if in_flight(d.announcer) >= MAX_FLIGHTS { return }
+        if look(d.announcer.known, at.a, d.cfg.k) is .Clear(near) { take_off(mut d, at, near) }
+    }
+}
+
+/// Puts a key into the parcels of its nearest peers.
+priv fn take_off(mut d: Dht, at: Spot, near: Vec<u64>) {
+    let _ = d.announcer.waiting.remove(at)
+    let .Some(a) = d.announcer.keys.get_view(at) else { return }
+    let f = Flight { at, key: a.key.clone() }
+    let n = d.announcer.flights.len()
+    if d.announcer.free.try_pop() is .Some(i) {
+        n = i
+        d.announcer.flights[i] = f
+    } else {
+        d.announcer.flights.push(f)
+    }
+    for i in near { pack_for(mut d.announcer, i, n) }
+    if near.is_empty() { land(mut d, n) }
+}
+
+priv fn pack_for(mut a: Announcer, peer: u64, flight: u64) {
+    if a.known.peers[peer].parcel.is_empty() { a.ready.push_back(a.known.peers[peer].at) }
+    a.known.peers[peer].parcel.push(flight)
+    a.flights[flight].to.push(a.known.peers[peer].at.a)
+    a.flights[flight].open += 1
+}
+
+/// All that could be told of a key have been, or couldn't be reached.
+priv fn land(mut d: Dht, n: u64) {
+    let f = std.mem.replace(mut d.announcer.flights[n], Flight { at: first_spot(0), key: [] })
+    d.announcer.free.push(n)
+    if move d.announcer.keys.remove(f.at) is .Some(a) {
+        if f.again {
+            let _ = d.announcer.waiting.insert(f.at)
+        } else if f.told > 0 && f.told * 2 >= std.num.min(f.to.len(), d.cfg.k) {
+            a.told_unix_s = unix_now(d)
+            note_announced(mut d.store, a.key, a.told_unix_s)
+            d.announcer.told += 1
+        } else {
+            let _ = d.announcer.waiting.insert(f.at)
+            pause(mut d)
+        }
+        d.announcer.keys.insert(f.at, a)
+    }
+}
+
+/// Sends the parcels, the oldest first.
+priv fn hand_out(mut d: Dht) {
+    if d.announcer.ready.is_empty() { return }
+    let own = wire_peer(Contact { peer: d.me.clone(), addrs: d.addrs.clone() }, .Connected)
+    // Only the key differs between the messages, and may come last.
+    let head = Message { kind: .AddProvider, providers: [own] }.encode()
+    while d.announcer.sending.len() < d.announcer.limits.peers && d.announcer.ready.pop_front() is .Some(to) {
+        let (i, known) = met_at(d.announcer.known, to)
+        if !known { continue }
+        let all = std.mem.replace(mut d.announcer.known.peers[i].parcel, [])
+        if all.is_empty() { continue }
+        let flights: Vec<u64> = all[..std.num.min(all.len(), PARCEL)].to_vec()
+        if all.len() > PARCEL {
+            d.announcer.known.peers[i].parcel = all[PARCEL..].to_vec()
+            d.announcer.ready.push_back(to)
+        }
+        let frames = std.bytes.Bytes.with_capacity(flights.len() * (head.len() + 48))
+        d.tally.sent[kind_place(.AddProvider)] += flights.len()
+        for f in flights { put_announcement(mut frames, head, d.announcer.flights[f].key) }
+        let c = d.announcer.known.peers[i].contact.clone()
+        let query = d.next_id
+        d.next_id += 1
+        d.announcer.sending.push(Sending { query, to, peer: c.peer.clone(), flights, until_ns: d.now_ns.saturating_add(SEND_NS) })
+        d.events.push_back(.SendBatch { query, peer: c.peer.clone(), addrs: addrs_for(d, c), frames: frames.into_vec() })
+    }
+}
+
+/// An `ADD_PROVIDER` behind its length. `head` is the message without its key, which gets field number 2.
+priv fn put_announcement(mut out: std.bytes.Bytes, head: [u8], key: [u8]) {
+    p2p.multi.put_uvarint(mut out, head.len() + key.len() + 2)
+    out.push_bytes(head)
+    out.push_byte(0x12)
+    // At most 80, so its length is one byte.
+    out.push_byte(key.len().to_u8())
+    out.push_bytes(key)
+}
+
+priv fn give_up_silent(mut d: Dht) {
+    let late: Vec<(u64, p2p.peer.PeerId)> = [(s.query, s.peer.clone()) for s in d.announcer.sending if d.now_ns >= s.until_ns]
+    for s in late {
+        d.events.push_back(.Cancel { query: s.0, peer: s.1.clone() })
+        let _ = parcel_over(mut d, s.0, false)
+    }
+}
+
+/// A peer has taken all of a parcel, or not. False if `query` is something else.
+priv fn parcel_over(mut d: Dht, query: u64, ok: bool) -> bool {
+    if !has_announcing() { return false }
+    let .Some(n) = d.announcer.sending.find_index({ s => s.query == query }) else { return false }
+    let .Some(s) = d.announcer.sending.try_remove(n) else { return false }
+    d.announcer.awake = true
+    if !ok {
+        if d.now_ns >= s.until_ns { d.tally.late += s.flights.len() } else { d.tally.failed += s.flights.len() }
+        d.table.missed(s.peer)
+        s.flights.append_move(forget(mut d, s.to))
+    }
+    for f in s.flights {
+        d.announcer.flights[f].open -= 1
+        if ok { d.announcer.flights[f].told += 1 } else { try_next(mut d.announcer, f, d.cfg.k) }
+        if d.announcer.flights[f].open == 0 { land(mut d, f) }
+    }
+    true
+}
+
+/// Drops a peer that couldn't be told, and gives what else there was for it.
+priv fn forget(mut d: Dht, at: Spot) -> Vec<u64> {
+    if d.announcer.failed.len() < MAX_FAILED && !d.announcer.failed.any({ f => f.0 == at }) { d.announcer.failed.push((at, d.now_ns.saturating_add(KNOWN_NS))) }
+    let (i, known) = met_at(d.announcer.known, at)
+    if !known { return [] }
+    let .Some(m) = d.announcer.known.peers.try_remove(i) else { return [] }
+    m.parcel
+}
+
+/// Without the peers that failed, others are among the `k` nearest. If we don't know which, the key has to wait for another
+/// search. That doesn't go on for ever, because nobody is tried again who has failed.
+priv fn try_next(mut a: Announcer, flight: u64, k: u64) {
+    if a.failed.len() >= MAX_FAILED { return }
+    let .Clear(near) = look(a.known, a.flights[flight].at.a, k) else {
+        a.flights[flight].again = true
+        return
+    }
+    for i in near { if !a.flights[flight].to.contains(a.known.peers[i].at.a) { pack_for(mut a, i, flight) } }
+}
+
+/// Whether this node announces a key, and so is one of its providers
+priv fn announces(d: Dht, key: [u8]) -> bool { !d.announcer.keys.is_empty() && d.announcer.keys.contains(spot_of(d.store, key)) }
+
+/// The providers that this node knows of without asking
+priv fn providers_here(d: Dht, key: [u8]) -> Vec<Contact> {
+    let out = d.store.providers_of(key, d.now_ns)
+    if announces(d, key) && !out.any({ c => c.peer == d.me }) { out.push(Contact { peer: d.me.clone(), addrs: d.addrs.clone() }) }
+    out
+}

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Drive the remote boat.dev VM from the Mac. Nothing from the reference stacks runs here.
+#   interop/vm sh SECONDS 'command'    run as the unprivileged `peer` user in /srv/interop
+#   interop/vm push [pkg]              copy interop/ (and pkg/ + workspace.blood with `pkg`)
+#   interop/vm pull REMOTE LOCAL       fetch one file from /tmp
+#   interop/vm resume | stop | cost
+# The VM accepts connections only from Boat and from the address it was opened to. If this
+# machine's address changed: boat network set VM --allow-from me
+set -eu
+vm=${BLOOD_INTEROP_VM:?names the VM}
+root=$(cd "$(dirname "$0")/.." && pwd)
+raw() { boat exec "$vm" --json --timeout "$1" -- bash -lc "$2"; }
+show() { python3 -I -c '
+import sys,json
+rc=0
+for l in sys.stdin:
+    try: d=json.loads(l)
+    except Exception: sys.stdout.write(l); continue
+    if "stdout" in d:
+        sys.stdout.write(d["stdout"]); sys.stderr.write(d["stderr"]); rc=d.get("exitCode") or (124 if d.get("timedOut") else 0)
+    elif d.get("error"): print(l.strip()[:2000]); rc=1
+sys.exit(rc)'; }
+case "${1:-}" in
+  sh) boat exec "$vm" --json --timeout "$2" -- sudo /usr/local/bin/aspeer "$3" | show ;;
+  push)
+    t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+    set -- interop ${2:+pkg workspace.blood}
+    [ $# -gt 1 ] && [ -f "$root/package.lock" ] && set -- "$@" package.lock
+    COPYFILE_DISABLE=1 tar -C "$root" --no-xattrs --exclude .blood --exclude .claude --exclude 'interop/out' --exclude node_modules --exclude target -czf "$t/w.tgz" "$@"
+    boat push "$vm" "$t" --to /tmp/blood-push >/dev/null
+    raw 60 'chmod -R a+rX /tmp/blood-push && sudo /usr/local/bin/aspeer "mkdir -p /srv/interop/ws && cd /srv/interop/ws && if [ -d pkg ] && tar -tzf /tmp/blood-push/w.tgz | grep -q ^pkg/; then mv pkg /tmp/pkg-before-\$(date +%s%N); fi; tar -xzf /tmp/blood-push/w.tgz && ls"' | show ;;
+  pull) boat scp "$vm:$2" "$3" ;;
+  resume) boat resume "$vm" ;;
+  stop) boat stop "$vm" ;;
+  cost) boat usage "$vm" ;;
+  *) sed -n '2,8p' "$0" >&2; exit 2 ;;
+esac

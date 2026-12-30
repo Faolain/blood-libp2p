@@ -1,0 +1,827 @@
+/// A client of a TURN server (RFC 8656), which lends us an address on the open network: what peers send
+/// there it passes on to us, and what we give it it sends from there. It is the last resort, for two peers behind
+/// NATs that give every destination another port.
+///
+/// The loop is that of [[Agent]]: after any call, [[Relay.transmit]] and [[Relay.poll]] until `.None`, and
+/// [[Relay.tick]] at [[Relay.deadline]]. All of it goes over UDP between one socket and the server, which knows us
+/// by that socket. So there is one relay for a socket and a server, however many connections use it.
+///
+/// Where a network lets no UDP out, the way to the server may be a stream, over TCP or TLS. Peers still hear from the
+/// server over UDP. What [[Relay.transmit]] gives then goes into the stream one after the other, and what comes out
+/// of it goes to [[Relay.take]] instead of [[Relay.receive]]. A stream that breaks ends the relay.
+///
+/// The server is not trusted. Anybody can write its address on a datagram, so answers count only if they are
+/// signed with our password, and data only if it comes from a host we wanted to hear from.
+namespace p2p.ice
+
+/// How we talk to a TURN server (RFC 8656 §3.1). It passes everything on over UDP.
+@derive(Eq, Show)
+pub enum TurnVia {
+    Udp
+    Tcp
+    /// TLS over TCP. The server's certificate has to be for this name, or this IP address.
+    Tls(str)
+}
+
+/// A TURN server and our account there
+@derive(Eq, Show)
+pub struct TurnServer {
+    pub addr: std.sys.SocketAddr
+    pub via: TurnVia = .Udp
+    pub user: str
+    /// Taken as it is, without the normalisation of RFC 8265 for text outside ASCII. Never shown.
+    @std.Show(show: hidden)
+    pub password: str
+}
+
+priv fn hidden(x: str, mut s: str) { s.push(if x.is_empty() { "none" } else { "(hidden)" }) }
+
+/// Why a server is of no use to us
+@derive(Copy, Eq, Show)
+pub enum RelayFault {
+    /// It said nothing, or nothing that was signed with our password.
+    NoAnswer
+    /// It wants none of our name and password, or a way to prove them that we don't know.
+    Credentials
+    /// It refused with this code of RFC 8656 §19: 486 and 508 mean that it has no address left.
+    Refused(u64)
+    /// It gave us something that isn't an address we can use.
+    BadAddress
+    /// It has taken the address back.
+    Expired
+    /// The stream to it broke, or never came about, or what came out of it was no TURN.
+    Broken
+}
+
+@derive(Eq, Show)
+pub enum RelayEvent {
+    /// `addr` at the server is ours. The server sees our socket at `outside`.
+    Ready { addr: std.sys.SocketAddr, outside: Option<std.sys.SocketAddr> }
+    /// A peer sent this to our address.
+    Data { from: std.sys.SocketAddr, bytes: Vec<u8> }
+    /// It is over, whether we had an address or not.
+    Failed(RelayFault)
+}
+
+priv const TURN_ALLOCATE: u16 = 0x003
+priv const TURN_REFRESH: u16 = 0x004
+priv const TURN_SEND: u16 = 0x016
+priv const TURN_DATA: u16 = 0x017
+priv const TURN_PERMIT: u16 = 0x008
+priv const TURN_BIND: u16 = 0x009
+/// Added to a method for a good answer and a bad one
+priv const CLASS_SUCCESS: u16 = 0x100
+priv const CLASS_FAILURE: u16 = 0x110
+
+priv const ATTR_CHANNEL: u16 = 0x000c
+priv const ATTR_LIFETIME: u16 = 0x000d
+priv const ATTR_PEER: u16 = 0x0012
+priv const ATTR_DATA: u16 = 0x0013
+priv const ATTR_REALM: u16 = 0x0014
+priv const ATTR_NONCE: u16 = 0x0015
+priv const ATTR_RELAYED: u16 = 0x0016
+priv const ATTR_FAMILY: u16 = 0x0017
+priv const ATTR_TRANSPORT: u16 = 0x0019
+priv const ATTR_INTEGRITY_256: u16 = 0x001c
+priv const ATTR_ALGORITHM: u16 = 0x001d
+priv const ATTR_USERHASH: u16 = 0x001e
+priv const ATTR_ALGORITHMS: u16 = 0x8002
+
+/// The first byte of ChannelData. QUIC's short headers can have it too, so ask [[Relay.receive]] only about
+/// datagrams from the server.
+priv const CHANNEL_MIN: u16 = 0x4000
+priv const CHANNEL_MAX: u16 = 0x4fff
+
+priv const SECOND: u64 = 1_000_000_000
+/// Requests are sent this often, first after half a second and then at twice the pause (RFC 8489 §6.2.1).
+priv const ASKS: u64 = 7
+priv const ASK_PAUSE: u64 = SECOND / 2
+/// How often one request may start over with a new nonce
+priv const NONCES: u64 = 3
+priv const CLEARS: u64 = 3
+priv const PERMIT_LIFE: u64 = 300 * SECOND
+priv const CHANNEL_LIFE: u64 = 600 * SECOND
+/// A channel's number may not serve another peer until this long after its end.
+priv const CHANNEL_REST: u64 = 300 * SECOND
+/// How long before something ends we renew it
+priv const AHEAD: u64 = 60 * SECOND
+/// The longest we believe the server to keep our address without a word from us
+priv const LIFETIME_MAX: u64 = 3600
+/// Peers' hosts at a time, and channels, with those at rest
+priv const PERMITS_MAX: u64 = 64
+priv const CHANNELS_MAX: u64 = 64
+/// Datagrams that wait for permission, for one host and in all
+priv const HELD_HOST: u64 = 4
+priv const HELD_MAX: u64 = 64
+/// The longest message to read: a datagram of ours and what is written around it
+priv const TURN_MAX: u64 = 2048
+/// How long to wait for an answer on a stream, where nothing is sent twice (RFC 8489 §6.2.2)
+priv const STREAM_WAIT: u64 = 39_500_000_000
+/// Bytes that wait for a stream with no room. Datagrams beyond that are dropped, as a router would, or they would come
+/// ever later. Requests aren't, but they are few.
+priv const STREAM_QUEUE: u64 = 262_144
+/// Names a server may give us (RFC 8489 §14.9, §14.10)
+priv const NAME_MAX: u64 = 763
+/// What a nonce begins with if the server knows RFC 8489, and then 24 bits in base64
+priv const NONCE_COOKIE: [u8] = b"obMatJos2"
+
+@derive(Copy)
+priv struct Span { from: u64 = 0, to: u64 = 0 }
+
+/// What a message of the server says. Whether to believe it is another matter.
+@derive(Copy)
+priv struct TurnWords {
+    kind: u16
+    error: u64 = 0
+    realm: Option<Span> = .None
+    nonce: Option<Span> = .None
+    algorithms: Option<Span> = .None
+    relayed: Option<std.sys.SocketAddr> = .None
+    mapped: Option<std.sys.SocketAddr> = .None
+    peer: Option<std.sys.SocketAddr> = .None
+    lifetime: Option<u64> = .None
+    data: Option<Span> = .None
+    /// Where a signature begins, or 0, and how long the second kind is
+    integrity: u64 = 0
+    integrity_256: u64 = 0
+    length_256: u64 = 0
+}
+
+priv fn turn_read(b: [u8]) -> Option<TurnWords> {
+    if b.len() < STUN_HEAD || b.len() > TURN_MAX || b.len() % 4 != 0 || b[0] > 63 { return .None }
+    if std.bytes.load_u32_be(b, 4) != STUN_COOKIE || std.bytes.load_u16_be(b, 2).to_u64() != b.len() - STUN_HEAD { return .None }
+    let m = TurnWords { kind: std.bytes.load_u16_be(b, 0) }
+    let mask = address_mask(stun_id(b))
+    let at = STUN_HEAD
+    while at < b.len() {
+        let kind = std.bytes.load_u16_be(b, at)
+        let len = std.bytes.load_u16_be(b, at + 2).to_u64()
+        let from = at + 4
+        let next = from + (len + 3) / 4 * 4
+        if next > b.len() { return .None }
+        let here = Span { from, to: from + len }
+        let v = b[from..from + len]
+        // Nothing counts after a signature but the better signature and the checksum.
+        let signed = m.integrity != 0 || m.integrity_256 != 0
+        match kind {
+            ATTR_FINGERPRINT => {
+                if len != 4 || next != b.len() || stun_checksum(b[..at]) != std.bytes.load_u32_be(b, from) { return .None }
+            }
+            ATTR_INTEGRITY_256 => if m.integrity_256 == 0 {
+                if len < 16 || len > 32 || len % 4 != 0 { return .None }
+                m.integrity_256 = at
+                m.length_256 = len
+            }
+            _ if signed => ()
+            ATTR_INTEGRITY => {
+                if len != 20 { return .None }
+                m.integrity = at
+            }
+            ATTR_ERROR => {
+                if len < 4 { return .None }
+                m.error = (v[2] & 7).to_u64() * 100 + v[3].to_u64()
+            }
+            ATTR_REALM => {
+                if len > NAME_MAX { return .None }
+                m.realm = .Some(here)
+            }
+            ATTR_NONCE => {
+                if len > NAME_MAX { return .None }
+                m.nonce = .Some(here)
+            }
+            ATTR_ALGORITHMS => m.algorithms = .Some(here)
+            ATTR_RELAYED => {
+                m.relayed = address_read(v, mask)
+                if m.relayed is .None { return .None }
+            }
+            ATTR_XOR_MAPPED => {
+                m.mapped = address_read(v, mask)
+                if m.mapped is .None { return .None }
+            }
+            ATTR_PEER => {
+                m.peer = address_read(v, mask)
+                if m.peer is .None { return .None }
+            }
+            ATTR_LIFETIME => {
+                if len != 4 { return .None }
+                m.lifetime = .Some(std.bytes.load_u32_be(v, 0).to_u64())
+            }
+            ATTR_DATA => m.data = .Some(here)
+            // Optional ones, and those that have no meaning for us
+            _ => ()
+        }
+        at = next
+    }
+    .Some(m)
+}
+
+@derive(Copy)
+priv enum Job {
+    Allocate
+    /// Clears away what the server still has for our socket, from before a restart. Then comes `Allocate`.
+    Clear
+    Renew
+    Leave
+    Permit(std.sys.IpAddr)
+    Bind(u16)
+}
+
+/// A request on its way. `nonces`: how often the server has wanted another nonce for it.
+priv struct Asking { job: Job, id: [u8; 12], bytes: Vec<u8>, at: u64, sent: u64, nonces: u64, proven: bool }
+
+/// A host that may send to our address there, once `open`
+priv struct Permit {
+    ip: std.sys.IpAddr
+    open: bool
+    asked: bool
+    until: u64
+    used: u64
+    held: Vec<(std.sys.SocketAddr, Vec<u8>)>
+}
+
+/// A short way to write one peer's address
+@derive(Copy)
+priv struct Channel { number: u16, peer: std.sys.SocketAddr, open: bool, asked: bool, until: u64, used: u64 }
+
+@derive(Copy, Eq)
+priv enum Phase { Asking, Ready, Leaving, Over }
+
+pub struct Relay {
+    priv server: TurnServer
+    priv rng: p2p.multi.Prng
+    priv phase: Phase
+    priv realm: Vec<u8>
+    priv nonce: Vec<u8>
+    /// The server's list of ways to derive the key, as it came
+    priv algorithms: Vec<u8>
+    /// How we prove ourselves. Empty until the server has asked for it.
+    priv key: Vec<u8>
+    priv sha256: bool
+    /// How often it still had something for our socket
+    priv cleared: u64
+    priv addr: Option<std.sys.SocketAddr>
+    priv until: u64
+    priv renew_at: u64
+    priv tasks: Vec<Asking>
+    priv permits: Vec<Permit>
+    priv channels: Vec<Channel>
+    priv next_channel: u16
+    priv out: std.VecDeque<Vec<u8>>
+    /// The bytes in `out`
+    priv queued: u64
+    /// What is still to come of a message too long to read, on a stream
+    priv skip: u64
+    priv events: std.VecDeque<RelayEvent>
+}
+
+/// Asks `server` for an address. `seed` is 32 fresh random bytes.
+pub fn Relay.new(server: TurnServer, seed: [u8; 32], now: u64) -> Relay {
+    let r = Relay {
+        server: server.clone(), rng: p2p.multi.Prng.new(seed), phase: .Asking, realm: [], nonce: [], algorithms: [], key: [], sha256: false, cleared: 0
+        addr: .None, until: NEVER, renew_at: NEVER, tasks: [], permits: [], channels: [], next_channel: CHANNEL_MIN, out: std.VecDeque.new(), queued: 0, skip: 0, events: std.VecDeque.new()
+    }
+    r.begin(.Allocate, now)
+    r
+}
+
+/// Our address there.
+pub fn Relay.addr(r: Relay) -> Option<std.sys.SocketAddr> { if r.phase == Phase.Ready { r.addr } else { .None } }
+
+/// Whether there is nothing more to do or to hope for.
+pub fn Relay.is_over(r: Relay) -> bool { r.phase == Phase.Over }
+
+/// The next datagram for the server, or the next message for the stream there.
+pub fn Relay.transmit(mut r: Relay) -> Option<Vec<u8>> {
+    let b = r.out.pop_front()?
+    r.queued -= b.len()
+    .Some(b)
+}
+
+priv fn Relay.push(mut r: Relay, move b: Vec<u8>) {
+    r.queued += b.len()
+    r.out.push_back(b)
+}
+
+priv fn Relay.on_stream(r: Relay) -> bool { r.server.via != TurnVia.Udp }
+
+pub fn Relay.has_output(r: Relay) -> bool { !r.out.is_empty() }
+
+pub fn Relay.poll(mut r: Relay) -> Option<RelayEvent> { r.events.pop_front() }
+
+/// Bytes that wait for a permission.
+pub fn Relay.held(r: Relay) -> u64 {
+    let n: u64 = 0
+    for p in r.permits { for x in p.held { n += x.1.len() } }
+    n
+}
+
+// ---- requests ----
+
+priv fn method_of(job: Job) -> u16 {
+    match job {
+        .Allocate => TURN_ALLOCATE
+        .Clear | .Renew | .Leave => TURN_REFRESH
+        .Permit(_) => TURN_PERMIT
+        .Bind(_) => TURN_BIND
+    }
+}
+
+priv fn attr_u32(mut out: std.bytes.Bytes, kind: u16, v: u32) {
+    let raw: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut raw, 0, v)
+    stun_attr(mut out, kind, raw)
+}
+
+priv fn Relay.begin(mut r: Relay, job: Job, now: u64) {
+    let t = Asking { job, id: [0; 12], bytes: [], at: now, sent: 0, nonces: 0, proven: false }
+    r.write(mut t)
+    r.tasks.push(t)
+    r.ask(now)
+}
+
+/// Writes the request, under a new number, with what we know of the server by now.
+priv fn Relay.write(mut r: Relay, mut t: Asking) {
+    let id: [u8; 12] = [0; 12]
+    r.rng.fill(mut id)
+    let out = stun_start(method_of(t.job), id)
+    match t.job {
+        .Allocate => {
+            // UDP, which is all there is.
+            attr_u32(mut out, ATTR_TRANSPORT, 17 << 24)
+            if !r.server.addr.is_v4() { attr_u32(mut out, ATTR_FAMILY, 2 << 24) }
+        }
+        .Clear | .Leave => attr_u32(mut out, ATTR_LIFETIME, 0)
+        .Renew => ()
+        .Permit(ip) => stun_attr(mut out, ATTR_PEER, address_masked(std.sys.SocketAddr.from_ip(ip, 0), id))
+        .Bind(number) => {
+            attr_u32(mut out, ATTR_CHANNEL, number.to_u32() << 16)
+            for c in r.channels { if c.number == number { stun_attr(mut out, ATTR_PEER, address_masked(c.peer, id)) } }
+        }
+    }
+    t.id = id
+    t.sent = 0
+    t.proven = !r.key.is_empty()
+    out.put_u16_be(2, (out.len() - STUN_HEAD).to_u16())
+    t.bytes = if t.proven { relay_sign(r, move out) } else { out.into_vec() }
+}
+
+/// Adds who we are, and the signature that proves it (RFC 8489 §9.2.3.2 and §9.2.5).
+priv fn relay_sign(r: Relay, move out: std.bytes.Bytes) -> Vec<u8> {
+    if feature(r.nonce, 1) {
+        let both = std.bytes.of_str(r.server.user)
+        both.push_byte(':')
+        both.push_bytes(r.realm)
+        stun_attr(mut out, ATTR_USERHASH, std.crypto.sha256(both))
+    } else {
+        stun_attr(mut out, ATTR_USERNAME, std.bytes.of_str(r.server.user))
+    }
+    stun_attr(mut out, ATTR_NONCE, r.nonce)
+    stun_attr(mut out, ATTR_REALM, r.realm)
+    if r.algorithms.is_empty() {
+        out.put_u16_be(2, (out.len() + 24 - STUN_HEAD).to_u16())
+        let mac = std.crypto.hmac_sha1(r.key, out)
+        stun_attr(mut out, ATTR_INTEGRITY, mac)
+    } else {
+        stun_attr(mut out, ATTR_ALGORITHMS, r.algorithms)
+        attr_u32(mut out, ATTR_ALGORITHM, (if r.sha256 { 2 } else { 1 }) << 16)
+        out.put_u16_be(2, (out.len() + 36 - STUN_HEAD).to_u16())
+        let mac = std.crypto.hmac_sha256(r.key, out)
+        stun_attr(mut out, ATTR_INTEGRITY_256, mac)
+    }
+    out.into_vec()
+}
+
+/// Whether the server's nonce says that it has a feature of RFC 8489 §18.1. Nobody can take that out on the way
+/// without spoiling the nonce.
+priv fn feature(nonce: [u8], bit: u64) -> bool requires bit < 6 {
+    if nonce.len() < NONCE_COOKIE.len() + 4 || !std.bytes.eq(nonce[..NONCE_COOKIE.len()], NONCE_COOKIE) { return false }
+    let c = nonce[NONCE_COOKIE.len()]
+    let v: u64 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 26 } else if c >= '0' && c <= '9' { (c - '0').to_u64() + 52 } else if c == '+' { 62 } else if c == '/' { 63 } else { 0 }
+    v >> (5 - bit) & 1 == 1
+}
+
+/// Sends requests whose turn it is, first or again. One that nobody answers is let go.
+priv fn Relay.ask(mut r: Relay, now: u64) {
+    let asks = if r.on_stream() { 1 } else { ASKS }
+    let i: u64 = 0
+    while i < r.tasks.len() {
+        if r.tasks[i].at > now {
+            i += 1
+            continue
+        }
+        if r.tasks[i].sent >= asks {
+            let .Ok(t) = (try r.tasks.remove(i)) else { return }
+            r.gave_up(t.job, .NoAnswer, now)
+            if r.phase == Phase.Over { return }
+            continue
+        }
+        r.tasks[i].at = now + (ASK_PAUSE << r.tasks[i].sent)
+        // The last one is given sixteen pauses, however often it was sent.
+        if r.tasks[i].sent + 1 == asks { r.tasks[i].at = now + (if asks == 1 { STREAM_WAIT } else { 16 * ASK_PAUSE }) }
+        r.tasks[i].sent += 1
+        let again = r.tasks[i].bytes.clone()
+        r.push(again)
+        i += 1
+    }
+}
+
+priv fn Relay.finish(mut r: Relay) {
+    r.phase = .Over
+    r.addr = .None
+    r.tasks.clear()
+    r.permits.clear()
+    r.channels.clear()
+    std.mem.volatile_zero(mut r.key)
+    r.key.clear()
+}
+
+priv fn Relay.fail_with(mut r: Relay, why: RelayFault) {
+    if r.phase == Phase.Over { return }
+    let known = r.phase != Phase.Leaving
+    r.finish()
+    if known { r.events.push_back(.Failed(why)) }
+}
+
+/// A request has come to nothing.
+priv fn Relay.gave_up(mut r: Relay, job: Job, why: RelayFault, now: u64) {
+    match job {
+        .Allocate => r.fail_with(why)
+        // Whatever it said, another try to get an address tells more.
+        .Clear => r.begin(.Allocate, now)
+        .Renew => r.fail_with(if why == RelayFault.Refused(437) { .Expired } else { why })
+        .Leave => r.finish()
+        .Permit(ip) => r.permits.retain { p => p.ip != ip }
+        .Bind(number) => for c in mut r.channels {
+            if c.number != number { continue }
+            c.asked = false
+            // The number stays taken, as the server may have bound it all the same.
+            c.open = false
+            c.until = now
+        }
+    }
+}
+
+// ---- for the application ----
+
+/// Gives the address back. What [[Relay.transmit]] has then is still to be sent, until [[Relay.is_over]].
+pub fn Relay.leave(mut r: Relay, now: u64) {
+    if r.phase == Phase.Leaving || r.phase == Phase.Over { return }
+    // It may have been given out already although we don't know it yet, unless nobody has asked who we are.
+    if r.key.is_empty() { return r.finish() }
+    r.phase = .Leaving
+    r.addr = .None
+    r.tasks.clear()
+    r.permits.clear()
+    r.channels.clear()
+    // On a stream the last word to a peer may still wait there, and comes before this.
+    if !r.on_stream() {
+        r.out.clear()
+        r.queued = 0
+    }
+    r.renew_at = NEVER
+    r.until = now + 5 * SECOND
+    r.begin(.Leave, now)
+}
+
+/// Asks now whether the address is still ours, and not only before it runs out. A server that has started anew says no, and
+/// then it is `Failed`.
+pub fn Relay.renew(mut r: Relay, now: u64) {
+    if r.phase != Phase.Ready || r.renew_at == NEVER { return }
+    r.renew_at = NEVER
+    r.begin(.Renew, now)
+}
+
+/// Sends a datagram to a peer from our address there. The first to a host waits until the server has agreed to let
+/// that host answer. One that can't be sent is dropped, as datagrams may be.
+pub fn Relay.send(mut r: Relay, to: std.sys.SocketAddr, b: [u8], now: u64) {
+    let .Some(own) = r.addr() else { return }
+    if own.is_v4() != to.is_v4() || b.len() > TURN_MAX - 100 { return }
+    let k = r.permit_of(to.ip()) ?? r.permit_add(to.ip(), now)
+    if k == NEVER { return }
+    r.permits[k].used = now
+    if r.permits[k].open { return r.wrap(to, b, now) }
+    let waiting: u64 = 0
+    for p in r.permits { waiting += p.held.len() }
+    if r.permits[k].held.len() >= HELD_HOST || waiting >= HELD_MAX { return }
+    r.permits[k].held.push((to, b.to_vec()))
+}
+
+/// Has a peer's datagrams come and go with 4 bytes around them in place of 36, from when the server has agreed.
+pub fn Relay.bind(mut r: Relay, peer: std.sys.SocketAddr, now: u64) {
+    let .Some(own) = r.addr() else { return }
+    if own.is_v4() != peer.is_v4() || r.channels.len() >= CHANNELS_MAX { return }
+    for c in r.channels { if c.peer == peer { return } }
+    let number = r.next_channel
+    r.next_channel = if number == CHANNEL_MAX { CHANNEL_MIN } else { number + 1 }
+    // There are far more numbers than channels, so an old one can only be in the way after a long time.
+    for c in r.channels { if c.number == number { return } }
+    r.channels.push(Channel { number, peer, open: false, asked: true, until: NEVER, used: now })
+    r.begin(.Bind(number), now)
+}
+
+priv fn Relay.permit_of(r: Relay, ip: std.sys.IpAddr) -> Option<u64> {
+    for i in 0..r.permits.len() { if r.permits[i].ip == ip { return .Some(i) } }
+    .None
+}
+
+/// Asks for a permission and answers its place, or NEVER if there are too many in use.
+priv fn Relay.permit_add(mut r: Relay, ip: std.sys.IpAddr, now: u64) -> u64 {
+    if r.permits.len() >= PERMITS_MAX {
+        r.permits.retain { p => now < p.used + AHEAD }
+        if r.permits.len() >= PERMITS_MAX { return NEVER }
+    }
+    r.permits.push(Permit { ip, open: false, asked: true, until: NEVER, used: now, held: [] })
+    r.begin(.Permit(ip), now)
+    r.permits.len() - 1
+}
+
+priv fn Relay.wrap(mut r: Relay, to: std.sys.SocketAddr, b: [u8], now: u64) {
+    let stream = r.on_stream()
+    if stream && r.queued + b.len() > STREAM_QUEUE { return }
+    for c in mut r.channels {
+        if c.peer != to { continue }
+        c.used = now
+        if !c.open { break }
+        let out = std.bytes.Bytes.with_capacity(7 + b.len())
+        out.push_u16_be(c.number)
+        out.push_u16_be(b.len().to_u16())
+        out.push_bytes(b)
+        // On a stream it has to end on a multiple of four (RFC 8656 §12.5).
+        while stream && out.len() % 4 != 0 { out.push_byte(0) }
+        r.push(out.into_vec())
+        return
+    }
+    let id: [u8; 12] = [0; 12]
+    r.rng.fill(mut id)
+    let out = stun_start(TURN_SEND, id)
+    stun_attr(mut out, ATTR_PEER, address_masked(to, id))
+    stun_attr(mut out, ATTR_DATA, b)
+    out.put_u16_be(2, (out.len() - STUN_HEAD).to_u16())
+    r.push(out.into_vec())
+}
+
+// ---- what comes ----
+
+/// Takes the message that `b`, which came out of the stream to the server, begins with. Answers how many bytes to go on
+/// after, or 0 if more has to come first. Poll between two calls.
+pub fn Relay.take(mut r: Relay, b: [u8], now: u64) -> u64 {
+    // Whatever is left has no meaning any more.
+    if r.phase == Phase.Over { return b.len() }
+    if r.skip == 0 {
+        if b.is_empty() { return 0 }
+        let size: u64 = 0
+        if b[0] < 0x40 {
+            if b.len() < 8 { return 0 }
+            let body = std.bytes.load_u16_be(b, 2).to_u64()
+            if std.bytes.load_u32_be(b, 4) == STUN_COOKIE && body % 4 == 0 { size = STUN_HEAD + body }
+        } else if b[0] <= 0x4f {
+            if b.len() < 4 { return 0 }
+            // A server of another kind, like one for HTTP, begins like this too, but with no channel of ours.
+            let number = std.bytes.load_u16_be(b, 0)
+            if r.phase == Phase.Leaving || r.channels.any({ c => c.number == number }) { size = 4 + (std.bytes.load_u16_be(b, 2).to_u64() + 3) / 4 * 4 }
+        }
+        if size == 0 {
+            // Nobody can tell where the next message begins.
+            r.lose()
+            return b.len()
+        }
+        if size <= TURN_MAX {
+            if b.len() < size { return 0 }
+            let _ = r.receive(b[..size], now)
+            return size
+        }
+        // Longer than anything we could use, so it isn't worth keeping.
+        r.skip = size
+    }
+    let n = std.num.min(r.skip, b.len())
+    r.skip -= n
+    n
+}
+
+/// The stream to the server is gone, and with it our address there.
+pub fn Relay.lose(mut r: Relay) { if r.phase == Phase.Leaving { r.finish() } else { r.fail_with(.Broken) } }
+
+/// Takes a datagram that came from the server's address. False if it has nothing to do with this: the same
+/// server may answer the question of an [[Agent]] where we are.
+pub fn Relay.receive(mut r: Relay, b: [u8], now: u64) -> bool {
+    if b.is_empty() || b[0] > 0x4f { return false }
+    if b[0] >= 0x40 {
+        r.on_channel(b, now)
+        return true
+    }
+    let .Some(m) = turn_read(b) else { return false }
+    if m.kind == TURN_DATA {
+        if m.peer is .Some(from) && m.data is .Some(d) { r.deliver(from, b[d.from..d.to], now) }
+        return true
+    }
+    let id = stun_id(b)
+    for i in 0..r.tasks.len() {
+        if r.tasks[i].id != id { continue }
+        let method = method_of(r.tasks[i].job)
+        if m.kind == method + CLASS_SUCCESS || m.kind == method + CLASS_FAILURE { r.on_answer(i, b, m, now) }
+        return true
+    }
+    // Late answers to a request that was sent more than once.
+    let method = m.kind & 0x3eef
+    method == TURN_ALLOCATE || method == TURN_REFRESH || method == TURN_PERMIT || method == TURN_BIND
+}
+
+priv fn Relay.on_channel(mut r: Relay, b: [u8], now: u64) {
+    if b.len() < 4 { return }
+    let number = std.bytes.load_u16_be(b, 0)
+    let len = std.bytes.load_u16_be(b, 2).to_u64()
+    // Over UDP it may be padded or not.
+    if len > b.len() - 4 { return }
+    for c in r.channels {
+        if c.number != number { continue }
+        // The answer that it is bound may still be on its way.
+        if c.open || c.asked { r.deliver(c.peer, b[4..4 + len], now) }
+        return
+    }
+}
+
+/// Passes on what a peer sent, if we have something to do with its host.
+priv fn Relay.deliver(mut r: Relay, from: std.sys.SocketAddr, b: [u8], now: u64) {
+    let .Some(k) = r.permit_of(from.ip()) else { return }
+    if r.phase != Phase.Ready || !(r.permits[k].open || r.permits[k].asked) || from.port() == 0 { return }
+    r.permits[k].used = now
+    for c in mut r.channels { if c.peer == from { c.used = now } }
+    r.events.push_back(.Data { from, bytes: b.to_vec() })
+}
+
+/// Whether the server has signed this with our key.
+priv fn Relay.is_signed(r: Relay, b: [u8], m: TurnWords) -> bool {
+    if r.key.is_empty() { return false }
+    if m.integrity_256 != 0 {
+        let signed = b[..m.integrity_256].to_vec()
+        std.bytes.store_u16_be_slice(mut signed, 2, (m.integrity_256 + 4 + m.length_256 - STUN_HEAD).to_u16())
+        let mac = std.crypto.hmac_sha256(r.key, signed)
+        let at = m.integrity_256 + 4
+        return std.crypto.ct_eq(mac[..m.length_256], b[at..at + m.length_256])
+    }
+    // A server that has shown us the better way has to use it, or somebody on the way could choose the worse.
+    if !r.algorithms.is_empty() || m.integrity == 0 { return false }
+    stun_signed(b, Stun { kind: m.kind, integrity: m.integrity }, r.key)
+}
+
+/// Takes the answer to request `i`.
+priv fn Relay.on_answer(mut r: Relay, i: u64, b: [u8], m: TurnWords, now: u64) {
+    let failed = m.kind & CLASS_FAILURE == CLASS_FAILURE
+    if failed && (m.error == 401 || m.error == 438) { return r.on_challenge(i, b, m, now) }
+    if m.nonce is .Some(n) && m.algorithms is .None && feature(b[n.from..n.to], 0) { return }
+    if !r.is_signed(b, m) { return }
+    let .Ok(t) = (try r.tasks.remove(i)) else { return }
+    if failed {
+        if t.job is .Allocate && m.error == 437 && r.cleared < CLEARS {
+            // The server still knows our socket, from before a restart or because its answer was lost. We can't take
+            // another one.
+            r.cleared += 1
+            return r.begin(.Clear, now)
+        }
+        return r.gave_up(t.job, .Refused(m.error), now)
+    }
+    match t.job {
+        .Allocate => r.on_address(m, now)
+        .Clear => r.begin(.Allocate, now)
+        .Renew => r.lasts(m.lifetime ?? 600, now)
+        .Leave => r.finish()
+        .Permit(ip) => {
+            let .Some(k) = r.permit_of(ip) else { return }
+            r.permits[k].open = true
+            r.permits[k].asked = false
+            r.permits[k].until = now + PERMIT_LIFE
+            for x in std.mem.take(mut r.permits[k].held) { r.wrap(x.0, x.1, now) }
+        }
+        .Bind(number) => for c in mut r.channels {
+            if c.number != number { continue }
+            c.open = true
+            c.asked = false
+            c.until = now + CHANNEL_LIFE
+        }
+    }
+}
+
+priv fn Relay.on_address(mut r: Relay, m: TurnWords, now: u64) {
+    let addr = m.relayed ?? std.sys.SocketAddr.unspecified(0)
+    // Neither no host nor many
+    if addr.port() == 0 || addr.is_v4() != r.server.addr.is_v4() || !may_check(addr.with_port(1024), true) {
+        r.events.push_back(.Failed(.BadAddress))
+        return r.leave(now)
+    }
+    r.phase = .Ready
+    r.addr = .Some(addr)
+    r.lasts(m.lifetime ?? 600, now)
+    if r.phase == Phase.Ready { r.events.push_back(.Ready { addr, outside: m.mapped }) }
+}
+
+/// The server keeps our address for so many seconds.
+priv fn Relay.lasts(mut r: Relay, seconds: u64, now: u64) {
+    if seconds == 0 { return r.fail_with(.Expired) }
+    let life = std.num.min(seconds, LIFETIME_MAX) * SECOND
+    r.until = now + life
+    r.renew_at = now + (if life > 2 * AHEAD { life - AHEAD } else { life / 2 })
+}
+
+/// The server wants to know who we are, or has a new nonce for us. This isn't signed, so it may be false. Then the
+/// request fails, which whoever can forge it could bring about more simply.
+priv fn Relay.on_challenge(mut r: Relay, i: u64, b: [u8], m: TurnWords, now: u64) {
+    let .Some(n) = m.nonce else { return }
+    let nonce = b[n.from..n.to].to_vec()
+    let stale = m.error == 438
+    let known = r.tasks[i].proven
+    let list: Vec<u8> = if m.algorithms is .Some(a) { b[a.from..a.to].to_vec() } else { [] }
+    let bad = feature(nonce, 0) && list.is_empty()
+    let more = r.tasks[i].nonces < NONCES
+    // The same name and password again wouldn't do any better, but some servers say 401 for a stale nonce too.
+    let fresh = !std.bytes.eq(nonce, r.nonce)
+    if bad || !more || (known && !stale && (!fresh || r.phase == Phase.Asking)) || (stale && !known) { return r.refused(i, now) }
+    if m.realm is .Some(x) && r.key.is_empty() { r.realm = b[x.from..x.to].to_vec() }
+    if r.key.is_empty() {
+        if m.realm is .None { return r.refused(i, now) }
+        let .Some(sha256) = best_algorithm(list) else { return r.refused(i, now) }
+        r.sha256 = sha256
+        r.algorithms = list
+        let all = std.bytes.of_str(r.server.user)
+        all.push_byte(':')
+        all.push_bytes(r.realm)
+        all.push_byte(':')
+        all.push_bytes(std.bytes.of_str(r.server.password))
+        r.key = if sha256 { std.crypto.sha256(all).to_vec() } else { std.crypto.md5(all).to_vec() }
+        std.mem.volatile_zero(mut all)
+    }
+    r.nonce = nonce
+    let .Ok(t) = (try r.tasks.remove(i)) else { return }
+    t.nonces += 1
+    t.at = now
+    r.write(mut t)
+    r.tasks.push(t)
+    r.ask(now)
+}
+
+priv fn Relay.refused(mut r: Relay, i: u64, now: u64) {
+    let .Ok(t) = (try r.tasks.remove(i)) else { return }
+    r.gave_up(t.job, .Credentials, now)
+}
+
+/// The first of the server's ways to derive a key that we know: whether it is SHA-256, or MD5, which is also meant if
+/// there is no list (RFC 8489 §14.11, §18.5).
+priv fn best_algorithm(list: [u8]) -> Option<bool> {
+    if list.is_empty() { return .Some(false) }
+    let at: u64 = 0
+    while at + 4 <= list.len() {
+        let kind = std.bytes.load_u16_be(list, at)
+        let len = std.bytes.load_u16_be(list, at + 2).to_u64()
+        if kind == 1 || kind == 2 { return if len == 0 { .Some(kind == 2) } else { .None } }
+        at += 4 + (len + 3) / 4 * 4
+    }
+    .None
+}
+
+// ---- time ----
+
+pub fn Relay.tick(mut r: Relay, now: u64) {
+    if r.phase == Phase.Over { return }
+    if now >= r.until { return if r.phase == Phase.Leaving { r.finish() } else { r.fail_with(.Expired) } }
+    if now >= r.renew_at {
+        r.renew_at = NEVER
+        r.begin(.Renew, now)
+    }
+    // What has been of use lately is renewed. The rest ends, at the server too.
+    r.permits.retain { p => now < p.until }
+    let hosts: Vec<std.sys.IpAddr> = []
+    for p in mut r.permits {
+        if p.asked || p.until == NEVER || now < ends(p.until, p.used) || !is_wanted(p.until, p.used) { continue }
+        p.asked = true
+        hosts.push(p.ip)
+    }
+    for ip in hosts { r.begin(.Permit(ip), now) }
+    r.channels.retain { c => c.asked || now < c.until.saturating_add(CHANNEL_REST) }
+    let numbers: Vec<u16> = []
+    for c in mut r.channels {
+        if now >= c.until { c.open = false }
+        if c.asked || !c.open || now < ends(c.until, c.used) || !is_wanted(c.until, c.used) { continue }
+        c.asked = true
+        numbers.push(c.number)
+    }
+    for number in numbers { r.begin(.Bind(number), now) }
+    r.ask(now)
+}
+
+/// When [[Relay.tick]] next has something to do.
+pub fn Relay.deadline(r: Relay) -> u64 {
+    if r.phase == Phase.Over { return NEVER }
+    let at = std.num.min(r.until, r.renew_at)
+    for t in r.tasks { at = std.num.min(at, t.at) }
+    for p in r.permits { at = std.num.min(at, if p.asked { p.until } else { ends(p.until, p.used) }) }
+    for c in r.channels {
+        if c.asked { continue }
+        at = std.num.min(at, if c.open { ends(c.until, c.used) } else { c.until.saturating_add(CHANNEL_REST) })
+    }
+    at
+}
+
+/// Whether something that ends at `until` has been used lately enough to be renewed.
+priv fn is_wanted(until: u64, used: u64) -> bool { until - AHEAD < used + PERMIT_LIFE }
+
+/// When to renew it, or to let it go.
+priv fn ends(until: u64, used: u64) -> u64 { if is_wanted(until, used) { until - AHEAD } else { until } }

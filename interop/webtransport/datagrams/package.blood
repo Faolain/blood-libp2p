@@ -1,0 +1,17 @@
+/// `p2p.dgpeer`: a node that sends datagrams over QUIC and WebTransport, to try them against other implementations.
+/// See the head of `run.sh`.
+Package {
+    name: "p2p.dgpeer"
+    version: "0.1.0"
+    entry: "p2p.dgpeer.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.engines", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,197 @@
+namespace p2p.kad
+
+/// Contacts that all fall in bucket `prefix` of a table for `me`.
+priv fn in_bucket(me: Key, prefix: u64, n: u64) -> Vec<Contact> {
+    let rng = seeded(77)
+    let out: Vec<Contact> = []
+    while out.len() < n {
+        let c = Contact { peer: random_peer(mut rng), addrs: [addr_of(out.len())] }
+        if me.common_prefix(c.key()) == prefix { out.push(c) }
+    }
+    out
+}
+
+priv const S: u64 = 1_000_000_000
+
+test "a full bucket asks its quietest member before replacing it" {
+    let me = Key.of(b"me")
+    let t = Table.new(me, 3, 60 * S)
+    let c = in_bucket(me, 1, 5)
+    for i in 0u64..3 { assert t.heard(c[i].clone(), .None, false, i * S) == .Kept }
+    // Everyone was heard from in the last minute.
+    assert t.heard(c[3].clone(), .None, true, 10 * S) == .Full
+    assert t.heard(c[3].clone(), .None, true, 70 * S) == .Check(c[0].clone())
+    // One check at a time
+    assert t.heard(c[4].clone(), .None, true, 71 * S) == .Full
+    // Silence: the newcomer gets in.
+    t.missed(c[0].peer)
+    assert t.get(c[0].peer).is_none()
+    assert t.get(c[3].peer).is_some()
+    assert t.bucket_len(1) == 3
+}
+
+test "a member that answers the check keeps its place" {
+    let me = Key.of(b"me")
+    let t = Table.new(me, 2, 60 * S)
+    let c = in_bucket(me, 0, 4)
+    for i in 0u64..2 { assert t.heard(c[i].clone(), .None, false, 0) == .Kept }
+    assert t.heard(c[2].clone(), .None, true, 100 * S) == .Check(c[0].clone())
+    assert t.heard(c[0].clone(), .None, false, 101 * S) == .Kept
+    assert t.get(c[2].peer).is_none()
+    // Now the other one is the quietest.
+    assert t.heard(c[3].clone(), .None, true, 102 * S) == .Check(c[1].clone())
+}
+
+test "connected members are never asked to make room" {
+    let me = Key.of(b"me")
+    let t = Table.new(me, 2, 60 * S)
+    let c = in_bucket(me, 0, 3)
+    for i in 0u64..2 { assert t.heard(c[i].clone(), .None, true, 0) == .Kept }
+    assert t.heard(c[2].clone(), .None, true, 1000 * S) == .Full
+    t.set_connected(c[1].peer, false)
+    assert t.heard(c[2].clone(), .None, true, 1000 * S) == .Check(c[1].clone())
+}
+
+test "two misses in a row drop a peer, and an answer between them does not" {
+    let me = Key.of(b"me")
+    let t = Table.new(me, 20, 60 * S)
+    let c = in_bucket(me, 0, 1)[0].clone()
+    assert t.heard(c.clone(), .None, false, 0) == .Kept
+    t.missed(c.peer)
+    assert t.heard(c.clone(), .None, false, 1) == .Kept
+    t.missed(c.peer)
+    assert t.len() == 1
+    t.missed(c.peer)
+    assert t.len() == 0
+}
+
+test "closest sorts by distance and leaves out the asker" {
+    let rng = seeded(5)
+    let me = Key.of(b"me")
+    let t = Table.new(me, 20, 60 * S)
+    for i in 0u64..200 { let _ = t.heard(Contact { peer: random_peer(mut rng), addrs: [addr_of(i)] }, .None, false, 0) }
+    let target = Key.of(b"target")
+    let near = t.closest(target, 10, .None)
+    assert near.len() == 10
+    for i in 1u64..10 { assert target.nearer(near[i - 1].key(), near[i].key()) == .Less }
+    let rest = t.closest(target, 9, .Some(near[0].peer.clone()))
+    assert rest == near.slice(1, 10)
+}
+
+test "closest gives the same as sorting the whole table" {
+    let rng = seeded(15)
+    let me = Key.of(b"me")
+    let t = Table.new(me, 20, 60 * S)
+    for _ in 0..400 { let _ = t.heard(Contact { peer: random_peer(mut rng) }, .None, false, 0) }
+    // One in five has failed its last request.
+    let all = t.stale(60 * S, 0)
+    for i in 0..all.len() { if i % 5 == 0 { t.missed(all[i].peer) } }
+    let failed: Set<Vec<u8>> = Set.new()
+    for i in 0..all.len() { if i % 5 == 0 { failed.insert(all[i].peer.to_bytes()) } }
+    for i in 0..60 {
+        // Members, near and far, are targets too, and so is this node.
+        let target = if i == 0 { me } else if i % 2 == 0 { all[i].key() } else { Key.of(random_peer(mut rng).to_bytes()) }
+        let sorted = all.clone()
+        sorted.sort_by { x, y =>
+            let (a, b): (bool, bool) = (failed.contains(x.peer.to_bytes()), failed.contains(y.peer.to_bytes()))
+            if a == b { target.nearer(x.key(), y.key()) } else if a { .Greater } else { .Less }
+        }
+        for n in [1u64, 20, 1000] {
+            assert t.closest(target, n, .None) == sorted.slice(0, std.num.min(n, sorted.len()))
+        }
+    }
+}
+
+test "a table does not hold its own node" {
+    let rng = seeded(6)
+    let own = random_peer(mut rng)
+    let t = Table.new(Key.of(own.to_bytes()), 20, S)
+    assert t.heard(Contact { peer: own.clone() }, .None, true, 0) == .Full
+    t.missed(own)
+    t.remove(own)
+    assert t.len() == 0
+}
+
+priv fn ip_at(text: str) -> std.sys.IpAddr { (std.sys.SocketAddr.parse(text) ?? std.sys.SocketAddr.localhost(1)).ip() }
+
+test "address ranges are an IPv4 /16 and an IPv6 /32" {
+    let of: Vec<IpRange> = [IpRange.of(ip_at("$a:1")) for a in ["8.8.0.1", "8.8.255.9", "[::ffff:8.8.4.4]", "8.9.0.1", "[2001:db8:1::1]", "[2001:db8:ffff::1]", "[2001:db9::1]", "[::808:1]"]]
+    assert of[0] == of[1] && of[0] == of[2] && of[0] != of[3]
+    assert of[4] == of[5] && of[4] != of[6] && of[7] != of[0]
+}
+
+test "one address range gets two places in a bucket and three in the table" {
+    let me = Key.of(b"me")
+    let t = Table.new(me, 20, 60 * S)
+    t.limit_ranges(2, 3)
+    let one: Option<IpRange> = .Some(IpRange.of(ip_at("8.8.1.1:1")))
+    let two: Option<IpRange> = .Some(IpRange.of(ip_at("9.9.1.1:1")))
+    let (a, b, c) = (in_bucket(me, 0, 9), in_bucket(me, 1, 3), in_bucket(me, 2, 2))
+    assert t.heard(a[0].clone(), one, true, 0) == .Kept && t.heard(a[1].clone(), one, true, 0) == .Kept
+    assert t.heard(a[2].clone(), one, true, 0) == .Full
+    assert t.heard(b[0].clone(), one, true, 0) == .Kept
+    assert t.heard(b[1].clone(), one, true, 0) == .Kept && t.get(a[0].peer).is_none()
+    // Nearer ones take the places of those farther out, but not the other way round.
+    assert t.heard(b[2].clone(), one, true, 0) == .Full && t.heard(a[0].clone(), one, true, 0) == .Full
+    // Members stay members, and others have places left.
+    assert t.heard(a[1].clone(), one, true, 1) == .Kept
+    assert t.heard(a[2].clone(), two, true, 0) == .Kept && t.heard(a[3].clone(), two, true, 0) == .Kept
+    for i in 4..9u64 { assert t.heard(a[i].clone(), .None, true, 0) == .Kept }
+    // Moving into a full range costs the place, and frees one where it was.
+    assert t.heard(a[2].clone(), one, true, 2) == .Full && t.get(a[2].peer).is_none()
+    t.remove(b[0].peer)
+    assert t.heard(b[1].clone(), two, true, 2) == .Kept && t.heard(c[0].clone(), two, true, 2) == .Kept
+    assert in_range(t, range_at(must_addr("/ip4/8.8.1.1/tcp/1"))) == 1 && in_range(t, range_at(must_addr("/ip4/9.9.1.1/tcp/1"))) == 3
+}
+
+test "a newcomer that waits for a place gets none if its range has filled up, and may leave meanwhile" {
+    let me = Key.of(b"me")
+    let range: Option<IpRange> = .Some(IpRange.of(ip_at("8.8.1.1:1")))
+    let (a, b) = (in_bucket(me, 0, 3), in_bucket(me, 1, 2))
+    for full in [false, true] {
+        let t = Table.new(me, 2, 60 * S)
+        t.limit_ranges(2, 2)
+        for i in 0..2u64 { assert t.heard(a[i].clone(), .None, false, 0) == .Kept }
+        assert t.heard(a[2].clone(), range, true, 100 * S) == .Check(a[0].clone())
+        if full { for c in b { assert t.heard(c.clone(), range, true, 100 * S) == .Kept } } else { t.set_connected(a[2].peer, false) }
+        t.missed(a[0].peer)
+        assert t.get(a[2].peer).is_some() == !full
+        // It isn't taken for connected any more.
+        if !full { assert t.stale(200 * S, 60 * S).len() == 2 }
+    }
+}
+
+test "peers that failed their last request are named after all others" {
+    let me = Key.of(b"me")
+    let t = Table.new(me, 20, 60 * S)
+    let c = in_bucket(me, 0, 6)
+    for x in c { assert t.heard(x.clone(), .None, false, 0) == .Kept }
+    let near = t.closest(me, 6, .None)
+    t.missed(near[0].peer)
+    t.missed(near[2].peer)
+    assert t.closest(me, 6, .None) == [near[i].clone() for i in [1u64, 3, 4, 5, 0, 2]]
+    assert t.closest(me, 4, .None) == [near[i].clone() for i in [1u64, 3, 4, 5]]
+    // One that answers again is back in its place.
+    assert t.heard(near[0].clone(), .None, false, S) == .Kept
+    assert t.closest(me, 1, .None) == [near[0].clone()]
+}
+
+test "a table of limited depth puts everybody nearer into its last bucket" {
+    let me = Key.of(b"me")
+    let t = Table.new(me, 3, 60 * S)
+    t.limit_depth(2)
+    let all: Vec<Contact> = []
+    for prefix in [0u64, 2, 3, 5] { all.append_move(in_bucket(me, prefix, 1)) }
+    for c in all { assert t.heard(c.clone(), .None, true, 0) == .Kept }
+    assert t.bucket_len(0) == 1 && t.bucket_len(2) == 3 && t.len() == 4
+    let more = in_bucket(me, 4, 1)
+    assert t.heard(more[0].clone(), .None, true, 0) == .Full
+    for c in all {
+        assert t.get(c.peer).is_some()
+        assert t.closest(c.key(), 1, .None) == [c.clone()]
+    }
+    let near = t.closest(me, 4, .None)
+    assert near.len() == 4 && near[3] == all[0]
+    t.remove(all[3].peer)
+    assert t.len() == 3
+}

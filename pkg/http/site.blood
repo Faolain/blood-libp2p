@@ -1,0 +1,216 @@
+/// What this node serves over HTTP: protocols and where they are mounted, who may ask, and the list of them all. Handlers see only
+/// what lies below their own path.
+namespace p2p.http
+
+/// Who may ask
+@derive(Copy, Eq, Show)
+pub enum Who {
+    Anyone
+    /// Only those of whom we know which peer they are: from the connection, or by a login over the web.
+    Peers
+}
+
+/// One protocol
+pub struct Mount {
+    pub protocol: str
+    /// Where its paths begin. Empty for the name of the protocol, which is what others do too.
+    pub path: str = ""
+    pub who: Who = .Anyone
+    /// The most bytes that a request may bring along
+    pub max_body: u64 = 1_048_576
+}
+
+/// A request for a handler
+pub struct Request {
+    pub protocol: str
+    pub method: str
+    /// Below the mount, always beginning with `/`, with `%XX` as they came. It never has `.` or `..` in it.
+    pub path: str
+    /// What follows the `?`, or empty
+    pub query: str
+    pub host: str
+    /// In order, with names in lower case. All of it is only what the client says.
+    pub headers: Vec<(str, str)>
+    /// Who asks, if we know
+    pub peer: Option<p2p.peer.PeerId>
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> { p2p.h1.header(r.headers, name) }
+
+pub enum Route {
+    /// This is all of the answer.
+    Reply { status: u16, headers: Vec<(str, str)>, body: str }
+    /// It is for whoever serves the protocol. `headers` go into the answer.
+    Hand { request: Request, max_body: u64, headers: Vec<(str, str)> }
+}
+
+pub struct Site {
+    priv me: p2p.peer.PeerId
+    priv door: p2p.httpauth.Server
+    /// Host names that are ours, in lower case. `*.` stands for one label.
+    priv names: Vec<str>
+    priv mounts: Vec<Mount>
+}
+
+/// `secret` has to be fresh random bytes. A login lasts `token_s` seconds. `names` are those under which others reach us on the web, and
+/// a client can log in under no other.
+pub fn Site.new(key: p2p.peer.Keypair, secret: [u8; 32], token_s: u64, names: Vec<str>) -> Site {
+    let s = Site { me: key.peer_id(), door: p2p.httpauth.Server.new(key, secret, token_s), names: [], mounts: [] }
+    s.set_names(names)
+    s
+}
+
+pub fn Site.set_names(mut s: Site, names: Vec<str>) { s.names = [std.text.ascii_lower_str(n) for n in names] }
+
+/// Two mounts can't have the same path, but one can lie below another and then goes first.
+pub fn Site.mount(mut s: Site, move m: Mount) fails { Error } {
+    if m.protocol.is_empty() || m.protocol.len() > 255 || !p2p.h1.is_value(m.protocol) { fail .BadMount }
+    let path: str = if m.path.is_empty() { m.protocol.clone() } else { m.path.clone() }
+    if !path.ends_with("/") { path.push("/") }
+    if clean(path) is .None || path.contains("?") || path.starts_with("/.well-known/libp2p/") { fail .BadMount }
+    for o in s.mounts { if o.path == path || o.protocol == m.protocol { fail .BadMount } }
+    m.path = path
+    s.mounts.push(m)
+}
+
+/// Whether anything is served
+pub fn Site.is_open(s: Site) -> bool { !s.mounts.is_empty() }
+
+pub fn Site.unmount(mut s: Site, protocol: str) { s.mounts.retain { m => m.protocol != protocol } }
+
+/// The list for [[WELL_KNOWN]]. The spec has it below `protocols`, and go and js without that, so it is there both ways.
+priv fn listing(s: Site) -> str {
+    let all: Vec<str> = ["${std.json.encode(m.protocol)}:{\"path\":${std.json.encode(m.path)}}" for m in s.mounts]
+    let list: str = std.text.join(all, ",")
+    if list.is_empty() { "{\"protocols\":{}}" } else { "{\"protocols\":{$list},$list}" }
+}
+
+/// Reads the list of another server, in either form: protocols and their paths. Empty if it makes no sense.
+pub fn read_listing(d: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(d)
+    if (try c.get_field("protocols")) is .Ok(.Some(inner)) { read_paths(inner, mut out) }
+    read_paths(c, mut out)
+    out
+}
+
+priv fn read_paths(c: std.json.Cursor, mut out: Vec<(str, str)>) {
+    let at: std.json.Cursor = c
+    while (try at.next_field()) is .Ok(.Some(f)) {
+        if out.len() == 1000 { return }
+        let .Ok(.Some(path)) = try f.value.opt_str("path") else { continue }
+        let key: std.bytes.Bytes = std.bytes.Bytes.new()
+        key.push_byte('"')
+        key.push_bytes(f.key_raw)
+        key.push_byte('"')
+        let .Ok(name) = try std.json.Cursor.new(key).as_str() else { continue }
+        if !out.any({ o => o.0 == name }) && clean(path) is .Some(_) { out.push((name, path)) }
+    }
+}
+
+/// Decides on a request. `link` is the peer at the other end if it came on a stream, and `.None` if it came over TLS from anybody. `dice` has
+/// to be fresh random bytes.
+pub fn Site.route(s: Site, r: p2p.h1.Request, link: Option<p2p.peer.PeerId>, unix_s: u64, dice: [u8; 32]) -> Route {
+    let .Some((host, target)) = split_target(r) else { return reply(400) }
+    let .Some((path, query)) = clean(target) else { return reply(400) }
+    if path == WELL_KNOWN {
+        if r.method != "GET" && r.method != "HEAD" { return .Reply { status: 405, headers: [("Allow", "GET, HEAD")], body: "" } }
+        return .Reply { status: 200, headers: [("Content-Type", "application/json")], body: listing(s) }
+    }
+    if path == p2p.httpauth.PROTOCOL {
+        return match move login(s, r, host, link, true, unix_s, dice) {
+            .Ok((_, headers)) => .Reply { status: 200, headers, body: "" }
+            .Err(no) => move no
+        }
+    }
+    let .Some(m) = find_mount(s, path) else { return reply(404) }
+    match move login(s, r, host, link, s.mounts[m].who == .Peers, unix_s, dice) {
+        .Ok((peer, headers)) => {
+            let from: u64 = std.num.min(s.mounts[m].path.len() - 1, path.len())
+            let below: str = if from == path.len() { "/" } else { path[from..].clone() }
+            let request = Request { protocol: s.mounts[m].protocol.clone(), method: r.method.clone(), path: below, query, host, headers: r.headers.clone(), peer }
+            .Hand { request, max_body: s.mounts[m].max_body, headers }
+        }
+        .Err(no) => move no
+    }
+}
+
+priv fn reply(status: u16) -> Route { .Reply { status, headers: [], body: "" } }
+
+/// The mount with the longest path that fits
+priv fn find_mount(s: Site, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let size: u64 = 0
+    for i in 0..s.mounts.len() {
+        let own: str = s.mounts[i].path.clone()
+        if own.len() > size && (path.starts_with(own) || "$path/" == own) {
+            best = .Some(i)
+            size = own.len()
+        }
+    }
+    best
+}
+
+/// Who the client is, and what to say about that in the answer, or the answer that stands in the way.
+priv fn login(s: Site, r: p2p.h1.Request, host: str, link: Option<p2p.peer.PeerId>, needed: bool, unix_s: u64, dice: [u8; 32]) -> Result<(Option<p2p.peer.PeerId>, Vec<(str, str)>), Route> {
+    let sent: str = ""
+    let count: u64 = 0
+    for h in r.headers {
+        if h.0 != "authorization" { continue }
+        sent = h.1.clone()
+        count += 1
+    }
+    if count > 1 { return .Err(reply(400)) }
+    // Whoever sends a proof wants it looked at, even where nobody asks for one.
+    if !p2p.httpauth.is_ours(sent) && (link.is_some() || !needed) { return .Ok((link.clone(), [])) }
+    if !is_own_name(s, host, link.is_some()) { return .Err(reply(400)) }
+    match s.door.check(sent, host, unix_s, dice) {
+        .Malformed => .Err(reply(400))
+        .Challenge(asked) => .Err(.Reply { status: 401, headers: [("WWW-Authenticate", asked.clone())], body: "" })
+        .Known { peer, info } => {
+            // On a stream we know better.
+            if link is .Some(p) && p != peer { return .Err(reply(403)) }
+            let headers: Vec<(str, str)> = if info.is_empty() { [] } else { [("Authentication-Info", info.clone())] }
+            .Ok((.Some(peer.clone()), headers))
+        }
+    }
+}
+
+/// Whether a `Host` header is for us. Without this, a server that a client has gone to could pass its proof on to us and be let in as that
+/// client. On streams our peer ID is a name as well, in either form.
+priv fn is_own_name(s: Site, host: str, stream: bool) -> bool {
+    let .Some((name, _)) = split_host(host) else { return false }
+    if stream && (try p2p.peer.PeerId.parse(name)) is .Ok(p) && p == s.me { return true }
+    let own: str = std.text.ascii_lower_str(name)
+    for n in s.names {
+        if own == n { return true }
+        if n.starts_with("*.") && own.len() > n.len() - 1 && own.ends_with(n[1..]) && !own[..own.len() - n.len() + 1].contains(".") { return true }
+    }
+    false
+}
+
+/// The host and the path of a request. Its target can be a whole URI, and then that decides.
+priv fn split_target(r: p2p.h1.Request) -> Option<(str, str)> {
+    if r.target.starts_with("/") { return .Some((p2p.h1.header(r.headers, "host") ?? "", r.target.clone())) }
+    let from: u64 = if r.target.starts_with("http://") { 7 } else if r.target.starts_with("https://") { 8 } else { return .None }
+    let rest: str = r.target[from..].clone()
+    let end: u64 = first_of(rest, "/?")
+    let path: str = if rest[end..].starts_with("/") { rest[end..].clone() } else { "/${rest[end..]}" }
+    .Some((rest[..end].clone(), path))
+}
+
+/// Splits a path from its query. `.None` for one that means another path to some than to others: with `.` or `..`, a backslash,
+/// a NUL, or a `%` that says nothing.
+priv fn clean(target: str) -> Option<(str, str)> {
+    if !is_target(target) { return .None }
+    let end: u64 = first_of(target, "?")
+    let path: str = target[..end].clone()
+    let query: str = if end == target.len() { "" } else { target[end + 1..].clone() }
+    let .Ok(raw) = try std.enc.percent_decode_bytes(std.bytes.of_str(path)) else { return .None }
+    if raw.contains(0) || raw.contains('\\') { return .None }
+    for part in path.split("/") {
+        let plain: str = std.text.ascii_lower_str(part).replace("%2e", ".")
+        if plain == "." || plain == ".." { return .None }
+    }
+    .Some((path, query))
+}

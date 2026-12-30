@@ -1,0 +1,178 @@
+/// ECDSA host keys: P-256, and P-384 and P-521 as go-libp2p also has them. js-libp2p has the curves, but encodes and signs in ways of its own. Every signature is over a SHA-256 digest,
+/// whatever the curve. The build for browsers knows P-256 only.
+namespace p2p.peer
+
+/// SubjectPublicKeyInfo for id-ecPublicKey on the curve, up to the uncompressed point.
+priv const P256_SPKI: [u8; 26] = b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00"
+priv const P384_SPKI: [u8; 23] = b"\x30\x76\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22\x03\x62\x00"
+priv const P521_SPKI: [u8; 25] = b"\x30\x81\x9b\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x23\x03\x81\x86\x00"
+/// `[0] { curve }` in an ECPrivateKey.
+priv const P256_PARAMS: [u8; 12] = b"\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+priv const P384_PARAMS: [u8; 9] = b"\xa0\x07\x06\x05\x2b\x81\x04\x00\x22"
+priv const P521_PARAMS: [u8; 9] = b"\xa0\x07\x06\x05\x2b\x81\x04\x00\x23"
+
+priv fn has_wide_keys() -> bool { !(std.os.target() is .Wasm) }
+
+/// Reads a SubjectPublicKeyInfo, whose length names the curve.
+priv fn ecdsa_public_read(data: [u8]) -> PublicKey fails { KeyError } {
+    // A browser leaves the arithmetic to `ecdsa_verify`, which takes no signature of a point off the curve.
+    let ok = match data.len {
+        91 => std.bytes.eq(data[0..26], P256_SPKI) && if has_wide_keys() { tls.ec_point_valid(.P256, data[26..]) } else { data[26] == 4 }
+        120 => has_wide_keys() && std.bytes.eq(data[0..23], P384_SPKI) && tls.ec_point_valid(.P384, data[23..])
+        158 => has_wide_keys() && std.bytes.eq(data[0..25], P521_SPKI) && p521_point_read(data[25..]).is_some()
+        _ => false
+    }
+    if !ok { fail .BadKey }
+    let from: u64 = if data.len == 91 || !has_wide_keys() { 26 } else if data.len == 120 { 23 } else { 25 }
+    let point = data[from..].to_vec()
+    PublicKey { kind: .Ecdsa, data: data.to_vec(), point }
+}
+
+priv fn ecdsa_verify(point: [u8], digest: [u8; 32], sig: [u8]) -> bool {
+    if point.len == 65 || !has_wide_keys() { return (try tls.ecdsa_verify(.P256, point, digest, sig)).is_ok() }
+    if point.len == 97 { (try tls.ecdsa_verify(.P384, point, digest, sig)).is_ok() } else { p521_verify(point, digest, sig) }
+}
+
+priv fn ecdsa_pair(secret: [u8], spki: [u8], point: [u8]) -> Keypair {
+    let data = std.bytes.Bytes.with_capacity(spki.len + point.len)
+    data.push_bytes(spki)
+    data.push_bytes(point)
+    Keypair { secret: secret.to_vec(), public: PublicKey { kind: .Ecdsa, data: data.into_vec(), point: point.to_vec() } }
+}
+
+/// The ECDSA key pair of a big-endian P-256 scalar. Fails on zero and on a value not below the
+/// group order, which a random draw meets once in 2^32.
+pub fn Keypair.ecdsa(secret: [u8; 32]) -> Keypair fails { KeyError } {
+    if !tls.p256_scalar_valid(secret) { fail .BadKey }
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(secret, mut point)
+    ecdsa_pair(secret, P256_SPKI, point)
+}
+
+/// The same on P-384. rust-libp2p, js-libp2p and browsers can't read such a key, so prefer Ed25519 unless an existing identity has one. Fails on
+/// zero and on a value not below the group order.
+pub fn Keypair.ecdsa_p384(secret: [u8; 48]) -> Keypair fails { KeyError } {
+    if !tls.p384_scalar_valid(secret) { fail .BadKey }
+    let point: [u8; 97] = [0; 97]
+    tls.p384_public_into(secret, mut point)
+    ecdsa_pair(secret, P384_SPKI, point)
+}
+
+/// The same on P-521, for a big-endian scalar of 521 bits: the highest seven bits must be zero.
+pub fn Keypair.ecdsa_p521(secret: [u8; 66]) -> Keypair fails { KeyError } {
+    if !p521_scalar_valid(secret) { fail .BadKey }
+    ecdsa_pair(secret, P521_SPKI, p521_public(secret))
+}
+
+priv fn ecdsa_sign(secret: [u8], digest: [u8; 32]) -> Vec<u8> {
+    if secret.len == 32 || !has_wide_keys() {
+        let d: [u8; 32] = bytes32(secret)
+        let sig = tls.ecdsa_p256_sign(d, digest)
+        std.mem.volatile_zero(mut d)
+        return sig
+    }
+    if secret.len == 66 { return p521_sign(secret, digest) }
+    let d = bytes48(secret)
+    let sig = tls.ecdsa_p384_sign(d, digest)
+    std.mem.volatile_zero(mut d)
+    sig
+}
+
+priv fn bytes48(src: [u8]) -> [u8; 48] requires src.len == 48 {
+    let out: [u8; 48] = [0; 48]
+    for i in 0u64..48 { out[i] = src[i] }
+    out
+}
+
+/// The ECPrivateKey (RFC 5915), with its curve and public key.
+priv fn ecdsa_private_write(k: Keypair) -> Vec<u8> {
+    let point = std.bytes.Bytes.with_capacity(134)
+    point.push_byte(0)
+    point.push_bytes(k.public.point)
+    let bits = std.bytes.Bytes.with_capacity(137)
+    der_put(mut bits, 0x03, point)
+    let body = std.bytes.Bytes.with_capacity(224)
+    body.push_bytes([0x02, 0x01, 0x01])
+    der_put(mut body, 0x04, k.secret)
+    if k.secret.len() == 32 || !has_wide_keys() {
+        body.push_bytes(P256_PARAMS)
+    } else {
+        body.push_bytes(if k.secret.len() == 48 { P384_PARAMS } else { P521_PARAMS })
+    }
+    der_put(mut body, 0xa1, bits)
+    let out = std.bytes.Bytes.with_capacity(227)
+    der_put(mut out, 0x30, body)
+    body.zeroize()
+    out.into_vec()
+}
+
+/// Reads an ECPrivateKey. The public key is optional but must match.
+priv fn ecdsa_private_read(der: [u8]) -> Keypair fails { KeyError } {
+    let parts = ecdsa_private_parts(der) catch { tls.BadDer { .. } => { fail KeyError.BadKey } }
+    let pair = ecdsa_from_scalar(der_span(der, parts.0))?
+    if parts.1 is .Some(point) && !std.bytes.eq(der_span(der, point), pair.public.point) {
+        pair.zeroize()
+        fail .Mismatch
+    }
+    pair
+}
+
+/// The same, but the caller vouches for the public key, which has to be there.
+priv fn ecdsa_private_vouched(der: [u8]) -> Keypair fails { KeyError } {
+    let parts = ecdsa_private_parts(der) catch { tls.BadDer { .. } => { fail KeyError.BadKey } }
+    let .Some(at) = parts.1 else { fail .BadKey }
+    let (secret, point) = (der_span(der, parts.0), der_span(der, at))
+    if secret.len != 32 || point.len != 65 || point[0] != 4 { fail .BadKey }
+    ecdsa_pair(secret, P256_SPKI, point)
+}
+
+priv fn ecdsa_from_scalar(d: [u8]) -> Keypair fails { KeyError } {
+    if d.len == 32 {
+        let secret = bytes32(d)
+        defer std.mem.volatile_zero(mut secret)
+        return Keypair.ecdsa(secret)?
+    }
+    if !has_wide_keys() { fail .BadKey }
+    if d.len == 48 {
+        let secret = bytes48(d)
+        defer std.mem.volatile_zero(mut secret)
+        return Keypair.ecdsa_p384(secret)?
+    }
+    if d.len != 66 { fail .BadKey }
+    let secret: [u8; 66] = [0; 66]
+    defer std.mem.volatile_zero(mut secret)
+    for i in 0u64..66 { secret[i] = d[i] }
+    Keypair.ecdsa_p521(secret)?
+}
+
+priv fn ecdsa_private_parts(der: [u8]) -> (std.bytes.Span, Option<std.bytes.Span>) fails { tls.BadDer } {
+    if der.len > 256 { fail tls.BadDer { at: 0 } }
+    let top = tls.DerReader.new(der)
+    let seq = top.expect(der, 0x30)?
+    top.finish()?
+    let r = top.enter(seq)?
+    let version = r.expect(der, 0x02)?
+    if tls.der_u64(der, version)? != 1 { fail tls.BadDer { at: 0 } }
+    let d = r.expect(der, 0x04)?
+    let params = r.expect(der, 0xa0)?
+    let named = der_span(der, params.whole)
+    let ok = match d.body.len {
+        32 => std.bytes.eq(named, P256_PARAMS)
+        48 => has_wide_keys() && std.bytes.eq(named, P384_PARAMS)
+        66 => has_wide_keys() && std.bytes.eq(named, P521_PARAMS)
+        _ => false
+    }
+    if !ok { fail tls.BadDer { at: 0 } }
+    let public: Option<std.bytes.Span> = .None
+    if !r.done() {
+        let wrap = r.expect(der, 0xa1)?
+        let inner = r.enter(wrap)?
+        let raw = inner.expect(der, 0x03)?
+        inner.finish()?
+        let bits = tls.der_bits(der, raw)?
+        if bits.unused != 0 { fail tls.BadDer { at: 0 } }
+        public = .Some(bits.bytes)
+    }
+    r.finish()?;
+    (d.body, public)
+}

@@ -1,0 +1,102 @@
+/// `--do kad` for a listener, and `kad-put`, `kad-get`, `kad-provide` and `kad-find` for a dialer.
+namespace p2p.peerd
+
+/// Not the public DHT's name, so that nobody joins that by accident.
+priv const KAD: str = "/interop/kad/1.0.0"
+
+priv fn asks_kad(a: Args) -> bool { a.do == "kad-put" || a.do == "kad-get" || a.do == "kad-provide" || a.do == "kad-find" }
+
+/// Takes whatever anybody wants to store, because the other peers put arbitrary bytes. Never copy this to a public
+/// node: a real validator checks who signed a record and how old it is.
+priv fn any_record(_key: [u8], _value: [u8], _unix_s: u64) -> bool { true }
+priv fn first_stays(_key: [u8], _old: [u8], _new: [u8]) -> bool { false }
+
+priv fn start_dht(mut n: p2p.swarm.Node, a: Args) fails { Stop } {
+    let cfg = p2p.kad.Config {
+        server: a.mode == "listen"
+        bootstrap_interval_ns: 0
+        validators: [p2p.kad.Validator { name: "interop", check: any_record, better: first_stays }]
+    }
+    // Everything here runs on loopback, so private addresses have to count. Never copy this to a
+    // public node: with `true`, anybody can have it dial inside its own network.
+    n.start_kad(KAD, move cfg, true) catch { e => fail halt("start", "$e") }
+}
+
+/// Connects, waits until the listener is known as a DHT server, then asks once.
+priv fn kad_dial(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    // Provider records must carry an address.
+    let own: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse(usual_address(a.transport)) catch { _ => fail halt("args", "bad address") }
+    let bound = n.listen(own) catch { _ => fail halt("listen", "listening failed") }
+    let l = Line.new("listening")
+    l.str("peer", n.peer_id().to_text())
+    l.str("addr", "${bound.to_text()}/p2p/${n.peer_id().to_text()}")
+    l.print()
+    let to: p2p.multi.Multiaddr = target(a)?
+    n.dial(to) catch { e => fail halt("dial", "$e") }
+    let asked: Option<u64> = .None
+    loop {
+        let e: p2p.swarm.Event = expect_event(mut n, end)?
+        report(e)
+        match e {
+            .Identified { .. } => if asked is .None {
+                if n.kad_peers() == 0 { fail halt("kad", "the listener offers no $KAD") }
+                asked = .Some(ask(mut n, a)?)
+            }
+            .Disconnected { why, .. } => fail halt("connection", "$why")
+            .Kad(found) => if asked is .Some(id) && print_found(a, found, id)? { break }
+            _ => {}
+        }
+    }
+    close(mut n)?
+    Line.new("done").out()
+}
+
+priv fn ask(mut n: p2p.swarm.Node, a: Args) -> u64 fails { Stop } {
+    let key: Vec<u8> = std.bytes.of_str(a.key)
+    let content: Vec<u8> = p2p.multi.Multihash.sha256(key).to_bytes()
+    let q: p2p.swarm.KadQuery = match a.do {
+        "kad-put" => .Put { key, value: std.bytes.of_str(a.value) }
+        "kad-get" => .Get { key, quorum: 0 }
+        "kad-provide" => .Provide { key: content }
+        _ => .FindProviders { key: content, want: 0 }
+    }
+    try { n.ask_kad(q)? } catch { _ => fail halt("kad", "${a.do} can't start") }
+}
+
+/// Prints how query `id` ended. False for any other event.
+priv fn print_found(a: Args, e: p2p.kad.Event, id: u64) -> bool needs { std.sys.Stdio } fails { Stop } {
+    let l = Line.new("kad")
+    match e {
+        .Stored { query, peers, .. } => {
+            if query != id { return false }
+            if peers.is_empty() { fail halt("kad", "nobody stored the record") }
+            l.str("op", "put")
+            l.str("key", a.key)
+            l.str("value", a.value)
+        }
+        .Value { query, value, .. } => {
+            if query != id { return false }
+            let .Some(raw) = value else { fail halt("kad", "no record") }
+            l.str("op", "get")
+            l.str("key", a.key)
+            l.str("value", std.text.from_utf8_lossy(raw))
+        }
+        .Provided { query, peers, .. } => {
+            if query != id { return false }
+            if peers.is_empty() { fail halt("kad", "nobody took the provider record") }
+            l.str("op", "provide")
+            l.str("key", a.key)
+            l.list("providers", [])
+        }
+        .Providers { query, providers, .. } => {
+            if query != id { return false }
+            if providers.is_empty() { fail halt("kad", "no providers") }
+            l.str("op", "find")
+            l.str("key", a.key)
+            l.list("providers", [p.peer.to_text() for p in providers])
+        }
+        _ => return false
+    }
+    l.print()
+    true
+}

@@ -1,0 +1,94 @@
+/// HTTP/1.1 as bytes: the answer to the one request of a connection here, heads as the rules have them in `head.blood`, and bodies
+/// in `body.blood`. For [[Reader]], whoever asks says `Connection: close`, and never `HEAD`.
+namespace p2p.h1
+
+/// It is broken, longer than anything we want to know, or in another version of HTTP.
+@derive(Copy, Eq, Show)
+pub enum Error { Bad, TooLarge, Version }
+
+/// The most bytes that a head and a body may have, and the most headers
+@derive(Copy)
+pub struct Limits { pub head: u64 = 8192, pub body: u64 = 131_072, pub headers: u64 = 100 }
+
+/// Reads one answer from the bytes of a connection, and keeps its body. It bears with much that is against the rules, because
+/// routers do as they please.
+pub struct Reader {
+    priv limits: Limits
+    priv rx: std.bytes.Bytes
+    priv rest: Body
+    /// 0 until the head is there
+    pub status: u16
+    /// The headers in order, with names in lower case
+    pub headers: Vec<(str, str)>
+    pub body: std.bytes.Bytes
+}
+
+pub fn Reader.new(limits: Limits) -> Reader { Reader { limits, rx: std.bytes.Bytes.new(), rest: Body.nothing(), status: 0, headers: [], body: std.bytes.Bytes.new() } }
+
+/// Nothing has come yet.
+pub fn Reader.is_blank(r: Reader) -> bool { r.status == 0 && r.rx.is_empty() }
+
+/// The first header called `name`, which is in lower case.
+pub fn Reader.header(r: Reader, name: str) -> Option<str> { header(r.headers, name) }
+
+pub fn header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers { if h.0 == name { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// Takes what has come. `ended` says that nothing more will. True once the answer is whole.
+pub fn Reader.read(mut r: Reader, data: [u8], ended: bool) -> bool fails { Error } {
+    if r.status != 0 && r.rest.is_done() { return true }
+    r.rx.push_bytes(data)
+    if r.status == 0 && !take_head(mut r)? {
+        if ended { fail .Bad }
+        return false
+    }
+    let _ = r.rest.read(mut r.rx, mut r.body, std.u64.MAX)?
+    if ended { r.rest.end()? }
+    r.rest.is_done()
+}
+
+/// Where `what` begins, or the length if it isn't there.
+priv fn find(d: [u8], what: [u8]) -> u64 {
+    if d.len() < what.len() { return d.len() }
+    std.bytes.find(d, 0, d.len(), what)
+}
+
+/// Reads the head if it is whole.
+priv fn take_head(mut r: Reader) -> bool fails { Error } {
+    let end: u64 = find(r.rx, b"\r\n\r\n")
+    if end > r.limits.head { fail .TooLarge }
+    if end == r.rx.len() { return false }
+    let .Some((status, head)) = read_head(r.rx.view_range(0, end)) else { fail .Bad }
+    r.rx.consume(end + 4)
+    // These never have a body.
+    let framing: Framing = if status == 204 || status == 304 { .None } else { .ToEnd }
+    for h in head {
+        if framing == .None { break }
+        if h.0 == "transfer-encoding" {
+            if !std.text.eq_ignore_ascii_case(h.1, "chunked") { fail .Bad }
+            framing = .Chunked
+        } else if h.0 == "content-length" && framing != .Chunked { framing = .Length(std.num.parse_u64(h.1) catch { _ => fail .Bad }) }
+    }
+    r.rest = lenient_body(framing, r.limits.body)?
+    r.status = status
+    r.headers = head
+    true
+}
+
+/// The status and the headers of an answer, with names in lower case, up to the empty line. SSDP has the same form.
+/// `.None` if it isn't one.
+pub fn read_head(d: [u8]) -> Option<(u16, Vec<(str, str)>)> {
+    let text: str = std.text.from_utf8_lossy(d)
+    let lines: Vec<str> = text.split("\r\n")
+    let first: Vec<str> = lines[0].split(" ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/1.") || first[1].len() != 3 { return .None }
+    let status: u64 = (try std.num.parse_u64(first[1])).ok()?
+    let head: Vec<(str, str)> = []
+    for i in 1..std.num.min(lines.len(), 100) {
+        let .Ok(colon) = try lines[i].find(":") else { continue }
+        head.push((std.text.ascii_lower_str(lines[i][..colon].trim()), lines[i][colon + 1..].trim()))
+    }
+    .Some((status.to_u16(), head))
+}

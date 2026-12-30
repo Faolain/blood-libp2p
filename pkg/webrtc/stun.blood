@@ -1,0 +1,65 @@
+/// The names in the STUN requests of WebRTC Direct, which tell a server that has never heard of a client
+/// how to answer it (specs/webrtc/webrtc-direct.md). `p2p.ice` has STUN itself.
+namespace p2p.webrtc
+
+priv const UFRAG_V1: str = "libp2p+webrtc+v1/"
+priv const UFRAG_V2: str = "libp2p+webrtc+v2/"
+
+/// The server's name in the USERNAME of a client's request, which is its password too. `.None` unless it
+/// is one that libp2p clients make up. Version 1 uses one random value for both sides; version 2 hides
+/// the client's own password in the server's name.
+priv fn server_ufrag(user: [u8]) -> Option<Vec<u8>> {
+    let colon: u64 = 0
+    while colon < user.len() && user[colon] != ':' { colon += 1 }
+    if colon >= user.len() { return .None }
+    let server = user[..colon]
+    if !p2p.ice.is_ice(server, 4) || !p2p.ice.is_ice(user[colon + 1..], 4) { return .None }
+    let v1 = std.bytes.starts_with(server, std.bytes.of_str(UFRAG_V1))
+    let v2 = std.bytes.starts_with(server, std.bytes.of_str(UFRAG_V2)) && p2p.ice.is_ice(server[UFRAG_V2.len()..], 22)
+    if v1 || v2 { .Some(server.to_vec()) } else { .None }
+}
+
+/// A check by a server, whose only purpose is that the client's agent answers it. `user` is that of the client's
+/// check, and `server` what comes first in there. We claim to be controlled, and with the highest number: another
+/// server that somebody would have us talk to claims the same, and refuses then (RFC 8445 §7.3.1.1).
+priv fn server_check(id: [u8; 12], user: [u8], server: [u8]) -> Vec<u8> requires server.len() < user.len() {
+    let name = user[server.len() + 1..].to_vec()
+    name.push_byte(':')
+    name.push_bytes(server)
+    p2p.ice.stun_check(id, name, client_key(server), p2p.ice.Claim { controlling: false, tiebreak: std.u64.MAX, priority: 0x6eff_ffff, use_candidate: false })
+}
+
+/// The client's password, which signs a server's checks and their answers. Version 2 has it in the server's name.
+priv fn client_key(server: [u8]) -> Vec<u8> {
+    if std.bytes.starts_with(server, std.bytes.of_str(UFRAG_V2)) { server[UFRAG_V2.len()..].to_vec() } else { server.to_vec() }
+}
+
+/// The names and passwords of a dial.
+priv struct Credentials {
+    /// Signs our checks.
+    server: Vec<u8>
+    /// Signs the server's checks, should it send any.
+    client: Vec<u8>
+    /// The USERNAME of both: the two sides have one name.
+    user: Vec<u8>
+}
+
+priv fn credentials(version: Version, mut rng: p2p.multi.Prng) -> Credentials {
+    let secret = p2p.ice.ice_random(mut rng, 32)
+    let server: Vec<u8> = std.bytes.of_str(if version == Version.V1 { UFRAG_V1 } else { UFRAG_V2 })
+    server.push_bytes(secret)
+    // Version 1 has one value for everything. Version 2 hides our password in the server's name and lets
+    // us choose our own name, so it is the same again: servers that only know version 1 (rust-libp2p
+    // 0.57) take the client's name for the server's name and password, and that then fits as well.
+    let user = server.clone()
+    user.push_byte(':')
+    user.push_bytes(server)
+    let client = if version == Version.V1 { server.clone() } else { secret }
+    Credentials { server, client, user }
+}
+
+/// A check by a dialer, which settles for the only path there is.
+priv fn dial_check(id: [u8; 12], user: [u8], key: [u8], tiebreak: u64) -> Vec<u8> {
+    // Nobody compares the priority. It is that of a peer-reflexive candidate (RFC 8445 §5.1.2.1).
+    p2p.ice.stun_check(id, user, key, p2p.ice.Claim { controlling: true, tiebreak, priority: 0x6eff_ffff, use_candidate: true })
+}

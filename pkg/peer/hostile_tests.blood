@@ -1,0 +1,217 @@
+/// Every parser and verifier that reads a peer's bytes, over real inputs with every byte set to each
+/// of its 255 other values, cut at every place, and edited at random. A trap anywhere fails the test.
+namespace p2p.peer
+
+/// `raw` with every single-byte change and every cut, given to `f` one at a time.
+priv fn each_edit(raw: [u8], f: fn([u8])) {
+    let work = raw.to_vec()
+    for at in 0..raw.len {
+        for v in 0u64..256 {
+            if v.to_u8() == raw[at] { continue }
+            work[at] = v.to_u8()
+            f(work)
+        }
+        work[at] = raw[at]
+        f(raw[0..at])
+    }
+}
+
+/// The changes and the cut `each_edit` makes at `at`.
+priv fn edits_at(raw: [u8], at: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [raw[0..at].to_vec()]
+    for v in 0u64..256 {
+        if v.to_u8() == raw[at] { continue }
+        let work = raw.to_vec()
+        work[at] = v.to_u8()
+        out.push(work)
+    }
+    out
+}
+
+/// `rounds` copies of `raw` with one to four random edits each: a byte set, dropped or added.
+priv fn random_edits(raw: [u8], seed: u8, rounds: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let rng = p2p.multi.Prng.new([seed; 32])
+    for _ in 0..rounds {
+        let work = raw.to_vec()
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(work.len())
+            let next = work[0..at].to_vec()
+            let kind = rng.below(3)
+            if kind != 1 { next.push(rng.below(256).to_u8()) }
+            let rest = if kind == 2 { at } else { at + 1 }
+            for b in work[rest..] { next.push(b) }
+            work = next
+            if work.is_empty() { work.push(0) }
+        }
+        out.push(work)
+    }
+    out
+}
+
+/// A public key message that is read must be the one encoding of what it was read as.
+priv fn read_public(src: [u8]) {
+    if (try PublicKey.from_proto(src)).ok() is .Some(k) {
+        assert k.to_proto() == src || k.key_type() is .Secp256k1 && src.len > 65
+        let _ = k.peer_id().public_key()
+    }
+}
+
+test "edited public key messages: Ed25519, secp256k1 and ECDSA" {
+    for text in [SPEC_ED_PUB, SPEC_SECP_PUB, SPEC_ECDSA_PUB] {
+        each_edit(hex(text), { b => read_public(b) })
+        for b in random_edits(hex(text), 1, 2000) { read_public(b) }
+    }
+}
+
+test "edited public key messages: RSA" {
+    each_edit(hex(GO_RSA_PUB), { b => read_public(b) })
+    for b in random_edits(hex(GO_RSA_PUB), 2, 4000) { read_public(b) }
+}
+
+test "an edited uncompressed secp256k1 point" {
+    let point = secp_point_read(hex(SPEC_SECP_PUB)[4..]) ?? [0; 65]
+    let raw = key_message_write(.Secp256k1, point)
+    assert PublicKey.from_proto(raw)?.to_proto() == hex(SPEC_SECP_PUB)
+    each_edit(raw, { b => read_public(b) })
+}
+
+test "edited private key messages: Ed25519, secp256k1 and ECDSA" {
+    for text in [SPEC_ED_PRIV, SPEC_SECP_PRIV, SPEC_ECDSA_PRIV] {
+        assert Keypair.from_proto(hex(text))?.to_proto() == hex(text)
+        for b in random_edits(hex(text), 3, 500) { let _ = try Keypair.from_proto(b) }
+    }
+    // Lengths, tags and versions: the bytes that steer the reader.
+    each_edit(hex(SPEC_ECDSA_PRIV)[0..12], { b =>
+        let raw = b.to_vec()
+        for x in hex(SPEC_ECDSA_PRIV)[12..] { raw.push(x) }
+        let _ = try Keypair.from_proto(raw)
+    })
+}
+
+test "edited RSA private keys reach the reader without a trap" {
+    let der = hex(GO_RSA_PRIV)[5..].to_vec()
+    assert (try rsa_private_read(der)).is_ok()
+    each_edit(der, { b => let _ = try rsa_private_read(b) })
+    for b in random_edits(der, 4, 4000) { let _ = try rsa_private_read(b) }
+}
+
+/// No edit of `sig` in quarter `part` of its bytes may verify. ECDSA is not strongly unforgeable, but
+/// a change to `r` or `s` alone never gives the twin signature.
+priv fn check_signature(public: str, message: [u8], sig: [u8], part: u64) fails { KeyError } {
+    let key = PublicKey.from_proto(hex(public))?
+    assert key.verify(message, sig)
+    for at in sig.len * part / 4..sig.len * (part + 1) / 4 {
+        for b in edits_at(sig, at) { assert !key.verify(message, b) }
+    }
+    for b in random_edits(sig, 5 + part.to_u8(), 250) { assert b == sig || !key.verify(message, b) }
+}
+
+test "edited Ed25519 signatures: r" {
+    for part in 0u64..2 { check_signature(JS_ED_PUB, hex(JS_ED_MSG), hex(JS_ED_SIG), part)? }
+}
+
+test "edited Ed25519 signatures: s" {
+    for part in 2u64..4 { check_signature(JS_ED_PUB, hex(JS_ED_MSG), hex(JS_ED_SIG), part)? }
+}
+
+test "edited secp256k1 signatures: quarter 1" { check_signature(GO_SECP_PUB, "Libp2p is the _best_!", hex(GO_SECP_SIG), 0)? }
+
+test "edited secp256k1 signatures: quarter 2" { check_signature(GO_SECP_PUB, "Libp2p is the _best_!", hex(GO_SECP_SIG), 1)? }
+
+test "edited secp256k1 signatures: quarter 3" { check_signature(GO_SECP_PUB, "Libp2p is the _best_!", hex(GO_SECP_SIG), 2)? }
+
+test "edited secp256k1 signatures: quarter 4" { check_signature(GO_SECP_PUB, "Libp2p is the _best_!", hex(GO_SECP_SIG), 3)? }
+
+test "edited ECDSA signatures: quarter 1" { check_signature(GO_ECDSA_PUB, "Libp2p is the _best_!", hex(GO_ECDSA_SIG), 0)? }
+
+test "edited ECDSA signatures: quarter 2" { check_signature(GO_ECDSA_PUB, "Libp2p is the _best_!", hex(GO_ECDSA_SIG), 1)? }
+
+test "edited ECDSA signatures: quarter 3" { check_signature(GO_ECDSA_PUB, "Libp2p is the _best_!", hex(GO_ECDSA_SIG), 2)? }
+
+test "edited ECDSA signatures: quarter 4" { check_signature(GO_ECDSA_PUB, "Libp2p is the _best_!", hex(GO_ECDSA_SIG), 3)? }
+
+test "edited RSA signatures" {
+    let key = PublicKey.from_proto(hex(GO_RSA_PUB))?
+    let sig = hex(GO_RSA_SIG)
+    for at in 0..sig.len() {
+        for v in [0u8, 1, 0x7f, 0x80, 0xff] {
+            let bad = sig.clone()
+            bad[at] = v
+            assert bad == sig || !key.verify("Libp2p is the _best_!", bad)
+        }
+        assert !key.verify("Libp2p is the _best_!", sig[0..at])
+    }
+    for b in random_edits(sig, 6, 500) { assert b == sig || !key.verify("Libp2p is the _best_!", b) }
+}
+
+test "edited peer IDs, binary and text" {
+    for text in ["12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA", "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"] {
+        let id = PeerId.parse(text)?
+        each_edit(id.to_bytes(), { b =>
+            if (try PeerId.from_bytes(b)).ok() is .Some(p) {
+                assert p.to_bytes() == b
+                let _ = p.public_key()
+                let back = (try PeerId.parse(p.to_cid_text())).ok()
+                assert back is .Some(q) && q == p
+            }
+        })
+        for form in [id.to_text(), id.to_cid_text()] {
+            each_edit(std.bytes.of_str(form), { b => let _ = try PeerId.parse(std.text.from_utf8_lossy(b)) })
+        }
+    }
+}
+
+priv fn small_envelope() -> Vec<u8> fails { EnvelopeError } {
+    SignedEnvelope.seal(Keypair.ed25519([7; 32]), "one", b"/t", b"payload")?.to_bytes()
+}
+
+test "edited envelopes never open: the key, type and payload" {
+    let raw = small_envelope()?
+    for at in 0u64..56 {
+        for b in edits_at(raw, at) { assert (try SignedEnvelope.open(b, "one", b"/t")) is .Err(_) }
+    }
+}
+
+test "edited envelopes never open: the signature" {
+    let raw = small_envelope()?
+    for at in 56..raw.len() {
+        for b in edits_at(raw, at) { assert (try SignedEnvelope.open(b, "one", b"/t")) is .Err(_) }
+    }
+}
+
+test "envelopes edited at random open only with what was signed" {
+    let raw = small_envelope()?
+    for b in random_edits(raw, 7, 3000) {
+        // An edit may add a field that is skipped, so only what was signed must be the same.
+        if (try SignedEnvelope.open(b, "one", b"/t")).ok() is .Some(e) { assert e.payload == b"payload" }
+    }
+}
+
+test "edited records are read or refused" {
+    let raw = SignedEnvelope.from_bytes(hex(GO_RECORD))?.payload
+    each_edit(raw, { b => read_record(b) })
+    for b in random_edits(raw, 8, 4000) { read_record(b) }
+}
+
+priv fn read_record(b: [u8]) {
+    if (try PeerRecord.from_bytes(b)).ok() is .Some(r) {
+        let again = (try PeerRecord.from_bytes(r.to_bytes())).ok()
+        assert again is .Some(x) && x == r
+    }
+}
+
+test "a signed record with a hostile payload is refused by its reader, not only by its signature" {
+    let key = Keypair.ed25519([7; 32])
+    let r = PeerRecord { peer: key.peer_id(), seq: 5, addrs: [] }
+    let opened: u64 = 0
+    let foreign: u64 = 0
+    for b in random_edits(r.to_bytes(), 9, 1500) {
+        let e = SignedEnvelope.seal(key, PEER_RECORD_DOMAIN, PEER_RECORD_TYPE, b)?
+        if (try PeerRecord.open(e.to_bytes())).ok() is .Some(got) {
+            opened += 1
+            if got.peer != r.peer { foreign += 1 }
+        }
+    }
+    assert opened > 0 && opened < 1500 && foreign == 0
+}

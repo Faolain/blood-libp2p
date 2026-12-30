@@ -1,0 +1,27 @@
+/// `p2p.engines`: QUIC, WebTransport and WebRTC for a node of `p2p.swarm`, over the native code of
+/// `p2p.quic` and `p2p.webrtc`.
+/// Dependents need `Dep { name: "p2p.engines", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }`, the ones for
+/// `p2p.quic` and `p2p.webrtc`, and wire `provide { p2p.quic.Native, p2p.webrtc.Native, p2p.engines.QuicEngines() }`.
+/// The capabilities are only passed on to `p2p.swarm`; nothing here opens a socket or a file.
+Package {
+    name: "p2p.engines"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Scheduler]
+    // For the C calls of `p2p.quic`, `p2p.webrtc` and `p2p.swarm`, which the program provides.
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.ice", caps: [.Fs] }
+        Dep { name: "p2p.webtransport", caps: [.Fs] }
+        Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "p2p.metrics" }
+        Dep { name: "p2p.proto", caps: [.Fs] }
+        Dep { name: "p2p.kad", caps: [.Fs] }
+    ]
+}

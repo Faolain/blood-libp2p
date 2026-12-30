@@ -1,0 +1,273 @@
+/// What [[Node.metrics]] adds to the counts of `metrics.blood` when somebody asks: everything that is there to be looked at, such as
+/// open connections, and what the parts of the node count for themselves.
+namespace p2p.swarm
+
+/// All that the node has to tell Prometheus, for [[p2p.metrics.encode]] or for programs that send it elsewhere. Empty before
+/// [[Node.start_metrics]]. It looks at every connection and stream, so call it every few seconds at most.
+pub fn Node.metrics(n: Node) -> Vec<p2p.metrics.Family> needs { Quic } {
+    if !counting(n) { return [] }
+    let out: Vec<p2p.metrics.Family> = n.stats[0].kept.gather()
+    add_told(n, mut out)
+    add_limits(n, mut out)
+    add_protocols(n, mut out)
+    add_wire(n, mut out)
+    add_relays(n, mut out)
+    add_reach(n, mut out)
+    if !n.kad.is_empty() { add_kad(n, mut out) }
+    if !n.gossip.is_empty() {
+        add_gossip(n, mut out)
+        add_scores(n, mut out)
+    }
+    add_entries(n, mut out)
+    for f in n.stats[0].extra { out.push(f.clone()) }
+    out
+}
+
+/// What we have told others about ourselves. The streams for that count like all others.
+priv fn add_told(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    for x in [("libp2p_identify_identify_total", "inbound", n.rules.identify.name.clone(), 0u64), ("libp2p_identify_identify_push_total", "outbound", n.rules.push.name.clone(), 1)] {
+        let .Some(f) = out.find_index({ y => y.name == x.0 }) else { continue }
+        let .Some(r) = n.stats[0].rows.find_index({ y => y.name == x.2 }) else { continue }
+        out[f].count([("dir", x.1.clone())], n.stats[0].rows[r].opened[x.3])
+    }
+}
+
+/// The names of go-libp2p's resource manager
+priv fn add_limits(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    let conns = p2p.metrics.gauge("libp2p_rcmgr_connections", "Open connections and those on their way")
+    conns.count([("dir", "inbound"), ("scope", "system")], n.inbound)
+    conns.count([("dir", "outbound"), ("scope", "system")], n.connection_count().saturating_sub(n.inbound))
+    out.push(conns)
+    let memory = p2p.metrics.gauge("libp2p_rcmgr_memory", "Bytes held for connections, as counted against the limit")
+    memory.count([("scope", "system"), ("protocol", "")], n.used)
+    out.push(memory)
+    let limit = p2p.metrics.gauge("libp2p_rcmgr_limit", "What the node may hold")
+    let most: Limits = n.cfg.limits.clone()
+    for x in [("conns", most.connections), ("conns_inbound", most.inbound), ("memory", most.memory), ("dials", most.dials)] {
+        limit.count([("scope", "system"), ("resource", x.0.clone())], x.1)
+    }
+    out.push(limit)
+}
+
+/// Streams and their bytes, those of open streams included
+priv fn add_protocols(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    let rows: Vec<(u64, u64)> = [(r.got, r.sent) for r in n.stats[0].rows]
+    let live: Vec<[u64; 2]> = [[0; 2] for _ in rows]
+    let open: [u64; 2] = [0; 2]
+    for conn in n.conns {
+        for st in conn.streams {
+            if !st.live { continue }
+            let i: u64 = st.row.to_u64()
+            rows[i].0 += st.got
+            rows[i].1 += st.sent
+            open[way_of(st.side)] += 1
+            if st.agreed { live[i][way_of(st.side)] += 1 }
+        }
+    }
+    let streams = p2p.metrics.gauge("libp2p_rcmgr_streams", "Open streams")
+    let opened = p2p.metrics.counter("libp2p_protocol_streams_opened_total", "Streams that came to a protocol")
+    let refused = p2p.metrics.counter("libp2p_protocol_streams_refused_total", "Streams reset because the peer had too many, or nobody serves them")
+    let bytes = p2p.metrics.counter("libp2p_protocol_bytes_total", "Bytes in the streams of a protocol")
+    let failed = p2p.metrics.counter("libp2p_protocol_negotiation_failures_total", "Streams that ended before they came to a protocol")
+    for w in 0..2 {
+        let dir: str = way_name(w)
+        streams.count([("dir", dir.clone()), ("scope", "system"), ("protocol", "")], open[w])
+        failed.count([("dir", dir)], n.stats[0].unagreed[w])
+    }
+    for i in 0..rows.len() {
+        let name: str = n.stats[0].rows[i].name.clone()
+        for w in 0..2 {
+            let dir: str = way_name(w)
+            streams.count([("dir", dir.clone()), ("scope", "protocol"), ("protocol", name.clone())], live[i][w])
+            opened.count([("dir", dir.clone()), ("protocol", name.clone())], n.stats[0].rows[i].opened[w])
+            bytes.count([("dir", dir), ("protocol", name.clone())], if w == 0 { rows[i].0 } else { rows[i].1 })
+        }
+        refused.count([("protocol", name)], n.stats[0].rows[i].refused)
+    }
+    out.push(streams)
+    out.push(opened)
+    out.push(refused)
+    out.push(bytes)
+    out.push(failed)
+}
+
+priv fn way_name(w: u64) -> str { if w == 0 { "inbound" } else { "outbound" } }
+
+/// Everything one side of [[QuicStats]] adds to the other, but for the round trips
+priv fn add_quic(mut to: QuicStats, more: QuicStats) {
+    to.packets_sent += more.packets_sent
+    to.bytes_sent += more.bytes_sent
+    to.packets_received += more.packets_received
+    to.bytes_received += more.bytes_received
+    to.packets_lost += more.packets_lost
+    to.bytes_lost += more.bytes_lost
+    to.refused += more.refused
+    to.failed += more.failed
+}
+
+/// An engine is about to stop, and what it has counted goes with it.
+priv fn saw_engine_end(mut n: Node, engine: u64) needs { Quic } {
+    if counting(n) { add_quic(mut n.stats[0].engines, Quic.stats(engine)) }
+}
+
+/// Bytes on sockets, and how QUIC fares
+priv fn add_wire(n: Node, mut out: Vec<p2p.metrics.Family>) needs { Quic } {
+    let q: QuicStats = n.stats[0].engines.clone()
+    let rtts: Vec<u64> = []
+    for s in n.udp {
+        if s.use == .Closed { continue }
+        let more: QuicStats = Quic.stats(s.engine)
+        add_quic(mut q, more)
+        for r in more.rtts { rtts.push(r) }
+    }
+    let bytes = p2p.metrics.counter("libp2p_transport_bytes_total", "Bytes over TCP sockets, and in QUIC packets")
+    for x in [("inbound", "tcp", n.stats[0].wire[0]), ("outbound", "tcp", n.stats[0].wire[1]), ("inbound", "quic", q.bytes_received), ("outbound", "quic", q.bytes_sent)] {
+        bytes.count([("dir", x.0.clone()), ("protocol", x.1.clone())], x.2)
+    }
+    out.push(bytes)
+    if n.udp.is_empty() { return }
+    let packets = p2p.metrics.counter("libp2p_quic_packets_total", "QUIC packets")
+    packets.count([("dir", "inbound")], q.packets_received)
+    packets.count([("dir", "outbound")], q.packets_sent)
+    out.push(packets)
+    for x in [
+        ("libp2p_quic_packets_lost_total", "Packets of ours that got lost, whose content was sent again", q.packets_lost), ("libp2p_quic_bytes_lost_total", "Bytes in those", q.bytes_lost)
+        ("libp2p_quic_connections_refused_total", "Clients turned away for a limit", q.refused), ("libp2p_quic_handshake_errors_total", "Handshakes with clients that failed", q.failed)
+    ] {
+        let f = p2p.metrics.counter(x.0, x.1)
+        f.count([], x.2)
+        out.push(f)
+    }
+    if rtts.is_empty() { return }
+    rtts.sort()
+    let rtt = p2p.metrics.gauge("libp2p_quic_rtt_seconds", "Round trips of the open connections")
+    for x in [("min", 0u64), ("median", rtts.len() / 2), ("max", rtts.len() - 1)] { rtt.number([("stat", x.0.clone())], seconds(rtts[x.1])) }
+    out.push(rtt)
+}
+
+priv fn add_relays(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    if !n.relay.is_empty() {
+        let slots = p2p.metrics.gauge("libp2p_relaysvc_reservations", "Peers that have a reservation here")
+        slots.count([], n.relay[0].slot_count())
+        out.push(slots)
+        let joints = p2p.metrics.gauge("libp2p_relaysvc_connections", "Connections that go through this relay now")
+        joints.count([], n.relay[0].circuits())
+        out.push(joints)
+    }
+    let held = p2p.metrics.gauge("libp2p_autorelay_reservations", "Relays that this node can be reached through")
+    held.count([], [h.told for h in n.held if h.told].len())
+    out.push(held)
+}
+
+priv fn add_reach(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    if n.reach.is_empty() { return }
+    let whole: p2p.proto.reach.Verdict = .Unknown
+    let addrs: [u64; 3] = [0; 3]
+    for p in n.reach[0].places {
+        let v: p2p.proto.reach.Verdict = p.tally.verdict()
+        if v is .Public || v is .Private && whole is .Unknown { whole = v }
+        if p.addr is .Some(_) { addrs[verdict_code(v)] += 1 }
+    }
+    let status = p2p.metrics.gauge("libp2p_autonat_reachability_status", "Whether others can reach this node: 0 unknown, 1 public, 2 private")
+    status.count([], verdict_code(whole))
+    out.push(status)
+    let places = p2p.metrics.gauge("libp2p_host_addrs", "Our addresses that peers were asked about")
+    for x in [("unknown", 0u64), ("reachable", 1), ("unreachable", 2)] { places.count([("status", x.0.clone())], addrs[x.1]) }
+    out.push(places)
+}
+
+priv fn verdict_code(v: p2p.proto.reach.Verdict) -> u64 { match v { .Unknown => 0, .Public => 1, .Private => 2 } }
+
+/// The protocol tells the wide DHT from that of the local network.
+priv fn count_kad(k: Kad, mut requests: p2p.metrics.Family, mut answers: p2p.metrics.Family, mut table: p2p.metrics.Family, mut running: p2p.metrics.Family, mut server: p2p.metrics.Family) {
+    let name: str = k.protocol.clone()
+    let t: p2p.kad.Tally = k.dht.tally()
+    let kinds: [str; 6] = p2p.kad.kind_names()
+    for i in 0..kinds.len() {
+        requests.count([("dir", "inbound"), ("message_type", kinds[i].clone()), ("protocol", name.clone())], t.received[i])
+        requests.count([("dir", "outbound"), ("message_type", kinds[i].clone()), ("protocol", name.clone())], t.sent[i])
+    }
+    for x in [("answered", t.answered), ("failed", t.failed), ("timeout", t.late)] { answers.count([("outcome", x.0.clone()), ("protocol", name.clone())], x.1) }
+    table.count([("protocol", name.clone())], k.dht.table_len())
+    running.count([("protocol", name.clone())], k.dht.running())
+    server.count([("protocol", name)], if k.dht.is_server() { 1 } else { 0 })
+}
+
+priv fn add_kad(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    let requests = p2p.metrics.counter("libp2p_kad_requests_total", "Requests of the DHT, by who asks")
+    let answers = p2p.metrics.counter("libp2p_kad_responses_total", "What became of our requests")
+    let table = p2p.metrics.gauge("libp2p_kad_routing_table_peers", "Peers in the routing table")
+    let running = p2p.metrics.gauge("libp2p_kad_queries_running", "Queries under way")
+    let server = p2p.metrics.gauge("libp2p_kad_server", "1 if this node answers others, 0 if it only asks")
+    for k in n.kad { count_kad(k, mut requests, mut answers, mut table, mut running, mut server) }
+    for k in n.lan.kad { count_kad(k, mut requests, mut answers, mut table, mut running, mut server) }
+    out.push(requests)
+    out.push(answers)
+    out.push(table)
+    out.push(running)
+    out.push(server)
+}
+
+/// The names are close to rust-libp2p's, as go's pubsub has none.
+priv fn add_gossip(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    let topics: Vec<p2p.gossipsub.TopicState> = n.gossip[0].router.topic_states()
+    let mesh = p2p.metrics.gauge("libp2p_gossipsub_mesh_peers", "Peers in the mesh of a topic")
+    let known = p2p.metrics.gauge("libp2p_gossipsub_topic_peers", "Peers that have subscribed to a topic")
+    let received = p2p.metrics.counter("libp2p_gossipsub_messages_received_total", "Messages from peers, duplicates included")
+    let bytes = p2p.metrics.counter("libp2p_gossipsub_received_bytes_total", "Bytes of those")
+    let results = p2p.metrics.counter("libp2p_gossipsub_message_results_total", "What became of messages from peers")
+    let published = p2p.metrics.counter("libp2p_gossipsub_messages_published_total", "Messages of our own")
+    let changes = p2p.metrics.counter("libp2p_gossipsub_mesh_changes_total", "Peers that came to a mesh or left it")
+    for t in topics {
+        let topic: str = if t.topic.is_empty() { p2p.metrics.OTHER.clone() } else { t.topic.clone() }
+        mesh.count([("topic", topic.clone())], t.mesh)
+        known.count([("topic", topic.clone())], t.peers)
+        received.count([("topic", topic.clone())], t.tally.received)
+        bytes.count([("topic", topic.clone())], t.tally.received_bytes)
+        published.count([("topic", topic.clone())], t.tally.published)
+        for x in [("delivered", t.tally.delivered), ("duplicate", t.tally.duplicates), ("invalid", t.tally.invalid), ("rejected", t.tally.rejected), ("ignored", t.tally.ignored)] {
+            results.count([("topic", topic.clone()), ("result", x.0.clone())], x.1)
+        }
+        changes.count([("topic", topic.clone()), ("change", "graft")], t.tally.grafted)
+        changes.count([("topic", topic), ("change", "prune")], t.tally.pruned)
+    }
+    let all: p2p.gossipsub.Tally = n.gossip[0].router.tally()
+    let rpcs = p2p.metrics.counter("libp2p_gossipsub_rpcs_total", "RPCs of pubsub")
+    rpcs.count([("dir", "inbound")], all.rpcs_received)
+    rpcs.count([("dir", "outbound")], all.rpcs_sent)
+    let sent = p2p.metrics.counter("libp2p_gossipsub_messages_sent_total", "Messages sent, once for each peer")
+    sent.count([], all.sent)
+    let weight = p2p.metrics.counter("libp2p_gossipsub_sent_bytes_total", "Bytes of those")
+    weight.count([], all.sent_bytes)
+    let control = p2p.metrics.counter("libp2p_gossipsub_control_messages_total", "Control messages")
+    let kinds: [str; 5] = p2p.gossipsub.control_names()
+    for i in 0..kinds.len() {
+        control.count([("dir", "inbound"), ("type", kinds[i].clone())], all.control_received[i])
+        control.count([("dir", "outbound"), ("type", kinds[i].clone())], all.control_sent[i])
+    }
+    for f in [mesh, known, received, bytes, results, published, changes, rpcs, sent, weight, control] { out.push(f.clone()) }
+}
+
+priv fn add_scores(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    let scores: Vec<f64> = n.gossip[0].router.scores()
+    let peers = p2p.metrics.gauge("libp2p_gossipsub_peers", "Peers that speak pubsub")
+    peers.count([], n.gossip[0].router.peer_count())
+    out.push(peers)
+    if scores.is_empty() { return }
+    let spread = p2p.metrics.gauge("libp2p_gossipsub_score", "Scores of the peers")
+    for x in [("min", 0u64), ("median", scores.len() / 2), ("max", scores.len() - 1)] { spread.number([("stat", x.0.clone())], scores[x.1]) }
+    out.push(spread)
+    let most: p2p.gossipsub.Thresholds = n.gossip[0].router.thresholds()
+    let below = p2p.metrics.gauge("libp2p_gossipsub_peers_below_threshold", "Peers with a score below what they need")
+    for x in [("gossip", most.gossip), ("publish", most.publish), ("graylist", most.graylist)] {
+        below.count([("threshold", x.0.clone())], [s for s in scores if s < x.1].len())
+    }
+    out.push(below)
+}
+
+/// All that [[Node.counts]] has, so that nothing can leak unseen
+priv fn add_entries(n: Node, mut out: Vec<p2p.metrics.Family>) needs { Quic } {
+    let entries = p2p.metrics.gauge("libp2p_node_entries", "Entries of the node's lists. One that keeps growing while peers come and go is a leak.")
+    for x in n.counts() { entries.count([("list", x.0.clone())], x.1) }
+    out.push(entries)
+}

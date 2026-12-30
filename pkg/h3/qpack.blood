@@ -1,0 +1,130 @@
+/// QPACK (RFC 9204) without the dynamic table: we offer the peer none, and use none of its own.
+namespace p2p.h3
+
+/// A header or a pseudo-header, whose name starts with a colon
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub value: str }
+
+pub fn field(name: str, value: str) -> Field { Field { name: name.clone(), value: value.clone() } }
+
+@derive(Copy, Eq, Show)
+priv enum QpackError {
+    /// Not a field section, or one that needs a dynamic table
+    Broken
+    /// More than `most` bytes of fields
+    TooLarge
+}
+
+/// What a field counts for on top of its text (RFC 9114 §4.2.2).
+priv const FIELD_COST: u64 = 32
+
+priv fn put_prefixed(mut out: std.bytes.Bytes, flags: u8, bits: u64, v: u64) {
+    let full: u64 = (1u64 << bits) - 1
+    if v < full { out.push_byte(flags | v.to_u8()); return }
+    out.push_byte(flags | full.to_u8())
+    let rest = v - full
+    while rest >= 0x80 {
+        out.push_byte((rest & 0x7f | 0x80).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, flags: u8, bits: u64, text: str) {
+    put_prefixed(mut out, flags, bits, text.len())
+    out.push_str(text)
+}
+
+/// Appends the field section for `fields`.
+priv fn encode_fields(fields: [Field], mut out: std.bytes.Bytes) {
+    // No insertions needed, and base 0.
+    out.push_bytes([0u8, 0])
+    for f in fields {
+        let named: Option<u64> = .None
+        let same: Option<u64> = .None
+        for i in 0..STATIC_TABLE.len {
+            if STATIC_TABLE[i].0 != f.name { continue }
+            if named is .None { named = .Some(i) }
+            if STATIC_TABLE[i].1 == f.value {
+                same = .Some(i)
+                break
+            }
+        }
+        if same is .Some(i) { put_prefixed(mut out, 0xc0, 6, i); continue }
+        if named is .Some(i) { put_prefixed(mut out, 0x50, 4, i) } else { put_text(mut out, 0x20, 3, f.name) }
+        put_text(mut out, 0, 7, f.value)
+    }
+}
+
+/// An integer in the low `bits` of the byte at `at` and the bytes after it.
+priv fn take_prefixed(b: [u8], mut at: u64, bits: u64) -> u64 fails { QpackError } {
+    if at >= b.len { fail .Broken }
+    let full: u64 = (1u64 << bits) - 1
+    let v = b[at].to_u64() & full
+    at += 1
+    if v < full { return v }
+    // Nothing here is over 2^32, so 5 more bytes are plenty.
+    for k in 0..5u64 {
+        if at >= b.len { fail .Broken }
+        let byte = b[at].to_u64()
+        at += 1
+        v += (byte & 0x7f) << (7 * k)
+        if byte < 0x80 { return v }
+    }
+    fail .Broken
+}
+
+/// A string whose length has `bits` bits in its first byte, with the Huffman flag just above them.
+priv fn take_text(b: [u8], mut at: u64, bits: u64, most: u64) -> str fails { QpackError } {
+    if at >= b.len { fail .Broken }
+    let coded = b[at] >> bits.to_u8() & 1 == 1
+    let len = take_prefixed(b, mut at, bits)?
+    if len > b.len - at { fail .Broken }
+    let raw = b[at..at + len]
+    at += len
+    if !coded {
+        if len > most { fail .TooLarge }
+        return std.text.from_utf8_lossy(raw)
+    }
+    let out = std.bytes.Bytes.new()
+    if !unhuffman(raw, most, mut out) { fail if out.len() >= most { QpackError.TooLarge } else { QpackError.Broken } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The fields of a section, which may count for `most` bytes in all.
+priv fn decode_fields(b: [u8], most: u64) -> Vec<Field> fails { QpackError } {
+    let at: u64 = 0
+    // The section must not need any insertions, and then the base is 0 as well.
+    if take_prefixed(b, mut at, 8)? != 0 { fail .Broken }
+    if at < b.len && b[at] >= 0x80 { fail .Broken }
+    let _ = take_prefixed(b, mut at, 7)?
+    let left = most
+    let fields: Vec<Field> = []
+    while at < b.len {
+        let kind = b[at]
+        let f: Field = if kind >= 0x80 {
+            if kind & 0x40 == 0 { fail .Broken }
+            let (name, value) = static_entry(take_prefixed(b, mut at, 6)?)?
+            Field { name, value }
+        } else if kind >= 0x40 {
+            if kind & 0x10 == 0 { fail .Broken }
+            let (name, _) = static_entry(take_prefixed(b, mut at, 4)?)?
+            Field { name, value: take_text(b, mut at, 7, left)? }
+        } else if kind >= 0x20 {
+            let name = take_text(b, mut at, 3, left)?
+            Field { name, value: take_text(b, mut at, 7, left)? }
+        } else {
+            fail .Broken
+        }
+        let size = f.name.len() + f.value.len() + FIELD_COST
+        if size > left { fail .TooLarge }
+        left -= size
+        fields.push(f)
+    }
+    fields
+}
+
+priv fn static_entry(i: u64) -> (str, str) fails { QpackError } {
+    if i >= STATIC_TABLE.len { fail .Broken }
+    (STATIC_TABLE[i].0.clone(), STATIC_TABLE[i].1.clone())
+}

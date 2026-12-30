@@ -1,0 +1,5 @@
+/// `p2p.metrics`: counters, gauges and histograms, and the text that Prometheus reads. No I/O.
+Package {
+    name: "p2p.metrics"
+    version: "0.1.0"
+}

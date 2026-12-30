@@ -1,0 +1,15 @@
+#!/bin/sh
+# build: builds in HTTP_HOME, in the VM, the peers of go and js that trials.py runs beside our own, and a certificate for `localhost`.
+# Only packages are fetched. Copy Blood's peer to HTTP_HOME/bin/peer-blood.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd); R=${HTTP_HOME:-/srv/interop/http}
+mkdir -p "$R/bin" "$R/home" "$R/web"
+export GOTOOLCHAIN=auto GOPATH="$R/go" GOCACHE="$R/gocache" GOFLAGS=-modcacherw HOME="$R/home" npm_config_cache="$R/npm"
+export PATH="/opt/node/bin:/usr/local/go/bin:$PATH"
+(cd "$HERE/peers/go" && nice go build -o "$R/bin/peer-go" .)
+(cd "$HERE/peers/js" && nice npm ci --no-audit --no-fund)
+cd "$R/web"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj "/CN=interop ca" -keyout ca.key -out ca.pem 2>/dev/null
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" -keyout key.pem -out csr.pem 2>/dev/null
+printf 'subjectAltName=DNS:localhost,DNS:x.test,DNS:evil.test\nbasicConstraints=CA:FALSE\n' > ext
+openssl x509 -req -in csr.pem -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile ext -out cert.pem 2>/dev/null

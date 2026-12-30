@@ -1,0 +1,425 @@
+/// The Partial Messages extension (specs/pubsub/gossipsub/partial-messages.md): parts of a large message,
+/// for peers that have most of it already.
+///
+/// What a part is, and how parts and metadata are written, is the application's business. The router
+/// passes them on, keeps the last metadata of each peer within bounds, and tells peers what we have.
+/// For one whole message, or group, an application goes like this:
+///
+///     r.offer_partial(topic, group, metadata, now)?          // on every change of what we have
+///     for p in r.partial_peers(topic, group, now) {          // now, and when `Partial` comes
+///         // from p.metadata, and only if p.wants_parts:
+///         r.send_partial(p.peer, topic, group, PartialSend { parts, known }, now)?
+///     }
+namespace p2p.gossipsub
+
+/// Bounds for what peers send. Beyond them it is dropped, without blame.
+@derive(Copy)
+pub struct PartialConfig {
+    pub max_group_bytes: u64 = 256
+    pub max_metadata_bytes: u64 = 4096
+    /// Partial messages from one peer in one heartbeat, and their bytes.
+    pub max_messages: u64 = 1000
+    pub max_message_bytes: u64 = 16_777_216
+    /// Groups remembered of one peer in one topic, besides those we offer. The oldest makes room.
+    pub max_peer_groups: u64 = 8
+    /// Bytes remembered of one peer in all topics. Beyond them its metadata still comes as an event.
+    pub max_peer_bytes: u64 = 262_144
+    /// Our own offers in one topic. The oldest makes room.
+    pub max_offers: u64 = 64
+    /// Heartbeats a group is remembered after its last use.
+    pub group_ttl: u64 = 5
+    /// Whether parts we didn't ask for count as an offence (P7), as the spec would have it. Off because
+    /// rust-libp2p 0.57 sends them to whoever can send parts, asked or not.
+    pub blame_unasked: bool = false
+    /// Nobody is blamed for this long after we stop asking: what they send may have been on its way.
+    pub grace: u64 = 60_000_000_000
+}
+
+pub fn PartialConfig.check(c: PartialConfig) fails { ConfigError } {
+    need(c.max_group_bytes > 0, "partial.max_group_bytes")?
+    need(c.max_peer_groups > 0, "partial.max_peer_groups")?
+    need(c.max_offers > 0, "partial.max_offers")?
+    need(c.group_ttl > 0, "partial.group_ttl")?
+}
+
+/// How we take part in a topic's partial messages.
+@derive(Copy, Eq, Show)
+pub enum PartialMode {
+    /// Not at all.
+    Off
+    /// We send parts to those who want them, and want whole messages ourselves.
+    Supports
+    /// We want parts too, from those who can send them.
+    Requests
+}
+
+@derive(Copy, Eq, Show)
+pub enum PartialError {
+    /// `Config.partial` isn't set, or the topic is `Off`.
+    NotEnabled
+    /// Not connected, or without the extension.
+    NotSupported
+    /// The peer didn't ask for parts in this topic. Metadata is all it takes.
+    NotWanted
+    TooLarge
+}
+
+/// A peer to think about when parts of a group are to be sent.
+pub struct PartialPeer {
+    pub peer: p2p.peer.PeerId
+    /// If not, it takes metadata only, and gets whole messages from [[Router.publish]].
+    pub wants_parts: bool
+    /// Its last metadata for the group, or the `known` of a later [[Router.send_partial]].
+    pub metadata: Option<Vec<u8>>
+}
+
+pub struct PartialSend {
+    pub parts: Option<Vec<u8>> = .None
+    pub metadata: Option<Vec<u8>> = .None
+    /// The peer's metadata as it will be once this has arrived, so that nothing is sent twice.
+    pub known: Option<Vec<u8>> = .None
+}
+
+/// What a peer said about parts when it subscribed.
+@derive(Copy, Eq)
+priv struct Wants {
+    requests: bool
+    supports: bool
+}
+
+/// What we have of a group.
+priv struct Offer {
+    group: Vec<u8>
+    metadata: Vec<u8>
+    serial: u64
+    ttl: u64
+}
+
+/// What we know of a peer's part in a group.
+priv struct PeerGroup {
+    group: Vec<u8>
+    metadata: Option<Vec<u8>> = .None
+    /// The offer it was last told of; 0 for none.
+    told: u64 = 0
+    ttl: u64
+}
+
+priv struct PartialTopic {
+    mode: PartialMode
+    /// Until when parts may still come that we asked for once.
+    until: u64
+    offers: Vec<Offer>
+    /// By peer.
+    heard: Table<Vec<PeerGroup>>
+}
+
+/// For the entries around the bytes of a remembered group.
+priv const GROUP_COST: u64 = 96
+
+priv fn partial_topic_new() -> PartialTopic { PartialTopic { mode: .Off, until: 0, offers: [], heard: table_new() } }
+
+priv fn partial_in_use(p: PartialTopic) -> bool { p.mode != .Off || p.until != 0 }
+
+/// Whether peers may expect parts from us in the topic of row `t`.
+priv fn sends_parts(r: Router, t: u64) -> bool { t != NONE && r.topics[t].partial.mode != .Off }
+
+/// Whether our subscription asks for parts.
+priv fn asks_parts(r: Router, t: u64) -> bool { r.topics[t].subscribed && r.topics[t].partial.mode == .Requests }
+
+priv fn has_partial(r: Router, i: u64) -> bool { r.peers.rows[i].protocol == .V13 && r.peers.rows[i].extensions.partial && r.cfg.partial.is_some() }
+
+priv fn wants_parts(r: Router, i: u64, topic: str) -> bool {
+    has_partial(r, i) && r.peers.rows[i].topics.get_cloned(topic) is .Some(w) && w.requests && is_member(r, i, topic)
+}
+
+priv fn can_send_parts(r: Router, i: u64, topic: str) -> bool {
+    has_partial(r, i) && r.peers.rows[i].topics.get_cloned(topic) is .Some(w) && w.supports && is_member(r, i, topic)
+}
+
+/// Our subscription as the peer in row `i` is told of it.
+priv fn subscription(r: Router, i: u64, t: u64, subscribe: bool) -> Subscription {
+    let s = Subscription { subscribe, topic: r.topics[t].name.clone() }
+    if subscribe && r.peers.rows[i].protocol == .V13 {
+        s.requests_partial = r.topics[t].partial.mode == .Requests
+        s.supports_partial = r.topics[t].partial.mode != .Off
+    }
+    s
+}
+
+/// Chooses how we take part in a topic, subscribed or not. Peers hear of it at once if we are.
+pub fn Router.set_partial(mut r: Router, topic: str, mode: PartialMode, now_ns: u64) fails { PartialError } {
+    if r.cfg.partial.is_none() { fail .NotEnabled }
+    let t: u64 = topic_or_new(mut r, topic)
+    if r.topics[t].partial.mode == mode { return }
+    stop_asking(mut r, t, now_ns)
+    r.topics[t].partial.mode = mode
+    if mode == .Off {
+        r.topics[t].partial.offers.clear()
+        r.topics[t].partial.heard = table_new()
+    }
+    if !r.topics[t].subscribed { return }
+    for i in 0..r.peers.rows.len() {
+        if r.peers.rows[i].protocol == .V13 { r.peers.rows[i].out.subscriptions.push(subscription(r, i, t, true)) }
+    }
+    flush(mut r)
+}
+
+/// Call it before a change after which we may not be asking for parts any more.
+priv fn stop_asking(mut r: Router, t: u64, now: u64) {
+    if asks_parts(r, t) && r.cfg.partial is .Some(c) { r.topics[t].partial.until = add_time(now, c.grace) }
+}
+
+priv fn forget_partials_of(mut r: Router, i: u64) {
+    let h: u64 = r.peers.keys[i]
+    for t in mut r.topics { table_remove(mut t.partial.heard, h) }
+    r.peers.rows[i].partial_kept = 0
+}
+
+priv fn find_group(groups: Vec<PeerGroup>, group: [u8]) -> u64 {
+    for k in 0..groups.len() { if std.bytes.eq(groups[k].group, group) { return k } }
+    NONE
+}
+
+priv fn find_offer(r: Router, t: u64, group: [u8]) -> u64 {
+    for k in 0..r.topics[t].partial.offers.len() { if std.bytes.eq(r.topics[t].partial.offers[k].group, group) { return k } }
+    NONE
+}
+
+/// The rows in `heard` and in there of a peer's group, made if need be: past the limit, the peer's
+/// oldest group that isn't one of ours makes room.
+priv fn group_of(mut r: Router, t: u64, h: u64, group: [u8], c: PartialConfig) -> (u64, u64) {
+    let a: u64 = table_find(r.topics[t].partial.heard, h)
+    if a == NONE { a = table_add(mut r.topics[t].partial.heard, h, []) }
+    let k: u64 = find_group(r.topics[t].partial.heard.rows[a], group)
+    if k == NONE {
+        if find_offer(r, t, group) == NONE {
+            let theirs: Vec<u64> = []
+            for x in 0..r.topics[t].partial.heard.rows[a].len() {
+                if find_offer(r, t, r.topics[t].partial.heard.rows[a][x].group) == NONE { theirs.push(x) }
+            }
+            if theirs.len() >= c.max_peer_groups { let _ = try r.topics[t].partial.heard.rows[a].remove(theirs[0]) }
+        }
+        k = r.topics[t].partial.heard.rows[a].len()
+        r.topics[t].partial.heard.rows[a].push(PeerGroup { group: group.to_vec(), ttl: c.group_ttl })
+    }
+    r.topics[t].partial.heard.rows[a][k].ttl = c.group_ttl
+    (a, k)
+}
+
+/// What a group takes of its peer's share. One without metadata is there because of us.
+priv fn kept_bytes(g: PeerGroup) -> u64 { if g.metadata is .Some(m) { GROUP_COST + g.group.len() + m.len() } else { 0 } }
+
+/// Keeps a peer's metadata if it may still take that much of our memory.
+priv fn keep_metadata(mut r: Router, t: u64, i: u64, group: [u8], metadata: Vec<u8>, c: PartialConfig) {
+    let h: u64 = r.peers.keys[i]
+    let had: u64 = 0
+    let at: u64 = table_find(r.topics[t].partial.heard, h)
+    if at != NONE {
+        let g: u64 = find_group(r.topics[t].partial.heard.rows[at], group)
+        if g != NONE { had = kept_bytes(r.topics[t].partial.heard.rows[at][g]) }
+    }
+    let kept: u64 = std.num.max(r.peers.rows[i].partial_kept, had) - had + GROUP_COST + group.len + metadata.len()
+    if kept > c.max_peer_bytes { return }
+    r.peers.rows[i].partial_kept = kept
+    let (a, k) = group_of(mut r, t, h, group, c)
+    r.topics[t].partial.heard.rows[a][k].metadata = .Some(metadata.clone())
+}
+
+priv fn on_partial(mut r: Router, h: u64, m: Partial, now: u64) {
+    let .Some(c) = r.cfg.partial else { return }
+    let i: u64 = row(r, h)
+    // From a peer that hasn't named the extension it means nothing.
+    if !r.peers.rows[i].extensions.partial || !is_member(r, i, m.topic) || (live_score(r, h) < r.limits.gossip && !r.explicit.contains(h)) { return }
+    let meta: u64 = if m.metadata is .Some(x) { x.len() } else { 0 }
+    let size: u64 = m.topic.len() + m.group.len() + meta + (if m.parts is .Some(x) { x.len() } else { 0 })
+    if r.peers.rows[i].partials >= c.max_messages || r.peers.rows[i].partial_bytes + size > c.max_message_bytes { return }
+    r.peers.rows[i].partials += 1
+    r.peers.rows[i].partial_bytes += size
+    if m.group.len() > c.max_group_bytes || meta > c.max_metadata_bytes { return }
+    let t: u64 = topic_row(r, m.topic)
+    let given = m.clone()
+    if given.parts.is_some() && (t == NONE || !asks_parts(r, t)) {
+        // Parts we don't want are dropped, but the metadata beside them is as good as any.
+        given.parts = .None
+        if c.blame_unasked && (t == NONE || r.topics[t].partial.until < now) { score_penalty(mut r.score, h, 1) }
+    }
+    if !sends_parts(r, t) || (given.parts.is_none() && given.metadata.is_none()) { return }
+    if given.metadata is .Some(x) { keep_metadata(mut r, t, i, given.group, x, c) }
+    r.events.push_back(.Partial { peer: r.peers.rows[i].id.clone(), partial: given })
+}
+
+priv fn push_partial(mut r: Router, i: u64, p: Partial) {
+    r.peers.rows[i].out.extra.push(Rpc { partial: .Some(p.clone()) }.encode())
+}
+
+/// Tells a peer what we have of a group, unless it knows. Whether it was told.
+priv fn tell_offer(mut r: Router, t: u64, k: u64, i: u64, c: PartialConfig) -> bool {
+    let o: Offer = r.topics[t].partial.offers[k].clone()
+    let (a, g) = group_of(mut r, t, r.peers.keys[i], o.group, c)
+    if r.topics[t].partial.heard.rows[a][g].told == o.serial { return false }
+    r.topics[t].partial.heard.rows[a][g].told = o.serial
+    push_partial(mut r, i, Partial { topic: r.topics[t].name.clone(), group: o.group, metadata: .Some(o.metadata) })
+    true
+}
+
+/// The rows of the peers that a group concerns: of the mesh or fanout and the explicit peers, those
+/// that can send parts, and whoever has sent us metadata for it, such as a publisher that isn't
+/// subscribed.
+priv fn partial_circle(r: Router, t: u64, group: [u8]) -> Vec<u64> {
+    let near: Vec<u64> = if r.topics[t].subscribed { r.topics[t].mesh.clone() } else { r.topics[t].fanout.clone() }
+    for h in r.explicit.keys_view() { if !near.contains(h) { near.push(h) } }
+    let out: Vec<u64> = []
+    for h in near {
+        let i: u64 = row(r, h)
+        if i != NONE && can_send_parts(r, i, r.topics[t].name) { out.push(i) }
+    }
+    for a in 0..r.topics[t].partial.heard.rows.len() {
+        let k: u64 = find_group(r.topics[t].partial.heard.rows[a], group)
+        if k == NONE || r.topics[t].partial.heard.rows[a][k].metadata.is_none() { continue }
+        let i: u64 = row(r, r.topics[t].partial.heard.keys[a])
+        if i != NONE && has_partial(r, i) && !out.contains(i) { out.push(i) }
+    }
+    out
+}
+
+/// A publisher that isn't subscribed sends to its fanout.
+priv fn need_fanout(mut r: Router, t: u64, now: u64) {
+    if r.topics[t].subscribed { return }
+    r.topics[t].fanout_used = std.num.max(now, 1)
+    tend_fanout(mut r, t, now)
+}
+
+/// The row of a topic whose partial messages are on.
+priv fn partial_row(r: Router, topic: str) -> u64 fails { PartialError } {
+    let t: u64 = topic_row(r, topic)
+    if r.cfg.partial.is_none() || !sends_parts(r, t) { fail .NotEnabled }
+    t
+}
+
+/// Says what we have and want of a group: now to the peers it concerns, and at the next heartbeats to
+/// some others, for as long as `PartialConfig.group_ttl`. Saying the same again only makes it last.
+/// Answers how many were told.
+pub fn Router.offer_partial(mut r: Router, topic: str, group: [u8], metadata: [u8], now_ns: u64) -> u64 fails { PartialError } {
+    let t: u64 = partial_row(r, topic)?
+    let .Some(c) = r.cfg.partial else { fail .NotEnabled }
+    if group.len + metadata.len + topic.len() + FIELD_ROOM > r.cfg.limits.rpc_bytes { fail .TooLarge }
+    let k: u64 = find_offer(r, t, group)
+    if k == NONE {
+        if r.topics[t].partial.offers.len() >= c.max_offers { let _ = try r.topics[t].partial.offers.remove(0) }
+        k = r.topics[t].partial.offers.len()
+        r.topics[t].partial.offers.push(Offer { group: group.to_vec(), metadata: [], serial: 0, ttl: 0 })
+    }
+    r.topics[t].partial.offers[k].ttl = c.group_ttl
+    if r.topics[t].partial.offers[k].serial == 0 || !std.bytes.eq(r.topics[t].partial.offers[k].metadata, metadata) {
+        r.offer_serial += 1
+        r.topics[t].partial.offers[k].serial = r.offer_serial
+        r.topics[t].partial.offers[k].metadata = metadata.to_vec()
+    }
+    need_fanout(mut r, t, now_ns)
+    let told: u64 = 0
+    for i in partial_circle(r, t, group) { if tell_offer(mut r, t, k, i, c) { told += 1 } }
+    flush(mut r)
+    told
+}
+
+/// The peers that a group concerns, and what each is known to have and want.
+pub fn Router.partial_peers(mut r: Router, topic: str, group: [u8], now_ns: u64) -> Vec<PartialPeer> fails { PartialError } {
+    let t: u64 = partial_row(r, topic)?
+    need_fanout(mut r, t, now_ns)
+    let out: Vec<PartialPeer> = []
+    for i in partial_circle(r, t, group) {
+        let a: u64 = table_find(r.topics[t].partial.heard, r.peers.keys[i])
+        let k: u64 = if a == NONE { NONE } else { find_group(r.topics[t].partial.heard.rows[a], group) }
+        let metadata: Option<Vec<u8>> = if k == NONE { .None } else { r.topics[t].partial.heard.rows[a][k].metadata.clone() }
+        out.push(PartialPeer { peer: r.peers.rows[i].id.clone(), wants_parts: wants_parts(r, i, topic), metadata })
+    }
+    out
+}
+
+/// Sends parts, metadata or both to one peer. Parts may go out before the peer has said what it wants.
+pub fn Router.send_partial(mut r: Router, peer: p2p.peer.PeerId, topic: str, group: [u8], what: PartialSend) fails { PartialError } {
+    let t: u64 = partial_row(r, topic)?
+    let .Some(c) = r.cfg.partial else { fail .NotEnabled }
+    let i: u64 = peer_row(r, peer)
+    if i == NONE || !has_partial(r, i) { fail .NotSupported }
+    if what.parts.is_some() && !wants_parts(r, i, topic) { fail .NotWanted }
+    let p = Partial { topic: topic.clone(), group: group.to_vec(), parts: what.parts.clone(), metadata: what.metadata.clone() }
+    if encode_partial(p).len() + FIELD_ROOM > r.cfg.limits.rpc_bytes { fail .TooLarge }
+    if what.known is .Some(x) { keep_metadata(mut r, t, i, group, x, c) }
+    let k: u64 = find_offer(r, t, group)
+    if what.metadata is .Some(x) && k != NONE && std.bytes.eq(x, r.topics[t].partial.offers[k].metadata) {
+        let (a, g) = group_of(mut r, t, r.peers.keys[i], group, c)
+        r.topics[t].partial.heard.rows[a][g].told = r.topics[t].partial.offers[k].serial
+    }
+    if what.parts.is_none() && what.metadata.is_none() { return }
+    push_partial(mut r, i, p)
+    flush(mut r)
+}
+
+/// What the parts of a peer were worth, for its score: `Accept` counts as a first delivery (P2, P3) and
+/// `Reject` as an invalid message (P4).
+pub fn Router.judge_partial(mut r: Router, peer: p2p.peer.PeerId, topic: str, verdict: Verdict) {
+    let h: u64 = handle(r, peer.view_bytes())
+    if h == NONE || !r.scoring { return }
+    match verdict {
+        .Accept => score_parts(mut r.score, h, topic)
+        .Reject => score_reject_bare(mut r.score, h, topic)
+        .Ignore => {}
+    }
+}
+
+/// The heartbeat's part: forget old groups, and gossip about ours. Peers in the mesh that came after an
+/// offer hear of it here as well.
+priv fn partial_tick(mut r: Router, now: u64) {
+    let .Some(c) = r.cfg.partial else { return }
+    for p in mut r.peers.rows {
+        p.partials = 0
+        p.partial_bytes = 0
+        p.partial_kept = 0
+    }
+    for t in 0..r.topics.len() {
+        if r.topics[t].partial.until < now { r.topics[t].partial.until = 0 }
+        if r.topics[t].partial.mode == .Off { continue }
+        for o in mut r.topics[t].partial.offers { o.ttl -= 1 }
+        r.topics[t].partial.offers.retain { o => o.ttl > 0 }
+        age_groups(mut r, t)
+        if r.topics[t].partial.offers.is_empty() { continue }
+        let to: Vec<u64> = partial_gossip(mut r, t)
+        for k in 0..r.topics[t].partial.offers.len() {
+            let all: Vec<u64> = partial_circle(r, t, r.topics[t].partial.offers[k].group)
+            for i in to { if !all.contains(i) { all.push(i) } }
+            for i in all { let _ = tell_offer(mut r, t, k, i, c) }
+        }
+    }
+}
+
+/// Counts again what each peer's groups take, too.
+priv fn age_groups(mut r: Router, t: u64) {
+    let ours: Vec<Vec<u8>> = [o.group.clone() for o in r.topics[t].partial.offers]
+    let empty: Vec<u64> = []
+    for a in 0..r.topics[t].partial.heard.rows.len() {
+        for g in mut r.topics[t].partial.heard.rows[a] { if !ours.contains(g.group) { g.ttl -= 1 } }
+        r.topics[t].partial.heard.rows[a].retain { g => g.ttl > 0 }
+        let h: u64 = r.topics[t].partial.heard.keys[a]
+        if r.topics[t].partial.heard.rows[a].is_empty() { empty.push(h) }
+        let i: u64 = row(r, h)
+        if i == NONE { continue }
+        for g in r.topics[t].partial.heard.rows[a] {
+            r.peers.rows[i].partial_kept += kept_bytes(g)
+        }
+    }
+    for h in empty { table_remove(mut r.topics[t].partial.heard, h) }
+}
+
+/// Some peers outside the mesh and fanout that can send parts, as many as IHAVE would go to.
+priv fn partial_gossip(mut r: Router, t: u64) -> Vec<u64> {
+    let name: str = r.topics[t].name.clone()
+    let found: Vec<u64> = []
+    for i in 0..r.peers.rows.len() {
+        let h: u64 = r.peers.keys[i]
+        if !can_send_parts(r, i, name) || r.explicit.contains(h) || r.peers.rows[i].score < r.limits.gossip { continue }
+        if !r.topics[t].mesh.contains(h) && !r.topics[t].fanout.contains(h) { found.push(i) }
+    }
+    let n: u64 = std.num.max(r.topics[t].rules.mesh.d_lazy, (found.len().to_f64() * r.cfg.gossip_factor).to_u64())
+    choose(mut r, move found, n)
+}

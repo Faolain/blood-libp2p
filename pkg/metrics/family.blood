@@ -1,0 +1,65 @@
+/// What a program measures, as Prometheus sees it: families of samples that differ in their labels.
+///
+/// A program that counts in fields of its own builds these when somebody asks, with [[counter]], [[gauge]] and
+/// [[histogram]]. One that would rather not keep the numbers itself has [[Registry]].
+namespace p2p.metrics
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Only grows, and begins again at 0 with the program. Its name ends in `_total`.
+    Counter
+    Gauge
+    Histogram
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Count(u64)
+    Number(f64)
+    Spread(Histogram)
+}
+
+@derive(Eq, Show)
+pub struct Sample {
+    /// Names and values, in the order of writing
+    pub labels: Vec<(str, str)>
+    pub value: Value
+}
+
+@derive(Eq, Show)
+pub struct Family {
+    pub name: str
+    pub help: str
+    pub kind: Kind
+    pub samples: Vec<Sample> = []
+}
+
+pub fn counter(name: str, help: str) -> Family { Family { name: name.clone(), help: help.clone(), kind: .Counter } }
+
+pub fn gauge(name: str, help: str) -> Family { Family { name: name.clone(), help: help.clone(), kind: .Gauge } }
+
+pub fn histogram(name: str, help: str) -> Family { Family { name: name.clone(), help: help.clone(), kind: .Histogram } }
+
+/// Adds a whole number.
+pub fn Family.count(mut f: Family, labels: Vec<(str, str)>, value: u64) { f.samples.push(Sample { labels: labels.clone(), value: .Count(value) }) }
+
+pub fn Family.number(mut f: Family, labels: Vec<(str, str)>, value: f64) { f.samples.push(Sample { labels: labels.clone(), value: .Number(value) }) }
+
+pub fn Family.spread(mut f: Family, labels: Vec<(str, str)>, value: Histogram) { f.samples.push(Sample { labels: labels.clone(), value: .Spread(value.clone()) }) }
+
+/// Whether Prometheus takes this as the name of a metric without quotes. A counter also ends in `_total`, as OpenMetrics wants
+/// it, and nothing else does.
+pub fn is_metric_name(name: str, kind: Kind) -> bool {
+    is_word(name, true) && name.ends_with("_total") == (kind == .Counter) && name != "_total"
+}
+
+/// Whether this can be the name of a label. Those that begin with `__`, and `le`, belong to Prometheus.
+pub fn is_label_name(name: str) -> bool { is_word(name, false) && !name.starts_with("__") && name != "le" }
+
+priv fn is_word(name: str, colons: bool) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for b in std.bytes.of_str(name) {
+        if !(std.text.is_ascii_alnum(b) || b == '_' || colons && b == ':') { return false }
+    }
+    true
+}

@@ -1,0 +1,10 @@
+/// `p2p.mdns`: finding libp2p peers on the local network, as a state machine, with the DNS message
+/// codec it needs. No sockets, clock or randomness of its own.
+Package {
+    name: "p2p.mdns"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,148 @@
+namespace p2p.peer
+
+priv fn addrs_of(texts: [str]) -> Vec<p2p.multi.Multiaddr> fails { p2p.multi.AddrError } {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for t in texts { out.push(p2p.multi.Multiaddr.parse(t)?) }
+    out
+}
+
+test "a record go-libp2p sealed opens, and sealing it again gives the same bytes" {
+    let raw = hex(GO_RECORD)
+    let key = Keypair.from_proto(hex(JS_RECORD_PRIV))?
+    let r = PeerRecord.open(raw)?
+    assert r.peer == key.peer_id()
+    assert r.addrs.len() == 10
+    for i in 0u64..10 { assert r.addrs[i].to_text() == "/ip4/1.2.3.4/tcp/$i" }
+    assert to_hex(r.seal(key)?.to_bytes()) == GO_RECORD
+}
+
+test "the signed bytes are each part behind its length" {
+    // RFC 0002, Signature Production.
+    assert to_hex(envelope_signing_bytes("ab", [3, 1], b"xyz")) == "0261620203010378797a"
+    let long: Vec<u8> = []
+    for _ in 0u64..300 { long.push(7) }
+    assert to_hex(envelope_signing_bytes("a", [], long)[0..5]) == "016100ac02"
+}
+
+test "every key type seals and opens" {
+    for text in [SPEC_ED_PRIV, SPEC_SECP_PRIV, SPEC_ECDSA_PRIV, GO_RSA_PRIV] {
+        let key = Keypair.from_proto(hex(text))?
+        let e = SignedEnvelope.seal(key, "domain", b"/t", b"payload")?
+        let back = SignedEnvelope.open(e.to_bytes(), "domain", b"/t")?
+        assert back == e && back.key == key.public_key() && back.payload == b"payload"
+    }
+}
+
+test "an envelope opens only in its domain, with its type, unaltered" {
+    let key = Keypair.ed25519([7; 32])
+    let raw = SignedEnvelope.seal(key, "one", b"/t", b"payload")?.to_bytes()
+    assert (try SignedEnvelope.open(raw, "two", b"/t")) is .Err(EnvelopeError.BadSignature)
+    assert (try SignedEnvelope.open(raw, "", b"/t")) is .Err(EnvelopeError.BadSignature)
+    assert (try SignedEnvelope.open(raw, "one", b"/u")) is .Err(EnvelopeError.WrongType)
+    assert (try SignedEnvelope.seal(key, "", b"/t", [])) is .Err(EnvelopeError.EmptyDomain)
+    // No single changed byte, and no truncation, still opens.
+    for i in 0..raw.len() {
+        let bad = raw.clone()
+        bad[i] = bad[i] ^ 1
+        assert (try SignedEnvelope.open(bad, "one", b"/t")) is .Err(_)
+        assert (try SignedEnvelope.open(raw[0..i], "one", b"/t")) is .Err(_)
+    }
+}
+
+test "moving a byte between type and payload breaks the signature" {
+    let key = Keypair.ed25519([7; 32])
+    let e = SignedEnvelope.seal(key, "one", b"ab", b"cd")?
+    e.payload_type = b"abc"
+    e.payload = b"d"
+    assert !e.verify("one")
+}
+
+test "envelope fields may come in any order, with unknown ones between" {
+    let key = Keypair.ed25519([7; 32])
+    let e = SignedEnvelope.seal(key, "one", b"/t", b"p")?
+    let out = std.bytes.Bytes.new()
+    pb_put_bytes(mut out, 5, e.signature)
+    out.push_bytes([0x30, 0xff, 0x01])
+    pb_put_bytes(mut out, 3, b"overridden")
+    pb_put_bytes(mut out, 3, e.payload)
+    out.push_bytes([0x39, 1, 2, 3, 4, 5, 6, 7, 8, 0x3d, 1, 2, 3, 4])
+    pb_put_bytes(mut out, 2, e.payload_type)
+    pb_put_bytes(mut out, 1, e.key.to_proto())
+    assert SignedEnvelope.open(out, "one", b"/t")? == e
+    // A group, field number zero, and a varint where bytes belong.
+    for tail in ["3b", "0201", "1801", "ffffffffffffffffffff01"] {
+        let bad = out.clone()
+        bad.push_bytes(hex(tail))
+        assert (try SignedEnvelope.from_bytes(bad)) is .Err(EnvelopeError.Malformed)
+    }
+}
+
+test "a record signed by another peer is refused" {
+    let mine = Keypair.ed25519([1; 32])
+    let theirs = Keypair.ed25519([2; 32])
+    let r = PeerRecord { peer: theirs.peer_id(), seq: 1, addrs: addrs_of(["/ip4/1.2.3.4/tcp/1"])? }
+    assert (try r.seal(mine)) is .Err(EnvelopeError.PeerMismatch)
+    let forged = SignedEnvelope.seal(mine, PEER_RECORD_DOMAIN, PEER_RECORD_TYPE, r.to_bytes())?
+    assert (try PeerRecord.open(forged.to_bytes())) is .Err(EnvelopeError.PeerMismatch)
+    assert PeerRecord.open(r.seal(theirs)?.to_bytes())? == r
+}
+
+test "record edges: no addresses, a zero and a full-width sequence, unreadable addresses" {
+    let key = Keypair.ed25519([1; 32])
+    let r = PeerRecord { peer: key.peer_id(), seq: 0, addrs: [] }
+    assert PeerRecord.from_bytes(r.to_bytes())? == r
+    r.seq = std.u64.MAX
+    r.addrs = addrs_of(["/dns4/example.com/tcp/443/wss"])?
+    let raw = r.to_bytes()
+    assert PeerRecord.from_bytes(raw)? == r
+    for n in 0..raw.len() {
+        // A cut between fields leaves a shorter valid message; no other cut does.
+        if (try PeerRecord.from_bytes(raw[0..n])).ok() is .Some(p) { assert n == 40 || n == 51 && p.addrs.is_empty() }
+    }
+    // go-libp2p skips an address it cannot parse and keeps the rest.
+    let out = std.bytes.Bytes.from_vec(raw.clone())
+    out.push_bytes([0x1a, 0x04, 0x0a, 0x02, 0xff, 0x7f, 0x1a, 0x00])
+    assert PeerRecord.from_bytes(out)? == r
+    assert (try PeerRecord.from_bytes([])) is .Err(EnvelopeError.BadRecord)
+}
+
+test "a record listing too many addresses is refused" {
+    let out = std.bytes.Bytes.new()
+    pb_put_bytes(mut out, 1, Keypair.ed25519([1; 32]).peer_id().view_bytes())
+    for _ in 0..MAX_RECORD_ADDRS { out.push_bytes([0x1a, 0x00]) }
+    assert PeerRecord.from_bytes(out)?.addrs.is_empty()
+    out.push_bytes([0x1a, 0x00])
+    assert (try PeerRecord.from_bytes(out)) is .Err(EnvelopeError.BadRecord)
+}
+
+test "a record sealed with RFC 0003's own domain and type opens, and the two are never mixed" {
+    let key = Keypair.ed25519([1; 32])
+    let r = PeerRecord { peer: key.peer_id(), seq: 9, addrs: addrs_of(["/ip4/1.2.3.4/tcp/1"])? }
+    let raw = r.to_bytes()
+    assert PeerRecord.open(SignedEnvelope.seal(key, "libp2p-routing-state", "/libp2p/routing-state-record", raw)?.to_bytes())? == r
+    let mixed = SignedEnvelope.seal(key, PEER_RECORD_DOMAIN, PEER_RECORD_RFC_TYPE, raw)?.to_bytes()
+    assert (try PeerRecord.open(mixed)) is .Err(EnvelopeError.BadSignature)
+    mixed = SignedEnvelope.seal(key, PEER_RECORD_RFC_DOMAIN, PEER_RECORD_TYPE, raw)?.to_bytes()
+    assert (try PeerRecord.open(mixed)) is .Err(EnvelopeError.BadSignature)
+    let other = SignedEnvelope.seal(key, PEER_RECORD_DOMAIN, b"/t", raw)?.to_bytes()
+    assert (try PeerRecord.open(other)) is .Err(EnvelopeError.WrongType)
+    let theirs = Keypair.ed25519([2; 32])
+    let forged = SignedEnvelope.seal(theirs, PEER_RECORD_RFC_DOMAIN, PEER_RECORD_RFC_TYPE, raw)?.to_bytes()
+    assert (try PeerRecord.open(forged)) is .Err(EnvelopeError.PeerMismatch)
+}
+
+test "the strict reader takes only what rust-libp2p can read" {
+    let key = Keypair.ed25519([1; 32])
+    let r = PeerRecord { peer: key.peer_id(), seq: 9, addrs: addrs_of(["/ip4/1.2.3.4/tcp/1"])? }
+    assert PeerRecord.open_rfc(r.seal_rfc(key)?.to_bytes())? == r && PeerRecord.open(r.seal_rfc(key)?.to_bytes())? == r
+    assert (try PeerRecord.open_rfc(r.seal(key)?.to_bytes())) is .Err(EnvelopeError.WrongType)
+    assert (try r.seal_rfc(Keypair.ed25519([2; 32]))) is .Err(EnvelopeError.PeerMismatch)
+    // An unknown protocol, and an empty address
+    for tail in [[0x1au8, 0x04, 0x0a, 0x02, 0xff, 0x7f].to_vec(), [0x1au8, 0x00].to_vec()] {
+        let raw = r.to_bytes()
+        raw.push_bytes(tail)
+        let odd = SignedEnvelope.seal(key, PEER_RECORD_RFC_DOMAIN, PEER_RECORD_RFC_TYPE, raw)?.to_bytes()
+        assert PeerRecord.open(odd)? == r
+        assert (try PeerRecord.open_rfc(odd)) is .Err(EnvelopeError.BadRecord)
+    }
+}

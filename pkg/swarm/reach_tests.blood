@@ -1,0 +1,313 @@
+/// Peers that find out whether our addresses work.
+namespace p2p.swarm
+
+priv fn near_policy() -> p2p.proto.autonat2.Config {
+    p2p.proto.autonat2.Config { policy: p2p.proto.addr.DialPolicy { allow_private: true }, max_wait_ns: 0 }
+}
+
+/// Node 0 listens and asks. The others serve AutoNAT, and node 0 is connected to them.
+priv fn testers(servers: u64, at: p2p.multi.Multiaddr) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0..servers + 1 {
+        let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+        if i == 0 { n.check_reach(true) } else { n.serve_autonat(near_policy()) }
+        w.at.push(n.listen(at)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    for i in 1..servers + 1 { w.join(0, i)? }
+    w
+}
+
+test "three peers that reach an address make it public, and hide how they did it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = testers(3, loopback()?)?
+        w.run(16_000)?
+        assert w.count(0, "reach true Verdict.Unknown") == 2 && w.count(0, "reach true Verdict.Public") == 1
+        for i in 1..4 {
+            // One connection each, as far as the server's application knows.
+            assert w.count(i, "connected in") == 1 && w.count(i, "connected out") == 0
+            assert w.nodes[i].connection_count() == 1 && w.nodes[i].dials.is_empty()
+            for l in w.seen[i].log { assert !l.starts_with("disconnected") }
+        }
+        assert w.nodes[0].connection_count() == 3
+        // It asks again now and then, for things change.
+        for i in 0..4 { w.nodes[i].cfg.idle_timeout_ns = 0 }
+        w.run(1_900_000)?
+        assert w.count(0, "reach true Verdict.Public") >= 3
+    }
+}
+
+test "an address that answers nobody becomes private, whether it refuses or stalls" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        for stalls in [false, true] {
+            let w: Crowd = testers(3, loopback()?)?
+            let trap: i32 = -1
+            if stalls { trap = sock_listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 7777), false)? }
+            w.nodes[0].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?
+            w.run(40_000)?
+            assert w.count(0, "reach false Verdict.Private") == 1 && w.count(0, "reach true Verdict.Unknown") == 0
+            if stalls { sock_close(trap) }
+            for i in 0..4 { w.nodes[i].kill() }
+        }
+    }
+}
+
+test "a server that won't or can't dial says nothing about the address" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(3)
+        // By default no private address is dialed.
+        let w: Crowd = testers(1, loopback()?)?
+        w.nodes[1].serve_autonat(p2p.proto.autonat2.Config {})
+        w.run(20_000)?
+        assert w.nodes[1].dials.is_empty() && w.nodes[0].reach[0].places[0].asked.len() == 1
+        assert w.count(0, "reach false Verdict.Unknown") == 0 && !w.nodes[0].reach[0].places[0].busy
+        // Later it will, and it is asked again.
+        w.nodes[1].serve_autonat(near_policy())
+        w.run(130_000)?
+        assert w.count(0, "reach true Verdict.Unknown") == 1
+        // A full server can't dial.
+        let q: Crowd = testers(1, loopback()?)?
+        q.run(200)?
+        q.nodes[1].cfg.limits.connections = 1
+        q.run(20_000)?
+        assert q.count(0, "reach false Verdict.Unknown") == 0 && q.count(0, "reach true Verdict.Unknown") == 0
+        assert q.nodes[1].dials.is_empty() && !q.nodes[0].reach[0].places[0].busy
+        // One that only knows IPv4 can't tell about IPv6.
+        assert knows_family(q.nodes[1], p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/1")?)
+        assert !knows_family(q.nodes[1], p2p.multi.Multiaddr.parse("/ip6/::1/tcp/1")?)
+        assert !knows_family(q.nodes[1], p2p.multi.Multiaddr.parse("/ip4/8.8.4.4/tcp/1")?)
+    }
+}
+
+test "a peer on the same version of IP is asked first, and the others when there is none" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(6)
+        let w: Crowd = testers(6, loopback()?)?
+        w.run(500)?
+        w.nodes[0].reach[0].places = [Place { addr: .Some(w.at[0].clone()), tally: p2p.proto.reach.Tally.new(), busy: false, next_at: 0, asked: [] }]
+        // Seen from here, all but one have come over IPv6.
+        let near: u64 = w.nodes[0].conns.find_index({ c => c.peer == .Some(w.nodes[4].peer_id()) }) ?? 99
+        for c in 0..w.nodes[0].conns.len() {
+            assert w.nodes[0].conns[c].info is .Some(_)
+            if c != near { w.nodes[0].conns[c].addr = p2p.multi.Multiaddr.parse("/ip6/::1/tcp/${1000 + c}")? }
+        }
+        for _ in 0..40 { assert pick_server(mut w.nodes[0], 0) == .Some(near) }
+        w.nodes[0].reach[0].places[0].asked.push((w.nodes[4].peer_id(), std.u64.MAX))
+        let others: Vec<u64> = []
+        for _ in 0..200 {
+            let c = pick_server(mut w.nodes[0], 0) ?? near
+            if !others.contains(c) { others.push(c) }
+        }
+        assert others.len() == 5 && !others.contains(near)
+        // And the other way round.
+        w.nodes[0].reach[0].places[0].addr = .Some(p2p.multi.Multiaddr.parse("/ip6/::1/tcp/9")?)
+        w.nodes[0].reach[0].places[0].asked = []
+        for _ in 0..200 { assert pick_server(mut w.nodes[0], 0) != .Some(near) }
+    }
+}
+
+test "a server or client that leaves in the middle costs only that question" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(4)
+        // The address stalls, so that every question is under way for a while.
+        let trap: i32 = sock_listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 7777), false)?
+        for leaver in 0..2 {
+            let w: Crowd = testers(1, loopback()?)?
+            w.nodes[0].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?
+            for _ in 0..800 {
+                if !w.nodes[1].dials.is_empty() { break }
+                w.run(10)?
+            }
+            assert !w.nodes[1].dials.is_empty() && w.nodes[0].reach[0].places[0].busy
+            w.nodes[leaver].disconnect(w.nodes[leaver].connections(w.nodes[1 - leaver].peer_id())[0])?
+            w.run(1000)?
+            assert !w.nodes[0].reach[0].places[0].busy && w.nodes[1].dials.is_empty()
+            assert w.nodes[0].connection_count() == 0 && w.nodes[1].connection_count() == 0
+            for i in 0..2 { w.nodes[i].kill() }
+        }
+        sock_close(trap)
+    }
+}
+
+test "a dial-back comes from a port that the peer has not seen, and only the right number counts" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+        for i in 0..2 {
+            let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+            // Dials then come from the listening port, except this one.
+            n.cfg.hole_punching = true
+            if i == 0 { n.check_reach(true) } else { n.serve_autonat(near_policy()) }
+            w.at.push(n.listen(loopback()?)?)
+            w.nodes.push(move n)
+            w.seen.push(new_watch())
+        }
+        w.join(1, 0)?
+        let ports: Vec<u64> = []
+        let until: u64 = std.sys.Clock.now() + 20_000 * MS
+        while std.sys.Clock.now() < until && w.count(0, "reach true Verdict.Unknown") == 0 {
+            for i in 0..2 {
+                while w.nodes[i].poll(.Some(MS))? is .Some(e) {
+                    if i == 0 && e is .Connected(c) { ports.push((c.addr.port() ?? 0).to_u64()) }
+                    note(mut w.seen[i].log, e)
+                }
+            }
+        }
+        assert w.count(0, "reach true Verdict.Unknown") == 1
+        let own: u64 = (w.at[1].port() ?? 0).to_u64()
+        assert ports.len() == 2 && ports[0] == own && ports[1] != own
+        for i in 0..2 { w.nodes[i].kill() }
+    }
+}
+
+/// Makes `w`'s servers known as peers that have only version 1.
+pub fn Crowd.age(mut w: Crowd) {
+    for c in 0..w.nodes[0].conns.len() {
+        let .Some(info) = w.nodes[0].conns[c].info.clone() else { continue }
+        info.protocols.retain { p => p != p2p.proto.autonat2.REQUEST_PROTOCOL }
+        w.nodes[0].conns[c].info = .Some(info)
+    }
+}
+
+test "older peers test the node as a whole, and only at the address they see" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(5)
+        let w: Crowd = testers(3, loopback()?)?
+        w.run(200)?
+        w.age()
+        // It says another host's address, and the servers put in the one they see.
+        w.nodes[0].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/8.8.4.4/tcp/${w.at[0].port() ?? 0}")?
+        w.nodes[0].reach[0].allow_private = false
+        w.run(16_000)?
+        assert w.count(0, "reach true Verdict.Unknown") == 2 && w.count(0, "reach true Verdict.Public") == 1
+        for i in 1..4 { assert w.nodes[i].connection_count() == 1 && w.count(i, "connected out") == 0 }
+        // Bad news comes only when the time for dialing is over.
+        let q: Crowd = testers(1, loopback()?)?
+        q.nodes[0].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?
+        q.run(200)?
+        q.age()
+        q.run(14_000)?
+        assert q.nodes[1].dials.is_empty() && q.count(0, "reach false Verdict.Unknown") == 0
+        q.run(7000)?
+        assert q.count(0, "reach false Verdict.Unknown") == 1
+        // A stranger can't have us dial on our own machine or network.
+        let p: Crowd = testers(1, loopback()?)?
+        p.nodes[1].serve_autonat(p2p.proto.autonat2.Config {})
+        p.run(200)?
+        p.age()
+        for _ in 0..300 {
+            p.run(100)?
+            assert p.nodes[1].dials.is_empty() && p.nodes[1].connection_count() == 1
+        }
+        let whole: u64 = find_place(p.nodes[0], .None) ?? 99
+        assert p.nodes[0].reach[0].places[whole].asked.len() == 1 && p.count(0, "reach false Verdict.Unknown") == 0
+    }
+}
+
+test "a peer that asks without end gets few dials" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(6)
+        let trap: i32 = sock_listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 7777), false)?
+        let w: Crowd = testers(1, loopback()?)?
+        w.nodes[0].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?
+        w.nodes[0].reach[0].next_at = std.u64.MAX
+        w.nodes[1].cfg.limits.connections = 100
+        w.run(200)?
+        for old in [true, false] {
+            w.nodes[0].reach[0].places = [Place { addr: if old { .None } else { .Some(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?) }, tally: p2p.proto.reach.Tally.new(), busy: false, next_at: 0, asked: [] }]
+            let most: u64 = 0
+            for _ in 0..20 {
+                ask_reach(mut w.nodes[0], 0, 0)
+                w.run(50)?
+                most = std.num.max(most, w.nodes[1].dials.len())
+            }
+            assert most == if old { 3 } else { 2 }
+            w.run(30_000)?
+            assert w.nodes[1].dials.is_empty() && w.nodes[1].connection_count() == 1
+        }
+        sock_close(trap)
+    }
+}
+
+test "a server that is no help makes way for the next at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(7)
+        for leaves in [false, true] {
+            let w: Crowd = testers(1, loopback()?)?
+            // The first refuses to dial, or goes away while it is asked.
+            if leaves {
+                for _ in 0..800 {
+                    if w.nodes[0].reach[0].places.len() > 0 && w.nodes[0].reach[0].places[0].busy { break }
+                    w.run(10)?
+                }
+                assert w.nodes[0].reach[0].places[0].busy
+                w.nodes[1].kill()
+            } else {
+                w.nodes[1].serve_autonat(p2p.proto.autonat2.Config {})
+            }
+            w.run(6000)?
+            assert !w.nodes[0].reach[0].places[0].busy && w.nodes[0].reach[0].places[0].asked.len() == 1
+            assert w.count(0, "reach true Verdict.Unknown") == 0
+            let n: Node = sim_node(3, Limits {})?
+            n.serve_autonat(near_policy())
+            w.at.push(n.listen(loopback()?)?)
+            w.nodes.push(move n)
+            w.seen.push(new_watch())
+            w.join(0, 2)?
+            w.run(7000)?
+            assert w.count(0, "reach true Verdict.Unknown") == 1 && w.nodes[0].reach[0].places[0].asked.len() == 2
+            for i in 0..3 { w.nodes[i].kill() }
+        }
+    }
+}
+
+/// Where a node hands over the number of a dial-back.
+priv fn handing_over(n: Node) -> Option<(u64, u64)> {
+    for c in 0..n.conns.len() {
+        for s in 0..n.conns[c].streams.len() { if n.conns[c].streams[s].live && n.conns[c].streams[s].handler is .BackOut { .. } { return .Some((c, s)) } }
+    }
+    .None
+}
+
+test "a peer that resets a dial-back after the number has gone out has got it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(8)
+        // Whether the peer resets it, and whether the number was still here then.
+        for case in [(true, false), (true, true), (false, false)] {
+            let w: Crowd = testers(1, loopback()?)?
+            let at: Option<(u64, u64)> = .None
+            for _ in 0..80_000 {
+                spin(mut w.nodes[0], mut w.seen[0])?
+                spin(mut w.nodes[1], mut w.seen[1])?
+                at = handing_over(w.nodes[1])
+                if at is .Some(_) { break }
+                std.sim.Env.advance_ns(MS / 10)
+            }
+            let .Some((c, s)) = at else { assert false }
+            assert w.nodes[1].conns[c].streams[s].io.tx.is_empty()
+            // Node 0 gets the number. Its answer doesn't count, for node 1 sees the reset instead.
+            for _ in 0..50 {
+                spin(mut w.nodes[0], mut w.seen[0])?
+                std.sim.Env.advance_ns(MS / 10)
+            }
+            if case.1 { w.nodes[1].conns[c].streams[s].io.tx.push_bytes(b"left") }
+            let ask: u64 = direct(w.nodes[1], w.nodes[0].peer_id()) ?? 0
+            lose_stream(mut w.nodes[1], c, s, case.0)
+            wake(mut w.nodes[1], c)
+            // OK is 200, and a failed dial-back 101.
+            let good: bool = case.0 && !case.1
+            let answered: bool = false
+            for st in w.nodes[1].conns[ask].streams {
+                if !st.live || !(st.handler is .ReachServe(_)) { continue }
+                assert std.bytes.ends_with(st.io.tx, if good { [0x18u8, 0xc8, 1].to_vec() } else { [0x18u8, 101].to_vec() })
+                answered = true
+            }
+            assert answered && handing_over(w.nodes[1]) is .None
+            w.run(2000)?
+            assert w.nodes[1].connection_count() == 1 && w.nodes[1].dials.is_empty()
+            for i in 0..2 { w.nodes[i].kill() }
+        }
+    }
+}

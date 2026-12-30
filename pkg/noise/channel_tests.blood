@@ -1,0 +1,419 @@
+namespace p2p.noise
+
+const YAMUX: str = "/yamux/1.0.0"
+const MPLEX: str = "/mplex/6.7.0"
+
+priv fn keypair(n: u8) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([n; 32]) }
+
+priv fn peer(n: u8) -> p2p.peer.PeerId { keypair(n).public_key().peer_id() }
+
+priv fn config(n: u8, muxers: Vec<str>) -> Config {
+    Config { key: keypair(n), expect: .None, muxers: muxers.clone() }
+}
+
+priv fn channel(role: Role, move cfg: Config) -> Channel {
+    let seed: [u8; 32] = if role == Role.Dialer { [11; 32] } else { [22; 32] }
+    Channel.new(role, move cfg, seed, 0)
+}
+
+/// Runs both sides until neither has anything to say.
+priv fn run(mut a: Channel, mut b: Channel) fails { Error } {
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut ba)?
+    let _ = b.handshake(mut ab, mut ba)?
+    let _ = a.handshake(mut ba, mut ab)?
+    let _ = b.handshake(mut ab, mut ba)?
+}
+
+/// How a handshake between these two fails, if it does.
+priv fn outcome(move a: Config, move b: Config) -> Option<Error> {
+    let x = channel(.Dialer, move a)
+    let y = channel(.Listener, move b)
+    error_of(try run(mut x, mut y))
+}
+
+priv fn open_pair() -> (Channel, Channel) fails { Error } {
+    let a = channel(.Dialer, config(1, [YAMUX]))
+    let b = channel(.Listener, config(2, [YAMUX]))
+    run(mut a, mut b)?
+    (a, b)
+}
+
+test "both sides authenticate each other and talk" {
+    let a = channel(.Dialer, Config { expect: .Some(peer(2)), ..config(1, []) })
+    let b = channel(.Listener, Config { expect: .Some(peer(1)), ..config(2, []) })
+    assert a.remote_peer().is_none() && a.muxer().is_none() && a.binding().is_none()
+    run(mut a, mut b)?
+    assert a.remote_peer() == .Some(peer(2)) && b.remote_peer() == .Some(peer(1))
+    assert a.remote_key() == .Some(keypair(2).public_key())
+    assert a.muxer().is_none() && b.muxer().is_none()
+    assert a.binding().is_some() && a.binding() == b.binding()
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    a.seal(b"ping", mut wire)?
+    assert wire.len() == 2 + 4 + 16 && wire.view_of()[0] == 0 && wire.view_of()[1] == 20
+    b.open(mut wire, mut out)?
+    assert out.to_str()? == "ping" && wire.is_empty()
+    out.clear()
+    b.seal(b"pong", mut wire)?
+    a.open(mut wire, mut out)?
+    assert out.to_str()? == "pong"
+}
+
+test "every identity key type can authenticate" {
+    let ecdsa = Config { key: p2p.peer.Keypair.ecdsa([5; 32])?, ..config(1, []) }
+    let secp = Config { key: p2p.peer.Keypair.secp256k1([6; 32])?, ..config(1, []) }
+    let want = ecdsa.key.public_key().peer_id()
+    let a = channel(.Dialer, move ecdsa)
+    let b = channel(.Listener, move secp)
+    run(mut a, mut b)?
+    assert b.remote_peer() == .Some(want)
+}
+
+test "the wrong peer is refused on either side" {
+    let picky = Config { expect: .Some(peer(9)), ..config(1, []) }
+    assert outcome(picky.clone(), config(2, [])) == .Some(Error.PeerMismatch)
+    assert outcome(config(2, []), move picky) == .Some(Error.PeerMismatch)
+}
+
+test "a dialer doesn't reveal itself to the wrong peer" {
+    let a = channel(.Dialer, Config { expect: .Some(peer(9)), ..config(1, []) })
+    let b = channel(.Listener, config(2, []))
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut ba)?
+    assert !b.handshake(mut ab, mut ba)?
+    assert ab.is_empty()
+    assert failed(try a.handshake(mut ba, mut ab)) == .Some(Error.PeerMismatch)
+    assert ab.is_empty()
+    assert failed(try a.handshake(mut ba, mut ab)) == .Some(Error.BadState)
+    assert a.remote_peer().is_none() && a.remote_key().is_none()
+}
+
+priv fn failed(r: Result<bool, Error>) -> Option<Error> {
+    match r {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn chosen(dialer: Vec<str>, listener: Vec<str>) -> Option<str> fails { Error } {
+    let a = channel(.Dialer, config(1, dialer))
+    let b = channel(.Listener, config(2, listener))
+    run(mut a, mut b)?
+    if a.muxer() != b.muxer() { fail .BadState }
+    a.muxer()
+}
+
+test "the dialer's preference picks the muxer" {
+    // The example of specs/connections/inlined-muxer-negotiation.md.
+    assert chosen([YAMUX, MPLEX], [MPLEX, YAMUX])? == .Some(YAMUX)
+    assert chosen([MPLEX, YAMUX], [YAMUX])? == .Some(YAMUX)
+    assert chosen([], [YAMUX])?.is_none()
+    assert chosen([YAMUX], [])?.is_none()
+}
+
+test "no muxer in common fails the handshake" {
+    assert outcome(config(1, [YAMUX]), config(2, [MPLEX])) == .Some(Error.NoCommonMuxer)
+}
+
+test "the handshake survives a split at every byte, with data right behind it" {
+    let a = channel(.Dialer, config(1, [YAMUX]))
+    let b = channel(.Listener, config(2, [YAMUX]))
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    let a_rx = std.bytes.Bytes.new()
+    let b_rx = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut ba)?
+    let a_done = false
+    let b_done = false
+    let sent: u64 = 0
+    let answered: u64 = 0
+    while !b_done {
+        if sent < ab.len() {
+            b_rx.push_byte(ab.view_of()[sent])
+            sent += 1
+        }
+        b_done = b.handshake(mut b_rx, mut ba)?
+        if answered < ba.len() && !a_done {
+            a_rx.push_byte(ba.view_of()[answered])
+            answered += 1
+            a_done = a.handshake(mut a_rx, mut ab)?
+            // The dialer may write as soon as message 3 is out.
+            if a_done { a.seal(b"early", mut ab)? }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    while sent < ab.len() {
+        b_rx.push_byte(ab.view_of()[sent])
+        sent += 1
+        b.open(mut b_rx, mut out)?
+    }
+    assert out.to_str()? == "early" && b_rx.is_empty()
+}
+
+test "the listener takes message 3 and data in one read" {
+    let a = channel(.Dialer, config(1, []))
+    let b = channel(.Listener, config(2, []))
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut ba)?
+    let _ = b.handshake(mut ab, mut ba)?
+    assert a.handshake(mut ba, mut ab)?
+    a.seal(b"early", mut ab)?
+    assert b.handshake(mut ab, mut ba)?
+    let out = std.bytes.Bytes.new()
+    b.open(mut ab, mut out)?
+    assert out.to_str()? == "early"
+}
+
+test "long plaintext is split at the record limit" {
+    let (a, b) = open_pair()?
+    let plain: Vec<u8> = Vec.filled(MAX_PLAINTEXT * 2 + 1, 0x33)
+    let wire = std.bytes.Bytes.new()
+    a.seal(plain, mut wire)?
+    assert wire.len() == plain.len() + 3 * 18
+    assert wire.view_of()[0] == 0xff && wire.view_of()[1] == 0xff
+    let out = std.bytes.Bytes.new()
+    b.open(mut wire, mut out)?
+    assert out.view_of().eq(plain)
+    a.seal(b"", mut wire)?
+    assert wire.is_empty()
+}
+
+test "a partial record waits and the whole ones before it are read" {
+    let (a, b) = open_pair()?
+    let wire = std.bytes.Bytes.new()
+    a.seal(b"one", mut wire)?
+    a.seal(b"two", mut wire)?
+    for cut in 21..42 {
+        let peer_side = b.clone()
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        rx.push_bytes(wire.view_range(0, cut))
+        peer_side.open(mut rx, mut out)?
+        assert out.to_str()? == "one" && rx.len() == cut - 21
+        rx.push_bytes(wire.view_range(cut, wire.len()))
+        peer_side.open(mut rx, mut out)?
+        assert out.to_str()? == "onetwo" && rx.is_empty()
+    }
+}
+
+test "altered, replayed, reordered and undersized records close the channel" {
+    // The first is go-libp2p's TestCryptoFailsIfCiphertextIsAltered (p2p/security/noise/crypto_test.go).
+    let (a, b) = open_pair()?
+    let one = std.bytes.Bytes.new()
+    let two = std.bytes.Bytes.new()
+    a.seal(b"one", mut one)?
+    a.seal(b"two", mut two)?
+    let bad = one.clone()
+    flip(mut bad, 2)
+    assert open_error(b, bad) == .Some(Error.Decrypt)
+    assert open_error(b, two) == .Some(Error.Decrypt)
+    let twice = one.clone()
+    twice.push_bytes(one)
+    assert open_error(b, twice) == .Some(Error.Decrypt)
+    assert open_error(b, b"\x00\x00") == .Some(Error.Truncated)
+    assert open_error(b, b"\x00\x01x") == .Some(Error.Truncated)
+    let out = std.bytes.Bytes.new()
+    assert error_of(try b.open(mut bad, mut out)) == .Some(Error.Decrypt)
+    // Closed for good: even the untouched record is refused now.
+    assert error_of(try b.open(mut one, mut out)) == .Some(Error.BadState)
+    assert error_of(try b.seal(b"x", mut out)) == .Some(Error.BadState)
+    assert out.is_empty() && b.send.key[0] == 0 && !b.receive.keyed && b.remote_peer().is_none()
+}
+
+priv fn open_error(c: Channel, bytes: [u8]) -> Option<Error> {
+    let side = c.clone()
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    error_of(try side.open(mut rx, mut out))
+}
+
+test "data can't flow before the handshake is done" {
+    // go-libp2p's TestCryptoFailsIfHandshakeIncomplete.
+    let a = channel(.Dialer, config(1, []))
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    assert error_of(try a.seal(b"hi", mut tx)) == .Some(Error.BadState)
+    assert error_of(try a.open(mut rx, mut tx)) == .Some(Error.BadState)
+    assert failed(try a.handshake(mut rx, mut tx)) == .Some(Error.BadState)
+    a.start(mut tx)?
+    assert error_of(try a.start(mut tx)) == .Some(Error.BadState)
+    assert error_of(try a.seal(b"hi", mut tx)) == .Some(Error.BadState)
+}
+
+/// Plays a dialer by hand against a real listener, with `payload` in message 3 and `first` in message 1.
+priv fn forged(first: [u8], payload: [u8]) -> (Option<Error>, Channel) fails { Error } {
+    let b = channel(.Listener, config(2, []))
+    let a = Handshake.new(.Dialer, b"", INIT_S, INIT_E)
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    let sink = std.bytes.Bytes.new()
+    b.start(mut ba)?
+    write_framed(mut a, first, mut ab)?
+    let _ = b.handshake(mut ab, mut ba)?
+    a.read_message(ba.view_range(2, ba.len()), mut sink)?
+    write_framed(mut a, payload, mut ab)?
+    let r = failed(try b.handshake(mut ab, mut ba))
+    (r, b)
+}
+
+priv fn identity(n: u8, static_key: [u8; 32]) -> Payload fails { p2p.peer.KeyError } {
+    Payload {
+        identity_key: keypair(n).public_key().to_proto()
+        identity_sig: keypair(n).sign(signed_text(static_key))?
+        certhashes: []
+        muxers: []
+    }
+}
+
+test "message 1 can't claim an identity, and message 3 must prove one" {
+    let static_key = std.crypto.x25519_public(INIT_S)
+    let claim = identity(7, static_key)?.to_bytes()
+    let real = identity(1, static_key)?.to_bytes()
+    let (none, b) = forged(claim, real)?
+    assert none.is_none() && b.remote_peer() == .Some(peer(1))
+    // Garbage in message 1 is ignored too, as go-libp2p does.
+    assert forged(b"\xff\xff", real)?.0.is_none()
+    // Claiming only in message 1 isn't enough.
+    assert forged(claim, b"")?.0 == .Some(Error.BadIdentity)
+}
+
+test "a bad signature or identity key is refused" {
+    let static_key = std.crypto.x25519_public(INIT_S)
+    // Signed for someone else's static key, as in a replayed payload.
+    let other = identity(1, std.crypto.x25519_public(RESP_S))?.to_bytes()
+    assert forged(b"", other)?.0 == .Some(Error.BadSignature)
+    // Another peer's key over our signature.
+    let mixed = identity(1, static_key)?
+    mixed.identity_key = keypair(3).public_key().to_proto()
+    assert forged(b"", mixed.to_bytes())?.0 == .Some(Error.BadSignature)
+    let unsigned = identity(1, static_key)?
+    unsigned.identity_sig = []
+    assert forged(b"", unsigned.to_bytes())?.0 == .Some(Error.BadSignature)
+    let nonsense = identity(1, static_key)?
+    nonsense.identity_key = [1, 2, 3]
+    assert forged(b"", nonsense.to_bytes())?.0 == .Some(Error.BadIdentity)
+    assert forged(b"", b"\x0a")?.0 == .Some(Error.BadPayload)
+}
+
+test "prologue and certificate hashes work through options" {
+    let hash: Vec<u8> = [0x12, 0x01, 0xaa]
+    let other: Vec<u8> = [0x12, 0x01, 0xbb]
+    let serve = Options { prologue: b"libp2p-webrtc-noise:x", certhashes: [hash, other.clone()] }
+    let ask = Options { prologue: b"libp2p-webrtc-noise:x", expect_certhashes: [other.clone()] }
+    let a = Channel.with_options(.Dialer, config(1, []), ask.clone(), [11; 32])
+    let b = Channel.with_options(.Listener, config(2, []), serve.clone(), [22; 32])
+    run(mut a, mut b)?
+    assert a.remote_certhashes().len() == 2 && b.remote_certhashes().is_empty()
+
+    ask.expect_certhashes.push([0x12, 0x01, 0xcc])
+    let c = Channel.with_options(.Dialer, config(1, []), ask.clone(), [11; 32])
+    let d = Channel.with_options(.Listener, config(2, []), serve.clone(), [22; 32])
+    assert error_of(try run(mut c, mut d)) == .Some(Error.MissingCerthash)
+
+    ask.prologue = b"libp2p-webrtc-noise:y"
+    let e = Channel.with_options(.Dialer, config(1, []), move ask, [11; 32])
+    let f = Channel.with_options(.Listener, config(2, []), move serve, [22; 32])
+    assert error_of(try run(mut e, mut f)) == .Some(Error.Decrypt)
+}
+
+test "nonce exhaustion closes the channel and writes no partial record" {
+    let (a, _) = open_pair()?
+    a.send.nonce = std.u64.MAX - 1
+    let wire = std.bytes.Bytes.new()
+    let plain: Vec<u8> = Vec.filled(MAX_PLAINTEXT + 1, 1)
+    assert error_of(try a.seal(plain, mut wire)) == .Some(Error.NonceExhausted)
+    assert wire.len() == MAX_MESSAGE + 2
+    assert error_of(try a.seal(b"x", mut wire)) == .Some(Error.BadState)
+}
+
+test "different seeds give different keys" {
+    let a = Channel.new(.Dialer, config(1, []), [1; 32], 0)
+    let b = Channel.new(.Dialer, config(1, []), [2; 32], 0)
+    assert std.enc.hex_str(a.shake.e_pub) != std.enc.hex_str(b.shake.e_pub)
+    assert std.enc.hex_str(a.shake.s_pub) != std.enc.hex_str(b.shake.s_pub)
+    assert std.enc.hex_str(a.shake.s_pub) != std.enc.hex_str(a.shake.e_pub)
+}
+
+test "a static key of the application's serves for every connection" {
+    let own: [u8; 32] = [7; 32]
+    let seen: Vec<[u8; 32]> = []
+    for n in 1..3 {
+        let a = Channel.with_options(.Dialer, config(1, []), Options { static_key: .Some(own) }, [n.to_u8(); 32])
+        let b = Channel.new(.Listener, config(2, []), [22; 32], 0)
+        run(mut a, mut b)?
+        assert a.remote_peer() == .Some(peer(2)) && b.remote_peer() == .Some(peer(1))
+        // It is signed as ours, which the listener has checked.
+        seen.push(a.shake.local_static())
+    }
+    assert seen[0] == std.crypto.x25519_public(own) && seen[1] == seen[0]
+}
+
+/// Answers what `c` asks, with the key `n` for our own signature. A `lie` says that the peer's is good without looking.
+priv fn vouch(mut c: Channel, n: u8, lie: bool) fails { Error } {
+    let .Some(q) = c.question() else { return }
+    match q {
+        .Sign { text } => c.answer((try keypair(n).sign(text)).ok() ?? [])?
+        .Check { key, text, signature } => {
+            let theirs = p2p.peer.PublicKey.from_data(.Ed25519, key) catch { _ => fail Error.BadIdentity }
+            if !lie && !theirs.verify(text, signature) { fail .BadSignature }
+            c.answer(b"")?
+        }
+        .Keys => fail .BadState
+    }
+}
+
+test "a host that signs and checks for the channel" {
+    for role in [Role.Dialer, Role.Listener] {
+        let mine = Channel.with_options(role, config(1, [YAMUX]), Options { outside: true }, [11; 32])
+        let other = channel(if role is .Dialer { .Listener } else { .Dialer }, config(2, [YAMUX]))
+        let to = std.bytes.Bytes.new()
+        let back = std.bytes.Bytes.new()
+        mine.start(mut to)?
+        other.start(mut back)?
+        let asked: u64 = 0
+        for _ in 0..8 {
+            let _ = other.handshake(mut to, mut back)?
+            let sent = to.len()
+            if mine.question().is_some() {
+                // Nothing leaves, and nobody is named, before the answer.
+                assert !mine.handshake(mut back, mut to)? && to.len() == sent && mine.remote_peer().is_none()
+                asked += 1
+                vouch(mut mine, 1, false)?
+            }
+            let _ = mine.handshake(mut back, mut to)?
+        }
+        assert asked == 2 && mine.question().is_none()
+        assert mine.remote_peer() == .Some(peer(2)) && other.remote_peer() == .Some(peer(1))
+        assert mine.binding().is_some() && mine.binding() == other.binding()
+        other.seal(b"hello", mut back)?
+        let out = std.bytes.Bytes.new()
+        mine.open(mut back, mut out)?
+        assert out.to_str()? == "hello"
+    }
+}
+
+test "a dialer has its signature made before the answer comes, a listener only once it is called" {
+    for role in [Role.Dialer, Role.Listener] {
+        let mine = Channel.with_options(role, config(1, []), Options { outside: true }, [11; 32])
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        mine.start(mut tx)?
+        assert !mine.handshake(mut rx, mut tx)?
+        assert mine.question().is_some() == (role is .Dialer)
+    }
+}
+
+test "an answer that nobody asked for closes nothing and opens nothing" {
+    let c = Channel.with_options(.Dialer, config(1, []), Options { outside: true }, [11; 32])
+    assert (try c.answer(b"")).err() == .Some(Error.BadState)
+    assert c.remote_peer().is_none() && c.binding().is_none()
+}

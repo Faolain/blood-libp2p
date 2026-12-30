@@ -1,0 +1,139 @@
+/// Who is kept out over QUIC, WebTransport and WebRTC.
+namespace p2p.engines
+
+priv const PLAIN: str = "/ip4/127.0.0.1/udp/0/quic-v1"
+
+priv fn run_both(mut a: Side, mut b: Side, ms: u64, done: |Side, Side| -> bool) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError } {
+    let end: u64 = std.sys.Clock.now() + ms * 1_000_000
+    while !done(a, b) && std.sys.Clock.now() < end {
+        step(mut a)?
+        step(mut b)?
+    }
+}
+
+test "a blocked peer has no connection over QUIC, WebTransport or WebRTC, whoever dials" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for at in [PLAIN, SESSION, DIRECT] {
+            let (a, b): (Side, Side) = pair_at(at, p2p.swarm.Limits {})?
+            let here: p2p.multi.Multiaddr = a.node.addresses()[0].clone()
+            let there: p2p.multi.Multiaddr = listen_at(mut b, at)?
+            let bad: p2p.swarm.Who = .Peer(b.node.peer_id())
+            assert a.node.block(bad)
+            run_both(mut a, mut b, 5000, { x, y => x.node.connection_count() + y.node.connection_count() == 0 })?
+            assert times(a, "disconnected Reason.Blocked") == 1 && b.node.connection_count() == 0
+            // It comes, and the application never hears of it.
+            b.node.dial_peer(a.node.peer_id(), [here])?
+            run_both(mut a, mut b, 5000, { _, y => y.log[y.log.len() - 1].starts_with("dial failed") || times(y, "disconnected Reason.Remote") == 2 })?
+            assert a.conns.len() == 1 && a.node.connection_count() == 0
+            // We go there without knowing who it is.
+            a.node.dial(there)?
+            run_both(mut a, mut b, 5000, { x, _ => x.log[x.log.len() - 1].starts_with("dial failed") })?
+            assert a.log[a.log.len() - 1] == "dial failed Reason.Blocked" && a.conns.len() == 1
+            assert a.node.unblock(bad)
+            a.node.dial(there)?
+            run_both(mut a, mut b, 5000, { x, _ => x.conns.len() == 2 })?
+            assert a.conns.len() == 2
+            a.node.kill()
+            b.node.kill()
+        }
+    }
+}
+
+test "a blocked address gets no answer over UDP, and is told goodbye if it was connected" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for at in [PLAIN, SESSION, DIRECT] {
+            let (a, b): (Side, Side) = pair_at(at, p2p.swarm.Limits {})?
+            let here: p2p.multi.Multiaddr = a.node.addresses()[0].clone()
+            let there: p2p.multi.Multiaddr = listen_at(mut b, at)?
+            let home: p2p.swarm.Who = p2p.swarm.Who.parse("127.0.0.0/8")?
+            a.node.block(home)
+            run_both(mut a, mut b, 5000, { _, y => y.node.connection_count() == 0 })?
+            assert times(a, "disconnected Reason.Blocked") == 1 && b.log[b.log.len() - 1].starts_with("disconnected")
+            // Nothing is kept for one who comes from there.
+            b.node.dial_peer(a.node.peer_id(), [here])?
+            for _ in 0..500 {
+                step(mut a)?
+                step(mut b)?
+                assert a.node.connection_count() == 0
+            }
+            assert b.conns.len() == 1
+            a.node.dial(there)?
+            run_both(mut a, mut b, 1000, { x, _ => x.log[x.log.len() - 1].starts_with("dial failed") })?
+            assert a.log[a.log.len() - 1] == "dial failed Reason.Blocked"
+            // The one that is still trying gets in at once.
+            a.node.unblock(home)
+            run_both(mut a, mut b, 9000, { x, y => x.conns.len() == 2 && y.conns.len() == 2 })?
+            assert a.conns.len() == 2 && b.conns.len() == 2
+            a.node.kill()
+            b.node.kill()
+        }
+    }
+}
+
+test "the application decides on connections over UDP, too" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for at in [PLAIN, SESSION, DIRECT] {
+            for yes in [false, true] {
+                let a: Side = side(1, p2p.swarm.Limits {})?
+                let b: Side = side(2, p2p.swarm.Limits {})?
+                let to: p2p.multi.Multiaddr = listen_at(mut a, at)?
+                a.node.judge_first(p2p.swarm.JudgeWhen { accept: true, proven: true })
+                b.node.judge_first(p2p.swarm.JudgeWhen { dial: true })
+                b.node.dial_peer(a.node.peer_id(), [to])?
+                let asked: Vec<p2p.swarm.JudgeStage> = []
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while std.sys.Clock.now() < end && b.log.is_empty() {
+                    if b.node.poll(.Some(100_000))? is .Some(e) {
+                        if e is .Judge(c) { assert c.stage == .Dial && c.peer == .Some(a.node.peer_id()) && b.node.judge(c.ask, true) }
+                        if e is .Connected(_) { b.log.push("in") }
+                        if e is .DialFailed { .. } { b.log.push("out") }
+                    }
+                    if a.node.poll(.Some(100_000))? is .Some(.Judge(c)) {
+                        asked.push(c.stage)
+                        assert c.peer == .Some(b.node.peer_id()) && a.node.judge(c.ask, yes)
+                    }
+                }
+                // Over UDP a client is known when it comes, so one question is enough.
+                assert asked == [p2p.swarm.JudgeStage.Proven]
+                for _ in 0..50 {
+                    step(mut a)?
+                    step(mut b)?
+                }
+                assert (a.node.connection_count() == 1) == yes && (b.node.connection_count() == 1) == yes
+                a.node.kill()
+                b.node.kill()
+            }
+        }
+    }
+}
+
+/// Has somebody call over a relay on `at` who is blocked as a peer, or whose machine has only blocked addresses but for the relay's.
+priv fn call_in_vain(at: str, bad: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError, p2p.swarm.Error, p2p.multi.AddrError } {
+    let (r, a, b): (Side, Side, Side) = at_relay_on(at, p2p.swarm.Limits {}, true, false, false)?
+    let .Some(to) = call_at(a) else { assert false }
+    for x in bad { a.node.block(p2p.swarm.Who.parse(x)?) }
+    if bad.is_empty() { a.node.block(.Peer(b.node.peer_id())) }
+    b.node.dial_peer(a.node.peer_id(), [to])?
+    let end: u64 = std.sys.Clock.now() + 6_000_000_000
+    while std.sys.Clock.now() < end {
+        step(mut r)?
+        step(mut a)?
+        step(mut b)?
+    }
+    assert times(a, "connected /dtls") == 0 && times(b, "connected /dtls") == 0
+    // By address, the relay may still bring it.
+    assert a.node.connections(b.node.peer_id()).len() == (if bad.is_empty() { 0 } else { 1 })
+    r.node.kill()
+    a.node.kill()
+    b.node.kill()
+}
+
+test "a call leads neither to a blocked peer nor to a blocked address" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        call_in_vain("127.0.0.1", [])?
+        // The relay has the only IPv4 address then, and the call would go over IPv6, as another test shows.
+        provide { SixOnly } { call_in_vain("127.0.0.1", ["::1", "fe80::/10", "fc00::/7", "2000::/3"])? }
+        // All addresses of this machine but the relay's, which only Linux has without being asked. web/test/verify.sh needs 5.5.5.5 on loopback.
+        if std.os.linux() { call_in_vain("127.0.0.2", ["127.0.0.1", "5.5.5.5", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fe80::/10", "fc00::/7", "2000::/3"])? }
+    }
+}

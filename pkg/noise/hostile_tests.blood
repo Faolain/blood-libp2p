@@ -1,0 +1,192 @@
+/// Changed bytes at every place in what a peer sends, and every truncation. A trap fails the test.
+namespace p2p.noise
+
+/// Set it to try all 255 other values where each try costs a key exchange or a signature check, then run
+/// `blood test pkg/noise --release --timeout 900`. The rest always tries them all.
+const EXHAUSTIVE: bool = false
+
+/// The changes to try at one byte: its value becomes 0, 255 and its neighbours, or one bit flips.
+priv fn changes(b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if EXHAUSTIVE {
+        for x in 1..256 { out.push(x.to_u8()) }
+        return out
+    }
+    for x in [b, b ^ 255, b ^ b.wrapping_add(1), b ^ b.wrapping_sub(1), 0x80] {
+        if x != 0 && !out.contains(x) { out.push(x) }
+    }
+    out
+}
+
+/// The three handshake messages as framed on the wire, with each side's state just before it reads.
+struct Script3 {
+    one: std.bytes.Bytes
+    two: std.bytes.Bytes
+    three: std.bytes.Bytes
+    before_one: Channel
+    before_two: Channel
+    before_three: Channel
+}
+
+priv fn script3() -> Script3 fails { Error } {
+    let a = channel(.Dialer, config(1, [YAMUX]))
+    let b = channel(.Listener, config(2, [YAMUX]))
+    let one = std.bytes.Bytes.new()
+    let two = std.bytes.Bytes.new()
+    let three = std.bytes.Bytes.new()
+    a.start(mut one)?
+    b.start(mut two)?
+    let before_one = b.clone()
+    let before_two = a.clone()
+    let rx = one.clone()
+    let _ = b.handshake(mut rx, mut two)?
+    let before_three = b.clone()
+    rx = two.clone()
+    let _ = a.handshake(mut rx, mut three)?
+    Script3 { one, two, three, before_one, before_two, before_three }
+}
+
+/// Whether a copy of `c` finishes the handshake on these bytes.
+priv fn finishes(c: Channel, bytes: [u8]) -> bool {
+    let side = c.clone()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    side.handshake(mut rx, mut tx) ?? false
+}
+
+/// How many one-byte changes to bytes `from..to` of `wire`, or cuts there, still finish.
+priv fn wrongly_finished(c: Channel, wire: [u8], from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    let bad = std.slice.to_vec(wire)
+    for i in from..std.num.min(to, wire.len()) {
+        if finishes(c, wire[0..i]) { count += 1 }
+        for x in changes(wire[i]) {
+            bad[i] = wire[i] ^ x
+            if finishes(c, bad) { count += 1 }
+        }
+        bad[i] = wire[i]
+    }
+    count
+}
+
+test "message 1: changed bytes and every cut" {
+    let s = script3()?
+    assert wrongly_finished(s.before_one, s.one, 0, s.one.len()) == 0
+}
+
+test "message 2: changed bytes and every cut, keys" {
+    let s = script3()?
+    // Beyond this lie only the sealed static key's tail and the sealed payload.
+    assert wrongly_finished(s.before_two, s.two, 0, 82) == 0
+}
+
+test "message 2: changed bytes and every cut, payload" {
+    let s = script3()?
+    assert wrongly_finished(s.before_two, s.two, 82, s.two.len()) == 0
+}
+
+test "message 3: changed bytes and every cut, keys" {
+    let s = script3()?
+    assert finishes(s.before_three, s.three)
+    assert wrongly_finished(s.before_three, s.three, 0, 50) == 0
+}
+
+test "message 3: changed bytes and every cut, payload" {
+    let s = script3()?
+    assert wrongly_finished(s.before_three, s.three, 50, s.three.len()) == 0
+}
+
+/// Accepts `payload` as a peer that holds the static key could send it, encryption and all done.
+/// Returns whether it was accepted as someone other than `honest`.
+priv fn misidentified(c: Channel, payload: [u8], honest: p2p.peer.PublicKey) -> bool {
+    let side = c.clone()
+    match try check_payload(mut side, payload) {
+        .Ok(_) => side.remote != .Some(honest.clone())
+        .Err(_) => false
+    }
+}
+
+/// A listener that has read message 3 up to its payload, and that payload with `key` as identity.
+priv fn plain_payload(key: p2p.peer.Keypair) -> (Channel, Vec<u8>) fails { Error } {
+    let a = channel(.Dialer, Config { key: key.clone(), expect: .None, muxers: [YAMUX] })
+    let b = channel(.Listener, config(2, [YAMUX]))
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut ba)?
+    let _ = b.handshake(mut ab, mut ba)?
+    let bytes = our_payload(a)?
+    let _ = a.handshake(mut ba, mut ab)?
+    let sink = std.bytes.Bytes.new()
+    b.shake.read_message(ab.view_range(2, ab.len()), mut sink)?
+    (b, bytes)
+}
+
+/// How many one-byte changes and cuts of a peer's decrypted payload pass for another identity.
+priv fn impostors(key: p2p.peer.Keypair) -> u64 fails { Error } {
+    let (b, good) = plain_payload(key)?
+    let honest = key.public_key()
+    let count: u64 = 0
+    let bad = good.clone()
+    for i in 0..good.len() {
+        if misidentified(b, good.view_of()[0..i], honest) { count += 1 }
+        for x in changes(good[i]) {
+            bad[i] = good[i] ^ x
+            if misidentified(b, bad, honest) { count += 1 }
+        }
+        bad[i] = good[i]
+    }
+    count
+}
+
+test "decrypted Ed25519 payload: changed bytes and every cut" {
+    assert impostors(keypair(1))? == 0
+}
+
+test "decrypted payload field by field: every tag, length and short body" {
+    // Every two-byte start, then a body shorter and longer than announced.
+    let accepted: u64 = 0
+    for first in 0..256 {
+        for second in 0..256 {
+            for tail in 0..3 {
+                let bytes: Vec<u8> = [first.to_u8(), second.to_u8()]
+                for _i in 0..tail { bytes.push(0x80) }
+                if (try Payload.from_bytes(bytes)).is_ok() { accepted += 1 }
+            }
+        }
+    }
+    assert accepted > 0
+}
+
+test "transport records: every byte value and every cut" {
+    let (a, b) = open_pair()?
+    let wire = std.bytes.Bytes.new()
+    a.seal(b"record", mut wire)?
+    let leaked: u64 = 0
+    for i in 0..wire.len() {
+        for x in 0..256 {
+            let bad = wire.clone()
+            let at = bad.slice_mut(i, i + 1)
+            at[0] = at[0] ^ x.to_u8()
+            // Value 0 stands for the cut.
+            if x == 0 { bad.truncate(i) }
+            let side = b.clone()
+            let out = std.bytes.Bytes.new()
+            let _ = try side.open(mut bad, mut out)
+            leaked += out.len()
+        }
+    }
+    assert leaked == 0
+}
+
+test "every record length up to the tag, and one short of its body" {
+    let (_, b) = open_pair()?
+    for n in 0..40 {
+        let rx: Vec<u8> = Vec.filled(2 + n, 0)
+        rx[1] = n.to_u8()
+        assert open_error(b, rx) == .Some(if n < 16 { Error.Truncated } else { Error.Decrypt })
+        rx[1] = (n + 1).to_u8()
+        assert open_error(b, rx).is_none()
+    }
+}

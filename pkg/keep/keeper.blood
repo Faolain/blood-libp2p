@@ -1,0 +1,254 @@
+/// Keeps the state of a node in a file while it runs: see [[Keeper]].
+namespace p2p.keep
+
+pub struct Config {
+    /// The file. Beside it come PATH.lock, PATH.new while it is written anew, and PATH.bad if there was something else.
+    pub path: str
+    /// How often to write what has changed. A program that is killed loses no more than that.
+    pub every_ns: u64 = 5_000_000_000
+    /// About how much to write in one [[Keeper.turn]]
+    pub chunk: u64 = 262_144
+    /// Of a longer file, only so much is read.
+    pub max_bytes: u64 = 536_870_912
+}
+
+pub enum Error {
+    /// Another program, or another node of this one, has the file.
+    InUse
+    Io(std.sys.IoError)
+    Random(std.os.Errno)
+}
+
+/// What was in the file
+@derive(Copy, Eq, Show)
+pub struct Loaded {
+    pub entries: u64
+    /// Those that the node has taken back. The rest was too old, refused, or of a part that isn't on now.
+    pub taken: u64
+    /// Places where the file was damaged. One at its end only means that the last run was cut short.
+    pub damaged: u64
+}
+
+/// A file with the state of a node: `open` it when the node's parts are started and before the first poll, call `turn` between
+/// polls, and `close` at the end.
+///
+/// ```
+/// n.start_kad(p2p.kad.PROTOCOL, p2p.kad.Config { keep_changes: true }, false)?
+/// n.start_known(p2p.swarm.KnownLimits {}, true)
+/// let k = p2p.keep.Keeper.open(mut n, p2p.keep.Config { path: "node.state" })?
+/// while running {
+///     let e = n.poll(.Some(k.wait_ns()))?
+///     k.turn(mut n)?
+/// }
+/// k.close(mut n)?
+/// ```
+///
+/// Only changes are written, at the end of the file. When it has grown to twice its size it's written anew, a little in each
+/// turn, and takes the place of the old one when it's whole. It isn't flushed for every change: if the machine loses its power, the last
+/// half minute may be missing.
+pub struct Keeper {
+    /// A descriptor. If the keeper is only dropped, the file stays locked until the program ends.
+    priv lock: i32
+    priv file: File
+}
+
+priv struct File {
+    cfg: Config
+    secret: Vec<u8>
+    seal: Seal
+    /// The whole frames of the file, and how long it was when it was new
+    len: u64
+    base: u64
+    /// The file that will take its place, while there is one
+    fresh: Option<Fresh>
+    /// Something is missing in the file, or it's damaged.
+    redo: bool
+    next_ns: u64
+    loaded: Loaded
+}
+
+priv struct Fresh { len: u64, pass: p2p.swarm.StatePass }
+
+/// A file isn't written anew before it has grown by this.
+priv const MIN_GROWTH: u64 = 4_194_304
+/// Between turns while there is more to do, and after one that failed
+priv const PACE_NS: u64 = 10_000_000
+priv const RETRY_NS: u64 = 30_000_000_000
+
+/// Only the owner may read it: it has the peers of this node, and what they look for.
+priv const MODE: u32 = 0o600
+
+priv fn os(path: str) -> std.path.OsPath { std.path.OsPath.from_str(path) }
+
+/// Reads the file and gives the node what it takes, or begins a new one.
+pub fn Keeper.open(mut n: p2p.swarm.Node, move config: Config) -> Keeper needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let lock = std.sys.Fs.open_mode_os(os("${config.path}.lock"), .ReadWriteCreate, MODE) catch { e => { fail .Io(e) } }
+    errdefer { let _ = try std.sys.Fs.close(move lock) }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { e => { if e.kind is .WouldBlock { fail .InUse } else { fail .Io(e) } } }
+    let file = open_file(config, mut n)?
+    Keeper { lock: std.os.into_raw(move lock), file }
+}
+
+priv fn open_file(cfg: Config, mut n: p2p.swarm.Node) -> File needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let secret = std.sys.Random.bytes(16) catch { e => { fail .Random(e) } }
+    let found = begin(cfg, mut secret) catch { e => { fail .Io(e) } }
+    let next_ns = std.sys.Clock.now().saturating_add(cfg.every_ns)
+    let f = File { cfg: cfg.clone(), seal: new_seal(secret), secret, len: HEADER, base: HEADER, fresh: .None, redo: false, next_ns, loaded: Loaded { entries: 0, taken: 0, damaged: 0 } }
+    if found { load(mut f, mut n) catch { e => { fail .Io(e) } } }
+    f
+}
+
+priv fn header_of(secret: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(MAGIC)
+    out.push_bytes(secret)
+    out
+}
+
+/// Sees to it that there is a file with a header. True if it was there already, and then `secret` is its own.
+priv fn begin(cfg: Config, mut secret: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open_mode_os(os(cfg.path), .ReadWriteCreate, MODE)?
+    let read = try std.sys.Fs.read_at(fd, 0, HEADER, mut head)
+    std.sys.Fs.close(move fd)?
+    let _ = read?
+    if head.len() == HEADER && std.bytes.eq(head.view_of()[0..8], std.bytes.of_str(MAGIC)) {
+        secret = head.view_of()[8..].to_vec()
+        return true
+    }
+    // Something else stood there. It may be dear to somebody.
+    if head.len() == HEADER { std.sys.Fs.rename_os(os(cfg.path), os("${cfg.path}.bad"))? }
+    std.sys.Fs.write_durable_os(os(cfg.path), header_of(secret), .Stable)?
+    false
+}
+
+/// Goes over the file twice: first for where the last frame of each key is, then for those frames.
+priv fn load(mut k: File, mut n: p2p.swarm.Node) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(k.cfg.path, .Read)?
+    let done = try load_from(mut k, mut n, fd)
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+priv fn load_from(mut k: File, mut n: p2p.swarm.Node, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let end = std.num.min(size, k.cfg.max_bytes)
+    let last: std.SecureMap<u64, u64> = std.SecureMap.with_key(k.seal.key)
+    let r = new_reader(k.seal, end)
+    while next_entry(mut r, fd)? is .Some(e) {
+        let id = k.seal.key.hash13(e.key)
+        if last.len() < MAX_KEYS || last.contains(id) { last.insert(id, e.at) }
+    }
+    k.len = r.good
+    k.loaded.damaged = r.bad
+    let live = HEADER
+    let again = new_reader(k.seal, r.good)
+    while next_entry(mut again, fd)? is .Some(e) {
+        if last.get_cloned(k.seal.key.hash13(e.key)) != .Some(e.at) { continue }
+        let .Some(value) = e.value else { continue }
+        k.loaded.entries += 1
+        if n.restore_state(e.key, value) {
+            k.loaded.taken += 1
+            live += HEAD + e.key.len() + value.len()
+        }
+    }
+    k.base = live
+    // One that was only cut short needs no repair.
+    k.redo = r.bad > 1 || r.bad == 1 && r.good == size || size > end
+}
+
+pub fn Keeper.loaded(k: Keeper) -> Loaded { k.file.loaded }
+
+/// How long the file is now
+pub fn Keeper.size(k: Keeper) -> u64 { k.file.len }
+
+/// How long until the next [[Keeper.turn]] has something to do
+pub fn Keeper.wait_ns(k: Keeper) -> u64 needs { std.sys.Clock } { k.file.next_ns.saturating_sub(std.sys.Clock.now()) }
+
+/// Writes what has changed, if it's time. After a failure, such as a full disk, go on calling it: it tries again every half
+/// minute, and then writes everything.
+pub fn Keeper.turn(mut k: Keeper, mut n: p2p.swarm.Node) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    file_turn(mut k.file, mut n)?
+}
+
+priv fn file_turn(mut k: File, mut n: p2p.swarm.Node) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() < k.next_ns { return }
+    k.next_ns = std.sys.Clock.now().saturating_add(RETRY_NS)
+    let more = write_changes(mut k, mut n) catch { e => {
+        // What was written in part has no place in the file, and is lost to the node.
+        k.redo = true
+        k.fresh = .None
+        fail e
+    } }
+    k.next_ns = std.sys.Clock.now().saturating_add(if more { std.num.min(PACE_NS, k.cfg.every_ns) } else { k.cfg.every_ns })
+}
+
+/// True if there is more to do soon.
+priv fn write_changes(mut k: File, mut n: p2p.swarm.Node) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = n.state_changes(k.cfg.chunk)
+    let out = std.bytes.Bytes.new()
+    for x in c.list { put_entry(mut out, k.seal, x) }
+    if !append(k.cfg.path, k.len, out, false)? { k.redo = true } else { k.len += out.len() }
+    let grown = k.len > std.num.max(k.base * 2, k.base + MIN_GROWTH)
+    if c.lost || k.redo || k.fresh is .None && grown {
+        k.redo = false
+        k.fresh = .Some(Fresh { len: 0, pass: p2p.swarm.StatePass.new() })
+        out.clear()
+    }
+    let .Some(f) = std.mem.replace(mut k.fresh, .None) else { return c.more }
+    if f.len == 0 {
+        std.sys.Fs.write_durable_os(os(new_path(k)), header_of(k.secret), .Stable)?
+        f.len = HEADER
+    }
+    for x in n.state_entries(mut f.pass, k.cfg.chunk) { put_entry(mut out, k.seal, x) }
+    // Each part is flushed at once, so that the end doesn't have to wait for all of them.
+    if !append(new_path(k), f.len, out, true)? { fail std.sys.IoError { kind: .NotFound, path: new_path(k) } }
+    f.len += out.len()
+    if !f.pass.over() {
+        k.fresh = .Some(f)
+        return true
+    }
+    std.sys.Fs.rename_os(os(new_path(k)), os(k.cfg.path))?
+    k.len = f.len
+    k.base = f.len
+    std.sys.Fs.sync_dir_os(os((try std.path.parent(k.cfg.path)).ok() ?? ""))?
+    c.more
+}
+
+priv fn new_path(k: File) -> str { "${k.cfg.path}.new" }
+
+/// Writes at `at`, where the whole frames end. False if the file is shorter, or gone: then somebody has meddled with it.
+priv fn append(path: str, at: u64, bytes: [u8], flush: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bytes.is_empty() { return true }
+    if !std.sys.Fs.exists(path)? { return false }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let done = try append_to(fd, at, bytes, flush)
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+priv fn append_to(fd: std.os.Fd, at: u64, bytes: [u8], flush: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size < at { return false }
+    // The rest of a write that failed could be taken for something newer than what comes now.
+    if size > at { std.sys.Fs.truncate(fd, at)? }
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+    if flush { std.sys.Fs.sync(fd, .Stable)? }
+    true
+}
+
+/// Writes the rest and lets go of the file. This may take a moment, so the node should have been stopped first.
+pub fn Keeper.close(move k: Keeper, mut n: p2p.swarm.Node) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Keeper { lock, file } = k
+    let done = try write_rest(mut file, mut n)
+    std.sys.Fs.close(std.os.from_raw(lock))?
+    done?
+}
+
+priv fn write_rest(mut k: File, mut n: p2p.swarm.Node) needs { std.sys.Fs } fails { std.sys.IoError } {
+    n.settle_state()
+    while write_changes(mut k, mut n)? {}
+    let fd = std.sys.Fs.open(k.cfg.path, .ReadWrite)?
+    let done = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    done?
+}

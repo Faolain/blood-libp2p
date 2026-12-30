@@ -1,0 +1,37 @@
+namespace p2p.soak
+
+priv fn parse_error(argv: Vec<str>) -> str {
+    try {
+        let _ = Args.parse(argv)?
+        "none"
+    } catch { Usage { message } => message }
+}
+
+test "options are read, and wrong ones are named" {
+    let a: Args = Args.parse(["churn", "--to", "x,y", "--rate", "200", "--acts", "kad"])?
+    assert a.mode == "churn" && parts(a.to) == ["x", "y"] && a.rate == 200
+    assert has(a.acts, "kad") && !has(a.acts, "ka") && !has(a.acts, "gossip")
+    assert parts("").is_empty()
+    assert parse_error([]) == "node or churn, then options with values"
+    assert parse_error(["node", "--port"]) == "node or churn, then options with values"
+    assert parse_error(["other"]) == "node or churn"
+    assert parse_error(["node", "--port", "x"]) == "--port needs a number"
+    assert parse_error(["node", "--nothing", "1"]) == "unknown option --nothing"
+}
+
+test "guests have addresses of their own, spread over networks" {
+    let all: Set<str> = Set.new()
+    let nets: Set<str> = Set.new()
+    for i in 1_000_000..1_010_000 {
+        let ip: str = guest_ip(i)
+        assert (try p2p.multi.Multiaddr.parse("/ip4/$ip/tcp/1")).is_ok()
+        let _ = all.insert(ip.clone())
+        let _ = nets.insert("${ip.split(".")[0]}.${ip.split(".")[1]}")
+    }
+    assert all.len() == 10_000 && nets.len() > 2000
+}
+
+test "a line of /proc/self/status is found and turned into bytes" {
+    assert kb_of("VmPeak:\t 9 kB\nVmRSS:\t  1234 kB\n", "VmRSS:") == 1_263_616
+    assert kb_of("VmPeak:\t 9 kB\n", "VmRSS:") == 0
+}

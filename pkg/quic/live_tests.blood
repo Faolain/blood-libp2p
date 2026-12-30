@@ -1,0 +1,70 @@
+/// Two endpoints over real UDP sockets on the loopback interface, in one thread.
+namespace p2p.quic
+
+priv fn live_send(mut e: Endpoint, sock: std.os.Fd) needs { Native, std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    while e.transmit(mut out, std.sys.Clock.now()) is .Some(path) {
+        // A full socket buffer is a lost datagram.
+        let _ = try std.sys.Net.send_to(sock, path.remote, out)
+    }
+}
+
+priv fn live_receive(mut e: Endpoint, sock: std.os.Fd, local: std.sys.SocketAddr) needs { Native, std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..64 {
+        buf.clear()
+        match (try std.sys.Net.recv_from(sock, mut buf, 2048)) {
+            .Ok(info) => e.receive(buf.view_of()[0..info.len], Path { local, remote: info.addr }, std.sys.Clock.now())
+            .Err(_) => break
+        }
+    }
+    let now = std.sys.Clock.now()
+    if (e.deadline() ?? NEVER) <= now { e.tick(now) }
+}
+
+test "a megabyte each way over real sockets" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live } {
+        let sock_a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock_a)
+        let sock_b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock_b)
+        std.sys.Net.set_nonblocking(sock_a, true)?
+        std.sys.Net.set_nonblocking(sock_b, true)?
+        let at_a = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sock_a)?)
+        let at_b = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sock_b)?)
+        let start = std.sys.Clock.now()
+        let a = Endpoint.new(test_key(1), Config.default(), test_seed(1), start, UNIX0)?
+        defer a.destroy()
+        let b = Endpoint.new(test_key(2), Config.default(), test_seed(2), start, UNIX0)?
+        defer b.destroy()
+
+        let total: u64 = 1_000_000
+        let left = pump_new()
+        let right = pump_new()
+        let _ = a.dial(Path { local: at_a, remote: at_b }, .Some(test_key(2).peer_id()), start)?
+        while !(left.ended && right.ended) && std.sys.Clock.now() < start + 30_000 * MS {
+            live_send(mut a, sock_a)
+            live_receive(mut b, sock_b, at_b)
+            live_send(mut b, sock_b)
+            live_receive(mut a, sock_a, at_a)
+            while a.poll() is .Some(ev) {
+                match ev {
+                    .Connected { conn, .. } => {
+                        let id = a.open(conn)?
+                        pump_send(mut left, mut a, conn, id, total)?
+                    }
+                    .Stream { conn, event } => pump_hear(mut left, mut a, conn, event, total)?
+                    _ => fail Error.NoConnection
+                }
+            }
+            while b.poll() is .Some(ev) {
+                match ev {
+                    .Stream { conn, event } => pump_hear(mut right, mut b, conn, event, total)?
+                    .Connected { .. } => ()
+                    _ => fail Error.NoConnection
+                }
+            }
+        }
+        assert left.got == total && right.got == total && left.wrong == 0 && right.wrong == 0
+    }
+}

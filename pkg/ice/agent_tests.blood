@@ -1,0 +1,611 @@
+/// Two agents on a simulated network with NATs, loss and delay, and what a hostile peer can make one do.
+namespace p2p.ice
+
+priv const MS: u64 = 1_000_000
+
+/// How a host is connected. A NAT lets in only answers: from an address that something was sent to.
+@derive(Copy, Eq)
+priv enum Net {
+    Open
+    Nat
+    /// A NAT that gives every destination another port
+    Symmetric
+}
+
+priv struct Flight { at: u64, to: u64, socket: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: Vec<u8> }
+
+/// Two hosts, each with one socket. The STUN server is at 9.9.9.9:3478.
+priv struct World {
+    ends: Vec<Agent>
+    nets: [Net; 2]
+    now: u64
+    rng: std.rand.Rng
+    loss: u64
+    /// What a NAT has open: the host, the remote address and the outside port for it
+    holes: Vec<(u64, std.sys.SocketAddr, u16)>
+    air: Vec<Flight>
+    route: [Option<Route>; 2]
+    lost: [bool; 2]
+    /// Candidates on their way to the other side, over the relay
+    words: Vec<(u64, u64, Candidate)>
+    /// Checks sent, to anywhere
+    sent: [u64; 2]
+    /// Nothing gets through any more.
+    cut: bool
+    /// Only the TURN server can be reached.
+    apart: bool
+    /// How often each host has moved to another address
+    moves: [u64; 2]
+    /// When each side was told that its path is quiet. 0 for never.
+    quiet: [u64; 2]
+    /// Each host's client of a TURN server at 9.9.9.8:3478, if any
+    relays: Vec<Relay>
+    bench: TurnBench
+}
+
+priv fn seed_of(n: u64) -> [u8; 32] {
+    let s: [u8; 32] = [7; 32]
+    for i in 0..8 { s[i] = ((n >> (8 * i)) & 255).to_u8() }
+    s
+}
+
+priv fn at(text: str) -> std.sys.SocketAddr { std.sys.SocketAddr.parse(text) ?? std.sys.SocketAddr.unspecified(0) }
+priv fn stun_server() -> std.sys.SocketAddr { at("9.9.9.9:3478") }
+/// The address of a host's socket, and of its NAT.
+priv fn inside(n: u64) -> std.sys.SocketAddr { if n == 0 { at("10.1.0.2:5001") } else { at("10.2.0.2:5002") } }
+priv fn outside(n: u64, port: u16) -> std.sys.SocketAddr { (if n == 0 { at("5.5.5.5:1") } else { at("6.6.6.6:1") }).with_port(port) }
+
+priv fn world(nets: [Net; 2], controlling: [bool; 2], seed: u64) -> World {
+    let ends: Vec<Agent> = []
+    for i in 0..2 {
+        let own = if nets[i] == Net.Open { outside(i, 5000 + i.to_u16()) } else { inside(i) }
+        ends.push(Agent.new(Config { controlling: controlling[i] }, [Base { socket: own, addr: own }], [stun_server()], seed_of(seed + i), 1000))
+    }
+    World { ends, nets, now: 1000, rng: std.rand.seeded(seed), loss: 0, holes: [], air: [], route: [.None, .None], lost: [false, false], words: [], sent: [0, 0], cut: false, apart: false, moves: [0, 0], quiet: [0, 0], relays: [], bench: TurnBench { account: turn_account() } }
+}
+
+priv fn turn_account() -> TurnServer { TurnServer { addr: at("9.9.9.8:3478"), user: "ann", password: "secret" } }
+
+/// Gives both an account at the TURN server.
+priv fn with_turn(mut w: World) { for i in 0u64..2 { w.relays.push(Relay.new(turn_account(), seed_of(90 + i), w.now)) } }
+
+/// Tells each the other's name and password, as the offer and the answer do.
+priv fn introduce(mut w: World) {
+    for i in 0..2 {
+        let (u, p) = (w.ends[1 - i].ufrag(), w.ends[1 - i].pwd())
+        assert w.ends[i].set_remote(u, p, false, w.now)
+    }
+}
+
+priv fn carry(mut w: World, i: u64, p: Packet) {
+    if p.purpose is .Check(_) | .Keep(_) { w.sent[i] += 1 }
+    if w.cut { return }
+    if !w.relays.is_empty() && w.relays[i].addr() == .Some(p.route.socket) { return w.relays[i].send(p.route.remote, p.bytes, w.now) }
+    travel(mut w, i, p.route.socket, p.route.remote, p.bytes)
+}
+
+/// Where a host or its NAT is by now.
+priv fn seen_from(w: World, i: u64, a: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if w.moves[i] == 0 { a } else { at("7.7.$i.${w.moves[i]}:1").with_port(a.port()) }
+}
+
+/// A host gets another address, and its NAT there knows nothing yet.
+priv fn move_host(mut w: World, i: u64) {
+    w.moves[i] += 1
+    w.holes.retain { h => h.0 != i }
+}
+
+/// A datagram leaves a host.
+priv fn travel(mut w: World, i: u64, socket: std.sys.SocketAddr, to: std.sys.SocketAddr, bytes: [u8]) {
+    if w.rng.below(100) < w.loss { return }
+    let from = seen_from(w, i, socket)
+    if w.nets[i] != Net.Open {
+        // A NAT doesn't lead back in, and private addresses lead nowhere.
+        let port = socket.port()
+        if w.nets[i] == Net.Symmetric { port = 20_000 + (std.hash.crc32(std.bytes.of_str("$to")) % 10_000).to_u16() }
+        if !w.holes.contains((i, to, port)) { w.holes.push((i, to, port)) }
+        from = seen_from(w, i, outside(i, port))
+    }
+    let at = w.now + (20 + w.rng.below(20)) * MS
+    if to.ip() == w.bench.account.addr.ip() {
+        for x in w.bench.receive(from, to, bytes, w.now) { arrive(mut w, x) }
+        return
+    }
+    if to == stun_server() {
+        let answer = stun_start(STUN_SUCCESS, stun_id(bytes))
+        let whole = stun_answer(stun_id(bytes), from, b"nobody checks this")
+        // Without the signature, as real servers answer.
+        let m = stun_read(whole) ?? Stun { kind: 0 }
+        answer.push_bytes(whole[STUN_HEAD..m.integrity])
+        answer.put_u16_be(2, (answer.len() - STUN_HEAD).to_u16())
+        w.air.push(Flight { at, to: i, socket, from: to, bytes: answer.into_vec() })
+        return
+    }
+    arrive(mut w, TurnFlight { from, to, bytes: bytes.to_vec() })
+}
+
+/// A datagram reaches whoever has its address, if the NAT there lets it in.
+priv fn arrive(mut w: World, x: TurnFlight) {
+    let at = w.now + (20 + w.rng.below(20)) * MS
+    // From one address at the TURN server to another
+    if x.to.ip() == w.bench.account.addr.ip() {
+        for y in w.bench.receive(x.from, x.to, x.bytes, w.now) { arrive(mut w, y) }
+        return
+    }
+    if w.apart && x.from.ip() != w.bench.account.addr.ip() { return }
+    for o in 0u64..2 {
+        let own = w.ends[o].sockets[0]
+        if w.nets[o] == Net.Open {
+            if x.to == seen_from(w, o, own) { w.air.push(Flight { at, to: o, socket: own, from: x.from, bytes: x.bytes.clone() }) }
+            continue
+        }
+        for h in w.holes { if h.0 == o && h.1 == x.from && seen_from(w, o, outside(o, h.2)) == x.to { w.air.push(Flight { at, to: o, socket: own, from: x.from, bytes: x.bytes.clone() }) } }
+    }
+}
+
+/// Work of the TURN clients.
+priv fn lend(mut w: World) {
+    for i in 0..w.relays.len() {
+        while w.relays[i].poll() is .Some(e) {
+            match e {
+                .Ready { addr, outside } => {
+                    let socket = w.ends[i].sockets[0]
+                    w.ends[i].add_relay(addr, socket, outside, w.now)
+                }
+                .Data { from, bytes } => if w.relays[i].addr() is .Some(own) { w.ends[i].receive(bytes, own, from, w.now) }
+                .Failed(_) => assert false
+            }
+        }
+        while w.relays[i].transmit() is .Some(b) {
+            let socket = w.ends[i].sockets[0]
+            travel(mut w, i, socket, at("9.9.9.8:3478"), b)
+        }
+    }
+}
+
+priv fn news(mut w: World) {
+    for i in 0..2 {
+        while w.ends[i].transmit() is .Some(p) { carry(mut w, i, p) }
+        while w.ends[i].poll() is .Some(e) {
+            match e {
+                .Candidate(c) => w.words.push((w.now + 50 * MS, 1 - i, c))
+                .Selected(r) => w.route[i] = .Some(r)
+                .Lost => w.lost[i] = true
+                .Heard(_) => ()
+                .Quiet => w.quiet[i] = w.now
+            }
+        }
+    }
+}
+
+priv fn pass(mut w: World, ms: u64) {
+    let until = w.now + ms * MS
+    for _ in 0u64..1_000_000 {
+        lend(mut w)
+        news(mut w)
+        lend(mut w)
+        let at = std.num.min(w.ends[0].deadline(), w.ends[1].deadline())
+        for r in w.relays { at = std.num.min(at, r.deadline()) }
+        for f in w.air { at = std.num.min(at, f.at) }
+        for x in w.words { at = std.num.min(at, x.0) }
+        if at > until {
+            w.now = until
+            return
+        }
+        w.now = std.num.max(w.now, at)
+        for x in std.mem.take(mut w.words) { if x.0 <= w.now { let _ = w.ends[x.1].add_remote(x.2, w.now) } else { w.words.push(x.clone()) } }
+        for f in std.mem.take(mut w.air) { if f.at <= w.now { come(mut w, f) } else { w.air.push(f.clone()) } }
+        for r in mut w.relays { if r.deadline() <= w.now { r.tick(w.now) } }
+        for i in 0..2 {
+            if w.ends[i].deadline() > w.now { continue }
+            w.ends[i].tick(w.now)
+            // Or its host would never sleep again.
+            assert w.ends[i].deadline() > w.now
+        }
+    }
+    // A deadline that work doesn't move spins.
+    assert false
+}
+
+priv fn come(mut w: World, f: Flight) {
+    if !w.relays.is_empty() && f.from == w.bench.account.addr && w.relays[f.to].receive(f.bytes, w.now) { return }
+    w.ends[f.to].receive(f.bytes, f.socket, f.from, w.now)
+}
+
+/// Both use a path, and it is the same one seen from its two ends, unless there is a NAT that renumbers.
+priv fn agreed(w: World) -> bool { w.route[0].is_some() && w.route[1].is_some() }
+
+test "two hosts in the open find each other" {
+    let w = world([.Open, .Open], [true, false], 1)
+    introduce(mut w)
+    pass(mut w, 2000)
+    assert w.route[0] == .Some(Route { socket: outside(0, 5000), remote: outside(1, 5001) })
+    assert w.route[1] == .Some(Route { socket: outside(1, 5001), remote: outside(0, 5000) })
+}
+
+test "two NATs are passed with a STUN server, and not without" {
+    let w = world([.Nat, .Nat], [true, false], 2)
+    introduce(mut w)
+    pass(mut w, 5000)
+    assert w.route[0] == .Some(Route { socket: inside(0), remote: outside(1, 5002) })
+    assert w.route[1] == .Some(Route { socket: inside(1), remote: outside(0, 5001) })
+
+    let x = world([.Nat, .Nat], [true, false], 2)
+    for a in mut x.ends { a.asked.clear() }
+    introduce(mut x)
+    pass(mut x, 30_000)
+    assert !agreed(x) && x.sent == [0u64, 0]
+}
+
+test "an address known from elsewhere does as well as a STUN server" {
+    let w = world([.Nat, .Nat], [true, false], 3)
+    for i in 0u64..2 {
+        w.ends[i] = Agent.new(Config { controlling: i == 0 }, [Base { socket: inside(i), addr: inside(i), outside: .Some(outside(i, inside(i).port())) }], [], seed_of(30 + i), 1000)
+    }
+    introduce(mut w)
+    pass(mut w, 5000)
+    assert agreed(w)
+}
+
+test "a NAT that renumbers is passed if the other side is in the open, and two aren't" {
+    for nets in [[Net.Symmetric, Net.Open], [Net.Open, Net.Symmetric]] {
+        let w = world(nets, [true, false], 4)
+        introduce(mut w)
+        pass(mut w, 5000)
+        assert agreed(w)
+    }
+    let w = world([.Symmetric, .Symmetric], [true, false], 5)
+    introduce(mut w)
+    pass(mut w, 60_000)
+    assert !agreed(w)
+}
+
+test "it works through loss, whatever the seed" (seed: u64) {
+    let nets = [Net.Open, Net.Nat]
+    let w = world([nets[seed % 2], nets[seed / 2 % 2]], [seed / 4 % 2 == 0, seed / 4 % 2 == 1], seed)
+    w.loss = 15
+    introduce(mut w)
+    pass(mut w, 20_000)
+    assert agreed(w) && !w.lost[0] && !w.lost[1]
+    // Checks of a path in use aren't repeated (RFC 7675), so with many lost six in a row would be.
+    w.loss = 4
+    pass(mut w, 60_000)
+    assert !w.lost[0] && !w.lost[1]
+}
+
+test "both believing to choose, or neither, sorts itself out" (seed: u64) {
+    for role in [true, false] {
+        let w = world([.Nat, .Open], [role, role], seed)
+        introduce(mut w)
+        pass(mut w, 5000)
+        assert agreed(w) && w.ends[0].controlling != w.ends[1].controlling
+    }
+}
+
+test "checks that come before the answer are not wasted" {
+    let w = world([.Open, .Open], [true, false], 8)
+    // The answering side knows everything, the other nothing yet.
+    let (u, p) = (w.ends[0].ufrag(), w.ends[0].pwd())
+    assert w.ends[1].set_remote(u, p, false, w.now)
+    pass(mut w, 1000)
+    assert w.sent[0] == 0 && w.sent[1] > 0 && !agreed(w)
+    let (u, p) = (w.ends[1].ufrag(), w.ends[1].pwd())
+    assert w.ends[0].set_remote(u, p, false, w.now) && !w.ends[0].set_remote(u, p, false, w.now)
+    pass(mut w, 2000)
+    assert agreed(w)
+}
+
+test "a peer that falls silent is lost after thirty seconds, and one that is only quiet isn't" {
+    let w = world([.Open, .Nat], [true, false], 9)
+    introduce(mut w)
+    pass(mut w, 3000)
+    assert agreed(w)
+    pass(mut w, 600_000)
+    assert !w.lost[0] && !w.lost[1]
+    w.cut = true
+    pass(mut w, 24_000)
+    assert !w.lost[0] && !w.lost[1]
+    pass(mut w, 12_000)
+    assert w.lost[0] && w.lost[1] && w.ends[0].deadline() == NEVER
+    let sent = w.sent[0]
+    pass(mut w, 60_000)
+    assert w.sent[0] == sent
+}
+
+/// An agent that has heard of a peer, whose password we have too.
+priv fn victim(cfg: Config) -> Agent {
+    let own = at("5.5.5.5:5000")
+    let a = Agent.new(cfg, [Base { socket: own, addr: own }], [], seed_of(1), 0)
+    assert a.set_remote(b"peer", b"0123456789012345678901", false, 0)
+    a
+}
+
+priv fn drain(mut a: Agent) -> Vec<std.sys.SocketAddr> {
+    let to: Vec<std.sys.SocketAddr> = []
+    while a.transmit() is .Some(p) { to.push(p.route.remote) }
+    to
+}
+
+priv fn named(n: u64) -> Candidate { Candidate { foundation: "1", priority: 1 + n.to_u32(), addr: at("8.8.${n / 200}.${1 + n % 200}:4000"), kind: .Host } }
+
+test "a peer that names a thousand strangers has sixteen of them checked, eight times each, slowly" {
+    let a = victim(Config { controlling: true })
+    let taken: u64 = 0
+    for n in 0u64..1000 { if a.add_remote(named(n), 0) { taken += 1 } }
+    assert taken == 16
+    let to = drain(mut a)
+    let now: u64 = 0
+    while a.deadline() != NEVER && now < 600_000 * MS {
+        now = std.num.max(a.deadline(), now)
+        a.tick(now)
+        let more = drain(mut a)
+        assert more.len() <= 1
+        for x in more { to.push(x) }
+        // Twenty a second at most
+        assert to.len() <= now / (50 * MS) + 1
+    }
+    assert to.len() == 16 * 8
+}
+
+test "private addresses, names twice and other sessions are refused" {
+    let a = victim(Config { controlling: true })
+    let c = Candidate { foundation: "1", priority: 9, addr: at("192.168.0.1:4000"), kind: .Host }
+    assert !a.add_remote(c, 0)
+    c.addr = at("8.8.8.8:4000")
+    c.ufrag = "other"
+    assert !a.add_remote(c, 0)
+    c.ufrag = "peer"
+    assert a.add_remote(c, 0) && !a.add_remote(c, 0) && drain(mut a) == [at("8.8.8.8:4000")]
+    let b = victim(Config { controlling: true, private_addrs: true })
+    c.addr = at("192.168.0.1:4000")
+    assert b.add_remote(c, 0)
+}
+
+/// A check for `a` from the peer.
+priv fn check_for(a: Agent, key: [u8], use_candidate: bool) -> Vec<u8> {
+    let user = a.ufrag()
+    user.push_bytes(b":peer")
+    stun_check([3; 12], user, key, Claim { controlling: true, tiebreak: 1, priority: 100, use_candidate })
+}
+
+test "checks teach addresses only if they are signed, few, and from where we would check" {
+    let a = victim(Config { controlling: false })
+    let own = at("5.5.5.5:5000")
+    let good = check_for(a, a.pwd(), false)
+    a.receive(check_for(a, b"wrong", false), own, at("8.8.8.8:4000"), 0)
+    a.receive(good, own, at("192.168.0.1:4000"), 0)
+    // Meant for somebody else
+    let other = stun_check([3; 12], b"abcdabcdabcdabcd:peer", a.pwd(), Claim { controlling: true, tiebreak: 1, priority: 100, use_candidate: false })
+    a.receive(other, own, at("8.8.8.8:4000"), 0)
+    assert drain(mut a).is_empty() && a.remotes.is_empty()
+    // The answer, and a check back
+    a.receive(good, own, at("8.8.8.8:4000"), 0)
+    assert drain(mut a) == [at("8.8.8.8:4000"), at("8.8.8.8:4000")]
+    for n in 0u64..1000 { a.receive(good, own, named(n).addr, 0) }
+    assert a.remotes.len() == 32 && drain(mut a).len() == 31
+}
+
+test "an answer counts only from the address that was asked, with the right signature, once" {
+    let a = victim(Config { controlling: false })
+    let own = at("5.5.5.5:5000")
+    assert a.add_remote(named(1), 0)
+    let .Some(p) = a.transmit() else { fail std.Malformed { at: 0 } }
+    let id = stun_id(p.bytes)
+    a.receive(stun_answer(id, own, b"wrong"), own, named(1).addr, 1)
+    a.receive(stun_answer(id, own, b"0123456789012345678901"), own, named(2).addr, 1)
+    a.receive(stun_answer([1; 12], own, b"0123456789012345678901"), own, named(1).addr, 1)
+    // A check from there proves nothing about where the peer is.
+    a.receive(check_for(a, a.pwd(), false), own, named(1).addr, 1)
+    assert !a.has_reached(named(1).addr) && a.poll() is .Some(.Candidate(_)) && a.poll() == .Some(.Heard(named(1).addr))
+    assert a.pairs[0].state == State.Trying && a.poll() is .None
+    a.receive(stun_answer(id, own, b"0123456789012345678901"), own, named(1).addr, 1)
+    assert a.has_reached(named(1).addr) && !a.has_reached(named(2).addr)
+    a.receive(stun_answer(id, own, b"0123456789012345678901"), own, named(1).addr, 1)
+    assert a.pairs[0].state == State.Good && a.poll() is .None
+    // It is for the other side to choose.
+    a.receive(check_for(a, a.pwd(), true), own, named(1).addr, 2)
+    assert a.poll() == .Some(.Selected(Route { socket: own, remote: named(1).addr }))
+}
+
+test "of several paths the peer chooses, the best is used, or a worse one once that is silent" {
+    let a = victim(Config { controlling: false })
+    let own = at("5.5.5.5:5000")
+    let now: u64 = 0
+    let _ = a.poll()
+    // The higher the number, the higher the priority of the candidate.
+    for n in [2u64, 3, 1] {
+        assert a.add_remote(named(n), now)
+        now += 60 * MS
+        a.receive(check_for(a, a.pwd(), true), own, named(n).addr, now)
+        while a.transmit() is .Some(p) { if p.purpose is .Check(id) { a.receive(stun_answer(id, own, b"0123456789012345678901"), own, p.route.remote, now) } }
+    }
+    assert a.route() == .Some(Route { socket: own, remote: named(3).addr })
+    a.receive(check_for(a, a.pwd(), true), own, named(1).addr, now + 11_000 * MS)
+    assert a.route() == .Some(Route { socket: own, remote: named(1).addr })
+}
+
+test "noise never traps an agent" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let w = world([.Open, .Open], [true, false], seed)
+    introduce(mut w)
+    for _ in 0u64..200 {
+        pass(mut w, rng.below(300))
+        let b = check_for(w.ends[0], w.ends[0].pwd(), rng.below(2) == 0)
+        if rng.below(2) == 0 { b[rng.below(b.len())] = rng.below(256).to_u8() }
+        w.ends[0].receive(b[..rng.below(b.len() + 1)], outside(0, 5000), named(rng.below(100)).addr, w.now)
+        w.ends[1].receive(std.rand.stream_bytes(rng.next(), rng.below(200)), outside(1, 5001), outside(0, 5000), w.now)
+    }
+    assert w.ends[0].remotes.len() <= 32 && w.ends[0].pairs.len() <= 32
+}
+
+/// How many of the two ends of the path in use are at the TURN server, as the choosing side sees it.
+priv fn lent_ends(w: World) -> u64 {
+    let .Some(r) = w.route[0] else { return 0 }
+    let there = w.bench.account.addr.ip()
+    (if r.socket.ip() == there { 1 } else { 0 }) + (if r.remote.ip() == there { 1 } else { 0 })
+}
+
+test "two NATs that both renumber are passed over a TURN server" (seed: u64) {
+    let w = world([.Symmetric, .Symmetric], [seed % 2 == 0, seed % 2 == 1], seed)
+    w.loss = if seed % 3 == 0 { 15 } else { 0 }
+    with_turn(mut w)
+    introduce(mut w)
+    pass(mut w, 20_000)
+    assert agreed(w) && lent_ends(w) > 0 && !w.lost[0] && !w.lost[1]
+    // One end has an account, and the other doesn't.
+    let x = world([.Symmetric, .Symmetric], [seed % 2 == 0, seed % 2 == 1], seed)
+    with_turn(mut x)
+    let one = seed / 2 % 2
+    x.relays[one] = Relay.new(turn_account(), seed_of(5), x.now)
+    x.relays[1 - one].phase = .Over
+    introduce(mut x)
+    pass(mut x, 20_000)
+    assert agreed(x) && lent_ends(x) == 1
+    // It stays, and answers go on as with any path.
+    pass(mut x, 600_000)
+    assert !x.lost[0] && !x.lost[1]
+}
+
+test "a direct path is preferred to a TURN server" (seed: u64) {
+    let nets = [Net.Open, Net.Nat, Net.Symmetric]
+    let (a, b) = (seed % 3, seed / 3 % 3)
+    if a == 2 && b != 0 || b == 2 && a != 0 { return }
+    let w = world([nets[a], nets[b]], [seed % 2 == 0, seed % 2 == 1], seed)
+    with_turn(mut w)
+    introduce(mut w)
+    pass(mut w, 10_000)
+    assert agreed(w) && lent_ends(w) == 0
+    for r in w.route { if r is .Some(x) { assert x.socket.ip() != w.bench.account.addr.ip() } }
+}
+
+test "a TURN server alone does what a STUN server does" {
+    let w = world([.Nat, .Nat], [true, false], 6)
+    for a in mut w.ends { a.asked.clear() }
+    with_turn(mut w)
+    introduce(mut w)
+    pass(mut w, 10_000)
+    assert agreed(w) && lent_ends(w) == 0
+}
+
+test "a path over an address that the server takes back is lost" {
+    let w = world([.Symmetric, .Symmetric], [true, false], 7)
+    with_turn(mut w)
+    introduce(mut w)
+    pass(mut w, 10_000)
+    assert agreed(w)
+    for i in 0u64..2 { if w.relays[i].addr() is .Some(own) { w.ends[i].drop_relay(own, w.now) } }
+    // Its other ways are tried once more.
+    pass(mut w, 100)
+    assert !w.lost[0] && !w.lost[1]
+    pass(mut w, 5000)
+    assert w.lost[0] || w.lost[1]
+    pass(mut w, 60_000)
+    assert w.lost[0] && w.lost[1]
+}
+
+test "a dead path is noticed within ten seconds, and within four if somebody waits for an answer" {
+    for doubting in [false, true] {
+        let w = world([.Open, .Nat], [true, false], 9)
+        introduce(mut w)
+        pass(mut w, 3000)
+        assert agreed(w)
+        w.cut = true
+        let cut_at = w.now
+        let sent = w.sent
+        if doubting {
+            pass(mut w, 500)
+            for i in 0u64..2 { w.ends[i].doubt(w.now) }
+        }
+        pass(mut w, 15_000)
+        for i in 0u64..2 {
+            let took = w.quiet[i] - cut_at
+            assert w.quiet[i] > 0 && took > 2500 * MS && took < (if doubting { 4100 } else { 9600 }) * MS && !w.lost[i]
+            // Two a second at most for the path, and a few for others
+            assert w.sent[i] - sent[i] <= 45
+        }
+        // It comes back, and nothing has to be done.
+        w.cut = false
+        pass(mut w, 60_000)
+        for i in 0u64..2 { assert !w.lost[i] && w.ends[i].road is .Some(r) && r.quiet == NEVER }
+    }
+}
+
+test "data from the peer keeps a path from being quiet, but not for long if checks go unanswered" {
+    let a = victim(Config { controlling: true })
+    let own = at("5.5.5.5:5000")
+    assert a.add_remote(named(1), 0)
+    let now: u64 = 0
+    while a.route() is .None {
+        while a.transmit() is .Some(p) { if p.purpose is .Check(id) { a.receive(stun_answer(id, own, b"0123456789012345678901"), own, named(1).addr, now) } }
+        now = std.num.max(now, a.deadline())
+        a.tick(now)
+    }
+    while a.poll() is .Some(_) {}
+    a.doubt(now)
+    let from = now
+    while a.poll() is .None {
+        now += 100 * MS
+        a.alive(now)
+        a.tick(now)
+        assert now < from + 60_000 * MS
+    }
+    assert now - from >= 10_000 * MS && now - from < 11_500 * MS
+}
+
+test "when the direct path dies, both move to the TURN server without a word between them" (seed: u64) {
+    let w = world([.Nat, .Nat], [seed % 2 == 0, seed % 2 == 1], seed)
+    with_turn(mut w)
+    introduce(mut w)
+    pass(mut w, 10_000)
+    assert agreed(w) && lent_ends(w) == 0
+    w.apart = true
+    pass(mut w, 15_000)
+    assert lent_ends(w) > 0 && !w.lost[0] && !w.lost[1]
+    pass(mut w, 120_000)
+    assert !w.lost[0] && !w.lost[1]
+}
+
+test "a host that gets another address takes its connection along if the other is in the open" (seed: u64) {
+    let nets = [Net.Open, Net.Nat]
+    // Whoever moves, and whoever chooses
+    let mover = seed % 2
+    let w = world([.Open, .Open], [seed / 2 % 2 == 0, seed / 2 % 2 == 1], seed)
+    w.nets[mover] = nets[seed / 4 % 2]
+    if w.nets[mover] == Net.Nat {
+        let role = w.ends[mover].controlling
+        w.ends[mover] = Agent.new(Config { controlling: role }, [Base { socket: inside(mover), addr: inside(mover) }], [stun_server()], seed_of(seed + mover), 1000)
+    }
+    introduce(mut w)
+    pass(mut w, 5000)
+    assert agreed(w)
+    for _ in 0u64..3 {
+        move_host(mut w, mover)
+        let there = seen_from(w, mover, outside(mover, 1))
+        pass(mut w, 14_000)
+        assert w.route[1 - mover] is .Some(r) && r.remote.ip() == there.ip() && !w.lost[0] && !w.lost[1]
+    }
+}
+
+test "the agent for a restart keeps the role and nothing that was signed before" {
+    let w = world([.Open, .Open], [true, true], 3)
+    introduce(mut w)
+    pass(mut w, 3000)
+    for i in 0u64..2 {
+        let a = w.ends[i]
+        let b = a.restart(a.bases, [], seed_of(77), w.now)
+        assert b.controlling == a.controlling && b.ufrag() != a.ufrag() && b.pwd() != a.pwd() && b.peer_ufrag().is_empty() && b.remotes.is_empty()
+        while b.poll() is .Some(_) {}
+        // What the peer signed for the old one is nothing to the new.
+        let user = a.ufrag()
+        user.push_byte(':')
+        user.push_bytes(a.peer_ufrag())
+        let old = stun_check([3; 12], user, a.pwd(), Claim { controlling: !a.controlling, tiebreak: 1, priority: 100, use_candidate: true })
+        b.receive(old, b.sockets[0], outside(1 - i, 5001 - i.to_u16()), w.now)
+        assert b.transmit() is .None && b.poll() is .None
+        assert b.set_remote(b"next", b"9123456789012345678901", false, w.now)
+        user = b.ufrag()
+        user.push_bytes(b":next")
+        b.receive(stun_check([3; 12], user, a.pwd(), Claim { controlling: !a.controlling, tiebreak: 1, priority: 100, use_candidate: true }), b.sockets[0], outside(1 - i, 5001 - i.to_u16()), w.now)
+        assert b.transmit() is .None && b.poll() is .None
+    }
+}

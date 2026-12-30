@@ -1,0 +1,289 @@
+/// The TURN client against published vectors, a server in memory, and one that means harm.
+namespace p2p.ice
+
+priv const ME: str = "10.0.0.5:4001"
+
+priv fn account() -> TurnServer { TurnServer { addr: at("9.9.9.9:3478"), user: "ann", password: "secret" } }
+
+/// A client, its server and the way between them, with the datagrams that peers get.
+priv struct Desk { r: Relay, b: TurnBench, now: u64, loss: u64, rng: std.rand.Rng, air: Vec<(u64, bool, Vec<u8>)>, got: Vec<TurnFlight>, news: Vec<RelayEvent>, sent: u64 }
+
+priv fn desk(move b: TurnBench, seed: u64) -> Desk {
+    Desk { r: Relay.new(account(), seed_of(seed), 1000), b, now: 1000, loss: 0, rng: std.rand.seeded(seed), air: [], got: [], news: [], sent: 0 }
+}
+
+priv fn work(mut d: Desk, ms: u64) {
+    let until = d.now + ms * MS
+    for _ in 0u64..1_000_000 {
+        while d.r.transmit() is .Some(x) {
+            d.sent += 1
+            if d.rng.below(100) >= d.loss { d.air.push((d.now + 10 * MS, true, x)) }
+        }
+        while d.r.poll() is .Some(e) { d.news.push(e) }
+        let next = d.r.deadline()
+        for f in d.air { next = std.num.min(next, f.0) }
+        if next > until {
+            d.now = until
+            return
+        }
+        d.now = std.num.max(d.now, next)
+        for f in std.mem.take(mut d.air) {
+            if f.0 > d.now {
+                d.air.push(f.clone())
+            } else if f.1 {
+                for x in d.b.receive(at(ME), at("9.9.9.9:3478"), f.2, d.now) { land(mut d, x) }
+            } else {
+                assert d.r.receive(f.2, d.now)
+            }
+        }
+        if d.r.deadline() <= d.now {
+            d.r.tick(d.now)
+            // Or its host would never sleep again.
+            assert d.r.deadline() > d.now
+        }
+    }
+    assert false
+}
+
+priv fn land(mut d: Desk, x: TurnFlight) {
+    if x.to != at(ME) { d.got.push(x.clone()) } else if d.rng.below(100) >= d.loss { d.air.push((d.now + 10 * MS, false, x.bytes.clone())) }
+}
+
+/// A peer sends to an address.
+priv fn peer_says(mut d: Desk, from: str, to: std.sys.SocketAddr, b: [u8]) { for x in d.b.receive(at(from), to, b, d.now) { land(mut d, x) } }
+
+priv fn count(d: Desk, kind: u16) -> u64 { d.b.asked.filter({ k => k == kind }).len() }
+
+test "the sample request of RFC 5769 with a long-term password comes out the same" {
+    let r = Relay.new(TurnServer { addr: at("9.9.9.9:3478"), user: "マトリックス", password: "TheMatrIX" }, seed_of(1), 0)
+    r.realm = std.bytes.of_str("example.org")
+    r.nonce = std.bytes.of_str("f//499k954d6OL34oL9FSTvy64sA")
+    r.key = std.crypto.md5(std.bytes.of_str("マトリックス:example.org:TheMatrIX")).to_vec()
+    let id: [u8; 12] = [0x78, 0xad, 0x34, 0x33, 0xc6, 0xad, 0x72, 0xc0, 0x29, 0xda, 0x41, 0x2e]
+    let b = relay_sign(r, move stun_start(STUN_REQUEST, id))
+    assert b == hex("000100602112a44278ad3433c6ad72c029da412e00060012e3839ee38388e383aae38383e382afe382b900000015001c662f2f3439396b39353464364f4c33346f4c394653547679363473410014000b6578616d706c652e6f72670000080014f67024656dd64a3e02b8e0712e85c9a28ca89666")
+}
+
+test "the sample request of RFC 8489 has our key, name and signature" {
+    // Its header gives a length of 156, 20 more than there are, and its signature covers that.
+    let nonce = std.bytes.of_str("obMatJos2AAACf//499k954d6OL34oL9FSTvy64sA")
+    let b = stun_start(STUN_REQUEST, [0x78, 0xad, 0x34, 0x33, 0xc6, 0xad, 0x72, 0xc0, 0x29, 0xda, 0x41, 0x2e])
+    let user = std.crypto.sha256(std.bytes.of_str("マトリックス:example.org"))
+    assert user.to_vec() == hex("4a3cf38fef6992bda952c67804 17da0f24819415569e60b205c46e41407f1704".replace(" ", ""))
+    stun_attr(mut b, ATTR_USERHASH, user)
+    stun_attr(mut b, ATTR_NONCE, nonce)
+    stun_attr(mut b, ATTR_REALM, b"example.org")
+    b.put_u16_be(2, 156)
+    let key = std.crypto.sha256(std.bytes.of_str("マトリックス:example.org:TheMatrIX"))
+    assert std.crypto.hmac_sha256(key, b).to_vec() == hex("e4686c8f0edeb59013e07090010a93efccbccc544c0a45d9f830aa6d6f735a01")
+    // "AAAC" sets neither of the two features, whatever the sample does.
+    assert !feature(nonce, 0) && !feature(nonce, 1)
+    assert feature(b"obMatJos2gAAAx", 0) && !feature(b"obMatJos2gAAAx", 1) && feature(b"obMatJos2wAAAx", 1) && feature(b"obMatJos2QAAA", 1) && !feature(b"obMatJos2gAA", 0)
+}
+
+test "an address is lent, and data goes through it both ways, the short way once a channel is bound" {
+    for modern in [false, true] {
+        let d = desk(move TurnBench { account: account(), modern }, 1)
+        assert d.r.addr() is .None
+        work(mut d, 100)
+        let mine = at("9.9.9.9:50000")
+        assert d.news == [RelayEvent.Ready { addr: mine, outside: .Some(at(ME)) }] && d.r.addr() == .Some(mine)
+        // Nobody may send yet.
+        peer_says(mut d, "5.5.5.5:7", mine, b"too early")
+        assert d.b.dropped == 1
+        d.news.clear()
+        for x in [b"one", b"two"] { d.r.send(at("5.5.5.5:7"), x, d.now) }
+        assert d.r.held() == 6
+        work(mut d, 100)
+        assert d.got.len() == 2 && d.got[0].from == mine && d.got[0].to == at("5.5.5.5:7") && d.got[1].bytes == b"two" && d.r.held() == 0
+        // Another port of the same host counts as the same.
+        peer_says(mut d, "5.5.5.5:8", mine, b"hello")
+        work(mut d, 100)
+        assert d.news == [RelayEvent.Data { from: at("5.5.5.5:8"), bytes: b"hello" }] && d.b.short == 0
+        d.r.bind(at("5.5.5.5:7"), d.now)
+        d.r.bind(at("5.5.5.5:7"), d.now)
+        work(mut d, 100)
+        d.news.clear()
+        d.r.send(at("5.5.5.5:7"), b"three", d.now)
+        peer_says(mut d, "5.5.5.5:7", mine, b"")
+        work(mut d, 100)
+        assert d.got.len() == 3 && d.got[2].bytes == b"three" && d.b.short == 1 && count(d, TURN_BIND) == 1
+        assert d.news == [RelayEvent.Data { from: at("5.5.5.5:7"), bytes: [] }]
+        d.r.leave(d.now)
+        work(mut d, 100)
+        assert d.r.is_over() && d.b.seat_count() == 0 && d.r.deadline() == NEVER && d.r.transmit() is .None
+    }
+}
+
+test "what is used lasts for hours, and what isn't ends" {
+    let d = desk(move TurnBench { account: account(), nonce_uses: 5 }, 2)
+    work(mut d, 100)
+    let mine = d.r.addr() ?? at(ME)
+    d.r.send(at("5.5.5.5:7"), b"x", d.now)
+    d.r.send(at("6.6.6.6:7"), b"x", d.now)
+    d.r.bind(at("5.5.5.5:7"), d.now)
+    for _ in 0u64..180 {
+        work(mut d, 60_000)
+        d.got.clear()
+        d.news.clear()
+        d.r.send(at("5.5.5.5:7"), b"still here", d.now)
+        work(mut d, 100)
+        peer_says(mut d, "5.5.5.5:7", mine, b"me too")
+        work(mut d, 100)
+        assert d.got.len() == 1 && d.news.len() == 1
+    }
+    assert d.b.short > 170 && d.r.permits.len() == 1 && d.r.channels.len() == 1 && d.b.seat_count() == 1
+    // Each is renewed a minute before its end and not more often.
+    let hours: u64 = 3 * 3600
+    assert count(d, TURN_PERMIT) <= hours / 240 * 2 && count(d, TURN_REFRESH) <= hours / 540 * 2 && count(d, TURN_BIND) <= hours / 540 * 2
+    // Without use only the address stays.
+    work(mut d, 3_600_000)
+    assert d.r.permits.is_empty() && d.r.channels.is_empty() && d.r.addr() == .Some(mine)
+}
+
+test "a relay works through loss, whatever the seed" (seed: u64) {
+    let d = desk(move TurnBench { account: account(), modern: seed % 2 == 0, nonce_uses: 1 + seed % 7 }, seed)
+    d.loss = 15
+    work(mut d, 40_000)
+    // An answer that is lost leaves the server with an address that we don't know of. We have it forget that one.
+    // If every nonce is good for one or two requests only, that may be too much.
+    if d.r.addr() is .None {
+        assert seed % 7 < 2
+        return
+    }
+    for _ in 0u64..60 {
+        d.r.send(at("5.5.5.5:7"), b"x", d.now)
+        work(mut d, 1000)
+    }
+    assert d.got.len() > 20 && d.b.seat_count() == 1
+    d.loss = 0
+    d.r.leave(d.now)
+    work(mut d, 1000)
+    assert d.b.seat_count() == 0
+}
+
+test "an address from before a restart is cleared away first" {
+    let d = desk(move TurnBench { account: account() }, 3)
+    work(mut d, 100)
+    let again = desk(d.b.clone(), 4)
+    again.now = d.now
+    again.r = Relay.new(account(), seed_of(9), d.now)
+    work(mut again, 200)
+    assert again.r.addr() == .Some(at("9.9.9.9:50001")) && again.b.seat_count() == 1
+}
+
+test "a wrong password, no room and silence are told apart, and end it" {
+    let wrong = TurnServer { addr: at("9.9.9.9:3478"), user: "ann", password: "Secret" }
+    for modern in [false, true] {
+        let d = desk(move TurnBench { account: wrong.clone(), modern }, 5)
+        work(mut d, 1000)
+        assert d.news == [RelayEvent.Failed(.Credentials)] && d.r.is_over() && d.sent == 2
+    }
+    for code in [403u64, 486, 508] {
+        let d = desk(move TurnBench { account: account(), refuse: code }, 6)
+        work(mut d, 1000)
+        assert d.news == [RelayEvent.Failed(.Refused(code))]
+    }
+    let d = desk(move TurnBench { account: account() }, 7)
+    d.loss = 100
+    work(mut d, 60_000)
+    assert d.news == [RelayEvent.Failed(.NoAnswer)] && d.sent == ASKS && d.r.deadline() == NEVER
+}
+
+test "an address of no use is given back" {
+    let b = TurnBench { account: account(), next_port: 0 }
+    let d = desk(move b, 13)
+    work(mut d, 100)
+    assert d.news == [RelayEvent.Failed(.BadAddress)] && d.r.is_over() && d.b.seat_count() == 0
+}
+
+test "an address that the server takes back is gone" {
+    let d = desk(move TurnBench { account: account() }, 8)
+    work(mut d, 100)
+    d.news.clear()
+    d.b.seats.clear()
+    work(mut d, 600_000)
+    assert d.news == [RelayEvent.Failed(.Expired)] && d.r.addr() is .None
+}
+
+test "secrets are not shown" {
+    let text = "${account()} ${RelayEvent.Failed(.Credentials)}"
+    assert text.contains("ann") && text.contains("hidden") && !text.contains("secret")
+}
+
+test "what isn't signed, or comes from a host we don't talk to, doesn't count" {
+    let d = desk(move TurnBench { account: account() }, 9)
+    work(mut d, 100)
+    d.r.send(at("5.5.5.5:7"), b"x", d.now)
+    // The answer to the permission, changed or without its signature
+    let asked = d.r.transmit() ?? []
+    let good = d.b.receive(at(ME), at("9.9.9.9:3478"), asked, d.now)[0].bytes.clone()
+    let bad = good.clone()
+    bad[bad.len() - 12] = bad[bad.len() - 12] ^ 1
+    let sum = stun_checksum(bad[..bad.len() - 8])
+    let end = bad.len() - 4
+    std.bytes.store_u32_be_slice(mut bad, end, sum)
+    assert d.r.receive(bad, d.now) && !d.r.permits[0].open
+    let bare = stun_start(TURN_PERMIT + CLASS_SUCCESS, stun_id(good)).into_vec()
+    assert d.r.receive(bare, d.now) && !d.r.permits[0].open
+    // A refusal by somebody on the way
+    let no = bench_no(d.b, TURN_PERMIT, stun_id(good), 403)
+    no.put_u16_be(2, (no.len() - STUN_HEAD).to_u16())
+    assert d.r.receive(no, d.now) && d.r.permits.len() == 1
+    assert d.r.receive(good, d.now) && d.r.permits[0].open
+    // Data that the server should never have passed on
+    d.news.clear()
+    let id: [u8; 12] = [1; 12]
+    let out = stun_start(TURN_DATA, id)
+    stun_attr(mut out, ATTR_PEER, address_masked(at("6.6.6.6:7"), id))
+    stun_attr(mut out, ATTR_DATA, b"who?")
+    out.put_u16_be(2, (out.len() - STUN_HEAD).to_u16())
+    assert d.r.receive(out, d.now) && d.r.receive([0x40, 0, 0, 1, 7], d.now) && d.r.poll() is .None
+    // An answer to a question for STUN is not for us.
+    assert !d.r.receive(stun_answer(id, at(ME), b"k"), d.now) && !d.r.receive([0x50u8, 1, 2, 3], d.now) && !d.r.receive([], d.now)
+}
+
+test "a server can't make it hold much, or work without end" {
+    let d = desk(move TurnBench { account: account() }, 10)
+    work(mut d, 100)
+    for i in 0u16..500 {
+        let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([5, 5, (i >> 8).to_u8(), (i & 255).to_u8()]), 7)
+        for _ in 0u64..10 { d.r.send(to, Vec.zeroed_u8(1200), d.now) }
+        d.r.bind(to, d.now)
+    }
+    assert d.r.permits.len() == PERMITS_MAX && d.r.channels.len() == CHANNELS_MAX && d.r.held() <= HELD_MAX * 1200
+    // A nonce that is always too old
+    let e = desk(move TurnBench { account: account(), nonce_uses: 0 }, 11)
+    work(mut e, 60_000)
+    assert e.r.is_over() && e.sent <= 2 + NONCES
+    // An address for a second at a time
+    let f = desk(move TurnBench { account: account(), lifetime: 1 }, 12)
+    work(mut f, 10_000)
+    assert f.sent < 50
+}
+
+test "random and damaged messages never trap" (seed: u64) {
+    let d = desk(move TurnBench { account: account(), modern: seed % 2 == 0 }, seed)
+    let rng = std.rand.seeded(seed)
+    let seen: Vec<Vec<u8>> = [[0x40u8, 0, 0, 0]]
+    for _ in 0u64..300 {
+        d.r.send(at("5.5.5.5:${1 + rng.below(3)}"), std.rand.stream_bytes(seed, rng.below(50)), d.now)
+        if rng.below(10) == 0 { d.r.bind(at("5.5.5.5:1"), d.now) }
+        while d.r.transmit() is .Some(x) { for f in d.b.receive(at(ME), at("9.9.9.9:3478"), x, d.now) { if f.to == at(ME) { seen.push(f.bytes.clone()) } } }
+        let b = seen[rng.below(seen.len())].clone()
+        for _ in 0u64..rng.below(4) { b[rng.below(b.len())] = rng.below(256).to_u8() }
+        if rng.below(8) == 0 { b.truncate(rng.below(b.len() + 1)) }
+        // Mends the checksum so that the rest gets read.
+        if b.len() > 28 && rng.below(2) == 0 {
+            let sum = stun_checksum(b[..b.len() - 8])
+            let end = b.len() - 4
+            std.bytes.store_u32_be_slice(mut b, end, sum)
+        }
+        let _ = d.r.receive(b, d.now)
+        while d.r.poll() is .Some(_) {}
+        d.now += rng.below(20_000) * MS
+        d.r.tick(d.now)
+        assert d.r.is_over() || d.r.deadline() > d.now
+        if d.r.is_over() { d.r = Relay.new(account(), seed_of(rng.below(1 << 40)), d.now) }
+    }
+}

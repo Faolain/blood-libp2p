@@ -1,0 +1,303 @@
+/// The score's effect on the router. Names in comments are the rust-libp2p tests they follow, in
+/// protocols/gossipsub/src/behaviour/tests/scoring.rs.
+namespace p2p.gossipsub
+
+/// Only P5, with weight 1, and P7 count.
+priv fn app_scored(t: Thresholds) -> Config {
+    let s = ScoreConfig { app_specific_weight: 1.0, thresholds: t }
+    s.topics.insert("t", quiet_topic())
+    Config { score: .Some(s), ..test_config() }
+}
+
+priv fn rate(mut b: Bench, i: u64, value: f64) { assert b.r.set_app_score(b.ids[i], value) }
+
+test "negative peers leave the mesh without peer exchange" { // test_prune_negative_scored_peers, test_dont_graft_to_negative_scored_peers
+    let b = bench(Config { do_px: true, ..app_scored(Thresholds {}) })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 4, ["t"])
+    forget_sent(mut b)
+    rate(mut b, 2, -1.0)
+    beat(mut b)
+    assert prunes(b) == [2] && b.r.mesh_peers("t").len() == 3
+    assert b.sent[0].rpc.prune[0] == Prune { topic: "t", backoff: .Some(60) }
+    give(mut b, 2, Rpc { graft: ["t"] })
+    assert prunes(b) == [2, 2] && !mesh_has(b, "t", 2)
+    for _ in 0..70 { beat(mut b) }
+    assert !mesh_has(b, "t", 2)
+    rate(mut b, 2, 0.0)
+    beat(mut b)
+    assert mesh_has(b, "t", 2)
+}
+
+test "below the gossip threshold there is no gossip either way" { // test_do_not_gossip_to_peers_below_gossip_threshold, test_i{have,want}_msg_from_peer_below_gossip_threshold_gets_ignored
+    let b = bench(Config { flood_publish: false, ..app_scored(Thresholds {}) })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 4, ["t"])
+    let low: u64 = join_as(mut b, .V11, .Inbound, [])
+    rate(mut b, low, -11.0)
+    give(mut b, low, topic_rpc(["t"]))
+    let ok: u64 = join_as(mut b, .V11, .Inbound, [])
+    rate(mut b, ok, -9.0)
+    give(mut b, ok, topic_rpc(["t"]))
+    let id = b.r.publish("t", [1], b.now)?.id
+    forget_sent(mut b)
+    beat(mut b)
+    assert gossiped(b) == [ok]
+    b.sent.clear()
+    for i in [low, ok] {
+        give(mut b, i, Rpc { iwant: [id.clone()] })
+        give(mut b, i, Rpc { ihave: [IHave { topic: "t", ids: [[i.to_u8()]] }] })
+    }
+    assert receivers(b) == [ok] && iwants(b) == 1
+}
+
+test "below the publish threshold nothing is published" { // test_do_not_publish_to_peer_below_publish_threshold, test_do_not_flood_publish_...
+    for flood in [true, false] {
+        let b = bench(Config { flood_publish: flood, ..app_scored(Thresholds {}) })?
+        add_peers(mut b, 2, ["t"])
+        rate(mut b, 0, -51.0)
+        rate(mut b, 1, -49.0)
+        forget_sent(mut b)
+        let _ = b.r.publish("t", [1], b.now)?
+        pump(mut b)
+        assert receivers(b) == [1]
+    }
+}
+
+test "a graylisted peer is heard only for its subscriptions" { // test_ignore_rpc_from_peers_below_graylist_threshold
+    let b = bench(app_scored(Thresholds {}))?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    rate(mut b, 0, -81.0)
+    rate(mut b, 1, -79.0)
+    forget_sent(mut b)
+    for i in 0u64..2 {
+        let m = Rpc { publish: [note("t", [i.to_u8()])], subscriptions: [Subscription { subscribe: true, topic: "u" }] }
+        give(mut b, i, m)
+    }
+    assert b.r.topic_peers("u").len() == 2
+    let heard: u64 = 0
+    for e in b.events { if e is .Message { .. } { heard += 1 } }
+    assert heard == 1
+}
+
+test "trimming keeps the best scores" { // test_keep_best_scoring_peers_on_oversubscription
+    let b = bench(app_scored(Thresholds {}))?
+    let _ = b.r.subscribe("t", b.now)
+    for i in 0u64..14 {
+        let k: u64 = join_as(mut b, .V11, .Outbound, [])
+        give(mut b, k, topic_rpc(["t"]))
+        give(mut b, k, Rpc { graft: ["t"] })
+        rate(mut b, k, i.to_f64())
+    }
+    assert b.r.mesh_peers("t").len() == 14
+    beat(mut b)
+    assert b.r.mesh_peers("t").len() == 6
+    for i in 10u64..14 { assert mesh_has(b, "t", i) }
+}
+
+test "opportunistic grafting lifts a poor mesh" { // test_opportunistic_grafting
+    let b = bench(Config { d_out: 0, ..app_scored(Thresholds { opportunistic_graft: 2.0 }) })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 10, ["t"])
+    for i in 0u64..4 { rate(mut b, i, 1.0) }
+    for i in 4u64..7 { rate(mut b, i, 0.5) }
+    for i in 7u64..10 { rate(mut b, i, 5.0) }
+    forget_sent(mut b)
+    for _ in 0..59 { beat(mut b) }
+    assert grafts(b).len() == 0
+    beat(mut b)
+    assert grafts(b).len() == 2
+    for i in grafts(b) { assert i >= 7 }
+    for i in 0u64..10 { rate(mut b, i, 9.0) }
+    for _ in 0..60 { beat(mut b) }
+    assert grafts(b).len() == 2
+}
+
+test "an early GRAFT costs P7, twice when right after the PRUNE" { // test_scoring_p7_grafts_before_backoff, test_prune_backoffed_peer_on_graft
+    let s = ScoreConfig { behaviour_penalty_weight: -2.0, behaviour_penalty_decay: 0.9 }
+    let b = bench(Config { score: .Some(s), ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    // Making a peer explicit prunes it for a minute.
+    for i in 0u64..2 {
+        b.r.add_explicit_peer(b.ids[i], b.now)
+        b.r.remove_explicit_peer(b.ids[i])
+    }
+    forget_sent(mut b)
+    give(mut b, 0, Rpc { graft: ["t"] })
+    assert prunes(b) == [0]
+    assert b.r.peer_score(b.ids[0]) == -8.0
+    b.now += 30 * SECOND
+    give(mut b, 1, Rpc { graft: ["t"] })
+    assert b.r.peer_score(b.ids[1]) == -2.0
+    b.now += 61 * SECOND
+    give(mut b, 1, Rpc { graft: ["t"] })
+    assert b.r.peer_score(b.ids[1]) == -2.0
+}
+
+test "an unkept IHAVE promise costs P7" { // test_iwant_penalties
+    let s = ScoreConfig { behaviour_penalty_weight: -1.0, behaviour_penalty_decay: 0.9 }
+    let b = bench(Config { score: .Some(s), ..test_config() })?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 3, ["t"])
+    let kept = note("t", [1])
+    give(mut b, 0, Rpc { ihave: [IHave { topic: "t", ids: [b.r.cfg.ids.of(kept)] }] })
+    give(mut b, 1, Rpc { ihave: [IHave { topic: "t", ids: many_ids(0, 50) }] })
+    give(mut b, 2, Rpc { publish: [kept] })
+    for _ in 0..3 { beat(mut b) }
+    assert b.r.peer_score(b.ids[1]) == 0.0
+    beat(mut b)
+    assert b.r.peer_score(b.ids[0]) == 0.0
+    assert b.r.peer_score(b.ids[1]) < 0.0
+    assert b.r.promises.len() == 0
+}
+
+priv fn p4_config() -> Config {
+    let s = ScoreConfig {}
+    s.topics.insert("t", TopicScore { topic_weight: 0.7, invalid_message_deliveries_weight: -2.0, invalid_message_deliveries_decay: 0.9, ..quiet_topic() })
+    Config { score: .Some(s), validate: true, policy: .StrictSign, ..test_config() }
+}
+
+test "bad signatures and our own messages cost P4" { // test_scoring_p4_invalid_signature, test_scoring_p4_message_from_self
+    let b = bench(p4_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    forget_sent(mut b)
+    let good = signed(1, "t", [1])?
+    give(mut b, 0, Rpc { publish: [Message { data: .Some([2]), ..good.clone() }] })
+    assert near(b.r.peer_score(b.ids[0]), -1.4)
+    assert b.events.len() == 0
+    // The forgery did not shut the real message out.
+    give(mut b, 1, Rpc { publish: [good] })
+    assert b.events.len() == 1 && b.r.peer_score(b.ids[1]) == 0.0
+    give(mut b, 1, Rpc { publish: [signed(42, "t", [1])?] })
+    assert b.events.len() == 1 && near(b.r.peer_score(b.ids[1]), -1.4)
+}
+
+test "verdicts reach every sender" { // test_scoring_p4_{valid,ignored,application_invalidated}_message, ..._from_two_peers, three_application_invalid_messages
+    let b = bench(p4_config())?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    for i in 0u8..5 {
+        let m = Message { seqno: .Some([0, 0, 0, 0, 0, 0, 1, i]), ..signed(1, "t", [i])? }
+        m.sign(p2p.peer.Keypair.ed25519([1; 32]))?
+        give(mut b, 0, Rpc { publish: [m.clone()] })
+        if i == 2 { give(mut b, 1, Rpc { publish: [m.clone()] }) }
+        let verdict: Verdict = if i == 0 { .Accept } else if i == 1 { .Ignore } else { .Reject }
+        assert b.r.validated(b.r.cfg.ids.of(m), verdict, b.now)
+        if i < 2 { assert b.r.peer_score(b.ids[0]) == 0.0 }
+        if i == 3 { give(mut b, 1, Rpc { publish: [m.clone()] }) }
+    }
+    // Three and two refused messages: -2 * n^2 * 0.7.
+    assert near(b.r.peer_score(b.ids[0]), -12.6)
+    assert near(b.r.peer_score(b.ids[1]), -5.6)
+    beat(mut b)
+    assert near(b.r.peer_score(b.ids[0]), -12.6 * 0.81)
+}
+
+test "scores survive a reconnect" {
+    let b = bench(app_scored(Thresholds {}))?
+    let i: u64 = join_as(mut b, .V11, .Inbound, [1, 2, 3, 4])
+    rate(mut b, i, -20.0)
+    b.r.peer_disconnected(b.ids[i], b.now)
+    beat(mut b)
+    b.r.peer_connected(b.ids[i], .V11, .Inbound, [1, 2, 3, 4], b.now)
+    assert b.r.peer_score(b.ids[i]) == -20.0
+}
+
+test "slow peers are marked down" {
+    let b = bench(app_scored(Thresholds {}))?
+    let i: u64 = join_as(mut b, .V11, .Inbound, [])
+    b.r.slow_peer(b.ids[i], 10)
+    assert b.r.peer_score(b.ids[i]) < 0.0
+}
+
+// ---- peer exchange ----
+
+priv struct Known {
+    id: p2p.peer.PeerId
+    record: Vec<u8>
+}
+
+priv fn record_of(seed: u8) -> Known fails { p2p.peer.EnvelopeError, p2p.multi.AddrError } {
+    let key = p2p.peer.Keypair.ed25519([seed; 32])
+    let r = p2p.peer.PeerRecord { peer: key.peer_id(), seq: 1, addrs: [p2p.multi.Multiaddr.parse("/ip4/1.2.3.4/tcp/4001")?] }
+    Known { id: key.peer_id(), record: r.seal(key)?.to_bytes() }
+}
+
+test "a refused 1.1 peer is offered others with their records" { // graft_prune.rs test_send_px_and_backoff_in_prune, floodsub.rs test_dont_send_{px_to_old_gossipsub_peers,floodsub_peers_in_px}, test_only_send_nonnegative_scoring_peers_in_px
+    let b = bench(Config { do_px: true, d: 0, d_low: 0, d_high: 0, d_out: 0, d_score: 0, ..app_scored(Thresholds {}) })?
+    let _ = b.r.subscribe("t", b.now)
+    let known = record_of(9)?
+    b.ids.push(known.id.clone())
+    b.r.peer_connected(b.ids[0], .V11, .Inbound, [], b.now)
+    assert b.r.set_peer_record(b.ids[0], known.record)
+    give(mut b, 0, topic_rpc(["t"]))
+    let flood: u64 = join_as(mut b, .Floodsub, .Inbound, [])
+    give(mut b, flood, topic_rpc(["t"]))
+    add_peers(mut b, 3, ["t"])
+    rate(mut b, 3, -1.0)
+    let old: u64 = join_as(mut b, .V10, .Inbound, [])
+    give(mut b, old, topic_rpc(["t"]))
+    assert !b.r.set_peer_record(b.ids[2], known.record)
+    forget_sent(mut b)
+    give(mut b, 2, Rpc { graft: ["t"] })
+    assert prunes(b) == [2]
+    let p: Prune = b.sent[0].rpc.prune[0].clone()
+    // Peers 0, 4 and the 1.0 one; not the floodsub, the negative or the refused peer.
+    assert p.backoff == .Some(60) && p.peers.len() == 3
+    let records: u64 = 0
+    for info in p.peers {
+        assert info.id != b.ids[1].to_bytes() && info.id != b.ids[2].to_bytes() && info.id != b.ids[3].to_bytes()
+        if info.record == known.record { records += 1 } else { assert info.record.is_empty() }
+    }
+    assert records == 1
+    b.sent.clear()
+    give(mut b, old, Rpc { graft: ["t"] })
+    assert b.sent[0].rpc.prune == [Prune { topic: "t" }]
+}
+
+test "offers are taken only from trusted peers and only with honest records" { // test_connect_to_px_peers_on_handle_prune, test_ignore_px_from_peers_below_accept_px_threshold
+    let b = bench(app_scored(Thresholds {}))?
+    let _ = b.r.subscribe("t", b.now)
+    add_peers(mut b, 2, ["t"])
+    rate(mut b, 0, 9.0)
+    rate(mut b, 1, 10.0)
+    forget_sent(mut b)
+    let known = record_of(9)?
+    let offer: Vec<PeerInfo> = [
+        PeerInfo { id: known.id.to_bytes(), record: known.record.clone() }
+        PeerInfo { id: fake_id(700).to_bytes(), record: known.record.clone() }
+        PeerInfo { id: fake_id(701).to_bytes() }
+        PeerInfo { id: b.ids[0].to_bytes() }
+        PeerInfo { id: [1, 2] }
+    ]
+    give(mut b, 0, Rpc { prune: [Prune { topic: "t", peers: offer.clone() }] })
+    assert b.events.len() == 0
+    give(mut b, 1, Rpc { prune: [Prune { topic: "t", peers: offer }] })
+    assert b.events.len() == 2
+    // Trust doesn't help a peer that answers no GRAFT of ours.
+    give(mut b, 1, Rpc { prune: [Prune { topic: "t", peers: [PeerInfo { id: fake_id(702).to_bytes() }] }] })
+    assert b.events.len() == 2
+    let with_addrs: u64 = 0
+    for e in b.events {
+        if e is .Connect { peer, addrs, .. } {
+            if peer == known.id { with_addrs += addrs.len() } else { assert peer == fake_id(701) && addrs.is_empty() }
+        }
+    }
+    assert with_addrs == 1
+}
+
+test "leaving a topic forgives those we asked for its messages" {
+    let b = bench(app_scored(Thresholds {}))?
+    for t in ["t", "u"] { let _ = b.r.subscribe(t, b.now) }
+    add_peers(mut b, 2, ["t", "u"])
+    give(mut b, 0, Rpc { ihave: [IHave { topic: "t", ids: [[1]] }] })
+    give(mut b, 1, Rpc { ihave: [IHave { topic: "u", ids: [[2]] }] })
+    assert b.r.promises.len() == 2
+    let _ = b.r.unsubscribe("t", b.now)
+    assert b.r.promises.len() == 1
+    for _ in 0..4 { beat(mut b) }
+    assert b.r.peer_score(b.ids[0]) >= 0.0 && b.r.peer_score(b.ids[1]) < 0.0
+}

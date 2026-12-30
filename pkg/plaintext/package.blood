@@ -1,0 +1,11 @@
+/// `p2p.plaintext`: `/plaintext/2.0.0`, connections without encryption and without proof of who is there. For tests.
+Package {
+    name: "p2p.plaintext"
+    version: "0.1.0"
+    // p2p.peer passes on the `.Fs` of Anomaly's `tls`. Nothing here uses it.
+    caps: [.Fs]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,83 @@
+namespace p2p.multi
+
+priv const ALL_BASES: [Base; 23] = [
+    .Base16, .Base16Upper, .Base32, .Base32Upper, .Base32Pad, .Base32PadUpper, .Base32Hex, .Base32HexUpper,
+    .Base32HexPad, .Base32HexPadUpper, .Base36, .Base36Upper, .Base58Btc, .Base64, .Base64Pad, .Base64Url,
+    .Base64UrlPad, .Base2, .Base8, .Base10, .Base32Z, .Base58Flickr, .Base256Emoji,
+]
+
+priv fn check_all(plain: [u8], want: [str]) {
+    assert want.len() == ALL_BASES.len()
+    for i in 0..want.len() {
+        assert multibase_encode(ALL_BASES[i], plain) == want[i]
+        assert (try multibase_decode(want[i])).ok() == .Some(plain.to_vec())
+    }
+}
+
+priv fn base_error(text: str) -> Option<BaseError> { (try multibase_decode(text)).err() }
+
+test "multibase: basic.csv" {
+    // github.com/multiformats/multibase tests/basic.csv.
+    let want: Vec<str> = [
+        "f796573206d616e692021", "F796573206D616E692021", "bpfsxgidnmfxgsibb", "BPFSXGIDNMFXGSIBB",
+        "cpfsxgidnmfxgsibb", "CPFSXGIDNMFXGSIBB", "vf5in683dc5n6i811", "VF5IN683DC5N6I811",
+        "tf5in683dc5n6i811", "TF5IN683DC5N6I811", "k2lcpzo5yikidynfl", "K2LCPZO5YIKIDYNFL",
+        "z7paNL19xttacUY", "meWVzIG1hbmkgIQ", "MeWVzIG1hbmkgIQ==", "ueWVzIG1hbmkgIQ", "UeWVzIG1hbmkgIQ==",
+        "001111001011001010111001100100000011011010110000101101110011010010010000000100001",
+        "7362625631006654133464440102", "9573277761329450583662625", "hxf1zgedpcfzg1ebb", "Z7Pznk19XTTzBtx",
+        "🚀🏃✋🌈😅🌷🤤😻🌟😅👏",
+    ]
+    check_all(b"yes mani !", want)
+}
+
+test "multibase: two_leading_zeros.csv" {
+    // github.com/multiformats/multibase tests/two_leading_zeros.csv.
+    let want: Vec<str> = [
+        "f0000796573206d616e692021", "F0000796573206D616E692021", "baaahszltebwwc3tjeaqq",
+        "BAAAHSZLTEBWWC3TJEAQQ", "caaahszltebwwc3tjeaqq====", "CAAAHSZLTEBWWC3TJEAQQ====",
+        "v0007ipbj41mm2rj940gg", "V0007IPBJ41MM2RJ940GG", "t0007ipbj41mm2rj940gg====",
+        "T0007IPBJ41MM2RJ940GG====", "k002lcpzo5yikidynfl", "K002LCPZO5YIKIDYNFL", "z117paNL19xttacUY",
+        "mAAB5ZXMgbWFuaSAh", "MAAB5ZXMgbWFuaSAh", "uAAB5ZXMgbWFuaSAh", "UAAB5ZXMgbWFuaSAh",
+        "0000000000000000001111001011001010111001100100000011011010110000101101110011010010010000000100001",
+        "700000171312714403326055632220041", "900573277761329450583662625", "hyyy813murbssn5ujryoo", "Z117Pznk19XTTzBtx",
+        "🚀🚀🚀🏃✋🌈😅🌷🤤😻🌟😅👏",
+    ]
+    check_all(b"\x00\x00yes mani !", want)
+}
+
+test "base58: the internet draft's vectors" {
+    // draft-msporny-base58-03, section 5, checked 2026-12-24. The empty and all-zero cases are ours.
+    assert base58_encode(b"Hello World!") == "2NEpo7TZRRrLZSi2U"
+    assert base58_encode(b"The quick brown fox jumps over the lazy dog.")
+        == "USm3fpXnKG5EUBx2ndxBDMPVciP5hGey2Jh4NDv6gmeo1LkMeiKrLJUUBk6Z"
+    assert base58_encode(hex("0000287fb4cd")) == "11233QC4"
+    assert std.enc.hex_str(base58_decode("11233QC4")?) == "0000287fb4cd"
+    assert base58_encode([]) == "" && base58_decode("")?.is_empty()
+    assert base58_encode([0, 0, 0]) == "111"
+}
+
+test "multibase: every base round trips every length to 40" {
+    let p: Prng = Prng.new([7; 32])
+    for n in 0..41 {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+        p.fill(mut raw.slice_mut(0, n))
+        for b in ALL_BASES {
+            assert std.bytes.eq(multibase_decode(multibase_encode(b, raw))?, raw)
+        }
+    }
+}
+
+test "multibase: refuses malformed text" {
+    assert base_error("") == .Some(.Empty)
+    assert base_error("?abc") == .Some(.UnknownBase)
+    assert base_error("\u{e9}") == .Some(.UnknownBase)
+    for bad in ["f0", "fzz", "b1", "ba", "bab", "cpfsxgidnmf", "z0", "zl", "k-", "mA", "mAB", "MeWVzIG1hbmkgIQ", "u+/+/", "ueWVzIG1hbmkgIQ==", "z\u{e9}"] {
+        assert base_error(bad) == .Some(.BadText)
+    }
+    for bad in ["0", "00", "02", "0000000011", "7", "71", "78", "7001", "90a", "9\u{e9}", "hy", "hyb", "h0", "hY", "Z0", "Zl", "🚀a", "🚀🚀🦀"] {
+        assert base_error(bad) == if bad.len() == 1 { .None } else { .Some(.BadText) }
+    }
+    let long: str = "z"
+    for _ in 0..MAX_RADIX_TEXT + 1 { long.push("2") }
+    assert base_error(long) == .Some(.TooLong)
+}

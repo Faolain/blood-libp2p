@@ -1,0 +1,1175 @@
+/// The pubsub router: a state machine with no sockets, clock or randomness of its own.
+///
+/// Every call takes the time and leaves what must happen in a queue that [[Router.poll]] drains.
+/// One RPC body is one [[Router.receive]] or one `Send`; the stream's varint length prefixes are
+/// the caller's (`p2p.multi.put_frame` and `take_frame`).
+namespace p2p.gossipsub
+
+/// IDs longer than this are not worth asking for.
+priv const MAX_ID_BYTES: u64 = 1024
+/// The most a remote PRUNE can ask us to stay away, as in rust-libp2p and js-libp2p.
+priv const MAX_REMOTE_BACKOFF: u64 = 3600
+/// What an RPC adds around its one message.
+priv const RPC_OVERHEAD: u64 = 16
+/// A ticket is this many zeros and a number.
+priv const TICKET_ZEROS: u64 = 121
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Inbound, Outbound }
+
+pub enum Event {
+    /// Write one RPC, behind its length, on the peer's outbound stream.
+    Send { peer: p2p.peer.PeerId, rpc: Vec<u8> }
+    /// Judge a message and answer with [[Router.validated]]. Only with `Config.validate`.
+    Validate { peer: p2p.peer.PeerId, id: Vec<u8>, message: Message }
+    /// A new message in a topic we are subscribed to. `peer` passed it on; `message.author` wrote it.
+    Message { peer: p2p.peer.PeerId, id: Vec<u8>, message: Message }
+    Subscribed { peer: p2p.peer.PeerId, topic: str }
+    Unsubscribed { peer: p2p.peer.PeerId, topic: str }
+    /// Parts of a message, or word of which parts the peer has and wants, for a topic of
+    /// [[Router.set_partial]]. Nothing in it has been checked: tell the router with
+    /// [[Router.judge_partial]] what it was worth.
+    Partial { peer: p2p.peer.PeerId, partial: Partial }
+    /// The peer has the test extension too, and has shown it.
+    TestExtension { peer: p2p.peer.PeerId }
+    /// Dial this peer: an explicit peer that is away, or one learnt by peer exchange. `addrs` come
+    /// from its verified `record`; without one both are empty and discovery must find it.
+    Connect { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, record: Vec<u8> }
+    /// These four only with `Config.report_mesh`. The router has begun to score a peer.
+    Met(p2p.peer.PeerId)
+    /// A mesh link, made by us if `ours`, and by the peer otherwise.
+    Grafted { peer: p2p.peer.PeerId, topic: str, ours: bool }
+    /// We sent a PRUNE if `ours`; otherwise the peer has left our mesh.
+    Pruned { peer: p2p.peer.PeerId, topic: str, ours: bool }
+    /// A heartbeat is over.
+    Heartbeat
+}
+
+/// The outcome of the application's validation.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Accept
+    /// Drop it and penalise every peer that sent it.
+    Reject
+    /// Drop it without blame.
+    Ignore
+}
+
+@derive(Eq, Show)
+pub enum ReceiveError {
+    UnknownPeer
+    /// Too many events wait: poll, then offer the same RPC again or drop it.
+    Busy
+    /// The peer broke the protocol; close its stream.
+    Bad(RpcError)
+}
+
+@derive(Eq, Show)
+pub enum PublishError {
+    TooLarge
+    /// A message with this ID has been seen.
+    Duplicate
+    SignFailed
+    /// It would go to fewer peers than asked for. Nothing was sent, and the message can be published later.
+    FewPeers
+}
+
+@derive(Eq, Show)
+pub struct Published {
+    pub id: Vec<u8>
+    /// How many peers it goes to; 0 when no peer we can publish to has the topic.
+    pub peers: u64
+}
+
+/// What the application says to the ticket of an unidentified message.
+pub enum Named {
+    Id(Vec<u8>)
+    /// Drop it without blame.
+    Nothing
+    /// Its content is no good, which counts as a bad signature does.
+    Bad
+}
+
+priv struct Peer {
+    id: p2p.peer.PeerId
+    protocol: Protocol
+    outbound: bool
+    topics: std.SecureMap<str, Wants>
+    topic_bytes: u64 = 0
+    out: Outbox = Outbox {}
+    /// Since the last heartbeat.
+    ihave_count: u64 = 0
+    asked: u64 = 0
+    iwant_bytes: u64 = 0
+    idontwant_count: u64 = 0
+    forgeries: u64 = 0
+    /// Messages it does not want.
+    refused: TimeCache<()>
+    /// Topics we sent it a GRAFT for, and until when it may answer with other peers.
+    grafted: Map<str, u64>
+    /// Its signed peer record, for peer exchange.
+    record: Vec<u8> = []
+    /// Its score at the start of the running heartbeat.
+    score: f64 = 0.0
+    /// When the gater last dropped messages of it, which it can't be blamed for not sending then.
+    gated: u64 = 0
+    /// Its 1.3 streams to us that have spoken, and the extensions they add up to.
+    inbound: Vec<Inbound> = []
+    extensions: Extensions = Extensions {}
+    test_sent: bool = false
+    /// Partial messages since the last heartbeat, their bytes, and the bytes we keep of them.
+    partials: u64 = 0
+    partial_bytes: u64 = 0
+    partial_kept: u64 = 0
+}
+
+/// A topic we subscribe to, publish to, or have backoffs in.
+priv struct Topic {
+    name: str
+    rules: Rules
+    /// We take its messages, or pass them on, or both. `wanted` and `relayed` say which.
+    subscribed: bool = false
+    wanted: bool = false
+    relayed: bool = false
+    /// Messages that wait for a verdict
+    waiting: u64 = 0
+    mesh: Vec<u64> = []
+    fanout: Vec<u64> = []
+    /// When we last published without being subscribed; 0 when there is no fanout.
+    fanout_used: u64 = 0
+    backoff: Map<u64, u64> = Map.new()
+    partial: PartialTopic
+    /// Its place in `by_topic`
+    tally: u64 = 0
+}
+
+priv struct Pending {
+    from: u64
+    message: Message
+    size: u64
+    since: u64
+    /// Other peers that sent it since.
+    others: Vec<u64> = []
+}
+
+priv struct Promise {
+    peer: u64
+    topic: str
+    expires: u64
+}
+
+/// A pubsub node. Peers are held by handle: `names` gives the handle of every peer that is
+/// connected, explicit, scored or backed off, and `peers` has the connected ones.
+pub struct Router {
+    priv cfg: Config
+    priv me: Vec<u8>
+    priv rng: p2p.multi.Prng
+    priv sip: std.crypto.SipKey
+    priv names: std.SecureMap<Vec<u8>, u64>
+    priv deferred_ids: bool = false
+    priv ticket: u64 = 0
+    priv next_handle: u64
+    priv peers: Table<Peer>
+    priv topic_index: Map<str, u64>
+    priv topics: Vec<Topic>
+    priv explicit: Map<u64, p2p.peer.PeerId>
+    /// Whether some topic is only for certain peers
+    priv has_closed: bool
+    /// Until when
+    priv blocked: std.SecureMap<Vec<u8>, u64>
+    priv seen: TimeCache<()>
+    /// Seen, but dropped without a verdict on its content: we may still publish it ourselves.
+    priv ignored: TimeCache<()>
+    priv mcache: MessageCache
+    priv pending: TimeCache<Pending>
+    priv pending_bytes: u64
+    priv promises: std.SecureMap<Vec<u8>, Vec<Promise>>
+    priv score: Score
+    priv scoring: bool
+    priv limits: Thresholds
+    priv gater: Gater
+    priv gating: bool
+    priv authors: Authors
+    priv trace: std.bytes.Bytes
+    priv trace_lost: u64
+    /// The time of the last call that gave one, and what makes Unix time of it.
+    priv clock: u64
+    priv unix_from: u64
+    priv events: std.VecDeque<Event>
+    priv ticks: u64
+    /// Peers taken from others' offers since the last heartbeat.
+    priv offered: u64
+    priv seqno: u64
+    /// Numbers what we say about our own partial messages.
+    priv offer_serial: u64
+    priv tally: Tally
+    priv by_topic: TopicTallies
+}
+
+/// Sequence numbers start at the wall clock in nanoseconds, as in the other implementations, so
+/// they keep growing over a restart after a second or more. The part below a second is random:
+/// applications that make message IDs of the number alone take equal ones for duplicates.
+pub fn Router.new(move cfg: Config, seed: [u8; 32], now_ns: u64, unix_s: u64) -> Router fails { ConfigError } {
+    cfg.check()?
+    let rng = p2p.multi.Prng.new(seed)
+    let raw: [u8; 16] = [0; 16]
+    rng.fill(mut raw)
+    let sip = std.crypto.SipKey.from_bytes(raw)
+    let seqno: u64 = unix_s % 9_223_372_036 * SECOND + rng.below(SECOND)
+    let scoring: bool = cfg.score.is_some()
+    let rules: ScoreConfig = std.mem.replace(mut cfg.score, .None) ?? ScoreConfig {}
+    let zero = Thresholds { gossip: 0.0, publish: 0.0, graylist: 0.0, accept_px: 0.0, opportunistic_graft: 0.0 }
+    let limits: Thresholds = if scoring { rules.thresholds } else { zero }
+    let score = score_new(move rules, sip, now_ns)
+    let gating: bool = cfg.gater.is_some()
+    let gater = gater_new(std.mem.replace(mut cfg.gater, .None) ?? GaterConfig {}, sip, now_ns)
+    let authors = authors_new(sip, (cfg.replay ?? ReplayConfig {}).max_authors, cfg.seen_ttl)
+    if !scoring { score.deliveries.most = 0 }
+    Router {
+        me: cfg.key.peer_id().to_bytes()
+        rng, sip, scoring, limits, score, seqno, gating, gater, authors
+        trace: std.bytes.Bytes.new()
+        trace_lost: 0
+        clock: now_ns
+        unix_from: (unix_s % 9_223_372_036 * SECOND).saturating_sub(now_ns)
+        has_closed: has_closed(cfg)
+        names: std.SecureMap.with_key(sip)
+        next_handle: 1
+        peers: table_new()
+        topic_index: Map.new()
+        topics: []
+        explicit: Map.new()
+        blocked: std.SecureMap.with_key(sip)
+        seen: cache_new(sip, cfg.seen_ttl, cfg.max_seen)
+        ignored: cache_new(sip, cfg.seen_ttl, cfg.max_seen)
+        mcache: mcache_new(sip, cfg.history_length, cfg.history_gossip, cfg.max_cache_bytes)
+        pending: cache_new(sip, cfg.seen_ttl, std.num.max(cfg.max_validating, 65_536))
+        pending_bytes: 0
+        promises: std.SecureMap.with_key(sip)
+        events: std.VecDeque.new()
+        ticks: 0
+        offered: 0
+        offer_serial: 0
+        tally: Tally {}
+        by_topic: TopicTallies {}
+        cfg
+    }
+}
+
+/// The next thing to do, oldest first.
+pub fn Router.poll(mut r: Router) -> Option<Event> { r.events.pop_front() }
+
+// ---- peers ----
+
+/// The handle of a peer, or `NONE`.
+priv fn handle(r: Router, id: [u8]) -> u64 {
+    let .Some(i) = r.names.index_of_slice_opt(id) else { return NONE }
+    r.names.values_view()[i]
+}
+
+priv fn handle_or_new(mut r: Router, peer: p2p.peer.PeerId) -> u64 {
+    let known: u64 = handle(r, peer.view_bytes())
+    if known != NONE { return known }
+    let h: u64 = r.next_handle
+    r.next_handle += 1
+    r.names.insert(peer.to_bytes(), h)
+    h
+}
+
+/// The row of a connected peer, or `NONE`.
+priv fn row(r: Router, h: u64) -> u64 { table_find(r.peers, h) }
+
+priv fn peer_row(r: Router, peer: p2p.peer.PeerId) -> u64 {
+    let h: u64 = handle(r, peer.view_bytes())
+    if h == NONE { NONE } else { row(r, h) }
+}
+
+priv fn live_score(r: Router, h: u64) -> f64 { if r.scoring { score_of(r.score, h) } else { 0.0 } }
+
+/// A stream to a peer is open under `protocol`. `ip` is its address in 4 or 16 bytes, or empty.
+/// It is sent our subscriptions.
+pub fn Router.peer_connected(mut r: Router, peer: p2p.peer.PeerId, protocol: Protocol, direction: Direction, ip: [u8], now_ns: u64) {
+    r.clock = now_ns
+    let h: u64 = handle_or_new(mut r, peer)
+    if row(r, h) != NONE {
+        if r.scoring { score_add_ip(mut r.score, h, ip) }
+        return
+    }
+    if r.scoring { score_add_peer(mut r.score, h, ip) }
+    if r.gating { gater_join(mut r.gater, h, ip, peer.view_bytes()) }
+    trace_stream(mut r, peer, .Some(protocol))
+    let i: u64 = table_add(mut r.peers, h, Peer {
+        id: peer.clone()
+        protocol
+        outbound: direction == .Outbound
+        topics: std.SecureMap.with_key(r.sip)
+        grafted: Map.new()
+        refused: cache_new(r.sip, r.cfg.idontwant_ttl, r.cfg.max_idontwant_ids * 4)
+    })
+    if r.cfg.report_mesh { r.events.push_back(.Met(peer.clone())) }
+    greet(mut r, i)
+    flush(mut r)
+}
+
+priv fn tell_grafted(mut r: Router, h: u64, topic: str, ours: bool) {
+    let i: u64 = row(r, h)
+    if r.cfg.report_mesh && i != NONE { r.events.push_back(.Grafted { peer: r.peers.rows[i].id.clone(), topic: topic.clone(), ours }) }
+}
+
+priv fn tell_pruned(mut r: Router, h: u64, topic: str, ours: bool) {
+    let i: u64 = row(r, h)
+    if r.cfg.report_mesh && i != NONE { r.events.push_back(.Pruned { peer: r.peers.rows[i].id.clone(), topic: topic.clone(), ours }) }
+}
+
+/// What a new stream of ours starts with.
+priv fn greet(mut r: Router, i: u64) {
+    introduce(mut r, i)
+    list_topics(mut r, i)
+}
+
+priv fn list_topics(mut r: Router, i: u64) {
+    for t in 0..r.topics.len() {
+        if r.topics[t].subscribed { r.peers.rows[i].out.subscriptions.push(subscription(r, i, t, true)) }
+    }
+}
+
+/// Our stream to a peer we know was lost, and another is open. The peer may have forgotten us along
+/// with the old one, so it is greeted anew.
+pub fn Router.stream_reopened(mut r: Router, peer: p2p.peer.PeerId, protocol: Protocol) {
+    let i: u64 = peer_row(r, peer)
+    if i == NONE { return }
+    let h: u64 = r.peers.keys[i]
+    r.peers.rows[i].protocol = protocol
+    if protocol == .Floodsub { for t in 0..r.topics.len() { let _ = mesh_remove(mut r, t, h) } }
+    forget_partials_of(mut r, i)
+    greet(mut r, i)
+    flush(mut r)
+}
+
+/// Tells a peer our subscriptions once more, on the stream there is.
+pub fn Router.repeat_topics(mut r: Router, peer: p2p.peer.PeerId) {
+    let i: u64 = peer_row(r, peer)
+    if i == NONE { return }
+    list_topics(mut r, i)
+    flush(mut r)
+}
+
+/// The protocol IDs to offer and accept, best first.
+pub fn Router.protocols(r: Router) -> Vec<str> {
+    if r.cfg.protocol_ids.is_empty() { [p.name() for p in r.cfg.offers()] } else { [x.0.clone() for x in r.cfg.protocol_ids] }
+}
+
+/// What a stream speaks whose protocol ID is one of [[Router.protocols]].
+pub fn Router.version_of(r: Router, name: str) -> Option<Protocol> {
+    for x in r.cfg.protocol_ids { if x.0 == name { return .Some(x.1) } }
+    if r.cfg.protocol_ids.is_empty() { Protocol.parse(name) } else { .None }
+}
+
+/// The last connection to a peer has closed.
+pub fn Router.peer_disconnected(mut r: Router, peer: p2p.peer.PeerId, now_ns: u64) {
+    let h: u64 = handle(r, peer.view_bytes())
+    if h == NONE || row(r, h) == NONE { return }
+    r.clock = now_ns
+    trace_stream(mut r, peer, .None)
+    if r.gating { gater_leave(mut r.gater, h, now_ns) }
+    for t in mut r.topics {
+        t.mesh.retain { x => x != h }
+        t.fanout.retain { x => x != h }
+        table_remove(mut t.partial.heard, h)
+    }
+    table_remove(mut r.peers, h)
+    if r.scoring { score_remove_peer(mut r.score, h, now_ns) }
+}
+
+/// Keeps a peer's signed record, from identify, to offer in peer exchange. False if it is not a
+/// valid record of a connected peer.
+pub fn Router.set_peer_record(mut r: Router, peer: p2p.peer.PeerId, envelope: [u8]) -> bool {
+    let h: u64 = handle(r, peer.view_bytes())
+    let i: u64 = if h == NONE { NONE } else { row(r, h) }
+    if i == NONE { return false }
+    let .Some(record) = (try p2p.peer.PeerRecord.open(envelope)).ok() else { return false }
+    if record.peer != peer { return false }
+    r.peers.rows[i].record = envelope.to_vec()
+    true
+}
+
+/// Makes a peering agreement: messages always go to this peer and its RPCs are always read, but it
+/// is never in a mesh. Both sides must do this.
+pub fn Router.add_explicit_peer(mut r: Router, peer: p2p.peer.PeerId, now_ns: u64) {
+    let h: u64 = handle_or_new(mut r, peer)
+    r.explicit.insert(h, peer.clone())
+    if row(r, h) == NONE {
+        r.events.push_back(.Connect { peer: peer.clone(), addrs: [], record: [] })
+        return
+    }
+    for t in 0..r.topics.len() {
+        if mesh_remove(mut r, t, h) { send_prune(mut r, t, h, false, false, now_ns) }
+    }
+    flush(mut r)
+}
+
+pub fn Router.is_explicit(r: Router, peer: p2p.peer.PeerId) -> bool {
+    let h: u64 = handle(r, peer.view_bytes())
+    h != NONE && r.explicit.contains(h)
+}
+
+pub fn Router.remove_explicit_peer(mut r: Router, peer: p2p.peer.PeerId) {
+    let h: u64 = handle(r, peer.view_bytes())
+    if h != NONE { let _ = r.explicit.remove(h) }
+}
+
+/// Ignores everything a peer sends, and every message it wrote.
+pub fn Router.block_peer(mut r: Router, peer: p2p.peer.PeerId) { r.block_peer_until(peer, std.u64.MAX) }
+
+pub fn Router.unblock_peer(mut r: Router, peer: p2p.peer.PeerId) { let _ = r.blocked.remove(peer.to_bytes()) }
+
+/// The application's own score for a peer (P5). False when scoring is off or the peer unknown.
+pub fn Router.set_app_score(mut r: Router, peer: p2p.peer.PeerId, value: f64) -> bool {
+    let h: u64 = handle(r, peer.view_bytes())
+    h != NONE && score_set_app(mut r.score, h, value)
+}
+
+/// The caller dropped this RPC because the peer's stream would not take it.
+pub fn Router.dropped(mut r: Router, peer: p2p.peer.PeerId, rpc: [u8]) {
+    r.slow_peer(peer, 1)
+    trace_raw(mut r, T_DROP_RPC, peer, rpc)
+}
+
+/// The caller dropped `count` RPCs because the peer's stream would not take them.
+pub fn Router.slow_peer(mut r: Router, peer: p2p.peer.PeerId, count: u64) {
+    let h: u64 = handle(r, peer.view_bytes())
+    if h != NONE { score_slow(mut r.score, h, count) }
+}
+
+/// What our stream to a peer speaks. `.None` for one we don't know.
+pub fn Router.protocol(r: Router, peer: p2p.peer.PeerId) -> Option<Protocol> {
+    let i: u64 = peer_row(r, peer)
+    if i == NONE { .None } else { .Some(r.peers.rows[i].protocol) }
+}
+
+/// What the scores are made of, for every peer that has one.
+pub fn Router.score_stats(r: Router, now_ns: u64) -> Vec<PeerScoreStats> {
+    let out: Vec<PeerScoreStats> = []
+    for i in 0..r.names.len() {
+        let k: u64 = table_find(r.score.peers, r.names.values_view()[i])
+        if k == NONE { continue }
+        if (try p2p.peer.PeerId.from_bytes(r.names.keys_view()[i])) is .Ok(peer) { out.push(score_stats_of(r.score, k, peer, now_ns)) }
+    }
+    out
+}
+
+/// 0 when scoring is off or the peer unknown.
+pub fn Router.peer_score(r: Router, peer: p2p.peer.PeerId) -> f64 {
+    let h: u64 = handle(r, peer.view_bytes())
+    if h == NONE { 0.0 } else { live_score(r, h) }
+}
+
+// ---- topics ----
+
+priv fn topic_row(r: Router, name: str) -> u64 { r.topic_index.get_cloned(name) ?? NONE }
+
+/// The row of a topic we are subscribed to or relay, or `NONE`.
+priv fn joined_row(r: Router, name: str) -> u64 {
+    let t: u64 = topic_row(r, name)
+    if t != NONE && r.topics[t].subscribed { t } else { NONE }
+}
+
+priv fn topic_or_new(mut r: Router, name: str) -> u64 {
+    let known: u64 = topic_row(r, name)
+    if known != NONE { return known }
+    r.topic_index.insert(name.clone(), r.topics.len())
+    r.topics.push(Topic { name: name.clone(), rules: rules_for(r.cfg, name), partial: partial_topic_new(), tally: tally_known(r.by_topic, name) })
+    r.topics.len() - 1
+}
+
+/// The topics we are subscribed to.
+pub fn Router.topics(r: Router) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in r.topics { if t.wanted { out.push(t.name.clone()) } }
+    out
+}
+
+pub fn Router.connected_peers(r: Router) -> Vec<p2p.peer.PeerId> {
+    [p.id.clone() for p in r.peers.rows]
+}
+
+/// Our mesh for a topic.
+pub fn Router.mesh_peers(r: Router, topic: str) -> Vec<p2p.peer.PeerId> {
+    let t: u64 = joined_row(r, topic)
+    let out: Vec<p2p.peer.PeerId> = []
+    if t == NONE { return out }
+    for h in r.topics[t].mesh { out.push(r.peers.rows[row(r, h)].id.clone()) }
+    out
+}
+
+/// The connected peers subscribed to a topic.
+pub fn Router.topic_peers(r: Router, topic: str) -> Vec<p2p.peer.PeerId> {
+    let out: Vec<p2p.peer.PeerId> = []
+    for i in 0..r.peers.rows.len() { if takes_topic(r, i, topic) { out.push(r.peers.rows[i].id.clone()) } }
+    out
+}
+
+/// False when we already were, or when `Config.filter` leaves the topic out.
+pub fn Router.subscribe(mut r: Router, topic: str, now_ns: u64) -> bool {
+    if !r.may_join(topic) { return false }
+    let t: u64 = topic_or_new(mut r, topic)
+    if r.topics[t].wanted { return false }
+    r.topics[t].wanted = true
+    if !r.topics[t].subscribed { join_topic(mut r, t, now_ns) }
+    true
+}
+
+priv fn join_topic(mut r: Router, t: u64, now_ns: u64) {
+    r.clock = now_ns
+    r.topics[t].subscribed = true
+    let topic: str = r.topics[t].name.clone()
+    let d: u64 = r.topics[t].rules.mesh.d
+    trace_topic(mut r, topic, true)
+    r.topics[t].tally = tally_place(mut r.by_topic, topic)
+    announce(mut r, true, t)
+    let fanout: Vec<u64> = std.mem.take(mut r.topics[t].fanout)
+    r.topics[t].fanout_used = 0
+    let picked: Vec<u64> = []
+    for h in fanout {
+        if picked.len() < d && may_graft(r, t, h, live_score(r, h), now_ns) { picked.push(h) }
+    }
+    let more: Vec<u64> = []
+    for i in 0..r.peers.rows.len() {
+        let h: u64 = r.peers.keys[i]
+        if has_topic(r, i, topic) && !picked.contains(h) && may_graft(r, t, h, live_score(r, h), now_ns) { more.push(h) }
+    }
+    picked.append_move(choose(mut r, move more, d - picked.len()))
+    for h in picked { graft(mut r, t, h, now_ns) }
+    flush(mut r)
+}
+
+/// False when we were not subscribed. A relay stays.
+pub fn Router.unsubscribe(mut r: Router, topic: str, now_ns: u64) -> bool {
+    let t: u64 = topic_row(r, topic)
+    if t == NONE || !r.topics[t].wanted { return false }
+    r.topics[t].wanted = false
+    if !r.topics[t].relayed { leave_topic(mut r, t, now_ns) }
+    true
+}
+
+priv fn leave_topic(mut r: Router, t: u64, now_ns: u64) {
+    r.clock = now_ns
+    let topic: str = r.topics[t].name.clone()
+    trace_topic(mut r, topic, false)
+    stop_asking(mut r, t, now_ns)
+    announce(mut r, false, t)
+    for h in r.topics[t].mesh.clone() {
+        let _ = mesh_remove(mut r, t, h)
+        send_prune(mut r, t, h, r.cfg.do_px, true, now_ns)
+    }
+    r.topics[t].subscribed = false
+    // We won't take these messages any more, so nobody can be blamed for not sending them.
+    for id in r.promises.keys() {
+        let list: Vec<Promise> = r.promises.remove(id) ?? []
+        list.retain { p => p.topic != topic }
+        if !list.is_empty() { r.promises.insert(id.clone(), list) }
+    }
+    flush(mut r)
+}
+
+priv fn announce(mut r: Router, subscribe: bool, t: u64) {
+    for i in 0..r.peers.rows.len() { r.peers.rows[i].out.subscriptions.push(subscription(r, i, t, subscribe)) }
+}
+
+// ---- mesh ----
+
+/// Whether the peer in row `i` has announced a topic, and may have it.
+priv fn takes_topic(r: Router, i: u64, topic: str) -> bool { r.peers.rows[i].topics.contains(topic) && is_member(r, i, topic) }
+
+/// The same for the mesh, which needs gossipsub.
+priv fn has_topic(r: Router, i: u64, topic: str) -> bool { r.peers.rows[i].protocol != .Floodsub && takes_topic(r, i, topic) }
+
+/// Whether we may put a peer that has the topic in the mesh. We wait one heartbeat longer than a
+/// backoff, so that the other side's clock has surely passed it.
+priv fn may_graft(r: Router, t: u64, h: u64, score: f64, now: u64) -> bool {
+    if score < 0.0 || r.explicit.contains(h) || r.topics[t].mesh.contains(h) { return false }
+    match r.topics[t].backoff.get_cloned(h) {
+        .Some(until) => now >= add_time(until, r.cfg.heartbeat_interval),
+        .None => true,
+    }
+}
+
+priv fn shuffle<T>(mut rng: p2p.multi.Prng, mut xs: Vec<T>) {
+    let n: u64 = xs.len()
+    while n > 1 {
+        let k: u64 = rng.below(n)
+        n -= 1
+        if k != n { xs.swap(k, n) }
+    }
+}
+
+/// At most `n` of `xs`, at random.
+priv fn choose(mut r: Router, move xs: Vec<u64>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = xs
+    shuffle(mut r.rng, mut out)
+    out.truncate(n)
+    out
+}
+
+priv fn mesh_add(mut r: Router, t: u64, h: u64, now: u64) {
+    r.topics[t].mesh.push(h)
+    trace_mesh(mut r, h, r.topics[t].name, true)
+    r.by_topic.counts[r.topics[t].tally].grafted += 1
+    if r.scoring { score_graft(mut r.score, h, r.topics[t].name, now) }
+}
+
+/// Adds a peer to the mesh and tells it.
+priv fn graft(mut r: Router, t: u64, h: u64, now: u64) {
+    let i: u64 = row(r, h)
+    if i == NONE { return }
+    mesh_add(mut r, t, h, now)
+    let name: str = r.topics[t].name.clone()
+    r.peers.rows[i].out.graft.push(name.clone())
+    tell_grafted(mut r, h, name, true)
+    r.peers.rows[i].grafted.insert(name, add_time(now, r.cfg.graft_flood_threshold))
+}
+
+/// Whether the peer was in the mesh. A GRAFT still waiting to be sent is taken back.
+priv fn mesh_remove(mut r: Router, t: u64, h: u64) -> bool {
+    let before: u64 = r.topics[t].mesh.len()
+    r.topics[t].mesh.retain { x => x != h }
+    if r.topics[t].mesh.len() == before { return false }
+    r.by_topic.counts[r.topics[t].tally].pruned += 1
+    let name: str = r.topics[t].name.clone()
+    trace_mesh(mut r, h, name, false)
+    if r.scoring { score_prune(mut r.score, h, name) }
+    let i: u64 = row(r, h)
+    if i != NONE { r.peers.rows[i].out.graft.retain { x => x != name } }
+    true
+}
+
+/// Never shortens a backoff. When a topic has too many, one makes room.
+priv fn add_backoff(mut r: Router, t: u64, h: u64, time: u64, now: u64) {
+    let until: u64 = add_time(now, time)
+    let had: u64 = r.topics[t].backoff.get_cloned(h) ?? 0
+    if until <= had { return }
+    if had == 0 && r.topics[t].backoff.len() >= std.num.max(r.cfg.max_backoffs_per_topic, 1) {
+        let old: u64 = spare_backoff(r, t)
+        let _ = r.topics[t].backoff.remove(old)
+    }
+    r.topics[t].backoff.insert(h, until)
+}
+
+/// The backoff that matters least: of a peer that is gone if there is one, and the soonest to end.
+priv fn spare_backoff(r: Router, t: u64) -> u64 {
+    let best: (bool, u64, u64) = (true, std.u64.MAX, NONE)
+    for h in r.topics[t].backoff.keys_view() {
+        let one: (bool, u64, u64) = (row(r, h) != NONE, r.topics[t].backoff.get_cloned(h) ?? 0, h)
+        if one < best { best = one }
+    }
+    best.2
+}
+
+/// Tells a peer it is not in our mesh and starts its backoff.
+priv fn send_prune(mut r: Router, t: u64, h: u64, px: bool, unsubscribing: bool, now: u64) {
+    let time: u64 = if unsubscribing { r.cfg.unsubscribe_backoff } else { r.cfg.prune_backoff }
+    add_backoff(mut r, t, h, time, now)
+    let i: u64 = row(r, h)
+    if i == NONE { return }
+    let name: str = r.topics[t].name.clone()
+    tell_pruned(mut r, h, name, true)
+    if r.peers.rows[i].protocol < .V11 {
+        r.peers.rows[i].out.prune.push(Prune { topic: name })
+        return
+    }
+    let offer: Vec<PeerInfo> = []
+    if px {
+        let good: Vec<u64> = []
+        for k in 0..r.peers.rows.len() {
+            if k != i && has_topic(r, k, name) && live_score(r, r.peers.keys[k]) >= 0.0 { good.push(r.peers.keys[k]) }
+        }
+        for g in choose(mut r, move good, r.cfg.prune_peers) {
+            let k: u64 = row(r, g)
+            offer.push(PeerInfo { id: r.peers.rows[k].id.to_bytes(), record: r.peers.rows[k].record.clone() })
+        }
+    }
+    r.peers.rows[i].out.prune.push(Prune { topic: name, peers: offer, backoff: .Some((time + SECOND - 1) / SECOND) })
+}
+
+// ---- sending ----
+
+/// Turns what the last call left in the outboxes into events.
+priv fn flush(mut r: Router) {
+    let before: u64 = r.events.len()
+    for p in mut r.peers.rows {
+        if outbox_is_empty(p.out) { continue }
+        count_outbox(mut r.tally, p.out)
+        for rpc in outbox_drain(mut p.out) {
+            r.tally.rpcs_sent += 1
+            r.events.push_back(.Send { peer: p.id.clone(), rpc: rpc.clone() })
+        }
+    }
+    if r.cfg.trace_bytes > 0 { trace_sent(mut r, before) }
+}
+
+priv fn send_message(mut r: Router, i: u64, id: [u8], wire: [u8]) -> bool {
+    if cache_has(r.peers.rows[i].refused, id) { return false }
+    r.peers.rows[i].out.messages.push(wire.to_vec())
+    true
+}
+
+// ---- receiving ----
+
+/// Handles one RPC body from a connected peer with a single stream to us, of the same version as ours to it.
+pub fn Router.receive(mut r: Router, peer: p2p.peer.PeerId, rpc: [u8], now_ns: u64) fails { ReceiveError } {
+    let i: u64 = peer_row(r, peer)
+    if i == NONE { fail .UnknownPeer }
+    r.receive_on(peer, (0, 0), r.peers.rows[i].protocol, rpc, now_ns)?
+}
+
+/// Handles one RPC body that a connected peer sent on its stream `stream`, a name that the caller makes
+/// up and doesn't use again: say, a connection and a stream in it. [[Router.stream_closed]] ends it.
+pub fn Router.receive_on(mut r: Router, peer: p2p.peer.PeerId, stream: (u64, u64), protocol: Protocol, rpc: [u8], now_ns: u64) fails { ReceiveError } {
+    let h: u64 = handle(r, peer.view_bytes())
+    if h == NONE || row(r, h) == NONE { fail .UnknownPeer }
+    if r.events.len() >= r.cfg.max_events { fail .Busy }
+    r.clock = now_ns
+    let extended: bool = protocol == .V13
+    if is_blocked(r, peer.view_bytes(), now_ns) {
+        if extended && !has_spoken(r, h, stream) { on_first(mut r, h, stream, Extensions {}) }
+        return
+    }
+    let m = decode_rpc(rpc, r.cfg.limits, extended) catch {
+        RpcError.OverLimit => return
+        e => { fail ReceiveError.Bad(e) }
+    }
+    trace_rpc(mut r, T_RECEIVE_RPC, peer, m)
+    count_rpc(mut r.tally, m)
+    if extended { on_extensions(mut r, h, stream, m.extensions) }
+    on_subscriptions(mut r, h, m.subscriptions, now_ns)
+    // Go and Rust also read a graylisted peer's subscriptions, or it could never come back.
+    if r.explicit.contains(h) || live_score(r, h) >= r.limits.graylist {
+        if !m.publish.is_empty() && gate_opens(mut r, h, m.publish.len(), now_ns) {
+            for p in m.publish {
+                if r.peers.rows[row(r, h)].forgeries >= r.cfg.max_forgeries { break }
+                on_message(mut r, h, p, now_ns)
+            }
+        }
+        if r.peers.rows[row(r, h)].protocol != .Floodsub {
+            if !m.ihave.is_empty() { on_ihave(mut r, h, m.ihave, now_ns) }
+            if !m.iwant.is_empty() { on_iwant(mut r, h, m.iwant) }
+            if !m.graft.is_empty() { on_graft(mut r, h, m.graft, now_ns) }
+            if !m.prune.is_empty() { on_prune(mut r, h, m.prune, now_ns) }
+            on_idontwant(mut r, h, m.idontwant, now_ns)
+            if m.partial is .Some(p) { on_partial(mut r, h, p, now_ns) }
+            if m.test_extension { on_test(mut r, h) }
+        }
+    }
+    flush(mut r)
+}
+
+priv fn on_subscriptions(mut r: Router, h: u64, subs: [Subscription], now: u64) {
+    let i: u64 = row(r, h)
+    let who: p2p.peer.PeerId = r.peers.rows[i].id.clone()
+    for s in subs {
+        if !is_allowed(r, s.topic) { continue }
+        let had: bool = r.peers.rows[i].topics.contains(s.topic)
+        let t: u64 = topic_row(r, s.topic)
+        if !s.subscribe {
+            if !had { continue }
+            let _ = r.peers.rows[i].topics.remove(s.topic)
+            r.peers.rows[i].topic_bytes -= s.topic.len() + r.cfg.topic_overhead
+            if t != NONE {
+                r.topics[t].fanout.retain { x => x != h }
+                if mesh_remove(mut r, t, h) {
+                    add_backoff(mut r, t, h, r.cfg.unsubscribe_backoff, now)
+                    tell_pruned(mut r, h, s.topic, false)
+                }
+            }
+            r.events.push_back(.Unsubscribed { peer: who.clone(), topic: s.topic.clone() })
+            continue
+        }
+        let wants = Wants { requests: s.requests_partial, supports: s.supports_partial }
+        if had {
+            // Repeating a subscription is how a peer changes its mind about parts.
+            if r.peers.rows[i].topics.get_cloned(s.topic) != .Some(wants) { r.peers.rows[i].topics.insert(s.topic.clone(), wants) }
+            continue
+        }
+        let bytes: u64 = r.peers.rows[i].topic_bytes + s.topic.len() + r.cfg.topic_overhead
+        if r.peers.rows[i].topics.len() >= r.cfg.max_topics_per_peer || bytes > r.cfg.max_topic_bytes_per_peer { continue }
+        r.peers.rows[i].topics.insert(s.topic.clone(), wants)
+        r.peers.rows[i].topic_bytes = bytes
+        r.events.push_back(.Subscribed { peer: who.clone(), topic: s.topic.clone() })
+        // Rust and JavaScript graft at once when the mesh is short, rather than at the heartbeat.
+        if t == NONE || !r.topics[t].subscribed || r.topics[t].mesh.len() >= r.topics[t].rules.mesh.d_low { continue }
+        if has_topic(r, i, s.topic) && may_graft(r, t, h, live_score(r, h), now) { graft(mut r, t, h, now) }
+    }
+}
+
+priv fn on_message(mut r: Router, h: u64, m: Message, now: u64) {
+    let t: u64 = joined_row(r, m.topic)
+    if t == NONE || !is_allowed(r, m.topic) || !is_member(r, row(r, h), m.topic) { return }
+    r.by_topic.counts[r.topics[t].tally].received += 1
+    r.by_topic.counts[r.topics[t].tally].received_bytes += m.payload().len()
+    if m.author is .Some(a) {
+        if is_blocked(r, a, now) {
+            trace_reject(mut r, h, m, [], "blacklisted source")
+            return
+        }
+        // We never send a message back to its author, and nobody else should.
+        if !r.cfg.allow_own && std.bytes.eq(a, r.me) { return refuse(mut r, h, m, "self originated message") }
+    }
+    if m.payload().len() > r.topics[t].rules.max_bytes { return refuse(mut r, h, m, "message too large") }
+    // Deferred IDs must be requested only after authentication. Tickets
+    // cannot collide with the application's IDs: those that look like one are refused.
+    if r.deferred_ids {
+        if !check_message(mut r, h, t, m) { return }
+        r.ticket += 1
+        let key = std.bytes.Bytes.new()
+        for _ in 0..TICKET_ZEROS { key.push_byte(0) }
+        key.push_u64_be(r.ticket)
+        wait_for_verdict(mut r, h, t, key.into_vec(), m, now)
+        return
+    }
+    let id = id_of(r, m)
+    receive_id(mut r, h, t, id, m, now)
+}
+
+/// A message that is no good whoever may have written it.
+priv fn refuse(mut r: Router, h: u64, m: Message, why: str) {
+    r.by_topic.counts[tally_of(r, m.topic)].invalid += 1
+    if r.scoring { score_reject_bare(mut r.score, h, m.topic) }
+    if r.gating { gater_note(mut r.gater, h, m.topic, .Rejected) }
+    trace_reject(mut r, h, m, [], why)
+}
+
+pub fn Router.defer_ids(mut r: Router) { r.deferred_ids = true }
+
+/// Whether an ID stands for a message that has none yet.
+pub fn is_ticket(id: [u8]) -> bool { id.len() == TICKET_ZEROS + 8 && id[0..TICKET_ZEROS].all { b => b == 0 } }
+
+pub fn Router.resolve_id(mut r: Router, ticket: [u8], what: Named, now: u64) {
+    if !r.deferred_ids || !is_ticket(ticket) { return }
+    let .Some(p) = cache_take(mut r.pending, ticket.to_vec()) else { return }
+    r.clock = now
+    r.pending_bytes -= p.size
+    let t: u64 = joined_row(r, p.message.topic)
+    if row(r, p.from) == NONE || t == NONE { return }
+    r.topics[t].waiting = r.topics[t].waiting.saturating_sub(1)
+    match what {
+        .Id(id) => if !id.is_empty() && id.len() <= MAX_ID_BYTES && !is_ticket(id) { receive_id(mut r, p.from, t, id.clone(), p.message, now) }
+        .Bad => refuse(mut r, p.from, p.message, "validation failed")
+        .Nothing => {}
+    }
+    flush(mut r)
+}
+
+priv fn receive_id(mut r: Router, h: u64, t: u64, id: Vec<u8>, m: Message, now: u64) {
+    if cache_has(r.seen, id) {
+        if r.gating { gater_note(mut r.gater, h, m.topic, .Duplicate) }
+        trace_duplicate(mut r, h, m.topic, id)
+        r.by_topic.counts[tally_of(r, m.topic)].duplicates += 1
+        if r.scoring { score_duplicate(mut r.score, h, id, m.topic, now) }
+        if r.pending.map.index_of_slice_opt(id) is .Some(k) {
+            r.pending.map.with_value_mut(k) { p =>
+                if p.value.from != h && !p.value.others.contains(h) { p.value.others.push(h) }
+            }
+        }
+        return
+    }
+    if !r.deferred_ids && !check_message(mut r, h, t, m) { return }
+    let _ = cache_add(mut r.seen, id, (), now)
+    if r.scoring { score_validate(mut r.score, id, now) }
+    if r.gating { r.gater.validated += 1.0 }
+    if r.cfg.replay.is_some() && is_replay(mut r.authors, m, now) {
+        let _ = r.promises.remove(id)
+        return pass_over(mut r, h, id, m, now)
+    }
+    announce_idontwant(mut r, h, t, id, m)
+    let _ = r.promises.remove(id)
+    if !r.topics[t].rules.validate {
+        accept(mut r, h, id, m, [], now)
+        return
+    }
+    wait_for_verdict(mut r, h, t, id, m, now)
+}
+
+/// Drops a message without blame.
+priv fn pass_over(mut r: Router, h: u64, id: Vec<u8>, m: Message, now: u64) {
+    let _ = cache_add(mut r.ignored, id, (), now)
+    r.by_topic.counts[tally_of(r, m.topic)].ignored += 1
+    if r.scoring { score_reject(mut r.score, h, id, m.topic, .Ignored, now) }
+    if r.gating { gater_note(mut r.gater, h, m.topic, .Ignored) }
+    trace_reject(mut r, h, m, id, "validation ignored")
+}
+
+priv fn check_message(mut r: Router, h: u64, t: u64, m: Message) -> bool {
+    if (try m.check(r.topics[t].rules.policy)).err() is .Some(fault) {
+        if fault == .BadSignature { r.peers.rows[row(r, h)].forgeries += 1 }
+        // The ID is not marked as seen, so a forgery cannot shut out the real message, and a
+        // promise to deliver it stays open.
+        refuse(mut r, h, m, fault_reason(fault))
+        return false
+    }
+    true
+}
+
+priv fn wait_for_verdict(mut r: Router, h: u64, t: u64, id: Vec<u8>, m: Message, now: u64) {
+    let size: u64 = m.payload().len() + 512
+    let full: bool = r.pending.map.len() >= r.cfg.max_validating || r.topics[t].waiting >= r.topics[t].rules.max_validating
+    if full || r.pending_bytes + size > r.cfg.max_validating_bytes {
+        if r.gating { gater_throttled(mut r.gater, now) }
+        if r.deferred_ids && is_ticket(id) { return }
+        let _ = cache_add(mut r.ignored, id, (), now)
+        r.by_topic.counts[tally_of(r, m.topic)].ignored += 1
+        if r.scoring { score_reject(mut r.score, h, id, m.topic, .Ignored, now) }
+        trace_reject(mut r, h, m, id, "validation throttled")
+        return
+    }
+    r.pending_bytes += size
+    r.topics[t].waiting += 1
+    let _ = cache_add(mut r.pending, id, Pending { from: h, message: m.clone(), size, since: now }, now)
+    r.events.push_back(.Validate { peer: r.peers.rows[row(r, h)].id.clone(), id: id.clone(), message: m.clone() })
+}
+
+/// Tells mesh peers, and peers we asked for this message, not to send it. Done once the signature
+/// holds: a forged message must not talk our peers out of sending the real one.
+priv fn announce_idontwant(mut r: Router, from: u64, t: u64, id: Vec<u8>, m: Message) {
+    if m.payload().len() < r.topics[t].rules.idontwant_threshold { return }
+    let to: Vec<u64> = r.topics[t].mesh.clone()
+    if r.promises.get_view(id) is .Some(list) {
+        for p in list.view_of() { if !to.contains(p.peer) { to.push(p.peer) } }
+    }
+    for h in to {
+        let i: u64 = row(r, h)
+        if h == from || i == NONE || r.peers.rows[i].protocol < .V12 { continue }
+        // Such a peer sends us parts, not the message.
+        if asks_parts(r, t) && can_send_parts(r, i, m.topic) { continue }
+        r.peers.rows[i].out.idontwant.push(id.clone())
+    }
+}
+
+/// Answers a `Validate`. False when the message is not waiting, or no longer.
+pub fn Router.validated(mut r: Router, id: [u8], verdict: Verdict, now_ns: u64) -> bool {
+    if r.deferred_ids && is_ticket(id) { return false }
+    r.clock = now_ns
+    settle_waiting(mut r, id.to_vec(), verdict, now_ns)
+}
+
+priv fn settle_waiting(mut r: Router, key: Vec<u8>, verdict: Verdict, now: u64) -> bool {
+    let .Some(p) = cache_take(mut r.pending, key) else { return false }
+    r.pending_bytes -= p.size
+    let t: u64 = topic_row(r, p.message.topic)
+    if t != NONE { r.topics[t].waiting = r.topics[t].waiting.saturating_sub(1) }
+    match verdict {
+        .Accept => {
+            accept(mut r, p.from, key, p.message, p.others, now)
+            flush(mut r)
+        }
+        .Ignore => if !(r.deferred_ids && is_ticket(key)) { pass_over(mut r, p.from, key, p.message, now) }
+        .Reject => {
+            r.by_topic.counts[tally_of(r, p.message.topic)].rejected += 1
+            if r.scoring { score_reject(mut r.score, p.from, key, p.message.topic, .Failed, now) }
+            if r.gating { gater_note(mut r.gater, p.from, p.message.topic, .Rejected) }
+            trace_reject(mut r, p.from, p.message, key, "validation failed")
+        }
+    }
+    true
+}
+
+/// Delivers a message and passes it on: to the mesh, explicit peers and floodsub peers, but not to
+/// those who sent it or wrote it.
+priv fn accept(mut r: Router, from: u64, id: Vec<u8>, m: Message, others: Vec<u64>, now: u64) {
+    if r.scoring { score_deliver(mut r.score, from, id, m.topic, now) }
+    if r.gating { gater_note(mut r.gater, from, m.topic, .Delivered) }
+    trace_delivery(mut r, from, m.topic, id)
+    let wire: Vec<u8> = m.encode()
+    mcache_put(mut r.mcache, id, m.topic, wire)
+    let t: u64 = joined_row(r, m.topic)
+    let mesh: Vec<u64> = if t == NONE { [] } else { r.topics[t].mesh.clone() }
+    if t != NONE { r.by_topic.counts[r.topics[t].tally].delivered += 1 }
+    let parts: bool = sends_parts(r, t)
+    for i in 0..r.peers.rows.len() {
+        let h: u64 = r.peers.keys[i]
+        if h == from || others.contains(h) { continue }
+        if !mesh.contains(h) {
+            if !takes_topic(r, i, m.topic) { continue }
+            let flood: bool = r.peers.rows[i].protocol == .Floodsub && live_score(r, h) >= r.limits.publish
+            if !flood && !r.explicit.contains(h) { continue }
+        }
+        if m.author is .Some(a) && std.bytes.eq(a, r.peers.rows[i].id.view_bytes()) { continue }
+        if parts && wants_parts(r, i, m.topic) { continue }
+        let _ = send_message(mut r, i, id, wire)
+    }
+    if t == NONE || !r.topics[t].wanted { return }
+    let i: u64 = row(r, from)
+    let who: Option<p2p.peer.PeerId> = if i == NONE { name_of(r, from) } else { .Some(r.peers.rows[i].id.clone()) }
+    if who is .Some(peer) { r.events.push_back(.Message { peer: peer.clone(), id: id.clone(), message: m.clone() }) }
+}
+
+/// The ID behind a handle whose peer has gone.
+priv fn name_of(r: Router, h: u64) -> Option<p2p.peer.PeerId> {
+    for i in 0..r.names.len() {
+        if r.names.values_view()[i] == h { return (try p2p.peer.PeerId.from_bytes(r.names.keys_view()[i])).ok() }
+    }
+    .None
+}
+
+priv fn on_ihave(mut r: Router, h: u64, have: [IHave], now: u64) {
+    if live_score(r, h) < r.limits.gossip { return }
+    let i: u64 = row(r, h)
+    r.peers.rows[i].ihave_count += 1
+    if r.peers.rows[i].ihave_count > r.cfg.max_ihave_messages || r.peers.rows[i].asked >= r.cfg.max_ihave_length { return }
+    // The IDs, and which of `have` first named each
+    let want: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(r.sip)
+    for k in 0..have.len() {
+        if joined_row(r, have[k].topic) == NONE || !is_member(r, i, have[k].topic) { continue }
+        for id in have[k].ids {
+            if id.len() <= MAX_ID_BYTES && !cache_has(r.seen, id) && !want.contains(id) { want.insert(id.clone(), k) }
+        }
+    }
+    if want.is_empty() { return }
+    let ids: Vec<Vec<u8>> = want.keys()
+    shuffle(mut r.rng, mut ids)
+    ids.truncate(r.cfg.max_ihave_length - r.peers.rows[i].asked)
+    r.peers.rows[i].asked += ids.len()
+    // One random ID stands for the batch: if nobody delivers it in time, the peer pays by P7.
+    let expires: u64 = add_time(now, r.cfg.iwant_followup)
+    let list: Vec<Promise> = r.promises.get_cloned(ids[0]) ?? []
+    if !(list.any { p => p.peer == h }) {
+        let topic: str = have[want.get_cloned(ids[0]) ?? 0].topic.clone()
+        list.push(Promise { peer: h, topic, expires })
+        r.promises.insert(ids[0].clone(), list)
+    }
+    r.peers.rows[i].out.iwant.append_move(move ids)
+}
+
+priv fn on_iwant(mut r: Router, h: u64, ids: [Vec<u8>]) {
+    if live_score(r, h) < r.limits.gossip { return }
+    let i: u64 = row(r, h)
+    for id in ids {
+        let count: u64 = mcache_ask(mut r.mcache, id, h)
+        if count == 0 || count > r.cfg.gossip_retransmission { continue }
+        let .Some(m) = r.mcache.map.get_view(id) else { continue }
+        if !is_member(r, i, m.topic) { continue }
+        let bytes: u64 = r.peers.rows[i].iwant_bytes + m.wire.len()
+        if bytes > r.cfg.max_iwant_bytes { continue }
+        let wire: Vec<u8> = m.wire.clone()
+        if send_message(mut r, i, id, wire) { r.peers.rows[i].iwant_bytes = bytes }
+    }
+}
+
+priv fn on_graft(mut r: Router, h: u64, topics: [str], now: u64) {
+    let score: f64 = live_score(r, h)
+    let i: u64 = row(r, h)
+    let px: bool = r.cfg.do_px
+    let refused: Vec<u64> = []
+    for name in topics {
+        let t: u64 = joined_row(r, name)
+        // No answer for a topic we do not have, or such GRAFTs would make us send; and no peers
+        // to someone who guesses at topics.
+        if t == NONE {
+            px = false
+            continue
+        }
+        if r.topics[t].mesh.contains(h) || refused.contains(t) { continue }
+        if !has_topic(r, i, name) {
+            px = false
+            refused.push(t)
+            continue
+        }
+        if r.explicit.contains(h) {
+            px = false
+            refused.push(t)
+            continue
+        }
+        let until: u64 = r.topics[t].backoff.get_cloned(h) ?? 0
+        if now < until {
+            let early: bool = until - now > r.cfg.prune_backoff - std.num.min(r.cfg.prune_backoff, r.cfg.graft_flood_threshold)
+            score_penalty(mut r.score, h, if early { 2 } else { 1 })
+            px = false
+            refused.push(t)
+            continue
+        }
+        if score < 0.0 {
+            px = false
+            refused.push(t)
+            continue
+        }
+        if r.topics[t].mesh.len() >= r.topics[t].rules.mesh.d_high && !r.peers.rows[i].outbound {
+            refused.push(t)
+            continue
+        }
+        mesh_add(mut r, t, h, now)
+        tell_grafted(mut r, h, name, false)
+    }
+    for t in refused { send_prune(mut r, t, h, px, false, now) }
+}
+
+priv fn on_prune(mut r: Router, h: u64, prunes: [Prune], now: u64) {
+    let trusted: bool = live_score(r, h) >= r.limits.accept_px
+    let i: u64 = row(r, h)
+    for p in prunes {
+        let t: u64 = joined_row(r, p.topic)
+        if t == NONE { continue }
+        let asked: bool = (r.peers.rows[i].grafted.remove(p.topic) ?? 0) >= now
+        // It can only leave a mesh link that there is, or was a moment ago: we may have pruned it
+        // as it pruned us, and it may ask for a longer time than we did. Anyone else's PRUNE would
+        // only fill the list of backoffs.
+        let left: bool = mesh_remove(mut r, t, h)
+        if left { tell_pruned(mut r, h, p.topic, false) }
+        if !left && !asked && !r.topics[t].backoff.contains(h) { continue }
+        let time: u64 = match p.backoff {
+            .Some(s) => if s == 0 { r.cfg.prune_backoff } else { std.num.min(s, MAX_REMOTE_BACKOFF) * SECOND },
+            .None => r.cfg.prune_backoff,
+        }
+        add_backoff(mut r, t, h, time, now)
+        // Only an answer to our own GRAFT counts, as in Go. Otherwise any peer with a fair score
+        // could choose whom we dial, as often as it likes.
+        if trusted && asked && !p.peers.is_empty() { take_px(mut r, p.peers) }
+    }
+}
+
+/// Suggests connecting to offered peers. A record that is not that peer's own spoils its offer.
+priv fn take_px(mut r: Router, offered: [PeerInfo]) {
+    let order: Vec<u64> = []
+    for k in 0..offered.len() { order.push(k) }
+    for k in choose(mut r, move order, r.cfg.prune_peers) {
+        if r.offered >= r.cfg.max_offered_peers { return }
+        let .Some(peer) = (try p2p.peer.PeerId.from_bytes(offered[k].id)).ok() else { continue }
+        let h: u64 = handle(r, offered[k].id)
+        if std.bytes.eq(offered[k].id, r.me) || (h != NONE && row(r, h) != NONE) { continue }
+        let addrs: Vec<p2p.multi.Multiaddr> = []
+        if !offered[k].record.is_empty() {
+            let .Some(record) = (try p2p.peer.PeerRecord.open(offered[k].record)).ok() else { continue }
+            if record.peer != peer { continue }
+            addrs = record.addrs.clone()
+        }
+        r.offered += 1
+        r.events.push_back(.Connect { peer, addrs, record: offered[k].record.clone() })
+    }
+}
+
+priv fn on_idontwant(mut r: Router, h: u64, ids: [Vec<u8>], now: u64) {
+    let i: u64 = row(r, h)
+    for id in ids {
+        if r.peers.rows[i].idontwant_count >= r.cfg.max_idontwant_ids { return }
+        r.peers.rows[i].idontwant_count += 1
+        if id.len() <= MAX_ID_BYTES { let _ = cache_add(mut r.peers.rows[i].refused, id, (), now) }
+    }
+}
+
+/// How many entries each list has, and how many bytes the kept messages have, by name. For whoever watches
+/// memory.
+pub fn Router.counts(r: Router) -> Vec<(str, u64)> {
+    let (backoffs, refused): (u64, u64) = (0, 0)
+    let partials: u64 = 0
+    for t in r.topics {
+        backoffs += t.backoff.len()
+        partials += t.partial.offers.len()
+        for groups in t.partial.heard.rows { partials += groups.len() }
+    }
+    for p in r.peers.rows { refused += p.refused.order.len() }
+    [
+        ("gossip.names", r.names.len()), ("gossip.peers", r.peers.rows.len()), ("gossip.topics", r.topics.len()), ("gossip.backoffs", backoffs)
+        ("gossip.seen", r.seen.order.len() + r.ignored.order.len()), ("gossip.pending", r.pending.order.len()), ("gossip.refused", refused)
+        ("gossip.cached", r.mcache.map.len()), ("gossip.cache_bytes", r.mcache.bytes), ("gossip.promises", r.promises.len()), ("gossip.events", r.events.len())
+        ("gossip.partials", partials), ("gossip.scores", r.score.peers.rows.len()), ("gossip.score_ips", r.score.ips.len()), ("gossip.deliveries", r.score.deliveries.order.len())
+        ("gossip.sources", r.gater.sources.len()), ("gossip.gated", r.gater.dropped), ("gossip.authors", r.authors.young.len() + r.authors.old.len()), ("gossip.trace_bytes", r.trace.len()), ("gossip.trace_lost", r.trace_lost)
+    ]
+}

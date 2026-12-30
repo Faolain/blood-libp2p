@@ -1,0 +1,13 @@
+/// libp2p TLS 1.3 (`/tls/1.0.0`): mutual authentication with self-signed certificates that carry
+/// the libp2p Public Key Extension. Sans-I/O. `.Fs` is only passed on to Anomaly's `tls`, which
+/// declares it for its system trust store; nothing here loads one or opens a file.
+Package {
+    name: "p2p.tls"
+    version: "0.1.0"
+    test_caps: [.Clock]
+    caps: [.Fs]
+    deps: [
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

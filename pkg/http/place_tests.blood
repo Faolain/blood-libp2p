@@ -1,0 +1,32 @@
+namespace p2p.http
+
+priv const ID: str = "12D3KooWATZi2wFwQxQ14Z3q24TDNWKap6f8W5ryLE6Da4RMfsxy"
+
+priv fn told(uri: str) -> str { if Place.parse(uri) is .Some(p) { "${p.addr.to_text()} ${p.target}" } else { "" } }
+
+test "URIs as a server and a path" {
+    let all: Vec<(str, str)> = [
+        // From specs/http
+        ("multiaddr:/ip4/1.2.3.4/udp/54321/quic-v1", "/ip4/1.2.3.4/udp/54321/quic-v1 /")
+        ("multiaddr:/ip4/1.2.3.4/udp/54321/quic-v1/p2p/$ID/http-path/.well-known%2Flibp2p", "/ip4/1.2.3.4/udp/54321/quic-v1/p2p/$ID /.well-known/libp2p")
+        ("/p2p/$ID/http-path/a%20b%2Fc%3Fd%25", "/p2p/$ID /a%20b/c%3Fd%25")
+        ("https://x.test", "/dns/x.test/tcp/443/tls/http /"), ("https://x.test:8443/a/b?c=d#e", "/dns/x.test/tcp/8443/tls/http /a/b?c=d"), ("https://x.test?c", "/dns/x.test/tcp/443/tls/http /?c")
+        ("https://1.2.3.4/a", "/ip4/1.2.3.4/tcp/443/tls/http /a"), ("https://[2001:db8::1]:99/", "/ip6/2001:db8::1/tcp/99/tls/http /")
+    ]
+    for a in all { assert told(a.0) == a.1 }
+    let long: str = "https://x.test/"
+    while long.len() < 5000 { long.push("a") }
+    for b in ["", "http://x.test/", "https://", "https://:1/", "https://x.test:0/", "https://x.test:65536/", "https://x.test:1a/", "https://x.test:/", "https://[::1/", "https://x.test/a b", "multiaddr:", "multiaddr:/nothing", "ftp://x", long] { assert told(b).is_empty() }
+    let .Some(p) = Place.parse("/ip4/1.2.3.4/tcp/443/tls/http/p2p/$ID") else { assert false }
+    assert p.is_web() && p.peer() == .Some(p2p.peer.PeerId.parse(ID)?) && !Place.of_peer(p2p.peer.PeerId.parse(ID)?, "/x").is_web()
+}
+
+test "a location is seen from where the answer came" {
+    let p = Place { addr: p2p.multi.Multiaddr.parse("/p2p/$ID")?, target: "/a/b/c?d" }
+    // From RFC 3986, 5.4
+    let all: Vec<(str, str)> = [("g", "/a/b/g"), ("./g", "/a/b/g"), ("g/", "/a/b/g/"), ("/g", "/g"), ("?y", "/a/b/c?y"), ("g?y", "/a/b/g?y"), ("g?y/../x", "/a/b/g?y/../x"), ("g#s", "/a/b/g"), (".", "/a/b/"), ("..", "/a/"), ("../g", "/a/g"), ("../..", "/"), ("../../../g", "/g"), ("/./g", "/g"), ("/../g", "/g"), ("./../g", "/a/g"), ("g/./h", "/a/b/g/h")]
+    for a in all { assert (p.follow(a.0) is .Some(q)) && q.target == a.1 && q.addr == p.addr }
+    assert p.follow("https://x.test/y") is .Some(web) && web.is_web() && web.target == "/y"
+    assert p.follow("multiaddr:/p2p/$ID/http-path/z") is .Some(peer) && peer.target == "/z"
+    for b in ["", "//x.test/y", "http://x.test/y", "javascript:alert(1)", "/a b", "/a\r\nb"] { assert p.follow(b) is .None }
+}

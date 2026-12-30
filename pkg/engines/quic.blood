@@ -1,0 +1,578 @@
+/// The engines of [[p2p.quic]] and [[p2p.webrtc]] behind the service that [[p2p.swarm]] asks for. Both can
+/// share a socket: the first byte of a datagram tells whose it is. WebTransport runs over QUIC, in [[Hub]].
+namespace p2p.engines
+
+/// What does the work for one socket. `web` is empty until WebRTC is wanted. Connections of QUIC have even
+/// numbers outside, those of WebRTC odd ones.
+priv linear struct Engine {
+    id: u64
+    quic: p2p.quic.Endpoint
+    hub: Hub
+    /// Whether the hub has changed its certificate, and when to have it look again whether it's time
+    renewed: bool
+    look_at: u64
+    web: Vec<p2p.webrtc.Endpoint>
+    /// The hash of the certificate
+    hash: Vec<u8>
+    /// Whose turn it is to send
+    web_next: bool
+}
+
+/// How often to look whether a certificate has had its time. Clocks may jump, so this isn't computed.
+priv const LOOK_NS: u64 = 60_000_000_000
+
+/// No number is used twice.
+priv linear struct Engines { list: Vec<Engine>, next: u64 }
+
+priv fn free_all(move cell: std.sync.Mutex<Engines>) needs { p2p.quic.Native, p2p.webrtc.Native } {
+    let Engines { list, .. } = std.sync.Mutex.into_inner(move cell)
+    for e in move list { free_engine(move e) }
+}
+
+priv fn free_engine(move e: Engine) needs { p2p.quic.Native, p2p.webrtc.Native } {
+    let Engine { quic, web, .. } = move e
+    quic.destroy()
+    for w in move web { w.destroy() }
+}
+
+priv fn at(all: Engines, id: u64) -> Option<u64> {
+    for i in 0..all.list.len_linear() { if all.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The engine, if the connection is its WebRTC's, and the number there.
+priv fn web_at(all: Engines, id: u64, conn: u64) -> Option<(u64, u64)> {
+    let i: u64 = at(all, id)?
+    if conn & 1 == 1 && all.list[i].web.len_linear() > 0 { .Some((i, conn >> 1)) } else { .None }
+}
+
+/// The same for QUIC
+priv fn quic_at_no(all: Engines, id: u64, conn: u64) -> Option<(u64, u64)> {
+    let i: u64 = at(all, id)?
+    if conn & 1 == 0 { .Some((i, conn >> 1)) } else { .None }
+}
+
+/// The next datagrams of an engine. QUIC and WebRTC take turns, so that neither keeps the other waiting, and WebRTC gives
+/// one at a time.
+priv fn train_of(mut all: Engines, i: u64, mut out: std.bytes.Bytes, most: u64, room: u64, now: u64) -> Option<p2p.swarm.QuicTrain> needs { p2p.quic.Native, p2p.webrtc.Native } {
+    let both: bool = all.list[i].web.len_linear() > 0
+    for _ in 0..2 {
+        let web: bool = both && all.list[i].web_next
+        all.list[i].web_next = !web
+        if web {
+            if all.list[i].web[0].transmit(mut out) is .Some(path) { return .Some(p2p.swarm.QuicTrain { to: path.remote, len: out.len(), size: out.len() }) }
+        } else if all.list[i].quic.transmit_train(mut out, most, room, now) is .Some(t) {
+            return .Some(p2p.swarm.QuicTrain { to: t.path.remote, len: t.len, size: t.size })
+        }
+        if !both { break }
+    }
+    .None
+}
+
+/// The native code and the sockets of a node with every transport. `main` provides this and [[QuicEngines]] beside it.
+pub layer HostLibraries = { p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native }
+
+pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Native } {
+    let cell: std.sync.Mutex<Engines> = std.sync.Mutex.new(move Engines { list: Vec.new_linear(), next: 1 })
+    defer free_all(move cell)
+
+    fn start(key: p2p.peer.Keypair, limits: p2p.swarm.QuicLimits, seed: [u8; 32], now: u64, unix_s: u64) -> Option<u64> {
+        // A peer hears of more room once half the window has been read. So twice what may lie unread, and
+        // a full window for the rest.
+        let window: u64 = limits.conn_memory.saturating_mul(2).saturating_add(15_728_640)
+        let config = p2p.quic.Config {
+            connection_window: std.num.min(window, 1 << 60)
+            max_connection_window: std.num.min(window, 1 << 60)
+            max_inbound: limits.inbound
+            pending_per_host: limits.per_host
+            limit_loopback: limits.limit_loopback
+            max_streams: limits.streams
+            // With what `overfull` in the swarm lets through before, still well below `conn_memory`.
+            send_buffer: std.num.min(8_388_608, limits.conn_memory / 8)
+            send_memory: limits.send_memory
+            handshake_timeout_ns: limits.handshake_timeout_ns
+            datagrams: std.num.min(limits.datagrams, 1 << 32)
+        }
+        let rng = p2p.multi.Prng.new(seed)
+        match move (try p2p.quic.Endpoint.new(key, config, rng.next_seed(), now, unix_s)) {
+            .Ok(quic) => {
+                cell.with { mut all =>
+                    let id: u64 = all.next
+                    all.next += 1
+                    all.list.push(move Engine { id, quic: move quic, hub: Hub.new(key, rng.next_seed()), renewed: false, look_at: std.u64.MAX, web: Vec.new_linear(), hash: [], web_next: false })
+                    .Some(id)
+                }
+            }
+            .Err(_) => .None
+        }
+    }
+    fn counts(engine: u64) -> Vec<(str, u64)> {
+        cell.with { mut all =>
+            let out: Vec<(str, u64)> = []
+            if at(all, engine) is .Some(i) {
+                out = all.list[i].quic.counts()
+                for x in all.list[i].hub.counts() { out.push(x.clone()) }
+                if all.list[i].web.len_linear() > 0 { for x in all.list[i].web[0].counts() { out.push(x.clone()) } }
+            }
+            out
+        }
+    }
+    fn stats(engine: u64) -> p2p.swarm.QuicStats {
+        cell.with { mut all =>
+            let .Some(i) = at(all, engine) else { return p2p.swarm.QuicStats {} }
+            let t = all.list[i].quic.traffic()
+            p2p.swarm.QuicStats {
+                packets_sent: t.packets_sent, bytes_sent: t.bytes_sent, packets_received: t.packets_received, bytes_received: t.bytes_received
+                packets_lost: t.packets_lost, bytes_lost: t.bytes_lost, refused: t.refused, failed: t.failed, rtts: t.rtts.clone()
+            }
+        }
+    }
+    fn stop(engine: u64) {
+        cell.with { mut all =>
+            if at(all, engine) is .Some(i) {
+                match move (try all.list.swap_remove(i)) {
+                    .Ok(e) => free_engine(move e)
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    fn receive(engine: u64, data: [u8], size: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) {
+        cell.with { mut all =>
+            if at(all, engine) is .Some(i) {
+                for (web, from, to) in runs(all, i, data, size, local, remote) {
+                    if web { web_receive(mut all, i, data[from..to], size, local, remote, now) } else { all.list[i].quic.receive_train(data[from..to], size, p2p.quic.Path { local, remote }, now) }
+                }
+            }
+        }
+    }
+    fn transmit(engine: u64, mut out: std.bytes.Bytes, now: u64) -> Option<std.sys.SocketAddr> {
+        cell.with { mut all =>
+            let next: Option<p2p.swarm.QuicTrain> = if at(all, engine) is .Some(i) { train_of(mut all, i, mut out, 1, 0, now) } else { .None }
+            out.truncate(if next is .Some(t) { t.len } else { 0 })
+            if next is .Some(t) { .Some(t.to) } else { .None }
+        }
+    }
+    fn transmit_train(engine: u64, mut out: std.bytes.Bytes, most: u64, room: u64, now: u64) -> Option<p2p.swarm.QuicTrain> {
+        cell.with { mut all => if at(all, engine) is .Some(i) { train_of(mut all, i, mut out, most, room, now) } else { .None } }
+    }
+    fn lend_reads(engine: u64, buffers: Vec<std.bytes.Bytes>, parts: Vec<p2p.swarm.QuicPart>, local: std.sys.SocketAddr, now: u64) -> (Vec<p2p.swarm.QuicWork>, Vec<p2p.swarm.QuicPart>) {
+        cell.with { mut all => if at(all, engine) is .Some(i) { lend_reads(mut all, i, buffers, parts, local, now) } else { ([], []) } }
+    }
+    fn take_reads(engine: u64, move work: Vec<p2p.swarm.QuicWork>, rest: Vec<p2p.swarm.QuicPart>, buffers: Vec<std.bytes.Bytes>, local: std.sys.SocketAddr, now: u64) {
+        let jobs: Vec<p2p.quic.Job> = []
+        for w in move work { jobs.push(job_of(move w)) }
+        cell.with { mut all => if at(all, engine) is .Some(i) { all.list[i].quic.take_reads(jobs, [part_of(p, local) for p in rest], buffers, now) } }
+    }
+    fn lend_writes(engine: u64, count: u64, most: u64, room: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<p2p.swarm.QuicWork> {
+        cell.with { mut all =>
+            let .Some(i) = at(all, engine) else { return [] }
+            // WebRTC has its turn first.
+            if all.list[i].web.len_linear() > 0 && all.list[i].web_next { return [] }
+            all.list[i].web_next = true
+            let work: Vec<p2p.swarm.QuicWork> = []
+            for j in move all.list[i].quic.lend_writes(count, most, room, mut spare, now) { work.push(work_of(move j)) }
+            work
+        }
+    }
+    fn take_writes(engine: u64, move work: Vec<p2p.swarm.QuicWork>, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<p2p.swarm.QuicParcel> {
+        let out: Vec<p2p.swarm.QuicParcel> = []
+        cell.with { mut all =>
+            for w in move work {
+                let (sent, count): (bool, u64) = (w.sent, w.count)
+                let j: p2p.quic.Job = job_of(move w)
+                if at(all, engine) is .Some(i) { all.list[i].quic.take_write(mut j, now) }
+                let p2p.quic.Job { out: bytes, len, size, path, .. } = move j
+                if count > 0 && path is .Some(to) { out.push(p2p.swarm.QuicParcel { out: bytes, len, size, to: to.remote, sent: sent || len == 0, count }) } else { spare.push(bytes) }
+            }
+        }
+        out
+    }
+    fn deadline(engine: u64) -> u64 {
+        cell.with { mut all =>
+            let due: u64 = std.u64.MAX
+            if at(all, engine) is .Some(i) {
+                due = std.num.min(all.list[i].quic.deadline() ?? due, std.num.min(all.list[i].hub.deadline() ?? due, all.list[i].look_at))
+                if all.list[i].web.len_linear() > 0 { due = std.num.min(due, all.list[i].web[0].deadline() ?? due) }
+            }
+            due
+        }
+    }
+    fn tick(engine: u64, now: u64, unix_s: u64) {
+        cell.with { mut all =>
+            if at(all, engine) is .Some(i) {
+                all.list[i].quic.tick(now)
+                if all.list[i].look_at <= now { all.list[i].look_at = now.saturating_add(LOOK_NS) }
+                // If a new certificate can't be made, the old one goes on, and the next look tries again.
+                if (all.list[i].hub.tick(mut all.list[i].quic, now, unix_s) ?? false) { all.list[i].renewed = true }
+                if all.list[i].web.len_linear() > 0 { all.list[i].web[0].tick(now) }
+            }
+        }
+    }
+    fn poll(engine: u64, now: u64, unix_s: u64) -> Option<p2p.swarm.QuicEvent> {
+        cell.with { mut all =>
+            let found: Option<p2p.swarm.QuicEvent> = .None
+            if at(all, engine) is .Some(i) {
+                if all.list[i].renewed {
+                    all.list[i].renewed = false
+                    return .Some(.Renewed { hashes: all.list[i].hub.certhashes() })
+                }
+                while found is .None && all.list[i].hub.poll(mut all.list[i].quic, now, unix_s) is .Some(e) { found = hub_event_of(e) }
+                if all.list[i].web.len_linear() > 0 {
+                    while found is .None && all.list[i].web[0].poll() is .Some(e) { found = web_event_of(e) }
+                }
+            }
+            found
+        }
+    }
+    fn dial(engine: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, expect: Option<p2p.peer.PeerId>, now: u64) -> Option<u64> {
+        cell.with { mut all =>
+            if at(all, engine) is .Some(i) && (try all.list[i].quic.dial(p2p.quic.Path { local, remote }, expect, now)) is .Ok(conn) {
+                .Some(conn << 1)
+            } else { .None }
+        }
+    }
+    fn punch(engine: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) {
+        cell.with { mut all => if at(all, engine) is .Some(i) { all.list[i].quic.punch(p2p.quic.Path { local, remote }, now) } }
+    }
+    fn hang_up(engine: u64, conn: u64, now: u64) {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) { all.list[i].web[0].close(no, now) ?? () }
+            if quic_at_no(all, engine, conn) is .Some((i, no)) {
+                if all.list[i].hub.has(no) { all.list[i].hub.close(mut all.list[i].quic, no, now) } else { all.list[i].quic.close(no, 0, now) ?? () }
+            }
+        }
+    }
+    fn remote(engine: u64, conn: u64) -> Option<std.sys.SocketAddr> {
+        cell.with { mut all =>
+            let to: Option<std.sys.SocketAddr> = .None
+            if web_at(all, engine, conn) is .Some((i, no)) && all.list[i].web[0].path(no) is .Some(path) { to = .Some(path.remote) }
+            if quic_at_no(all, engine, conn) is .Some((i, no)) && all.list[i].quic.path(no) is .Some(path) { to = .Some(path.remote) }
+            to
+        }
+    }
+    fn held(engine: u64, conn: u64) -> u64 {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) {
+                all.list[i].web[0].held(no)
+            } else if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].quic.held(no) } else { 0 }
+        }
+    }
+    fn unsent(engine: u64, conn: u64) -> u64 {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) {
+                // It counts more: unread data, and the memory around each message.
+                all.list[i].web[0].held(no)
+            } else if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].quic.unsent(no) } else { 0 }
+        }
+    }
+    fn owed(engine: u64, conn: u64, but: Vec<u64>) -> u64 {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) { return all.list[i].web[0].owed(no, but) }
+            let .Some((i, no)) = quic_at_no(all, engine, conn) else { return 0 }
+            let left: u64 = all.list[i].quic.unsent(no)
+            for id in but {
+                if left == 0 { break }
+                left = left.saturating_sub(all.list[i].quic.stream_held(no, id))
+            }
+            left
+        }
+    }
+    fn stream_held(engine: u64, conn: u64, id: u64) -> u64 {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) {
+                all.list[i].web[0].stream_held(no, id)
+            } else if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].quic.stream_held(no, id) } else { 0 }
+        }
+    }
+    fn room(engine: u64, conn: u64) -> u64 {
+        cell.with { mut all =>
+            // WebRTC doesn't tell. `open` finds out.
+            if web_at(all, engine, conn) is .Some(_) { return 1 }
+            if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].quic.streams_left(no) ?? 0 } else { 0 }
+        }
+    }
+    fn open(engine: u64, conn: u64, now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) { return all.list[i].web[0].open(no, now) catch { e => fail web_error_of(e) } }
+            let .Some((i, no)) = quic_at_no(all, engine, conn) else { fail p2p.swarm.QuicError.Gone }
+            if all.list[i].hub.has(no) { return all.list[i].hub.open(mut all.list[i].quic, no) catch { e => fail error_of(e) } }
+            all.list[i].quic.open(no) catch { e => fail error_of(e) }
+        }
+    }
+    fn write(engine: u64, conn: u64, id: u64, data: [u8], now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) { return all.list[i].web[0].write(no, id, data, now) catch { e => fail web_error_of(e) } }
+            let .Some((i, no)) = quic_at_no(all, engine, conn) else { fail p2p.swarm.QuicError.Gone }
+            all.list[i].quic.write(no, id, data) catch { e => fail error_of(e) }
+        }
+    }
+    fn close_write(engine: u64, conn: u64, id: u64, now: u64) fails { p2p.swarm.QuicError } {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) { return all.list[i].web[0].close_write(no, id, now) catch { e => fail web_error_of(e) } }
+            let .Some((i, no)) = quic_at_no(all, engine, conn) else { fail p2p.swarm.QuicError.Gone }
+            all.list[i].quic.close_write(no, id) catch { e => fail error_of(e) }
+        }
+    }
+    fn read(engine: u64, conn: u64, id: u64, mut into: std.bytes.Bytes, max: u64, now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) { return all.list[i].web[0].read(no, id, mut into, max, now) catch { e => fail web_error_of(e) } }
+            let .Some((i, no)) = quic_at_no(all, engine, conn) else { fail p2p.swarm.QuicError.Gone }
+            all.list[i].quic.read(no, id, mut into, max) catch { e => fail error_of(e) }
+        }
+    }
+    fn reset(engine: u64, conn: u64, id: u64, now: u64) fails { p2p.swarm.QuicError } {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some((i, no)) { return all.list[i].web[0].reset(no, id, now) catch { e => fail web_error_of(e) } }
+            let .Some((i, no)) = quic_at_no(all, engine, conn) else { fail p2p.swarm.QuicError.Gone }
+            all.list[i].hub.reset(mut all.list[i].quic, no, id, 0) catch { e => fail error_of(e) }
+        }
+    }
+    fn send_datagram(engine: u64, conn: u64, data: [u8]) -> u64 fails { p2p.swarm.QuicError } {
+        cell.with { mut all =>
+            if web_at(all, engine, conn) is .Some(_) { fail p2p.swarm.QuicError.NoDatagrams }
+            let .Some((i, no)) = quic_at_no(all, engine, conn) else { fail p2p.swarm.QuicError.Gone }
+            all.list[i].hub.send_datagram(mut all.list[i].quic, no, data) catch { e => fail error_of(e) }
+        }
+    }
+    fn datagram_room(engine: u64, conn: u64) -> u64 {
+        cell.with { mut all => if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].hub.datagram_room(all.list[i].quic, no) } else { 0 } }
+    }
+    fn admit(engine: u64, inbound: u64) {
+        cell.with { mut all => if at(all, engine) is .Some(i) { all.list[i].quic.set_max_inbound(inbound) } }
+    }
+    fn web_certificate(unix_s: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let .Ok(c) = try p2p.webrtc.Certificate.generate(unix_s) else { return .None }
+        defer c.wipe()
+        .Some(c.to_der())
+    }
+    fn web(engine: u64, key: p2p.peer.Keypair, limits: p2p.swarm.QuicLimits, setup: p2p.swarm.WebSetup, seed: [u8; 32], now: u64) -> Option<Vec<u8>> {
+        cell.with { mut all =>
+            let .Some(i) = at(all, engine) else { return .None }
+            if all.list[i].web.len_linear() == 0 {
+                let c = p2p.webrtc.Certificate.from_der(setup.certificate, setup.key)
+                defer c.wipe()
+                let config = p2p.webrtc.Config {
+                    max_inbound: limits.inbound
+                    max_pending: setup.pending
+                    pending_per_host: limits.per_host
+                    limit_loopback: limits.limit_loopback
+                    max_streams: std.num.min(limits.streams, 8192)
+                    handshake_timeout_ns: std.num.min(limits.handshake_timeout_ns, 3_600_000_000_000)
+                    stall_timeout_ns: setup.stall_timeout_ns
+                    stun_servers: setup.stun_servers.clone()
+                    turn_servers: [p2p.ice.TurnServer { addr: t.addr, via: via_of(t.via), user: t.user.clone(), password: t.password.clone() } for t in setup.turn_servers]
+                    private_addrs: setup.private_addrs
+                    restarts: setup.restarts
+                }
+                match move (try p2p.webrtc.Endpoint.new(key, c, config, seed, now)) {
+                    .Ok(e) => {
+                        all.list[i].web.push(move e)
+                        all.list[i].hash = c.certhash()
+                    }
+                    .Err(_) => return .None
+                }
+            }
+            .Some(all.list[i].hash.clone())
+        }
+    }
+    fn kind(engine: u64, conn: u64) -> p2p.swarm.QuicKind {
+        cell.with { mut all =>
+            if conn & 1 == 1 { return .WebRtc }
+            if quic_at_no(all, engine, conn) is .Some((i, no)) && all.list[i].hub.has(no) { .WebTransport } else { .Quic }
+        }
+    }
+    fn is_closing(engine: u64) -> bool {
+        cell.with { mut all => if at(all, engine) is .Some(i) { all.list[i].hub.is_closing() } else { false } }
+    }
+    fn session_listen(engine: u64, secret: [u8; 32], unix_s: u64) -> Vec<Vec<u8>> {
+        cell.with { mut all =>
+            let .Some(i) = at(all, engine) else { return [] }
+            let begun: Option<()> = try all.list[i].hub.listen(mut all.list[i].quic, secret, unix_s)
+            if begun is .None { return [] }
+            all.list[i].look_at = 0
+            all.list[i].hub.certhashes()
+        }
+    }
+    fn session_dial(engine: u64, local: std.sys.SocketAddr, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, now: u64) -> Option<u64> {
+        cell.with { mut all =>
+            let .Some(i) = at(all, engine) else { return .None }
+            let .Some(target) = p2p.webtransport.dial_target(addr) else { return .None }
+            let .Ok(no) = try all.list[i].hub.dial(mut all.list[i].quic, local, target, expect, now) else { return .None }
+            .Some(no << 1)
+        }
+    }
+    fn web_dial(engine: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, hashes: Vec<Vec<u8>>, expect: Option<p2p.peer.PeerId>, now: u64) -> Option<u64> {
+        cell.with { mut all =>
+            let .Some((i, _)) = web_at(all, engine, 1) else { return .None }
+            let .Ok(no) = try all.list[i].web[0].dial(p2p.webrtc.Path { local, remote }, hashes, expect, now) else { return .None }
+            .Some(no << 1 | 1)
+        }
+    }
+    fn web_call(engine: u64, local: std.sys.SocketAddr, peer: p2p.peer.PeerId, here: Vec<p2p.swarm.WebPlace>, answering: bool, now: u64) -> Option<u64> {
+        cell.with { mut all =>
+            let .Some((i, _)) = web_at(all, engine, 1) else { return .None }
+            let bases: Vec<p2p.ice.Base> = [p2p.ice.Base { socket: local, addr: h.addr, outside: h.outside } for h in here]
+            let begun = if answering { try all.list[i].web[0].answer(peer, bases, now) } else { try all.list[i].web[0].call(peer, bases, now) }
+            let .Ok(no) = begun else { return .None }
+            .Some(no << 1 | 1)
+        }
+    }
+    fn web_restart(engine: u64, conn: u64, local: std.sys.SocketAddr, peer: p2p.peer.PeerId, here: Vec<p2p.swarm.WebPlace>, answering: bool, now: u64) -> bool {
+        cell.with { mut all =>
+            let .Some((i, no)) = web_at(all, engine, conn) else { return false }
+            let bases: Vec<p2p.ice.Base> = [p2p.ice.Base { socket: local, addr: h.addr, outside: h.outside } for h in here]
+            let begun = if answering { try all.list[i].web[0].take_restart(no, peer, bases, now) } else { try all.list[i].web[0].restart(no, bases, now) }
+            begun.is_ok()
+        }
+    }
+    fn web_names(engine: u64, conn: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        cell.with { mut all => if web_at(all, engine, conn) is .Some((i, no)) { all.list[i].web[0].names(no) } else { .None } }
+    }
+    fn signal(engine: u64, conn: u64, mut rx: std.bytes.Bytes, now: u64) {
+        cell.with { mut all => if web_at(all, engine, conn) is .Some((i, no)) { all.list[i].web[0].signal(no, mut rx, now) ?? () } }
+    }
+    fn signals(engine: u64, conn: u64, mut tx: std.bytes.Bytes) {
+        cell.with { mut all => if web_at(all, engine, conn) is .Some((i, no)) { all.list[i].web[0].signals(no, mut tx) } }
+    }
+    fn signal_ended(engine: u64, conn: u64, now: u64) {
+        cell.with { mut all => if web_at(all, engine, conn) is .Some((i, no)) { all.list[i].web[0].signal_ended(no, now) } }
+    }
+    fn turn_ask(engine: u64) -> Option<p2p.swarm.TurnAsk> {
+        cell.with { mut all =>
+            let .Some((i, _)) = web_at(all, engine, 1) else { return .None }
+            let .Some(ask) = all.list[i].web[0].poll_line() else { return .None }
+            .Some(match ask {
+                .Open { line, addr, name } => .Open { line, addr, name: name.clone() }
+                .Close { line } => .Close { line }
+            })
+        }
+    }
+    fn turn_receive(engine: u64, line: u64, mut rx: std.bytes.Bytes, now: u64) {
+        cell.with { mut all => if web_at(all, engine, 1) is .Some((i, _)) { all.list[i].web[0].line_receive(line, mut rx, now) } }
+    }
+    fn turn_transmit(engine: u64, line: u64, mut tx: std.bytes.Bytes, enough: u64) {
+        cell.with { mut all => if web_at(all, engine, 1) is .Some((i, _)) { all.list[i].web[0].line_transmit(line, mut tx, enough) } }
+    }
+    fn turn_lost(engine: u64, line: u64, now: u64) {
+        cell.with { mut all => if web_at(all, engine, 1) is .Some((i, _)) { all.list[i].web[0].line_lost(line, now) } }
+    }
+}
+
+priv fn via_of(v: p2p.swarm.TurnVia) -> p2p.ice.TurnVia {
+    match v {
+        .Udp => .Udp
+        .Tcp => .Tcp
+        .Tls(name) => .Tls(name.clone())
+    }
+}
+
+priv fn error_of(e: p2p.quic.Error) -> p2p.swarm.QuicError {
+    match e {
+        .WriteClosed => .WriteClosed
+        .TooManyStreams | .Full => .Full
+        .NoDatagrams => .NoDatagrams
+        .TooLarge => .TooLarge
+        _ => .Gone
+    }
+}
+
+priv fn web_error_of(e: p2p.webrtc.Error) -> p2p.swarm.QuicError {
+    match e {
+        .WriteClosed => .WriteClosed
+        .TooManyStreams => .Full
+        _ => .Gone
+    }
+}
+
+/// `.None` for what only a log would want.
+priv fn event_of(e: p2p.quic.Event) -> Option<p2p.swarm.QuicEvent> {
+    match e {
+        .Connected { conn, peer, inbound } => .Some(.Connected { conn: conn << 1, peer: peer.clone(), inbound })
+        .Closed { conn, reason } => .Some(.Closed { conn: conn << 1, fault: fault_of(reason) })
+        .Stream { conn, event } => .Some(.Stream { conn: conn << 1, event: stream_event_of(event) })
+        // The hub keeps the others for itself.
+        .InboundFailed { .. } | .WebConnected { .. } | .Datagrams { .. } | .DatagramLost { .. } => .None
+    }
+}
+
+priv fn stream_event_of(e: p2p.quic.StreamEvent) -> p2p.swarm.QuicStreamEvent {
+    match e {
+        .Opened(id) => .Opened(id)
+        .Readable(id) => .Readable(id)
+        .Writable(id) => .Writable(id)
+        .RemoteClosed(id) => .RemoteClosed(id)
+        .Reset { id, .. } => .Reset(id)
+        .Stopped { id, .. } => .Stopped(id)
+    }
+}
+
+priv fn hub_event_of(e: HubEvent) -> Option<p2p.swarm.QuicEvent> {
+    match e {
+        .Connected { conn, peer, inbound } => .Some(.Connected { conn: conn << 1, peer: peer.clone(), inbound })
+        .Stream { conn, event } => .Some(.Stream { conn: conn << 1, event: stream_event_of(event) })
+        .Closed { conn, reason, .. } => .Some(.Closed { conn: conn << 1, fault: hub_fault_of(reason) })
+        .Datagram { conn, bytes } => .Some(.Datagram { conn: conn << 1, bytes: bytes.clone() })
+        .DatagramLost { conn, id } => .Some(.DatagramLost { conn: conn << 1, id })
+        .Other { event } => event_of(event)
+    }
+}
+
+priv fn web_event_of(e: p2p.webrtc.Event) -> Option<p2p.swarm.QuicEvent> {
+    match e {
+        .Connected { conn, peer, inbound } => .Some(.Connected { conn: conn << 1 | 1, peer: peer.clone(), inbound })
+        .Closed { conn, reason } => .Some(.Closed { conn: conn << 1 | 1, fault: web_fault_of(reason) })
+        .Signal { conn } => .Some(.Signal { conn: conn << 1 | 1 })
+        .Quiet { conn } => .Some(.Quiet { conn: conn << 1 | 1 })
+        .Restarted { conn } => .Some(.Restarted { conn: conn << 1 | 1, ok: true })
+        .RestartFailed { conn } => .Some(.Restarted { conn: conn << 1 | 1, ok: false })
+        .InboundFailed { .. } => .None
+        .Stream { conn, event } => .Some(.Stream { conn: conn << 1 | 1, event: match event {
+            .Opened(id) => .Opened(id)
+            .Readable(id) => .Readable(id)
+            .Writable(id) => .Writable(id)
+            .RemoteClosed(id) => .RemoteClosed(id)
+            .Reset(id) => .Reset(id)
+            .Stopped(id) => .Stopped(id)
+        } })
+    }
+}
+
+priv fn fault_of(r: p2p.quic.Reason) -> p2p.swarm.QuicFault {
+    match r {
+        .Remote { app, code } => .Closed { app, code }
+        .Failed { code } => .Broken { code }
+        .Timeout => .Timeout
+        .Version => .Version
+        .Certificate { .. } => .Certificate
+        .PeerMismatch { .. } => .PeerMismatch
+        .CertHash => .Session(.Certificate)
+    }
+}
+
+priv fn hub_fault_of(r: HubReason) -> p2p.swarm.QuicFault {
+    match r {
+        // Browsers and go end a session like this too, without a word in it.
+        .Quic { reason: .Remote { app: true, .. } } | .Session { reason: .Remote { .. } } => .Closed { app: true, code: 0 }
+        .Quic { reason } => fault_of(reason)
+        .Session { reason: .Http { .. } } | .Session { reason: .Cut } | .NoRoom => .Session(.Protocol)
+        .Session { reason: .Unsupported } => .Session(.Refused(0))
+        .Session { reason: .Refused { status } } => .Session(.Refused(status))
+        .Session { reason: .Noise { error } } => .Session(if error is .PeerMismatch { .PeerMismatch } else { .Noise })
+        .Certificate { .. } => .Session(.Certificate)
+        .Late | .NoAnswer => .Session(.Timeout)
+    }
+}
+
+priv fn web_fault_of(r: p2p.webrtc.Reason) -> p2p.swarm.QuicFault {
+    match r {
+        .Remote => .Closed { app: true, code: 0 }
+        .Timeout => .Web(.Timeout)
+        .Dtls => .Web(.Dtls)
+        .Protocol => .Web(.Protocol)
+        .Certificate => .Web(.Certificate)
+        .Signaling => .Web(.Signaling)
+        .Busy => .Web(.Busy)
+        .Noise { error } => .Web(if error is .PeerMismatch { .PeerMismatch } else { .Noise })
+    }
+}

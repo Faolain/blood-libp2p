@@ -1,0 +1,272 @@
+/// What a dialer or listener asks of an address: its host, port, peer, relay and transport.
+namespace p2p.multi
+
+/// How an address is reached. Only complete, well-ordered addresses are classified.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    Tcp
+    /// `/tcp/N/ws`
+    Ws
+    /// `/tcp/N/wss`, `/tcp/N/tls/ws`, or either order of `tls` and `sni/NAME` before `ws`
+    Wss
+    /// `/tcp/N/http`, also behind `tls` and `sni`
+    Http
+    /// `/udp/N/quic`, the draft-29 version
+    QuicDraft
+    QuicV1
+    WebTransport
+    WebRtcDirect
+    /// `/p2p-circuit/webrtc`: WebRTC signalled over a relay
+    WebRtc
+    /// Any other address through a relay
+    Circuit
+    /// `/dnsaddr/NAME...`: look up its TXT records first
+    DnsAddr
+    Memory
+    Unix
+    Unknown
+}
+
+/// Which records turn a name into addresses.
+@derive(Copy, Eq, Show)
+pub enum DnsKind {
+    Any
+    V4
+    V6
+    /// TXT records holding whole multiaddrs
+    Addr
+}
+
+@derive(Eq)
+pub enum Host {
+    Ip(std.sys.IpAddr)
+    Name { kind: DnsKind, name: str }
+}
+
+/// The two sides of a `/p2p-circuit` address. Either can be empty.
+pub struct Circuit {
+    pub relay: Multiaddr
+    pub target: Multiaddr
+}
+
+/// The address with no components, for building on.
+pub fn Multiaddr.empty() -> Multiaddr { addr_of_valid([]) }
+
+pub fn Multiaddr.is_empty(a: Multiaddr) -> bool { a.view_bytes().is_empty() }
+
+pub fn Multiaddr.from_ip(ip: std.sys.IpAddr) -> Multiaddr {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match ip {
+        .V4(x) => {
+            put_uvarint(mut out, P_IP4)
+            out.push_bytes(x.octets())
+        }
+        .V6(x) => {
+            put_uvarint(mut out, P_IP6)
+            out.push_bytes(x.octets())
+        }
+    }
+    addr_of_valid(out)
+}
+
+/// `a/tcp/port`
+pub fn Multiaddr.with_tcp(a: Multiaddr, port: u16) -> Multiaddr { with_port(a, P_TCP, port) }
+
+/// `a/udp/port`
+pub fn Multiaddr.with_udp(a: Multiaddr, port: u16) -> Multiaddr { with_port(a, P_UDP, port) }
+
+/// `a/p2p/ID`, from the bytes of a peer ID.
+pub fn Multiaddr.with_peer(a: Multiaddr, peer_id: [u8]) -> Multiaddr fails { AddrError } {
+    a.with(P_P2P, peer_id)?
+}
+
+/// `a` and one more component. `value` is empty for a protocol without one.
+pub fn Multiaddr.with(a: Multiaddr, code: u64, value: [u8]) -> Multiaddr fails { AddrError } {
+    let tail: Multiaddr = Multiaddr.from_parts([Part { code, value: value.to_vec() }])?
+    a.encapsulate(tail)
+}
+
+/// `outer` followed by `inner`.
+pub fn Multiaddr.encapsulate(outer: Multiaddr, inner: Multiaddr) -> Multiaddr {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(outer.view_bytes())
+    out.push_bytes(inner.view_bytes())
+    addr_of_valid(out)
+}
+
+/// `a` up to the last place `inner` occurs in it as whole components; all of `a` when it doesn't.
+pub fn Multiaddr.decapsulate(a: Multiaddr, inner: Multiaddr) -> Multiaddr {
+    let whole: [u8] = a.view_bytes()
+    let want: [u8] = inner.view_bytes()
+    let cut: u64 = whole.len()
+    if want.is_empty() { return a.clone() }
+    for at in part_starts(whole) {
+        if want.len() <= whole.len() - at && std.bytes.eq(whole[at..at + want.len()], want) { cut = at }
+    }
+    addr_of_valid(whole[..cut])
+}
+
+/// `a` up to its last component with protocol `code`; all of `a` when there is none.
+pub fn Multiaddr.decapsulate_code(a: Multiaddr, code: u64) -> Multiaddr {
+    let whole: [u8] = a.view_bytes()
+    let cut: u64 = whole.len()
+    for at in part_starts(whole) {
+        if code_at(whole, at) == .Some(code) { cut = at }
+    }
+    addr_of_valid(whole[..cut])
+}
+
+pub fn Multiaddr.has(a: Multiaddr, code: u64) -> bool { a.value_of(code).is_some() }
+
+/// The value of the first component with protocol `code`.
+pub fn Multiaddr.value_of(a: Multiaddr, code: u64) -> Option<Vec<u8>> {
+    for p in a.parts() {
+        if p.code == code { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+/// The peer the address leads to: the ID in a final `/p2p` component. `.None` when the address
+/// ends in anything else, such as a relay's address that stops at `/p2p-circuit`.
+pub fn Multiaddr.peer_id_bytes(a: Multiaddr) -> Option<Vec<u8>> { a.split_peer().1 }
+
+/// The address without its final `/p2p` component, and that peer ID.
+pub fn Multiaddr.split_peer(a: Multiaddr) -> (Multiaddr, Option<Vec<u8>>) {
+    let parts: Vec<Part> = a.parts()
+    if parts.is_empty() || parts[parts.len() - 1].code != P_P2P { return (a.clone(), .None) }
+    (a.decapsulate_code(P_P2P), .Some(parts[parts.len() - 1].value.clone()))
+}
+
+/// The relay and the target around the last `/p2p-circuit`.
+pub fn Multiaddr.split_circuit(a: Multiaddr) -> Option<Circuit> {
+    if !a.has(P_CIRCUIT) { return .None }
+    let relay: Multiaddr = a.decapsulate_code(P_CIRCUIT)
+    let rest: u64 = relay.view_bytes().len() + uvarint_len(P_CIRCUIT)
+    let target: Multiaddr = addr_of_valid(a.view_bytes()[rest..])
+    .Some(Circuit { relay, target })
+}
+
+/// The IP address or name the address starts with, after any `/ip6zone`.
+pub fn Multiaddr.host(a: Multiaddr) -> Option<Host> {
+    let parts: Vec<Part> = a.parts()
+    let at: u64 = if parts.len() > 1 && parts[0].code == P_IP6ZONE { 1 } else { 0 }
+    let p: view Part = parts.get_view(at)?
+    match p.code {
+        P_IP4 => .Some(.Ip(.V4(ip4_of(p.value))))
+        P_IP6 => .Some(.Ip(.V6(ip6_of(p.value))))
+        P_DNS => .Some(.Name { kind: .Any, name: text_of_value(P_DNS, p.value) })
+        P_DNS4 => .Some(.Name { kind: .V4, name: text_of_value(P_DNS4, p.value) })
+        P_DNS6 => .Some(.Name { kind: .V6, name: text_of_value(P_DNS6, p.value) })
+        P_DNSADDR => .Some(.Name { kind: .Addr, name: text_of_value(P_DNSADDR, p.value) })
+        _ => .None
+    }
+}
+
+/// The IP address the address starts with.
+pub fn Multiaddr.ip(a: Multiaddr) -> Option<std.sys.IpAddr> {
+    if a.host() is .Some(.Ip(ip)) { .Some(ip) } else { .None }
+}
+
+/// The TCP or UDP port right after the host.
+pub fn Multiaddr.port(a: Multiaddr) -> Option<u16> {
+    let parts: Vec<Part> = a.parts()
+    let at: u64 = if parts.len() > 2 && parts[0].code == P_IP6ZONE { 2 } else { 1 }
+    let p: view Part = parts.get_view(at)?
+    if p.code != P_TCP && p.code != P_UDP { return .None }
+    .Some(number_of(p.value).to_u16())
+}
+
+/// `ip` and `port` together, without any IPv6 zone. `.None` for a name.
+pub fn Multiaddr.socket_addr(a: Multiaddr) -> Option<std.sys.SocketAddr> {
+    let ip: std.sys.IpAddr = a.ip()?
+    let port: u16 = a.port()?
+    .Some(std.sys.SocketAddr.from_ip(ip, port))
+}
+
+/// Classifies the whole address; a final `/p2p` makes no difference.
+pub fn Multiaddr.transport(a: Multiaddr) -> Transport {
+    if a.split_circuit() is .Some(c) {
+        let codes: Vec<u64> = dial_codes(c.target)
+        return if codes.len() == 1 && codes[0] == P_WEBRTC { .WebRtc } else { .Circuit }
+    }
+    let codes: Vec<u64> = dial_codes(a)
+    if codes.is_empty() { return .Unknown }
+    if codes[0] == P_MEMORY && codes.len() == 1 { return .Memory }
+    if codes[0] == P_UNIX && codes.len() == 1 { return .Unix }
+    if codes[0] == P_DNSADDR { return .DnsAddr }
+    let at: u64 = if codes[0] == P_IP6ZONE { 1 } else { 0 }
+    if at + 1 >= codes.len() || !is_host(codes[at]) || (at == 1 && codes[1] != P_IP6) { return .Unknown }
+    let rest: [u64] = codes.view_of()[at + 2..]
+    match codes[at + 1] {
+        P_TCP => over_tcp(rest)
+        P_UDP => over_udp(rest)
+        _ => .Unknown
+    }
+}
+
+priv fn over_tcp(rest: [u64]) -> Transport {
+    if rest.is_empty() { return .Tcp }
+    let tls: bool = false
+    let at: u64 = 0
+    while at < rest.len() && at < 2 && (rest[at] == P_TLS || rest[at] == P_SNI) {
+        tls = tls || rest[at] == P_TLS
+        at += 1
+    }
+    // `sni` means nothing without `tls`, and neither may repeat.
+    if at > 0 && !tls || at == 2 && rest[0] == rest[1] || at == rest.len() { return .Unknown }
+    let last: bool = at + 1 == rest.len()
+    match rest[at] {
+        P_WS if last => if tls { .Wss } else { .Ws }
+        P_WSS if last && at == 0 => .Wss
+        P_HTTP if last || (at + 2 == rest.len() && rest[at + 1] == P_HTTP_PATH) => .Http
+        P_HTTPS if last && at == 0 => .Http
+        _ => .Unknown
+    }
+}
+
+priv fn over_udp(rest: [u64]) -> Transport {
+    if rest.is_empty() { return .Unknown }
+    let at: u64 = 1
+    if rest[0] == P_WEBRTC_DIRECT {
+        return if only_certhashes(rest, 1) { .WebRtcDirect } else { .Unknown }
+    }
+    if rest[0] == P_QUIC && rest.len() == 1 { return .QuicDraft }
+    if rest[0] != P_QUIC_V1 { return .Unknown }
+    if rest.len() == 1 { return .QuicV1 }
+    if rest[at] == P_SNI { at += 1 }
+    if at < rest.len() && rest[at] == P_WEBTRANSPORT && only_certhashes(rest, at + 1) {
+        .WebTransport
+    } else {
+        .Unknown
+    }
+}
+
+priv fn only_certhashes(codes: [u64], from: u64) -> bool {
+    for i in from..codes.len() {
+        if codes[i] != P_CERTHASH { return false }
+    }
+    true
+}
+
+priv fn is_host(code: u64) -> bool {
+    match code {
+        P_IP4 | P_IP6 | P_DNS | P_DNS4 | P_DNS6 => true
+        _ => false
+    }
+}
+
+/// The protocol codes, without a final `/p2p`.
+priv fn dial_codes(a: Multiaddr) -> Vec<u64> {
+    let codes: Vec<u64> = []
+    for p in a.parts() { codes.push(p.code) }
+    if codes.len() > 0 && codes[codes.len() - 1] == P_P2P { codes.truncate(codes.len() - 1) }
+    codes
+}
+
+priv fn with_port(a: Multiaddr, code: u64, port: u16) -> Multiaddr {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(a.view_bytes())
+    put_uvarint(mut out, code)
+    out.push_u16_be(port)
+    addr_of_valid(out)
+}

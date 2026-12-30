@@ -1,0 +1,43 @@
+/// Dials the peer at the given address and measures the round trip three times.
+///
+///     blood run p2p.examples.ping.main -- /ip4/127.0.0.1/udp/4001/quic-v1/p2p/ID
+namespace p2p.examples.ping
+
+@derive(Show)
+pub struct Stop { why: str }
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Stop, std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    let .Some(address) = std.sys.Env.arg(0) else { fail Stop { why: "usage: ping ADDRESS" } }
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    // Without these, an address can't have a name in it.
+    let dns_servers = p2p.swarm.dns_servers_of(std.sys.Fs.read_text("/etc/resolv.conf") ?? "")
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key, dns_servers }, p2p.swarm.random_seed()?)?
+    n.dial(p2p.multi.Multiaddr.parse(address)?)?
+    let left: u64 = 3
+    while left > 0 {
+        let .Some(e) = n.poll(.Some(20_000_000_000))? else { fail Stop { why: "no answer" } }
+        match e {
+            .Connected(c) => n.ping(c.conn)?
+            .Pong { conn, rtt_ns } => {
+                std.sys.Stdio.write_out("${rtt_ns / 1000} us\n")?
+                left -= 1
+                if left > 0 { n.ping(conn)? }
+            }
+            .DialFailed { failures, .. } => fail Stop { why: "can't connect: ${[f.why for f in failures]}" }
+            .Disconnected { why, .. } => fail Stop { why: "the connection ended: $why" }
+            .PingFailed { why, .. } => fail Stop { why: "no pong: $why" }
+            _ => {}
+        }
+    }
+    n.stop(1_000_000_000)?
+}

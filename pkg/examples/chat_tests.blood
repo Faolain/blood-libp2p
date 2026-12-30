@@ -1,0 +1,7 @@
+/// Names and texts of the chat
+namespace p2p.examples.chat
+
+test "names are short, and a message can't steer the terminal" {
+    assert short(p2p.peer.PeerId.parse("12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5")?) == "SUKPH5"
+    assert harmless(b"a\x1b[2Jb\n") == "a [2Jb "
+}

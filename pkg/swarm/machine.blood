@@ -1,0 +1,164 @@
+/// One shape for the stream protocols of `p2p.proto`, so that a stream can drive any of them.
+namespace p2p.swarm
+
+/// A stream's buffers and what its protocol made of them.
+priv struct Io {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The peer has finished writing, and all of it is in `rx`.
+    ended: bool = false
+    told_ended: bool = false
+    next: p2p.proto.Next = .Open
+    deadline: u64 = std.u64.MAX
+}
+
+priv trait Machine {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64);
+    fn remote_closed(mut m: Self, now: u64);
+    fn expired(mut m: Self, now: u64) -> bool;
+    fn deadline(m: Self) -> u64;
+    fn next(m: Self) -> p2p.proto.Next;
+}
+
+impl Machine for p2p.proto.ping.Server {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.ping.Server.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.ping.Server.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.ping.Server.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.ping.Server.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.ping.Server.next(m) }
+}
+
+impl Machine for p2p.proto.ping.Client {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.ping.Client.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.ping.Client.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.ping.Client.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.ping.Client.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.ping.Client.next(m) }
+}
+
+impl Machine for p2p.proto.identify.Sender {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.identify.Sender.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.identify.Sender.remote_closed(mut m) }
+    /// Its deadline only covers sending what is in `tx`, which winding down the stream covers too.
+    fn expired(mut _m: Self, _now: u64) -> bool { false }
+    fn deadline(m: Self) -> u64 { p2p.proto.identify.Sender.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.identify.Sender.next(m) }
+}
+
+impl Machine for p2p.proto.identify.Receiver {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.identify.Receiver.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.identify.Receiver.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.identify.Receiver.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.identify.Receiver.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.identify.Receiver.next(m) }
+}
+
+impl Machine for p2p.proto.perf.Client {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.perf.Client.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, now: u64) { p2p.proto.perf.Client.remote_closed(mut m, now) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.perf.Client.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.perf.Client.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.perf.Client.next(m) }
+}
+
+impl Machine for p2p.proto.perf.Server {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.perf.Server.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, now: u64) { p2p.proto.perf.Server.remote_closed(mut m, now) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.perf.Server.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.perf.Server.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.perf.Server.next(m) }
+}
+
+impl Machine for p2p.proto.relay.Connect {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.relay.Connect.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.relay.Connect.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.relay.Connect.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.relay.Connect.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.relay.Connect.next(m) }
+}
+
+impl Machine for p2p.proto.relay.Accept {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.relay.Accept.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.relay.Accept.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.relay.Accept.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.relay.Accept.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.relay.Accept.next(m) }
+}
+
+impl Machine for p2p.proto.relay.Stop {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.relay.Stop.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.relay.Stop.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.relay.Stop.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.relay.Stop.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.relay.Stop.next(m) }
+}
+
+impl Machine for p2p.proto.dcutr.Initiator {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.dcutr.Initiator.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.dcutr.Initiator.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.dcutr.Initiator.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.dcutr.Initiator.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.dcutr.Initiator.next(m) }
+}
+
+impl Machine for p2p.proto.dcutr.Responder {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.dcutr.Responder.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.dcutr.Responder.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.dcutr.Responder.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.dcutr.Responder.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.dcutr.Responder.next(m) }
+}
+
+impl Machine for p2p.proto.autonat2.BackOut {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.autonat2.BackOut.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.autonat2.BackOut.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.autonat2.BackOut.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.autonat2.BackOut.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.autonat2.BackOut.next(m) }
+}
+
+impl Machine for p2p.proto.autonat1.Client {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.autonat1.Client.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.autonat1.Client.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.autonat1.Client.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.autonat1.Client.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.autonat1.Client.next(m) }
+}
+
+impl Machine for p2p.proto.fetch.Client {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.fetch.Client.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.fetch.Client.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.fetch.Client.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.fetch.Client.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.fetch.Client.next(m) }
+}
+
+impl Machine for p2p.proto.fetch.Server {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.fetch.Server.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.fetch.Server.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.fetch.Server.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.fetch.Server.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.fetch.Server.next(m) }
+}
+
+impl Machine for p2p.proto.rendezvous.Client {
+    fn receive(mut m: Self, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now: u64) { p2p.proto.rendezvous.Client.receive(mut m, mut rx, mut tx, now) }
+    fn remote_closed(mut m: Self, _now: u64) { p2p.proto.rendezvous.Client.remote_closed(mut m) }
+    fn expired(mut m: Self, now: u64) -> bool { p2p.proto.rendezvous.Client.expired(mut m, now) }
+    fn deadline(m: Self) -> u64 { p2p.proto.rendezvous.Client.deadline(m) }
+    fn next(m: Self) -> p2p.proto.Next { p2p.proto.rendezvous.Client.next(m) }
+}
+
+/// Lets a protocol take what has arrived and look at the clock.
+priv fn run_machine<M: Machine>(mut m: M, mut io: Io, now: u64) {
+    Machine.receive(mut m, mut io.rx, mut io.tx, now)
+    if io.ended && !io.told_ended {
+        io.told_ended = true
+        Machine.remote_closed(mut m, now)
+        // Some answer only once the other side has finished.
+        Machine.receive(mut m, mut io.rx, mut io.tx, now)
+    }
+    if now >= Machine.deadline(m) { Machine.expired(mut m, now) }
+    io.next = Machine.next(m)
+    io.deadline = Machine.deadline(m)
+}

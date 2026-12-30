@@ -1,0 +1,89 @@
+namespace p2p.noise
+
+priv fn payload_error(src: [u8]) -> Option<Error> {
+    match try Payload.from_bytes(src) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "payload bytes are what the schema says" {
+    // Worked out by hand from the schema in specs/noise/README.md.
+    let p = Payload { identity_key: [1, 2], identity_sig: [3], certhashes: [[9]], muxers: ["/a", "/b"] }
+    let bytes = p.to_bytes()
+    assert std.enc.hex_str(bytes) == "0a020102120103220b0a010912022f6112022f62"
+    let back = Payload.from_bytes(bytes)?
+    assert back.identity_key == p.identity_key && back.identity_sig == p.identity_sig
+    assert back.certhashes == p.certhashes && back.muxers == p.muxers
+}
+
+test "the credit for WebRTC streams is an experimental extension" {
+    let p = Payload { identity_key: [1], identity_sig: [2], certhashes: [], muxers: [], credit: .Some(262_144) }
+    // Extension 45325 as a varint: (45325 << 3) = e8 90 16, then 262144 = 80 80 10.
+    assert std.enc.hex_str(p.to_bytes()) == "0a01011201022206e89016808010"
+    assert Payload.from_bytes(p.to_bytes())?.credit == .Some(262_144)
+    // Of another type it is somebody else's.
+    assert Payload.from_bytes(hex("0a01011201022204ea901600"))?.credit is .None
+}
+
+test "an empty extension list isn't sent" {
+    let p = Payload { identity_key: [1], identity_sig: [2], certhashes: [], muxers: [] }
+    assert std.enc.hex_str(p.to_bytes()) == "0a0101120102"
+}
+
+test "unknown fields are skipped, the last single field wins and extensions merge" {
+    // key=01, field 3 (bytes), field 5 varint 300, field 6 fixed64, field 7 fixed32, key=02,
+    // extensions {muxers "/a", field 1025 varint}, extensions {muxers "/b"}.
+    let p = Payload.from_bytes(hex("0a01011a01ff28ac023100000000000000003d000000000a0102220712022f61884001220412022f62"))?
+    assert p.identity_key == [2]
+    assert p.muxers == ["/a", "/b"]
+    // A tag spelled in more bytes than it needs is still protobuf.
+    assert Payload.from_bytes(hex("8a000105"))?.identity_key == [5]
+}
+
+test "malformed payloads are errors" {
+    let bad: Vec<str> = [
+        "0a",                         // no length
+        "0a05",                       // length past the end
+        "0affffffffffffffffff01",     // length of 2^64 - 1
+        "0affffffffffffffffff02",     // varint over 64 bits
+        "80808080808080808080808001", // varint over ten bytes
+        "0801",                       // identity_key as a varint
+        "0201",                       // field number 0
+        "0b",                         // group
+        "0f",                         // wire type 7
+        "310000",                     // fixed64 cut short
+        "2203120201",                 // muxer cut short inside extensions
+        "220312017f0a",               // a good extension, then a cut field
+        "22031201ff",                 // muxer that isn't UTF-8
+    ]
+    for text in bad {
+        assert payload_error(hex(text)) == .Some(Error.BadPayload)
+    }
+}
+
+test "an overlong list is dropped whole" {
+    // go-libp2p p2p/security/noise/transport.go, `maxProtoNum`.
+    let p = Payload { identity_key: [], identity_sig: [], certhashes: [], muxers: [] }
+    for _i in 0..100 { p.muxers.push("/m") }
+    assert Payload.from_bytes(p.to_bytes())?.muxers.len() == 100
+    p.muxers.push("/m")
+    p.certhashes.push([1])
+    let back = Payload.from_bytes(p.to_bytes())?
+    assert back.muxers.is_empty() && back.certhashes.len() == 1
+}
+
+test "no byte string traps the decoder" {
+    let good = Payload { identity_key: [1, 2, 3], identity_sig: [4, 5], certhashes: [[6, 7]], muxers: ["/yamux/1.0.0"] }.to_bytes()
+    let seen: u64 = 0
+    for i in 0..good.len() {
+        for b in 0..256 {
+            let bytes = good.clone()
+            bytes[i] = b.to_u8()
+            let _ = try Payload.from_bytes(bytes)
+            seen += 1
+        }
+        let _ = try Payload.from_bytes(good.view_of()[0..i])
+    }
+    assert seen == good.len() * 256
+}

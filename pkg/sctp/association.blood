@@ -1,0 +1,673 @@
+/// The association (RFC 9260): setting up, packets in and out, reports, timers and the end.
+/// `channels.blood` has the data channels on top.
+///
+/// The loop: after any call, take [[Association.poll_transmit]] until `.None` and
+/// [[Association.poll]] until `.None`. Then sleep until [[Association.deadline]] and call
+/// [[Association.tick]], or until a packet comes and call [[Association.receive]].
+namespace p2p.sctp
+
+/// Limits. All of them bound what a peer can make us keep.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// The largest packet to send. 1163 with a DTLS record around it makes a 1200-byte datagram.
+    pub mtu: u64 = 1163
+    /// Data received and not released yet, plus 96 bytes for each message or fragment.
+    pub window: u64 = 1_048_576
+    /// What is really taken until [[Association.widen]], if that is less: for as long as the peer is a stranger.
+    pub first_window: u64 = 1_048_576
+    /// The longest message to take. A peer that sends more is cut off.
+    pub longest: u64 = 65_536
+    /// Channels the peer may have open. More are closed at once.
+    pub max_inbound: u64 = 256
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A limit in [[Config]] is out of range.
+    BadConfig
+    /// The association isn't up, or is over.
+    NotOpen
+    NoChannel
+    /// SCTP can't carry an empty message.
+    Empty
+    /// No stream number is free, or the peer allows no more.
+    TooManyChannels
+}
+
+/// Why the association ended.
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// The peer closed it, in either of SCTP's two ways.
+    Remote
+    /// The peer stopped answering.
+    Timeout
+    /// The peer broke the protocol, or sent a message over [[Config]]`.longest`.
+    Violation
+}
+
+/// Channels are named by numbers of ours that are never used twice, unlike the 16-bit stream numbers.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The association is up. Channels can be opened.
+    Up
+    /// The peer opened a channel.
+    Opened(u64)
+    /// A message waits on a channel that had none. [[Association.recv]] until `.None`.
+    Readable(u64)
+    /// The peer closed the channel. What has arrived can still be read; then [[Association.close]] it.
+    Closed(u64)
+    /// The association is over, with all its channels. Not reported after [[Association.abort]].
+    Ended(End)
+}
+
+@derive(Copy, Eq)
+priv enum Phase { New, Waiting, Echoed, Open, Ended }
+
+/// What the peer told us in its INIT or INIT ACK.
+@derive(Copy, Eq)
+priv struct Greeting {
+    tag: u32
+    room: u32
+    /// How many streams it takes.
+    streams: u16
+    first: u32
+}
+
+pub struct Association {
+    priv cfg: Config
+    priv phase: Phase
+    /// We are the DTLS client, whose channels have the even numbers.
+    priv client: bool
+    /// The peer shuts down, and waits for what we still have to deliver.
+    priv leaving: bool
+    /// Signs cookies.
+    priv secret: [u8; 32]
+    priv tag: u32
+    priv first: u32
+    priv peer: Greeting
+    priv inbound: Inbound
+    priv out: Outbound
+    priv table: Table
+    priv events: std.VecDeque<Event>
+    priv wire: std.VecDeque<Vec<u8>>
+    /// Finished chunks for the next packets.
+    priv control: std.VecDeque<std.bytes.Bytes>
+    /// The latest time heard: it never runs backwards in here.
+    priv clock: u64
+    /// The INIT or COOKIE ECHO to repeat.
+    priv opening: std.bytes.Bytes
+    priv setup_at: u64
+    priv setup_wait: u64
+    /// Things repeated since the peer last confirmed anything.
+    priv errors: u32
+    /// Packets with data since the last report.
+    priv unreported: u64
+    priv report_now: bool
+    priv report_at: u64
+    /// The window in the last report.
+    priv told_room: u64
+    /// How often still to say that there is room again, since a report may be lost.
+    priv room_repeats: u32
+    /// What the peer last sent back of a [[Association.question]].
+    priv echo: Option<u64>
+}
+
+priv const NEVER: u64 = std.u64.MAX
+/// Later than this, times would no longer add up.
+priv const CLOCK_MAX: u64 = 1 << 62
+/// RFC 9260 allows 500 ms and recommends 200.
+priv const REPORT_DELAY: u64 = 100_000_000
+priv const ROOM_REPEATS: u32 = 5
+priv const SETUP_TRIES: u32 = 8
+priv const TRIES: u32 = 10
+/// Finished chunks to keep. Everything in here is an answer the peer asks for again if it is lost.
+priv const CONTROL_MAX: u64 = 16
+/// The most a report takes of a packet: a hundred gaps or so.
+priv const REPORT_ROOM: u64 = 480
+priv const COOKIE_BODY: u64 = 20
+priv const COOKIE_LEN: u64 = 52
+/// Causes of an ABORT (RFC 9260 §3.3.10): an invalid mandatory parameter, a user's wish, a broken rule
+priv const CAUSE_PARAMETER: u8 = 7
+priv const CAUSE_USER: u8 = 12
+priv const CAUSE_VIOLATION: u8 = 13
+
+/// `seed` is 32 fresh random bytes.
+pub fn Association.new(config: Config, seed: [u8; 32]) -> Association fails { Error } {
+    // The least a report of `REPORT_ROOM` fits.
+    if config.mtu < 512 || config.mtu > 65_000 || config.window < 4096 || config.window > 1 << 30 { fail .BadConfig }
+    if config.first_window < 4096 { fail .BadConfig }
+    if config.longest == 0 || config.longest > 1 << 30 || config.max_inbound > 16_384 { fail .BadConfig }
+    let mtu = config.mtu / 4 * 4
+    let rng = draw_numbers(seed)
+    let first = std.bytes.load_u32_be(rng, 4)
+    let hash_key: [u8; 16] = [0; 16]
+    for i in 0..16 { hash_key[i] = rng[8 + i] }
+    Association {
+        cfg: config, phase: .New, client: false, leaving: false, secret: seed, first
+        tag: std.num.max(std.bytes.load_u32_be(rng, 0), 1)
+        peer: Greeting { tag: 0, room: 0, streams: 0, first: 0 }
+        inbound: inbound_new(0, std.num.min(config.first_window, config.window), config.longest)
+        out: outbound_new(first, mtu)
+        table: table_new(hash_key, first)
+        events: std.VecDeque.new(), wire: std.VecDeque.new(), control: std.VecDeque.new()
+        clock: 0, opening: std.bytes.Bytes.new(), setup_at: NEVER, setup_wait: RTO_FIRST, errors: 0
+        unreported: 0, report_now: false, report_at: NEVER, told_room: config.window, room_repeats: 0, echo: .None
+    }
+}
+
+/// The random numbers of an association, kept apart from what signs its cookies.
+priv fn draw_numbers(seed: [u8; 32]) -> [u8; 32] { std.crypto.hmac_sha256(seed, b"p2p.sctp numbers") }
+
+/// Starts the association. Both sides do it at once, as WebRTC has it. `client` says whether we are the DTLS
+/// client, which decides whose the stream numbers are (RFC 8832 §6).
+pub fn Association.connect(mut a: Association, client: bool, now: u64) {
+    a.client = client
+    if a.phase != Phase.New { return }
+    let t = clock(mut a, now)
+    a.phase = .Waiting
+    push_chunk(mut a.opening, INIT, 0, greeting_body(a))
+    a.setup_at = t + a.setup_wait
+    send_init(mut a)
+}
+
+pub fn Association.is_up(a: Association) -> bool { a.phase == Phase.Open }
+
+pub fn Association.is_over(a: Association) -> bool { a.phase == Phase.Ended }
+
+/// The next packet for the peer, to go into a DTLS record of its own.
+pub fn Association.poll_transmit(mut a: Association) -> Option<Vec<u8>> { a.wire.pop_front() }
+
+pub fn Association.poll(mut a: Association) -> Option<Event> { a.events.pop_front() }
+
+/// When to call [[Association.tick]]; `u64.MAX` for never.
+pub fn Association.deadline(a: Association) -> u64 {
+    if a.phase == Phase.New || a.phase == Phase.Ended { return NEVER }
+    let at = if a.table.stuck.front() is .Some(s) { s.at } else { NEVER }
+    std.num.min(at, std.num.min(std.num.min(a.setup_at, a.report_at), std.num.min(a.table.ask_at, std.num.min(a.out.resend_at, a.out.tail_at))))
+}
+
+/// Ends the association at once and tells the peer.
+pub fn Association.abort(mut a: Association) {
+    if a.phase == Phase.Ended { return }
+    send_abort(mut a, CAUSE_USER)
+    finish(mut a)
+}
+
+/// Takes up to `window` bytes from now on, and tells the peer.
+pub fn Association.widen(mut a: Association, window: u64, now: u64) requires window <= 1 << 30 {
+    let _ = clock(mut a, now)
+    if a.inbound.window >= window { return }
+    a.inbound.window = window
+    a.report_now = a.phase == Phase.Open
+    flush(mut a)
+}
+
+/// Bytes sent on all channels and not confirmed yet, with 128 more for each message or fragment. A
+/// sender has to look at this: [[Association.send]] takes everything.
+pub fn Association.held(a: Association) -> u64 { outbound_held(a.out) }
+
+/// Bytes sent on all channels and not confirmed yet, and nothing else.
+pub fn Association.unconfirmed(a: Association) -> u64 { if a.phase == Phase.Ended { 0 } else { a.out.buffered } }
+
+// ---- setting up ----
+
+priv fn clock(mut a: Association, now: u64) -> u64 {
+    a.clock = std.num.max(a.clock, std.num.min(now, CLOCK_MAX))
+    a.clock
+}
+
+/// The body INIT and INIT ACK share (RFC 9260 §3.3.2). The only extension is stream resets.
+priv fn greeting_body(a: Association) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_u32_be(a.tag)
+    b.push_u32_be(a.cfg.window.to_u32())
+    b.push_u16_be(65_535)
+    b.push_u16_be(65_535)
+    b.push_u32_be(a.first)
+    push_param(mut b, PARAM_EXTENSIONS, [RECONFIG])
+    b
+}
+
+/// An INIT or INIT ACK.
+@derive(Copy)
+priv enum Greeted {
+    /// With the place of its cookie, if it has one
+    Good { greeting: Greeting, from: u64, to: u64 }
+    /// We can't talk to this peer, and the cause goes into an ABORT under its tag.
+    Refused { tag: u32, cause: u8 }
+    /// It isn't even that.
+    Void
+}
+
+/// Reads an INIT or INIT ACK (RFC 9260 §3.3.2). A peer has to take data and streams, and be able to reset
+/// streams, which data channels need (RFC 8831 §6.2).
+priv fn read_greeting(b: [u8]) -> Greeted {
+    if b.len() < 16 { return .Void }
+    let g = Greeting {
+        tag: std.bytes.load_u32_be(b, 0), room: std.bytes.load_u32_be(b, 4)
+        streams: std.bytes.load_u16_be(b, 10), first: std.bytes.load_u32_be(b, 12)
+    }
+    if g.tag == 0 { return .Void }
+    if g.room < 1500 || g.streams == 0 || std.bytes.load_u16_be(b, 8) == 0 { return .Refused { tag: g.tag, cause: CAUSE_PARAMETER } }
+    let from: u64 = 0
+    let to: u64 = 0
+    let resets = false
+    let at: u64 = 16
+    while param_at(b, at) is .Some(p) {
+        if p.kind == PARAM_COOKIE {
+            from = p.from
+            to = p.to
+        }
+        if p.kind == PARAM_EXTENSIONS {
+            for x in b[p.from..p.to] { if x == RECONFIG { resets = true } }
+        }
+        at = p.next
+    }
+    if !resets { return .Refused { tag: g.tag, cause: CAUSE_USER } }
+    .Good { greeting: g, from, to }
+}
+
+/// Turns down a peer that isn't ours yet, so that it needn't wait for an answer (RFC 9260 §5.1).
+priv fn turn_down(mut a: Association, tag: u32, cause: u8) {
+    let p = start_packet(tag)
+    push_chunk(mut p, ABORT, 0, [0, cause, 0, 4])
+    a.wire.push_back(finish_packet(move p))
+}
+
+priv fn send_init(mut a: Association) {
+    let p = start_packet(0)
+    p.push_bytes(a.opening)
+    a.wire.push_back(finish_packet(move p))
+}
+
+priv fn sign_cookie(a: Association, b: [u8]) -> [u8; 32] {
+    let h = std.crypto.HmacSha256.new(a.secret)
+    h.update(b"p2p.sctp cookie")
+    h.update(b)
+    let mac: [u8; 32] = [0; 32]
+    h.finish_into_wipe(mut mac)
+    mac
+}
+
+/// Nothing is remembered about an INIT: all of it goes into the signed cookie. The cookie has no date,
+/// because it can't outlive this association, which can't outlive the DTLS connection.
+priv fn on_init(mut a: Association, b: [u8]) {
+    // A peer that starts over on a live association isn't supported: over DTLS it shakes hands anew.
+    if a.phase == Phase.Open && (b.len() < 4 || std.bytes.load_u32_be(b, 0) != a.peer.tag) { return }
+    let g = match read_greeting(b) {
+        .Good { greeting, .. } => greeting
+        // What we have stays as it is.
+        .Refused { tag, cause } => { return turn_down(mut a, tag, cause) }
+        .Void => { return }
+    }
+    let cookie = std.bytes.Bytes.with_capacity(COOKIE_LEN)
+    cookie.push_u32_be(g.tag)
+    cookie.push_u32_be(g.room)
+    cookie.push_u32_be(g.first)
+    cookie.push_u32_be(g.streams.to_u32())
+    cookie.push_u32_be(a.tag)
+    let mac = sign_cookie(a, cookie)
+    cookie.push_bytes(mac)
+    let body = greeting_body(a)
+    push_param(mut body, PARAM_COOKIE, cookie)
+    let p = start_packet(g.tag)
+    push_chunk(mut p, INIT_ACK, 0, body)
+    a.wire.push_back(finish_packet(move p))
+}
+
+priv fn on_init_ack(mut a: Association, b: [u8]) {
+    if a.phase != Phase.Waiting { return }
+    let (g, from, to): (Greeting, u64, u64) = match read_greeting(b) {
+        .Good { greeting, from, to } => (greeting, from, to)
+        .Refused { tag, cause } => {
+            turn_down(mut a, tag, cause)
+            return end(mut a, .Violation)
+        }
+        .Void => { return }
+    }
+    if to == from || padded(to - from) + HEAD + CHUNK_HEAD > a.out.mtu { return }
+    meet(mut a, g)
+    a.phase = .Echoed
+    a.opening = std.bytes.Bytes.new()
+    push_chunk(mut a.opening, COOKIE_ECHO, 0, b[from..to])
+    a.control.push_front(a.opening.clone())
+    a.errors = 0
+    a.setup_wait = RTO_FIRST
+    a.setup_at = a.clock + a.setup_wait
+}
+
+priv fn meet(mut a: Association, g: Greeting) {
+    a.peer = g
+    a.inbound = inbound_new(g.first, a.inbound.window, a.cfg.longest)
+    a.table.peer_seq = g.first
+    a.out.peer_room = g.room.to_u64()
+}
+
+/// False if the cookie isn't ours; then what comes after it doesn't count either.
+priv fn on_cookie(mut a: Association, b: [u8]) -> bool {
+    if b.len() != COOKIE_LEN || !std.crypto.ct_eq(sign_cookie(a, b[..COOKIE_BODY]), b[COOKIE_BODY..]) { return false }
+    let g = Greeting {
+        tag: std.bytes.load_u32_be(b, 0), room: std.bytes.load_u32_be(b, 4)
+        first: std.bytes.load_u32_be(b, 8), streams: std.bytes.load_u32_be(b, 12).to_u16()
+    }
+    if a.phase == Phase.Open {
+        // Our COOKIE ACK was lost.
+        if g.tag != a.peer.tag { return false }
+        answer(mut a, COOKIE_ACK, 0, b"")
+        return true
+    }
+    if a.phase != Phase.Echoed || g != a.peer { meet(mut a, g) }
+    // A COOKIE ECHO of ours that still waits has become pointless.
+    a.control.clear()
+    answer(mut a, COOKIE_ACK, 0, b"")
+    come_up(mut a)
+    true
+}
+
+priv fn come_up(mut a: Association) {
+    a.phase = .Open
+    a.setup_at = NEVER
+    a.opening = std.bytes.Bytes.new()
+    a.errors = 0
+    a.events.push_back(.Up)
+}
+
+// ---- receiving ----
+
+/// A packet from the peer, out of a DTLS record. Damaged ones and strays are dropped.
+pub fn Association.receive(mut a: Association, packet: [u8], now: u64) {
+    clock(mut a, now)
+    if a.phase == Phase.Ended || packet.len() < HEAD + CHUNK_HEAD { return }
+    if std.bytes.load_u16_be(packet, 0) != PORT || std.bytes.load_u16_be(packet, 2) != PORT { return }
+    if !is_intact(packet) { return }
+    let tag = std.bytes.load_u32_be(packet, 4)
+    let at = HEAD
+    let had_data = false
+    let reported = false
+    while chunk_at(packet, at) is .Some(c) {
+        let kind = c.kind.to_u8()
+        if !tag_fits(a, kind, c.flags, tag, at) { return }
+        // One report says it all. More of them would only make work, as each may cover everything in flight.
+        if kind == SACK {
+            if reported {
+                at = c.next
+                continue
+            }
+            reported = true
+        }
+        let more = on_chunk(mut a, kind, c.flags, packet[c.from..c.to])
+        if a.phase == Phase.Ended { return }
+        // Before the association is up, data isn't taken, and there is nothing to report.
+        if kind == DATA && a.phase == Phase.Open { had_data = true }
+        if !more { break }
+        at = c.next
+    }
+    if had_data { a.unreported += 1 }
+    flush(mut a)
+}
+
+/// RFC 9260 §8.5: every chunk goes under our tag, except an INIT, which is alone and has none, and two
+/// that may carry the peer's own.
+priv fn tag_fits(a: Association, kind: u8, flags: u8, tag: u32, at: u64) -> bool {
+    if kind == INIT { return tag == 0 && at == HEAD }
+    if (kind == ABORT || kind == SHUTDOWN_COMPLETE) && flags & 1 != 0 { return tag != 0 && tag == a.peer.tag }
+    tag == a.tag
+}
+
+/// False to ignore the rest of the packet.
+priv fn on_chunk(mut a: Association, kind: u8, flags: u8, b: [u8]) -> bool {
+    // Data under our tag shows that the peer has our cookie: its COOKIE ACK was lost or is late.
+    if kind == DATA && a.phase == Phase.Echoed { come_up(mut a) }
+    match kind {
+        INIT => on_init(mut a, b)
+        INIT_ACK => on_init_ack(mut a, b)
+        COOKIE_ECHO => { return on_cookie(mut a, b) }
+        COOKIE_ACK => if a.phase == Phase.Echoed { come_up(mut a) }
+        ABORT => {
+            end(mut a, .Remote)
+            return false
+        }
+        _ if a.phase != Phase.Open => ()
+        DATA => { return on_data(mut a, flags, b) }
+        SACK => {
+            let t = a.clock
+            if outbound_sack(mut a.out, b, t) == News.Good { a.errors = 0 }
+        }
+        HEARTBEAT => answer(mut a, HEARTBEAT_ACK, 0, b)
+        RECONFIG => on_reconfig(mut a, b)
+        SHUTDOWN => {
+            if b.len() < 4 { return true }
+            // What we have queued still goes out; `flush` answers once all of it has arrived (RFC 9260 §9.2).
+            let t = a.clock
+            if outbound_confirm(mut a.out, std.bytes.load_u32_be(b, 0), t) == News.Good { a.errors = 0 }
+            a.leaving = true
+        }
+        HEARTBEAT_ACK => if b.len() == 12 { a.echo = .Some(std.bytes.load_u64_be(b, 4)) }
+        ERROR | SHUTDOWN_ACK | SHUTDOWN_COMPLETE => ()
+        _ => { return on_unknown(mut a, kind, flags, b) }
+    }
+    true
+}
+
+/// The two high bits of an unknown chunk say what to do (RFC 9260 §3.2).
+priv fn on_unknown(mut a: Association, kind: u8, flags: u8, b: [u8]) -> bool {
+    if kind & 0x40 != 0 {
+        let whole = std.bytes.Bytes.new()
+        push_chunk(mut whole, kind, flags, b[..std.num.min(b.len(), 64)])
+        let cause = std.bytes.Bytes.new()
+        push_param(mut cause, 6, whole)
+        answer(mut a, ERROR, 0, cause)
+    }
+    kind & 0x80 != 0
+}
+
+priv fn on_data(mut a: Association, flags: u8, b: [u8]) -> bool {
+    let head = DATA_HEAD - CHUNK_HEAD
+    if b.len() <= head {
+        violate(mut a)
+        return false
+    }
+    let took = inbound_take(mut a.inbound, Arrived {
+        tsn: std.bytes.load_u32_be(b, 0), flags, stream: std.bytes.load_u16_be(b, 4)
+        ssn: std.bytes.load_u16_be(b, 6), ppid: std.bytes.load_u32_be(b, 8), data: b[head..].to_vec()
+    })
+    if took == Took.Bad {
+        violate(mut a)
+        return false
+    }
+    // Anything out of the ordinary is reported at once (RFC 9260 §6.2).
+    if took != Took.New || flags & DATA_NOW != 0 || !a.inbound.ahead.is_empty() { a.report_now = true }
+    if took == Took.New { a.room_repeats = 0 }
+    while a.inbound.ready.pop_front() is .Some(m) {
+        if !on_message(mut a, move m) {
+            violate(mut a)
+            return false
+        }
+    }
+    finish_peer_resets(mut a)
+    a.phase == Phase.Open
+}
+
+/// Queues a small chunk for the next packet. One too many or too long is dropped, as if it was lost.
+priv fn answer(mut a: Association, kind: u8, flags: u8, body: [u8]) {
+    if a.control.len() >= CONTROL_MAX || HEAD + CHUNK_HEAD + padded(body.len()) > a.out.mtu { return }
+    let b = std.bytes.Bytes.with_capacity(CHUNK_HEAD + padded(body.len()))
+    push_chunk(mut b, kind, flags, body)
+    a.control.push_back(move b)
+}
+
+/// Asks the peer for a sign of life (a HEARTBEAT, RFC 9260 §8.3). [[Association.receive]] doesn't tell
+/// that it came, and nothing happens without one: whoever asks also keeps the time.
+pub fn Association.probe(mut a: Association, now: u64) {
+    let _ = clock(mut a, now)
+    if a.phase != Phase.Open || !a.control.is_empty() { return }
+    // The peer returns the one parameter as it is, so it needs no contents.
+    answer(mut a, HEARTBEAT, 0, [0, 1, 0, 4])
+    flush(mut a)
+}
+
+/// The packets take another way to the peer from now on. If the old one was `dead`, what is unconfirmed goes again at once
+/// and not when a timer that has backed off says so, and what was learned about that way, like its speed, is forgotten
+/// (RFC 9260 §6.3.1, §7.2.1: a new way starts from the beginning). We can't tell that in here: a report that has just come
+/// over the new way makes all look well, and has us send more over the old one.
+pub fn Association.moved(mut a: Association, dead: bool, now: u64) {
+    let t = clock(mut a, now)
+    if a.phase != Phase.Open { return }
+    if dead || a.errors > 0 {
+        a.errors = 0
+        outbound_moved(mut a.out, t)
+        a.table.ask_at = if a.table.ask_at == NEVER { NEVER } else { t }
+    }
+    // Tells the peer what has come, as reports were lost too.
+    a.report_now = true
+    flush(mut a)
+}
+
+/// A packet with a number that only its receiver can send back, to find out whether the peer is where it seems
+/// to be: a heartbeat for one path (RFC 9260 §8.3). It is not among those of [[Association.poll_transmit]], as
+/// it goes to a place of its own. `.None` while the association isn't up.
+pub fn Association.question(a: Association, number: u64) -> Option<Vec<u8>> {
+    if a.phase != Phase.Open { return .None }
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_be((1 << 16) | 12)
+    b.push_u64_be(number)
+    let p = start_packet(a.peer.tag)
+    push_chunk(mut p, HEARTBEAT, 0, b)
+    .Some(finish_packet(move p))
+}
+
+/// The number the peer sent back last.
+pub fn Association.echoed(a: Association) -> Option<u64> { a.echo }
+
+// ---- the end ----
+
+priv fn send_abort(mut a: Association, cause: u8) {
+    if a.peer.tag == 0 { return }
+    let p = start_packet(a.peer.tag)
+    push_chunk(mut p, ABORT, 0, [0, cause, 0, 4])
+    a.wire.push_back(finish_packet(move p))
+}
+
+/// Ends it because the peer broke the protocol, and says so.
+priv fn violate(mut a: Association) {
+    if a.phase == Phase.Ended { return }
+    send_abort(mut a, CAUSE_VIOLATION)
+    end(mut a, .Violation)
+}
+
+priv fn end(mut a: Association, why: End) {
+    if a.phase == Phase.Ended { return }
+    finish(mut a)
+    a.events.push_back(.Ended(why))
+}
+
+/// Lets go of everything but the last packets, and messages that have arrived.
+priv fn finish(mut a: Association) {
+    a.phase = .Ended
+    std.mem.volatile_zero(mut a.secret)
+    a.control.clear()
+    a.out = outbound_new(0, a.out.mtu)
+    a.inbound.ahead = []
+    a.inbound.partial = .None
+}
+
+// ---- time and sending ----
+
+/// The time [[Association.deadline]] gave has come.
+pub fn Association.tick(mut a: Association, now: u64) {
+    let t = clock(mut a, now)
+    if a.phase == Phase.New || a.phase == Phase.Ended { return }
+    if t >= a.setup_at {
+        a.errors += 1
+        if a.errors > SETUP_TRIES {
+            send_abort(mut a, CAUSE_USER)
+            end(mut a, .Timeout)
+            return
+        }
+        a.setup_wait = std.num.min(2 * a.setup_wait, RTO_MAX)
+        a.setup_at = t + a.setup_wait
+        if a.phase == Phase.Echoed { a.control.push_front(a.opening.clone()) } else { send_init(mut a) }
+    }
+    if t >= a.report_at { a.report_now = true }
+    if t >= a.out.resend_at {
+        a.errors += 1
+        outbound_expire(mut a.out, t)
+    } else if t >= a.out.tail_at {
+        outbound_ask(mut a.out)
+    }
+    if t >= a.table.ask_at {
+        a.errors += 1
+        ask_reset(mut a)
+    }
+    free_stuck(mut a)
+    if a.phase == Phase.Ended { return }
+    if a.errors > TRIES {
+        send_abort(mut a, CAUSE_USER)
+        end(mut a, .Timeout)
+        return
+    }
+    flush(mut a)
+}
+
+/// Puts everything that may go out now into packets.
+priv fn flush(mut a: Association) {
+    if a.phase != Phase.Echoed && a.phase != Phase.Open { return }
+    if a.leaving && a.out.sent.is_empty() && a.out.queue.is_empty() {
+        // The peer needn't confirm this one: DTLS ends next, which tells it the same.
+        let p = start_packet(a.peer.tag)
+        push_chunk(mut p, SHUTDOWN_ACK, 0, b"")
+        a.wire.push_back(finish_packet(move p))
+        return end(mut a, .Remote)
+    }
+    if a.phase == Phase.Open && !a.leaving { begin_reset(mut a) }
+    if a.unreported >= 2 {
+        a.report_now = true
+    } else if a.unreported == 1 {
+        a.report_at = std.num.min(a.report_at, a.clock + REPORT_DELAY)
+    }
+    loop {
+        let p = start_packet(a.peer.tag)
+        // A COOKIE ECHO comes first and a report second.
+        if a.phase == Phase.Echoed { take_control(mut a, mut p) }
+        // A report that is due soon takes a packet that goes anyway.
+        let going = !a.control.is_empty() || a.out.lost > 0 || !a.out.queue.is_empty()
+        if a.phase == Phase.Open && (a.report_now || (a.unreported > 0 && going)) { push_report(mut a, mut p) }
+        take_control(mut a, mut p)
+        if a.phase == Phase.Open {
+            let t = a.clock
+            outbound_fill(mut a.out, mut p, t)
+        }
+        if p.len() == HEAD { return }
+        a.wire.push_back(finish_packet(move p))
+    }
+}
+
+/// Moves waiting chunks into the packet while they fit. Every one of them fits an empty packet.
+priv fn take_control(mut a: Association, mut p: std.bytes.Bytes) {
+    while a.control.front() is .Some(c) {
+        if p.len() + c.len() > a.out.mtu { return }
+        p.push_bytes(c.view_of())
+        let _ = a.control.pop_front()
+    }
+}
+
+priv fn push_report(mut a: Association, mut p: std.bytes.Bytes) {
+    push_chunk(mut p, SACK, 0, inbound_report(mut a.inbound, REPORT_ROOM))
+    a.told_room = inbound_room(a.inbound)
+    a.report_now = false
+    a.unreported = 0
+    a.report_at = NEVER
+    if a.room_repeats > 0 {
+        a.report_at = a.clock + (a.out.rto << (ROOM_REPEATS - a.room_repeats))
+        a.room_repeats -= 1
+    }
+}
+
+/// After the application consumed data: tells a peer that may be waiting for room.
+priv fn report_room(mut a: Association) {
+    if a.phase != Phase.Open || a.told_room >= a.inbound.window / 2 { return }
+    if inbound_room(a.inbound) < a.told_room + a.inbound.window / 4 { return }
+    a.report_now = true
+    a.room_repeats = ROOM_REPEATS
+    flush(mut a)
+}

@@ -1,0 +1,65 @@
+/// `p2p.quic`: the libp2p QUIC v1 transport as a sans-I/O engine over libngtcp2 and OpenSSL.
+///
+/// Trust boundary: `p2p_quic_shim.c`, `ngtcp2`, `ngtcp2_crypto_ossl`, `ssl` and `crypto` run as
+/// native code with the process's rights. Dependents opt in with
+/// `Dep { name: "p2p.quic", allow_ffi: true, caps: [.Fs] }` and wire `provide { p2p.quic.Native }`.
+/// `.Fs` is only passed on to Anomaly's `tls`; nothing here opens a file.
+Package {
+    name: "p2p.quic"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.tls", caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "p2p_quic_tls_new",
+            "p2p_quic_tls_free", "p2p_quic_tls_offer", "p2p_quic_leave_error", "p2p_quic_conn_cipher",
+            "p2p_quic_route",
+            "p2p_quic_write_version_neg",
+            "p2p_quic_initial_check",
+            "p2p_quic_initial_reply",
+            "p2p_quic_conn_client_new",
+            "p2p_quic_conn_server_new",
+            "p2p_quic_conn_free",
+            "p2p_quic_alike", "p2p_quic_conn_read_train",
+            "p2p_quic_conn_write_pkt", "p2p_quic_conn_write_train",
+            "p2p_quic_conn_expiry", "p2p_quic_conn_held", "p2p_quic_conn_unsent", "p2p_quic_conn_limit_send",
+            "p2p_quic_conn_handle_expiry",
+            "p2p_quic_conn_close",
+            "p2p_quic_conn_abort",
+            "p2p_quic_conn_info",
+            "p2p_quic_conn_peer_cert",
+            "p2p_quic_conn_accept_peer",
+            "p2p_quic_conn_web_known",
+            "p2p_quic_conn_path",
+            "p2p_quic_conn_scids", "p2p_quic_conn_reset_tokens",
+            "p2p_quic_conn_next_event",
+            "p2p_quic_stream_open",
+            "p2p_quic_stream_write",
+            "p2p_quic_stream_readable",
+            "p2p_quic_stream_read",
+            "p2p_quic_stream_reset",
+            "p2p_quic_datagram_room", "p2p_quic_datagram_send",
+            "p2p_quic_datagram_waiting", "p2p_quic_datagram_take", "p2p_quic_datagram_dropped",
+        ]
+        // Homebrew links openssl@4 into its prefix. The shim refuses headers of an ngtcp2 too old.
+        macos: Link {
+            c_sources: ["p2p_quic_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include"]
+            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+        // Without -L the linker takes the distribution's libssl.so.3 beside the libssl.so.4 of ngtcp2. In the first directory is
+        // what `ngtcp2/build` has made. Without it the system's ngtcp2 does the same, only slower.
+        linux: Link {
+            c_sources: ["p2p_quic_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/local/lib/p2p-ngtcp2/include", "-I/usr/local/include"]
+            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
+            ld_flags: ["-L/usr/local/lib/p2p-ngtcp2", "-L/usr/local/lib"]
+        }
+    }
+}

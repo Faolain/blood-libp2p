@@ -1,0 +1,187 @@
+/// Whole simulated networks: about a hundred nodes, random latency, fixed seeds.
+namespace p2p.kad
+
+priv fn last_result(s: Sim) -> Option<Event> { s.results.get_cloned(s.results.len().saturating_sub(1)) }
+
+test "lookups in a network of 100 find exactly the closest servers, also with few of a range in each table" {
+    for public in [false, true] {
+        // 80 servers and 20 clients
+        let s = sim_at(1, 100, 80, public)
+        let _ = lookups_find_all(mut s)?
+        // A third of the servers share ten ranges.
+        if public { for d in s.nodes { for a in s.at { assert in_range(d.table, range_at(a)) <= 3 } } }
+    }
+}
+
+priv fn lookups_find_all(mut s: Sim) fails { StartError } {
+    join_all(mut s, 80)
+    for round in 0u64..12 {
+        let from = s.rng.below(100)
+        let key = random_peer(mut s.rng).to_bytes()
+        s.results.clear()
+        let _ = s.nodes[from].start_find_closest(key)?
+        let took = settle(mut s)
+        assert took < 5_000 * MILLI
+        let .Some(.Closest { peers, .. }) = last_result(s) else { assert round == 999; return }
+        let got: Vec<p2p.peer.PeerId> = [c.peer.clone() for c in peers]
+        assert got == truly_closest(s, key, 20, from)
+    }
+}
+
+test "clients never enter a routing table" {
+    let s = new_sim(2, 40, 25)
+    join_all(mut s, 25)
+    for d in s.nodes {
+        for i in 25..40 { assert d.table.get(s.ids[i]).is_none() }
+    }
+}
+
+test "a value stored by one node is found by every other" {
+    let s = new_sim(3, 100, 90)
+    join_all(mut s, 90)
+    let key: Vec<u8> = b"/n/apple"
+    let _ = s.nodes[7].start_put_value(key, [5])?
+    let _ = settle(mut s)
+    let .Some(.Stored { peers, .. }) = last_result(s) else { assert false; return }
+    assert peers.len() == 20
+    let sorted = peers.clone()
+    sorted.sort()
+    let want = truly_closest(s, key, 20, 7)
+    want.sort()
+    assert sorted == want
+    for i in [0u64, 31, 62, 95, 99] {
+        s.results.clear()
+        let _ = s.nodes[i].start_get_value(key, 1)?
+        let _ = settle(mut s)
+        let .Some(.Value { value, .. }) = last_result(s) else { assert false; return }
+        assert value == .Some([5])
+    }
+}
+
+test "a full search returns the best value and corrects peers with worse or none" {
+    let s = new_sim(4, 100, 100)
+    join_all(mut s, 100)
+    let key: Vec<u8> = b"/n/pear"
+    let near = truly_closest(s, key, 20, 50)
+    // Of the 20 nearest, one holds 9, five hold 3 and the rest nothing.
+    for i in 0u64..6 {
+        let at = s.index.get(near[i].to_bytes())?
+        let v: u8 = if i == 4 { 9 } else { 3 }
+        let from = s.ids[at].clone()
+        keep_record(mut s.nodes[at], from, key, [v])?
+    }
+    let _ = s.nodes[50].start_get_value(key, 0)?
+    let _ = settle(mut s)
+    let .Some(.Value { value, seen, .. }) = last_result(s) else { assert false; return }
+    assert value == .Some([9])
+    assert seen == 6
+    for p in near {
+        let at = s.index.get(p.to_bytes())?
+        assert held_record(s.nodes[at], key) is .Some(h) && h.0 == [9]
+    }
+}
+
+test "a key nobody has comes back empty" {
+    let s = new_sim(5, 60, 60)
+    join_all(mut s, 60)
+    let _ = s.nodes[3].start_get_value(b"/n/none", 0)?
+    let _ = settle(mut s)
+    assert last_result(s) is .Some(.Value { value: .None, seen: 0, .. })
+}
+
+test "providers are found, with their addresses" {
+    let s = new_sim(6, 100, 80)
+    join_all(mut s, 80)
+    let key = p2p.multi.Multihash.sha256(b"some content").to_bytes()
+    for i in [2u64, 40, 90] {
+        let _ = s.nodes[i].start_provide(key)?
+        let _ = settle(mut s)
+        assert last_result(s) is .Some(.Provided { peers, .. }) && peers.len() == 20
+    }
+    let _ = s.nodes[77].start_get_providers(key, 0)?
+    let _ = settle(mut s)
+    let .Some(.Providers { providers, .. }) = last_result(s) else { assert false; return }
+    assert providers.len() == 3
+    for i in [2u64, 40, 90] {
+        let want = Contact { peer: s.ids[i].clone(), addrs: [addr_of(i)] }
+        assert providers.contains(want)
+    }
+}
+
+test "a client can be found by its ID once connected to servers near it" {
+    let s = new_sim(7, 60, 50)
+    join_all(mut s, 50)
+    let sought = s.ids[55].clone()
+    let _ = s.nodes[10].start_find_peer(sought)?
+    let _ = settle(mut s)
+    let .Some(.PeerFound { peer, addrs, .. }) = last_result(s) else { assert false; return }
+    assert peer == sought
+    assert addrs == [addr_of(55)]
+}
+
+/// `found` must begin with every honest one of the 20 nearest, in order. Beyond those an honest peer
+/// can go unseen: servers name only the 20 nearest they know, and don't know yet which are bad.
+priv fn check_honest_found(s: Sim, key: [u8], from: u64, found: [Contact]) {
+    let got: Vec<p2p.peer.PeerId> = []
+    for c in found {
+        // Liars do answer, so they may appear.
+        let at = s.index.get_cloned(c.peer.to_bytes()) ?? std.u64.MAX
+        assert at < s.nodes.len()
+        assert s.manners[at] == .Honest || s.manners[at] == .Liar
+        if s.manners[at] == .Honest { got.push(c.peer.clone()) }
+    }
+    let target = Key.of(key)
+    let all: Vec<(Key, u64)> = []
+    for i in 0..s.nodes.len() { if i != from { all.push((Key.of(s.ids[i].to_bytes()), i)) } }
+    all.sort_by { a, b => target.nearer(a.0, b.0) }
+    all.truncate(20)
+    let want: Vec<p2p.peer.PeerId> = [s.ids[a.1].clone() for a in all if s.manners[a.1] == .Honest]
+    assert want.len() > 0
+    assert got.len() >= want.len()
+    got.truncate(want.len())
+    assert got == want
+}
+
+test "silent, dead, lying and garbled peers neither stall a lookup nor get into its result" {
+    let s = new_sim(8, 100, 100)
+    join_all(mut s, 100)
+    // 40 of 100 turn bad after everyone has them in their tables.
+    for i in 0u64..40 {
+        s.manners[i * 2 + 1] = match i % 4 {
+            0 => .Silent,
+            1 => .Dead,
+            2 => .Liar,
+            _ => .Garbage,
+        }
+    }
+    for n in 0u8..4 {
+        let from = [0u64, 20, 46, 98][n]
+        s.results.clear()
+        let _ = s.nodes[from].start_find_closest([n])?
+        let took = settle(mut s)
+        // Below the 60 s bound on any query: it ended by itself.
+        assert took < 60_000 * MILLI
+        let .Some(.Closest { peers, .. }) = last_result(s) else { assert false; return }
+        check_honest_found(s, [n], from, peers)
+    }
+}
+
+test "a network where everyone but the asker is silent ends within the time limit" {
+    let s = new_sim(9, 40, 40)
+    join_all(mut s, 40)
+    for i in 1..40 { s.manners[i] = .Silent }
+    let _ = s.nodes[0].start_find_closest(b"key")?
+    let took = settle(mut s)
+    // 39 peers, ten at a time, ten seconds each
+    assert took <= 40_000 * MILLI
+    assert last_result(s) is .Some(.Closest { peers, .. }) && peers.is_empty()
+}
+
+test "the same seed gives the same run" {
+    let a = new_sim(10, 50, 40)
+    let b = new_sim(10, 50, 40)
+    join_all(mut a, 40)
+    join_all(mut b, 40)
+    assert a.requests == b.requests
+    assert a.now_ns == b.now_ns
+}

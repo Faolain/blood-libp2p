@@ -1,0 +1,49 @@
+#!/bin/sh
+# Builds ngtcp2 for this package: one release, checked, with the patches that lie here, as one static library that is optimised
+# as a whole. It goes into a directory of its own, and never replaces the system's ngtcp2. The package takes it if it is there.
+#   build [PREFIX]    default /usr/local/lib/p2p-ngtcp2
+# CPU=x86-64-v3 (or any other for -march) builds for newer processors only. That has made no difference.
+# TESTS=1 runs ngtcp2's own tests as well. Needs clang, lld, make and OpenSSL 3.5 or later (its directory in OPENSSL, default /usr/local).
+set -eu
+VERSION=1.27.0
+# Tag v1.27.0, commit 7e02290f4b90f7986eb7ff298e90e0cd30e10403
+SHA256=47a45831928b84f6829834326820b25ecc5728a4971dd1b0cbd7dd4aed99c4d7
+here=$(cd "$(dirname "$0")" && pwd)
+prefix=${1:-/usr/local/lib/p2p-ngtcp2}
+ssl=${OPENSSL:-/usr/local}
+work=$(mktemp -d)
+echo "building in $work"
+
+cd "$work"
+curl -fsSL -o ngtcp2.tar.xz "https://github.com/ngtcp2/ngtcp2/releases/download/v$VERSION/ngtcp2-$VERSION.tar.xz"
+if command -v sha256sum >/dev/null; then sum=$(sha256sum ngtcp2.tar.xz); else sum=$(shasum -a 256 ngtcp2.tar.xz); fi
+[ "${sum%% *}" = "$SHA256" ] || { echo "ngtcp2.tar.xz is not the release that was checked" >&2; exit 1; }
+tar -xJf ngtcp2.tar.xz
+cd "ngtcp2-$VERSION"
+for p in "$here"/*.patch; do [ -e "$p" ] && patch -p1 <"$p"; done
+
+case $(uname -m) in x86_64) cpu="-march=${CPU:-x86-64}" ;; *) cpu= ;; esac
+configure() {
+    ./configure --quiet --enable-lib-only --enable-static --disable-shared --with-openssl --prefix="$prefix" CC=clang "$@" \
+        OPENSSL_CFLAGS="-I$ssl/include" OPENSSL_LIBS="-L$ssl/lib -lssl -lcrypto"
+}
+if [ "${TESTS:-0}" = 1 ]; then
+    configure CFLAGS="-O2 -g $cpu ${TEST_FLAGS:-}" LDFLAGS="-Wl,-rpath,$ssl/lib ${TEST_FLAGS:-}"
+    make -s -j4 check 2>&1 | grep -E "^# |tests successful|^(PASS|FAIL|ERROR)" || { echo "ngtcp2's tests failed" >&2; exit 1; }
+    make -s distclean
+fi
+configure CFLAGS="-O3 -fPIC -flto $cpu" AR=llvm-ar RANLIB=llvm-ranlib
+make -s -j4
+# From many files of bitcode to a single object of machine code, which any linker takes
+clang -O3 -fPIC -flto $cpu -fuse-ld=lld -nostdlib -r -o p2p_ngtcp2.o -Wl,--whole-archive lib/.libs/libngtcp2.a crypto/ossl/.libs/libngtcp2_crypto_ossl.a
+# Its table for folding equal functions is of no use after that, and linkers warn of it.
+llvm-objcopy --remove-section .llvm_addrsig p2p_ngtcp2.o
+
+mkdir -p "$prefix/include/ngtcp2"
+cp lib/includes/ngtcp2/*.h crypto/includes/ngtcp2/ngtcp2_crypto.h crypto/includes/ngtcp2/ngtcp2_crypto_ossl.h "$prefix/include/ngtcp2/"
+cp COPYING "$prefix/COPYING"
+ar rcs "$prefix/libngtcp2.a" p2p_ngtcp2.o
+# The other library's name, so that the system's isn't taken for it: all of it is in the first.
+printf 'extern int p2p_ngtcp2;\nint p2p_ngtcp2;\n' | clang -xc -c -o empty.o -
+ar rcs "$prefix/libngtcp2_crypto_ossl.a" empty.o
+echo "$prefix: ngtcp2 $VERSION${cpu:+ $cpu}, $(ls "$here"/*.patch 2>/dev/null | wc -l | tr -d ' ') patches"

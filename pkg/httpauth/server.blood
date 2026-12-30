@@ -1,0 +1,116 @@
+/// The server's side. It remembers nothing: what it has to know again travels with the client, under a seal that only this server
+/// can make. Whoever can read the headers of a client can use its token, so this is for TLS and libp2p connections only.
+namespace p2p.httpauth
+
+/// How long a client may take to answer a challenge
+priv const CHALLENGE_S: u64 = 300
+/// A name in DNS has at most 253 characters.
+priv const MAX_HOST: u64 = 300
+
+pub struct Server {
+    priv key: p2p.peer.Keypair
+    priv secret: [u8; 32]
+    priv token_s: u64
+}
+
+pub enum Verdict {
+    /// Answer with status 401 and this as `WWW-Authenticate`.
+    Challenge(str)
+    /// The client is this peer. `info` goes into `Authentication-Info` if it isn't empty.
+    Known { peer: p2p.peer.PeerId, info: str }
+    /// Answer with status 400.
+    Malformed
+}
+
+/// What a seal holds
+@derive(Copy, Eq)
+priv enum Kind { Challenge, Token }
+
+priv struct Sealed {
+    kind: Kind
+    /// In Unix seconds
+    made: u64
+    host: str
+    /// Of a challenge: 32 random bytes, and the client's key if we know it. Of a token: the client's peer ID.
+    rest: Vec<u8>
+}
+
+/// `secret` has to be fresh random bytes. Tokens are good for `token_s` seconds, and as long as this server has the same secret.
+pub fn Server.new(key: p2p.peer.Keypair, secret: [u8; 32], token_s: u64) -> Server { Server { key: key.clone(), secret, token_s } }
+
+/// Judges the `Authorization` of a request, which may be empty. `host` is the name in its `Host` header, and the caller has made sure
+/// that it is one of this server's own: a client that another server has lured there signs that one's name. `dice` has to be fresh.
+pub fn Server.check(s: Server, header: str, host: str, unix_s: u64, dice: [u8; 32]) -> Verdict {
+    if host.len() > MAX_HOST { return .Malformed }
+    if !is_ours(header) { return challenge(s, host, unix_s, dice, []) }
+    let .Some(params) = read_params(header) else { return .Malformed }
+    if param(params, "bearer") is .Some(token) { return known(s, token, host, unix_s) ?? challenge(s, host, unix_s, dice, []) }
+    if param(params, "opaque") is .Some(opaque) { return proven(s, params, opaque, host, unix_s) ?? challenge(s, host, unix_s, dice, []) }
+    let (.Some(asked), .Some(key)) = (param(params, "challenge-server"), param(params, "public-key")) else { return .Malformed }
+    let .Some(client) = read_key(key) else { return .Malformed }
+    let .Some(sig) = our_proof(s, asked, client, host) else { return .Malformed }
+    let .Challenge(rest) = challenge(s, host, unix_s, dice, client.to_proto()) else { return .Malformed }
+    .Challenge("$rest, sig=\"$sig\"")
+}
+
+/// Asks the client to prove who it is. `client` is its key, if it has said so.
+priv fn challenge(s: Server, host: str, unix_s: u64, dice: [u8; 32], client: [u8]) -> Verdict {
+    let rest: Vec<u8> = dice.to_vec()
+    rest.push_bytes(client)
+    let opaque: str = seal(s, Sealed { kind: .Challenge, made: unix_s, host: host.clone(), rest })
+    .Challenge("$SCHEME challenge-client=\"${b64(dice)}\", public-key=\"${b64(s.key.public_key().to_proto())}\", opaque=\"$opaque\"")
+}
+
+/// `.None` if the token isn't one of ours, or not good here and now.
+priv fn known(s: Server, token: str, host: str, unix_s: u64) -> Option<Verdict> {
+    let t: Sealed = unseal(s, token, .Token, host, unix_s, s.token_s)?
+    let peer = (try p2p.peer.PeerId.from_bytes(t.rest)).ok()?
+    .Some(.Known { peer, info: "" })
+}
+
+/// The client's answer to a challenge of ours. `.None` if it proves nothing.
+priv fn proven(s: Server, params: Vec<(str, str)>, opaque: str, host: str, unix_s: u64) -> Option<Verdict> {
+    let asked: Sealed = unseal(s, opaque, .Challenge, host, unix_s, CHALLENGE_S)?
+    if asked.rest.len() < 32 { return .None }
+    let first: bool = asked.rest.len() == 32
+    let client: p2p.peer.PublicKey = if first { read_key(param(params, "public-key") ?? "")? } else { (try p2p.peer.PublicKey.from_proto(asked.rest[32..])).ok()? }
+    let message: Vec<u8> = to_sign([("challenge-client", std.bytes.of_str(b64(asked.rest[..32]))), ("hostname", std.bytes.of_str(host)), ("server-public-key", s.key.public_key().to_proto())])
+    if !client.verify(message, unb64(param(params, "sig") ?? "")?) { return .None }
+    let peer: p2p.peer.PeerId = client.peer_id()
+    let bearer: str = seal(s, Sealed { kind: .Token, made: unix_s, host: host.clone(), rest: peer.to_bytes() })
+    let until = std.time.Timestamp { ns: std.num.min(unix_s.saturating_add(s.token_s), 9_000_000_000).to_i64() * 1_000_000_000 }
+    let info: str = "$SCHEME bearer=\"$bearer\", expires=\"${std.time.format_rfc3339(until)}\""
+    // Whoever let us go first still waits for our proof.
+    if first { info = "$info, sig=\"${our_proof(s, param(params, "challenge-server")?, client, host)?}\"" }
+    .Some(.Known { peer, info })
+}
+
+priv fn our_proof(s: Server, asked: str, client: p2p.peer.PublicKey, host: str) -> Option<str> {
+    let message: Vec<u8> = to_sign([("challenge-server", std.bytes.of_str(asked)), ("client-public-key", client.to_proto()), ("hostname", std.bytes.of_str(host))])
+    let sig: Vec<u8> = (try s.key.sign(message)).ok()?
+    .Some(b64(sig))
+}
+
+priv fn seal(s: Server, what: Sealed) -> str {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(if what.kind == .Token { 2 } else { 1 })
+    d.push_u64_be(what.made)
+    d.push_u16_be(what.host.len().to_u16())
+    d.push_str(what.host)
+    d.push_bytes(what.rest)
+    let out: Vec<u8> = std.crypto.hmac_sha256(s.secret, d).to_vec()
+    out.push_bytes(d)
+    b64(out)
+}
+
+/// Opens what [[seal]] made for this purpose and host, no longer than `most` seconds ago.
+priv fn unseal(s: Server, text: str, kind: Kind, host: str, unix_s: u64, most: u64) -> Option<Sealed> {
+    let raw: Vec<u8> = unb64(text)?
+    if raw.len() < 43 || !std.crypto.ct_eq(raw[..32], std.crypto.hmac_sha256(s.secret, raw[32..])) { return .None }
+    let made: u64 = std.bytes.load_u64_be(raw, 33)
+    let end: u64 = 43 + std.bytes.load_u16_be(raw, 41).to_u64()
+    let want: u8 = if kind == .Token { 2 } else { 1 }
+    if raw[32] != want || raw.len() < end || raw[43..end] != std.bytes.of_str(host) { return .None }
+    if unix_s.saturating_sub(made) > most { return .None }
+    .Some(Sealed { kind, made, host: host.clone(), rest: raw[end..].to_vec() })
+}

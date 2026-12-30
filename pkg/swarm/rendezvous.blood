@@ -1,0 +1,525 @@
+/// Rendezvous (`/rendezvous/1.0.0`): registering this node at meeting points, finding the others there, and being such a point.
+///
+/// Registrations and searches are errands: each has a point to go to, and a time to go next. An errand uses the connection to its
+/// point if there is one, and dials otherwise, since a point can't keep a connection to everybody it knows.
+namespace p2p.swarm
+
+/// Streams one peer may have open to our point.
+priv const MAX_MEET: u64 = 32
+/// The pause after a failure, which doubles with each one that follows.
+priv const RETRY_NS: u64 = 10_000_000_000
+priv const MAX_RETRY_NS: u64 = 600_000_000_000
+/// How often to register again at most, whatever time a point gives and however often our addresses change.
+priv const REGISTER_GAP_NS: u64 = 10_000_000_000
+/// The longest pause before we register again at a point whose connection has ended. It may have restarted and forgotten us, or it
+/// closes idle connections, and we can't tell which.
+priv const MAX_AGAIN_NS: u64 = 900_000_000_000
+/// Between two pages of an answer
+priv const PAGE_NS: u64 = 1_000_000_000
+priv const MIN_SEARCH_NS: u64 = 5_000_000_000
+/// What a dial and a request may take. Both end sooner by themselves.
+priv const ERRAND_NS: u64 = 120_000_000_000
+/// Peers of a search that are kept for dialing, how often to look whether another is wanted, and when to try the same one again
+priv const MAX_KNOWN: u64 = 256
+priv const SEEK_NS: u64 = 15_000_000_000
+priv const REDIAL_NS: u64 = 300_000_000_000
+/// Addresses in our record, and those kept of a peer
+priv const MAX_RECORDED: u64 = 16
+/// A longer cookie isn't kept. Ours have at most 263 bytes.
+priv const MAX_COOKIE: u64 = 4096
+
+/// Why a rendezvous point was of no use.
+@derive(Copy, Eq, Show)
+pub enum RendezvousFault {
+    Refused(p2p.proto.rendezvous.Status)
+    /// It didn't answer, or not properly.
+    Failed(p2p.proto.Error)
+    /// It doesn't speak the protocol.
+    Unsupported
+    /// There is no connection to it.
+    Unreachable
+    /// We have no address to register that others could reach. The node registers as soon as there is one.
+    NoAddress
+}
+
+pub struct RegisterConfig {
+    /// At most 255 bytes
+    pub ns: str
+    /// How long to ask for, in seconds. Without it a point gives two hours. Most take no less than that, and no more than 72 hours.
+    pub ttl_s: Option<u64> = .None
+    /// Register addresses that aren't public too. Only for tests and closed networks: they mean nothing to others, and tell
+    /// strangers about our network.
+    pub private_addrs: bool = false
+}
+
+pub struct SearchConfig {
+    /// `""` finds the peers of all namespaces.
+    pub ns: str = ""
+    /// Peers in one answer. Every one costs a check of its signature.
+    pub limit: u64 = 100
+    /// From an earlier search in the same namespace at the same point, to hear only what is new since then
+    pub cookie: Vec<u8> = []
+    /// Ask again this often, for what is new, until [[Node.stop_searching]]. 0 asks once.
+    pub every_ns: u64 = 0
+    /// Dial peers that were found until this many of them are connected, and others when some are lost. 0 dials nobody.
+    pub dial: u64 = 0
+    /// Keep addresses of others that aren't public, and dial them. Only for tests and closed networks: anybody who registers could
+    /// make this node dial inside its own network.
+    pub private_addrs: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ErrandState { Resting, Dialing, Asking }
+
+priv enum Job {
+    Register(RegisterConfig)
+    /// Take a registration back
+    Leave(str)
+    Search(SearchConfig)
+}
+
+/// A peer that a search has found
+priv struct Known { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, until: u64, dial_at: u64 }
+
+priv struct Errand {
+    id: u64
+    point: p2p.peer.PeerId
+    addrs: Vec<p2p.multi.Multiaddr>
+    job: Job
+    state: ErrandState = .Resting
+    /// When to go, or when to give up on what is under way
+    next_at: u64
+    retry_ns: u64 = RETRY_NS
+    /// For a registration: whether the application knows of it, when we last asked, for which addresses, and which have been
+    /// registered
+    told: bool = false
+    asked_at: u64 = 0
+    asked: Vec<p2p.multi.Multiaddr> = []
+    said: Vec<p2p.multi.Multiaddr> = []
+    again_ns: u64 = REGISTER_GAP_NS
+    /// Which kind of record it sends, go's or the RFC's, and whether the point has just turned down the other
+    common: bool = false
+    swapped: bool = false
+    /// For a search
+    cookie: Vec<u8> = []
+    known: Vec<Known> = []
+    seek_at: u64 = std.u64.MAX
+}
+
+/// Keeps this node registered at a rendezvous point, so that others find it there: registers again before the time is up and when our
+/// addresses change. `addrs` is where to dial the point; it can be empty while there is a connection, but renewing needs
+/// one too, and the point may close it. [[Event.RendezvousRegistered]] or [[Event.RendezvousFailed]] tells how it goes. For
+/// a namespace where it is registered already, this replaces the settings.
+pub fn Node.register_at(mut n: Node, point: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, move config: RegisterConfig) fails { Error } {
+    if config.ns.is_empty() || config.ns.len() > p2p.proto.rendezvous.MAX_NAMESPACE { fail .BadNamespace }
+    let ns: str = config.ns.clone()
+    let i: u64 = add_errand(mut n, point, addrs, .Register(config))?
+    let id: u64 = n.errands[i].id
+    n.errands.retain { e => e.id == id || e.point != point || !(errand_ns(e.job) is .Some(x) && x == ns) }
+}
+
+/// Takes the registration back. The point is told if it can be reached; otherwise it forgets us when the time is up.
+pub fn Node.unregister_at(mut n: Node, point: p2p.peer.PeerId, ns: str) {
+    let .Some(i) = n.errands.find_index({ e => e.point == point && e.job is .Register(c) && c.ns == ns }) else { return }
+    n.errands[i].job = .Leave(ns.clone())
+    n.errands[i].next_at = n.now
+    n.errands[i].state = .Resting
+}
+
+/// Asks a rendezvous point who is registered there, once or again and again, and answers the number of the search.
+/// [[Event.RendezvousFound]] and [[Event.SearchFailed]] have the same.
+pub fn Node.search_at(mut n: Node, point: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, move config: SearchConfig) -> u64 fails { Error } {
+    if config.ns.len() > p2p.proto.rendezvous.MAX_NAMESPACE { fail .BadNamespace }
+    let cookie: Vec<u8> = config.cookie.clone()
+    let i: u64 = add_errand(mut n, point, addrs, .Search(config))?
+    n.errands[i].cookie = cookie
+    n.errands[i].id
+}
+
+/// Ends a search. Connections that it has made stay.
+pub fn Node.stop_searching(mut n: Node, search: u64) {
+    n.errands.retain { e => e.id != search || !(e.job is .Search(_)) }
+}
+
+/// Makes this node a rendezvous point: peers register here and find each other, within the limits of `config`.
+/// Calling this again starts with an empty store.
+pub fn Node.serve_rendezvous(mut n: Node, move config: p2p.proto.rendezvous.Config) {
+    n.meeting = [p2p.proto.rendezvous.Server.new(move config, sip_key(mut n.rng), n.unix_s)]
+    changed(mut n)
+}
+
+/// Is a point no longer, and forgets who was registered.
+pub fn Node.stop_rendezvous(mut n: Node) {
+    if n.meeting.is_empty() { return }
+    n.meeting = []
+    changed(mut n)
+}
+
+/// How many registrations this node holds as a rendezvous point.
+pub fn Node.registrations(n: Node) -> u64 { if n.meeting.is_empty() { 0 } else { n.meeting[0].len() } }
+
+priv fn errand_ns(j: Job) -> Option<str> {
+    match j {
+        .Register(c) => .Some(c.ns.clone())
+        .Leave(ns) => .Some(ns.clone())
+        .Search(_) => .None
+    }
+}
+
+priv fn add_errand(mut n: Node, point: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, move job: Job) -> u64 fails { Error } {
+    if n.down { fail .Shutdown }
+    if point == n.me { fail .BadAddress }
+    for a in addrs { if !p2p.proto.addr.leads_to(a, point) { fail .BadAddress } }
+    if addrs.is_empty() && n.connections(point).is_empty() { fail .NotConnected }
+    let to: Vec<p2p.multi.Multiaddr> = addrs.clone()
+    if to.is_empty() && direct(n, point) is .Some(c) && n.conns[c].side is .Dialer { to.push(n.conns[c].addr.clone()) }
+    let id: u64 = next_id(mut n)
+    n.errands.push(Errand { id, point: point.clone(), addrs: to, job: move job, next_at: n.now })
+    n.errands.len() - 1
+}
+
+// When
+
+priv fn errands_due(n: Node) -> u64 {
+    if n.errands.is_empty() || n.down { return std.u64.MAX }
+    if n.moved { return n.now }
+    let due: u64 = std.u64.MAX
+    for e in n.errands { due = std.num.min(due, std.num.min(e.next_at, e.seek_at)) }
+    due
+}
+
+priv fn errands_tick(mut n: Node) {
+    if n.down || n.now < errands_due(n) { return }
+    if n.moved { errands_moved(mut n) }
+    let ids: Vec<u64> = [e.id for e in n.errands]
+    for id in ids {
+        let .Some(i) = find_errand(n, id) else { continue }
+        if n.now >= n.errands[i].seek_at { seek(mut n, i) }
+        if n.now < n.errands[i].next_at { continue }
+        if n.errands[i].state is .Resting { go(mut n, i) } else { errand_failed(mut n, i, .Failed(.TimedOut)) }
+    }
+}
+
+priv fn find_errand(n: Node, id: u64) -> Option<u64> { n.errands.find_index({ e => e.id == id }) }
+
+/// Our addresses may be different: registers again where others have been registered.
+priv fn errands_moved(mut n: Node) {
+    n.moved = false
+    for i in 0..n.errands.len() {
+        if !(n.errands[i].state is .Resting) { continue }
+        let .Register(cfg) = n.errands[i].job else { continue }
+        if n.errands[i].said == own_record(n, cfg.private_addrs) { continue }
+        // Changes seldom come alone.
+        let soon: u64 = std.num.max(n.now.saturating_add(PAGE_NS), n.errands[i].asked_at.saturating_add(REGISTER_GAP_NS))
+        n.errands[i].next_at = std.num.min(n.errands[i].next_at, soon)
+    }
+}
+
+/// The addresses to register
+priv fn own_record(n: Node, private_addrs: bool) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = [a.clone() for a in n.addresses() if private_addrs || for_others(a)]
+    out.truncate(MAX_RECORDED)
+    out
+}
+
+/// Whether an address can be of use to somebody on another network: one with a public IP address, or a name.
+priv fn for_others(a: p2p.multi.Multiaddr) -> bool {
+    match a.host() {
+        .Some(.Ip(ip)) => p2p.proto.addr.is_public_ip(ip)
+        .Some(.Name { name, .. }) => name != "localhost" && !name.ends_with(".localhost") && !name.ends_with(".local")
+        .None => false
+    }
+}
+
+/// Our peer record for these addresses, no longer than a point takes
+priv fn errand_record(n: Node, addrs: Vec<p2p.multi.Multiaddr>, common: bool) -> Vec<u8> {
+    let list: Vec<p2p.multi.Multiaddr> = addrs.clone()
+    loop {
+        let rec = p2p.peer.PeerRecord { peer: n.me.clone(), seq: n.unix_s, addrs: list.clone() }
+        let sealed = if common { try rec.seal(n.cfg.key) } else { try rec.seal_rfc(n.cfg.key) }
+        let .Ok(e) = sealed else { return [] }
+        let raw: Vec<u8> = e.to_bytes()
+        if raw.len() <= p2p.proto.rendezvous.MAX_RECORD || list.try_pop() is .None { return raw }
+    }
+}
+
+// Going there
+
+priv fn go(mut n: Node, i: u64) {
+    let point: p2p.peer.PeerId = n.errands[i].point.clone()
+    if n.errands[i].job is .Register(cfg) {
+        n.errands[i].asked = own_record(n, cfg.private_addrs)
+        if n.errands[i].asked.is_empty() {
+            // The next change of addresses wakes it.
+            n.errands[i].next_at = std.u64.MAX
+            n.errands[i].said = []
+            n.errands[i].told = false
+            n.events.push_back(.RendezvousFailed { point, ns: cfg.ns.clone(), why: .NoAddress, retry_ns: .None })
+            return
+        }
+    }
+    let ids: Vec<ConnId> = n.connections(point)
+    if !ids.is_empty() && conn_slot(n, ids[0]) is .Some(c) { return ask_point(mut n, i, c) }
+    let addrs: Vec<p2p.multi.Multiaddr> = n.errands[i].addrs.clone()
+    n.errands[i].state = .Dialing
+    n.errands[i].next_at = n.now.saturating_add(ERRAND_NS).saturating_add(n.cfg.dial_timeout_ns)
+    if (try dial_from(mut n, point, addrs, Named {})).is_err() { errand_failed(mut n, i, .Unreachable) }
+}
+
+priv fn ask_point(mut n: Node, i: u64, c: u64) {
+    let .Some(s) = start_stream(mut n, c, [p2p.proto.rendezvous.PROTOCOL], .Drain) else { return errand_failed(mut n, i, .Unreachable) }
+    n.errands[i].state = .Asking
+    n.errands[i].next_at = n.now.saturating_add(ERRAND_NS)
+    let (id, timeout): (u64, u64) = (n.errands[i].id, p2p.proto.rendezvous.TIMEOUT_NS)
+    match n.errands[i].job {
+        .Register(cfg) => {
+            let record: Vec<u8> = errand_record(n, n.errands[i].asked, n.errands[i].common)
+            n.errands[i].asked_at = n.now
+            let m = p2p.proto.rendezvous.Client.register(cfg.ns, record, cfg.ttl_s, mut n.conns[c].streams[s].io.tx, n.now, timeout)
+            n.conns[c].streams[s].handler = .MeetAsk { m: move m, errand: id }
+        }
+        .Search(cfg) => {
+            let m = p2p.proto.rendezvous.Client.discover(cfg.ns, cfg.limit, n.errands[i].cookie, mut n.conns[c].streams[s].io.tx, n.now, timeout)
+            n.conns[c].streams[s].handler = .MeetAsk { m: move m, errand: id }
+        }
+        .Leave(ns) => {
+            // Nobody answers this. The stream ends when the point closes its side.
+            p2p.proto.rendezvous.unregister(ns, mut n.conns[c].streams[s].io.tx)
+            n.conns[c].streams[s].closing = true
+            n.conns[c].streams[s].handler = .MeetLeave
+            n.errands.retain { e => e.id != id }
+        }
+    }
+    n.conns[c].grown += n.conns[c].streams[s].io.tx.len()
+}
+
+/// There is a connection to `peer`, which may be a point that errands wait for.
+priv fn errands_met(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    for id in [e.id for e in n.errands if e.state is .Dialing && e.point == peer] {
+        if find_errand(n, id) is .Some(i) { ask_point(mut n, i, c) }
+    }
+}
+
+/// A dial to `peer` is over without a connection.
+priv fn errands_unreached(mut n: Node, peer: Option<p2p.peer.PeerId>) {
+    let .Some(who) = peer else { return }
+    if !n.connections(who).is_empty() { return }
+    for id in [e.id for e in n.errands if e.state is .Dialing && e.point == who] {
+        if find_errand(n, id) is .Some(i) { errand_failed(mut n, i, .Unreachable) }
+    }
+}
+
+/// The last connection to `peer` is gone. If it is a point that knows us, it may not any more.
+priv fn errands_left(mut n: Node, peer: p2p.peer.PeerId, why: Reason) {
+    // The others are our own doing.
+    if why is .Idle | .Local | .Memory | .Trimmed | .Blocked { return }
+    for i in 0..n.errands.len() {
+        if n.errands[i].point != peer || !(n.errands[i].state is .Resting) || n.errands[i].said.is_empty() { continue }
+        let at: u64 = n.now.saturating_add(n.errands[i].again_ns)
+        if at >= n.errands[i].next_at { continue }
+        n.errands[i].next_at = at
+        n.errands[i].again_ns = std.num.min(n.errands[i].again_ns * 2, MAX_AGAIN_NS)
+    }
+}
+
+// Coming back
+
+/// The answer of a point
+priv fn point_asked(mut n: Node, c: u64, s: u64, move m: p2p.proto.rendezvous.Client, errand: u64) {
+    run_machine(mut m, mut n.conns[c].streams[s].io, n.now)
+    let answer: Option<p2p.proto.rendezvous.Event> = m.poll()
+    n.conns[c].streams[s].handler = .MeetAsk { m: move m, errand }
+    let .Some(e) = move answer else { return }
+    n.conns[c].streams[s].handler = .Drain
+    let .Some(i) = find_errand(n, errand) else { return }
+    // It may have been asked for something else since.
+    if !(n.errands[i].state is .Asking) { return }
+    match move e {
+        .Registered(ttl_s) => registered(mut n, i, ttl_s)
+        .Discovered { found, cookie } => found_peers(mut n, i, found, cookie)
+        .Refused(status) => point_refused(mut n, i, status)
+        .Failed(why) => point_failed(mut n, i, why)
+    }
+}
+
+/// The stream of a request on connection `c` is gone. `spoken` is whether the point knew the protocol, as far as the stream could
+/// tell: a reset may overtake its word on that.
+priv fn point_lost(mut n: Node, errand: u64, c: u64, spoken: bool) {
+    let .Some(i) = find_errand(n, errand) else { return }
+    if !(n.errands[i].state is .Asking) { return }
+    // With the whole connection gone, that says nothing about the request.
+    if !n.connections(n.errands[i].point).contains(conn_id(n, c)) { return errand_failed(mut n, i, .Unreachable) }
+    let known: bool = spoken
+    if n.conns[c].info is .Some(info) { known = info.protocols.contains(p2p.proto.rendezvous.PROTOCOL) }
+    if !known { return errand_failed(mut n, i, .Unsupported) }
+    // It speaks the protocol, but not even its name came back.
+    if !spoken { return errand_failed(mut n, i, .Failed(.TimedOut)) }
+    point_failed(mut n, i, .Closed)
+}
+
+/// There are two kinds of peer record. rust-libp2p reads only the RFC's, and drops the stream without an answer at the sight of
+/// another; go's implementation, and those in js, read only theirs. So a point that wants neither the one nor to say why gets the other.
+priv fn swap_record(mut n: Node, i: u64) -> bool {
+    if n.errands[i].swapped || !(n.errands[i].job is .Register(_)) { return false }
+    n.errands[i].swapped = true
+    n.errands[i].common = !n.errands[i].common
+    n.errands[i].state = .Resting
+    n.errands[i].next_at = n.now
+    true
+}
+
+priv fn point_failed(mut n: Node, i: u64, why: p2p.proto.Error) {
+    if why is .Closed && swap_record(mut n, i) { return }
+    errand_failed(mut n, i, .Failed(why))
+}
+
+priv fn point_refused(mut n: Node, i: u64, status: p2p.proto.rendezvous.Status) {
+    if status is .InvalidRecord && swap_record(mut n, i) { return }
+    if status is .InvalidCookie && !n.errands[i].cookie.is_empty() {
+        // It has restarted, or thrown the cookie away. We start from the beginning.
+        n.errands[i].cookie = []
+        n.errands[i].state = .Resting
+        n.errands[i].next_at = n.now
+        return
+    }
+    errand_failed(mut n, i, .Refused(status))
+}
+
+/// Whether asking again would only get the same answer.
+priv fn is_final(why: RendezvousFault) -> bool { why is .Refused(.InvalidNamespace | .InvalidTtl) }
+
+priv fn errand_failed(mut n: Node, i: u64, why: RendezvousFault) {
+    let (point, id): (p2p.peer.PeerId, u64) = (n.errands[i].point.clone(), n.errands[i].id)
+    let wait: u64 = n.errands[i].retry_ns
+    n.errands[i].retry_ns = std.num.min(wait * 2, MAX_RETRY_NS)
+    n.errands[i].state = .Resting
+    n.errands[i].next_at = n.now.saturating_add(wait)
+    n.errands[i].swapped = false
+    n.errands[i].told = false
+    let ends: bool = is_final(why)
+    match n.errands[i].job {
+        .Register(cfg) => n.events.push_back(.RendezvousFailed { point, ns: cfg.ns.clone(), why, retry_ns: if ends { .None } else { .Some(wait) } })
+        .Search(cfg) => {
+            if cfg.every_ns == 0 { ends = true }
+            n.events.push_back(.SearchFailed { search: id, point, why, retry_ns: if ends { .None } else { .Some(wait) } })
+        }
+        // The point forgets us by itself.
+        .Leave(_) => ends = true
+    }
+    if ends { n.errands.retain { e => e.id != id } }
+}
+
+priv fn registered(mut n: Node, i: u64, ttl_s: u64) {
+    let .Register(cfg) = n.errands[i].job else { return }
+    let ttl_ns: u64 = ttl_s.saturating_mul(p2p.proto.SECOND_NS)
+    n.errands[i].state = .Resting
+    // That leaves time for several tries.
+    n.errands[i].next_at = n.now.saturating_add(std.num.max(ttl_ns / 4 * 3, REGISTER_GAP_NS))
+    n.errands[i].retry_ns = RETRY_NS
+    n.errands[i].swapped = false
+    n.errands[i].said = std.mem.replace(mut n.errands[i].asked, [])
+    // The addresses may have changed in the meantime.
+    if n.errands[i].said != own_record(n, cfg.private_addrs) { n.moved = true }
+    if n.errands[i].told { return }
+    n.errands[i].told = true
+    n.events.push_back(.RendezvousRegistered { point: n.errands[i].point.clone(), ns: cfg.ns.clone(), ttl_s })
+}
+
+priv fn found_peers(mut n: Node, i: u64, found: Vec<p2p.proto.rendezvous.Found>, cookie: Vec<u8>) {
+    let .Search(cfg) = n.errands[i].job else { return }
+    let (every_ns, dial, private_addrs): (u64, u64, bool) = (cfg.every_ns, cfg.dial, cfg.private_addrs)
+    let more: bool = !found.is_empty() && cookie != n.errands[i].cookie
+    let peers: Vec<p2p.proto.rendezvous.Found> = []
+    for f in found {
+        let one: p2p.proto.rendezvous.Found = f.clone()
+        one.addrs = [a.clone() for a in f.addrs if private_addrs || for_others(a)]
+        peers.push(one)
+    }
+    if cookie.len() <= MAX_COOKIE { n.errands[i].cookie = cookie.clone() }
+    n.errands[i].state = .Resting
+    n.errands[i].retry_ns = RETRY_NS
+    let every: u64 = std.num.max(every_ns, MIN_SEARCH_NS)
+    n.errands[i].next_at = n.now.saturating_add(if more { PAGE_NS } else { every })
+    let (search, point): (u64, p2p.peer.PeerId) = (n.errands[i].id, n.errands[i].point.clone())
+    if dial > 0 {
+        for f in peers { remember(mut n, i, f) }
+        seek(mut n, i)
+    }
+    if every_ns == 0 || !peers.is_empty() { n.events.push_back(.RendezvousFound { search, point, peers, cookie: cookie.clone() }) }
+    if every_ns == 0 { n.errands.retain { e => e.id != search } }
+}
+
+// Dialing what was found
+
+priv fn remember(mut n: Node, i: u64, f: p2p.proto.rendezvous.Found) {
+    if f.peer == n.me || f.addrs.is_empty() { return }
+    let k: Known = Known { peer: f.peer.clone(), addrs: f.addrs.clone(), until: n.now.saturating_add(f.ttl_s.saturating_mul(p2p.proto.SECOND_NS)), dial_at: 0 }
+    k.addrs.truncate(MAX_RECORDED)
+    if n.errands[i].known.find_index({ x => x.peer == f.peer }) is .Some(at) {
+        // Other addresses are worth another try at once.
+        if n.errands[i].known[at].addrs == k.addrs { k.dial_at = n.errands[i].known[at].dial_at }
+        let _ = n.errands[i].known.try_remove(at)
+    }
+    if n.errands[i].known.len() >= MAX_KNOWN { let _ = n.errands[i].known.try_remove(0) }
+    n.errands[i].known.push(move k)
+}
+
+/// Dials more of the peers found, the newest first, if fewer are connected than the search wants.
+priv fn seek(mut n: Node, i: u64) {
+    let .Search(cfg) = n.errands[i].job else { return }
+    let now: u64 = n.now
+    n.errands[i].known.retain { k => k.until > now }
+    n.errands[i].seek_at = if n.errands[i].known.is_empty() { std.u64.MAX } else { now.saturating_add(SEEK_NS) }
+    let have: u64 = 0
+    let left: Vec<u64> = []
+    for k in 0..n.errands[i].known.len() {
+        let peer: p2p.peer.PeerId = n.errands[i].known[k].peer.clone()
+        let under_way: bool = n.dials.any { d => !d.quiet && d.peer == .Some(peer.clone()) }
+        if under_way || !n.connections(peer).is_empty() { have += 1 } else if now >= n.errands[i].known[k].dial_at { left.push(k) }
+    }
+    while have < cfg.dial && n.dials.len() < quarter(n.cfg.limits.dials) && left.try_pop() is .Some(k) {
+        let (peer, addrs) = (n.errands[i].known[k].peer.clone(), n.errands[i].known[k].addrs.clone())
+        n.errands[i].known[k].dial_at = now.saturating_add(REDIAL_NS)
+        if (try dial_from(mut n, peer, addrs, Named { public: !cfg.private_addrs })).is_ok() { have += 1 }
+    }
+}
+
+// Serving
+
+/// Where a peer comes from, as far as one person may have all of it: an IPv4 address, or an IPv6 /64
+priv fn source_of(n: Node, c: u64) -> Vec<u8> {
+    let seen: Option<std.sys.IpAddr> = n.conns[c].ends_at
+    if seen is .None { seen = n.conns[c].addr.ip() }
+    let .Some(ip) = seen else { return [] }
+    match plain_ip(ip) {
+        .V4(x) => x.octets().to_vec()
+        .V6(x) => x.octets()[0..8].to_vec()
+    }
+}
+
+priv fn point_served(mut n: Node, c: u64, s: u64, move m: p2p.proto.rendezvous.Serve) {
+    if n.meeting.is_empty() {
+        n.conns[c].streams[s].io.next = .Reset
+        return
+    }
+    m.receive(mut n.meeting[0], mut n.conns[c].streams[s].io.rx, mut n.conns[c].streams[s].io.tx, n.now, n.unix_s)
+    if n.conns[c].streams[s].io.ended && !n.conns[c].streams[s].io.told_ended {
+        n.conns[c].streams[s].io.told_ended = true
+        m.remote_closed(n.conns[c].streams[s].io.rx)
+    }
+    m.expired(n.now)
+    while m.poll() is .Some(_) {}
+    n.conns[c].streams[s].io.next = m.next()
+    n.conns[c].streams[s].io.deadline = m.deadline()
+    // What is left waits for its next turn, or for room.
+    if m.stalled() && n.conns[c].streams[s].io.tx.is_empty() { wake_stream(mut n, c, s) }
+    n.conns[c].streams[s].handler = .MeetServe(move m)
+}
+
+/// Waits for the point to close a stream that took a registration back.
+priv fn point_left(mut n: Node, c: u64, s: u64) {
+    n.conns[c].streams[s].handler = .MeetLeave
+    n.conns[c].streams[s].io.rx.clear()
+    if n.conns[c].streams[s].io.deadline == std.u64.MAX { n.conns[c].streams[s].io.deadline = n.now.saturating_add(p2p.proto.rendezvous.TIMEOUT_NS) }
+    if n.now >= n.conns[c].streams[s].io.deadline { n.conns[c].streams[s].io.next = .Reset } else if n.conns[c].streams[s].io.ended { n.conns[c].streams[s].io.next = .Done }
+}

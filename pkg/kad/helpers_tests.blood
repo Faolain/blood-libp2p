@@ -1,0 +1,263 @@
+/// Shared by the tests: made-up peers and a clockwork network of DHT nodes.
+namespace p2p.kad
+
+priv fn must_addr(text: str) -> p2p.multi.Multiaddr {
+    p2p.multi.Multiaddr.parse(text) catch { e => {
+        assert "$e" == ""
+        p2p.multi.Multiaddr.empty()
+    } }
+}
+
+/// A peer ID in the sha2-256 form, from random bytes.
+priv fn random_peer(mut rng: p2p.multi.Prng) -> p2p.peer.PeerId {
+    let raw: Vec<u8> = b"\x12\x20"
+    raw.push_bytes(rng.next_seed())
+    p2p.peer.PeerId.from_bytes(raw) catch { e => {
+        assert "$e" == ""
+        p2p.peer.Keypair.ed25519([0; 32]).public_key().peer_id()
+    } }
+}
+
+priv fn seeded(n: u8) -> p2p.multi.Prng {
+    let seed: [u8; 32] = [n; 32]
+    p2p.multi.Prng.new(seed)
+}
+
+priv fn addr_of(n: u64) -> p2p.multi.Multiaddr { must_addr("/ip4/10.0.${n / 256}.${n % 256}/tcp/4001") }
+
+/// A private address, which the table takes any number of
+priv fn near_by() -> Option<std.sys.IpAddr> { addr_of(1).ip() }
+
+/// Where peers of the public network are: a third in ten ranges of the largest hosts, a third in fifty
+/// of smaller ones, the rest anywhere.
+priv fn public_addr(mut rng: p2p.multi.Prng) -> p2p.multi.Multiaddr {
+    let (net, more): (u64, u64) = match rng.below(3) {
+        0 => (3, rng.below(10))
+        1 => (5, rng.below(50))
+        _ => (11 + rng.below(80), rng.below(256))
+    }
+    must_addr("/ip4/${net}.${more}.${rng.below(256)}.${rng.below(256)}/tcp/4001")
+}
+
+priv fn range_at(a: p2p.multi.Multiaddr) -> IpRange { IpRange.of(a.ip() ?? ip_at("1.1.1.1:1")) }
+
+/// How a simulated peer behaves when asked.
+@derive(Copy, Eq)
+priv enum Manner {
+    Honest
+    /// Accepts the request and never answers.
+    Silent
+    /// Can't be dialed.
+    Dead
+    /// Answers with twenty peers that don't exist.
+    Liar
+    /// Answers with bytes that aren't a message.
+    Garbage
+}
+
+priv struct Packet {
+    at_ns: u64
+    from: u64
+    to: u64
+    query: u64
+    bytes: Vec<u8>
+    reply: bool
+    /// Several messages, each behind its length
+    batch: bool = false
+}
+
+priv struct Sim {
+    nodes: Vec<Dht>
+    ids: Vec<p2p.peer.PeerId>
+    at: Vec<p2p.multi.Multiaddr>
+    manners: Vec<Manner>
+    index: Map<Vec<u8>, u64>
+    flying: Vec<Packet>
+    rng: p2p.multi.Prng
+    now_ns: u64
+    /// Events for the tests: everything except requests and cancellations.
+    results: Vec<Event>
+    /// Requests sent in all.
+    requests: u64
+    batches: u64 = 0
+}
+
+priv const MILLI: u64 = 1_000_000
+
+/// `n` nodes; the first `servers` of them serve. Periodic work is off.
+priv fn new_sim(seed: u8, n: u64, servers: u64) -> Sim { sim_at(seed, n, servers, false) }
+
+/// With `public`, addresses are as on the public network, and count towards the limits of the table.
+priv fn sim_at(seed: u8, n: u64, servers: u64, public: bool) -> Sim {
+    let s = Sim { nodes: [], ids: [], at: [], manners: [], index: Map.new(), flying: [], rng: seeded(seed), now_ns: 1_000_000_000, results: [], requests: 0 }
+    for i in 0..n {
+        let id = random_peer(mut s.rng)
+        let cfg = Config { server: i < servers, bootstrap_interval_ns: 0, provide_interval_ns: 0, public_only: public, validators: [counter_validator()] }
+        let d = Dht.new(id, move cfg, s.rng.next_seed(), s.now_ns, 1_700_000_000)
+        let own = if public { public_addr(mut s.rng) } else { addr_of(i) }
+        d.set_addrs([own.clone()])
+        s.at.push(own)
+        s.nodes.push(d)
+        s.index.insert(id.to_bytes(), i)
+        s.ids.push(id)
+        s.manners.push(.Honest)
+    }
+    s
+}
+
+/// `/n/...` records hold one byte, and the larger is better.
+priv fn check_counter(_key: [u8], value: [u8], _unix_s: u64) -> bool { value.len() == 1 && value[0] < 200 }
+
+priv fn better_counter(_key: [u8], old: [u8], new: [u8]) -> bool { new[0] > old[0] }
+
+priv fn counter_validator() -> Validator { Validator { name: "n", check: check_counter, better: better_counter } }
+
+/// Carries out everything node `i` has decided.
+priv fn pump(mut s: Sim, i: u64) {
+    while s.nodes[i].poll() is .Some(ev) {
+        match ev {
+            .SendRequest { query, peer, bytes, reply, .. } => {
+                s.requests += 1
+                let delay = 5 * MILLI + s.rng.below(95 * MILLI)
+                // A peer nobody knows is dialed in vain: node number `nodes.len()`.
+                let to = s.index.get_cloned(peer.to_bytes()) ?? s.nodes.len()
+                if to == s.nodes.len() {
+                    // Half the invented peers fail to connect, the other half swallow the request.
+                    if s.rng.below(2) == 0 { s.nodes[i].failed(query, peer) }
+                } else {
+                    s.flying.push(Packet { at_ns: s.now_ns + delay, from: i, to, query, bytes: bytes.clone(), reply })
+                }
+            },
+            .SendBatch { query, peer, frames, .. } => {
+                s.batches += 1
+                let to = s.index.get(peer.to_bytes()) ?? 0
+                let delay = 5 * MILLI + s.rng.below(95 * MILLI)
+                s.flying.push(Packet { at_ns: s.now_ns + delay, from: i, to, query, bytes: frames.clone(), reply: false, batch: true })
+            },
+            .Cancel { .. } => {},
+            _ => s.results.push(ev.clone()),
+        }
+    }
+}
+
+priv fn lies(mut s: Sim) -> Vec<u8> {
+    let m = Message { kind: .FindNode }
+    for _ in 0..20 { m.closer.push(wire_peer(Contact { peer: random_peer(mut s.rng), addrs: [addr_of(9999)] }, .Connected)) }
+    m.encode()
+}
+
+/// The first refusal ends the stream.
+priv fn take_batch(mut d: Dht, from: p2p.peer.PeerId, frames: [u8]) -> Option<Vec<u8>> fails { RequestError } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(frames)
+    while (p2p.multi.take_frame(mut rx, MAX_MESSAGE) ?? .None) is .Some(m) { let _ = d.request(from, m)? }
+    assert rx.is_empty()
+    .None
+}
+
+priv fn deliver(mut s: Sim, p: Packet) {
+    let asker = s.ids[p.from].clone()
+    let peer = s.ids[p.to].clone()
+    match s.manners[p.to] {
+        .Silent => {},
+        .Dead => s.nodes[p.from].failed(p.query, peer),
+        .Liar if !p.reply => s.nodes[p.from].delivered(p.query, peer),
+        .Liar => {
+            let out = lies(mut s)
+            s.nodes[p.from].response(p.query, peer, out)
+        },
+        .Garbage => s.nodes[p.from].response(p.query, peer, b"\xff\xff\xff"),
+        .Honest => {
+            // Both ends identify each other on connecting.
+            let theirs = s.at[p.to].clone()
+            let ours = s.at[p.from].clone()
+            let serves = s.nodes[p.to].is_server()
+            let asker_serves = s.nodes[p.from].is_server()
+            s.nodes[p.from].peer_identified(peer, [theirs.clone()], serves, theirs.ip())
+            s.nodes[p.to].peer_identified(asker, [ours.clone()], asker_serves, ours.ip())
+            let got: Result<Option<Vec<u8>>, RequestError> = if p.batch { try take_batch(mut s.nodes[p.to], asker, p.bytes) } else { try s.nodes[p.to].request(asker, p.bytes) }
+            match got {
+                .Ok(.Some(out)) => s.nodes[p.from].response(p.query, peer, out),
+                .Ok(.None) => s.nodes[p.from].delivered(p.query, peer),
+                .Err(_) => s.nodes[p.from].failed(p.query, peer),
+            }
+            pump(mut s, p.to)
+        },
+    }
+    pump(mut s, p.from)
+}
+
+/// Runs until no node has a query. Returns how long that took in simulated time.
+priv fn settle(mut s: Sim) -> u64 {
+    let began = s.now_ns
+    for i in 0..s.nodes.len() { pump(mut s, i) }
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        assert steps < 1_000_000
+        let next: Option<u64> = .None
+        for i in 0..s.flying.len() {
+            let sooner = if next is .Some(n) { s.flying[i].at_ns < s.flying[n].at_ns } else { true }
+            if sooner { next = .Some(i) }
+        }
+        let due: u64 = std.u64.MAX
+        for d in s.nodes { if d.running() > 0 { due = std.num.min(due, d.deadline()) } }
+        if next.is_none() && due == std.u64.MAX {
+            // Or the next query would start by an old clock, and its requests be overdue at once.
+            for i in 0..s.nodes.len() { s.nodes[i].tick(s.now_ns) }
+            return s.now_ns - began
+        }
+        let at = if next is .Some(n) { s.flying[n].at_ns } else { std.u64.MAX }
+        if at <= due {
+            let .Some(p) = s.flying.try_remove(next ?? 0) else { return 0 }
+            s.now_ns = at
+            s.nodes[p.from].tick(at)
+            s.nodes[p.to].tick(at)
+            deliver(mut s, p)
+        } else {
+            s.now_ns = std.num.max(due, s.now_ns)
+            for i in 0..s.nodes.len() {
+                if s.nodes[i].running() > 0 {
+                    s.nodes[i].tick(s.now_ns)
+                    pump(mut s, i)
+                }
+            }
+        }
+    }
+}
+
+/// Every node learns of one earlier node and bootstraps from it. Then all bootstrap once more, as
+/// the timer would have them do: an early node can't know the ones that came after it otherwise.
+priv fn join_all(mut s: Sim, servers: u64) {
+    for i in 1..s.nodes.len() {
+        let via = s.rng.below(std.num.min(i, servers))
+        let id = s.ids[via].clone()
+        s.nodes[i].add_seed(id, [s.at[via].clone()])
+        let _ = s.nodes[i].start_bootstrap()
+        let _ = settle(mut s)
+    }
+    for i in 0..s.nodes.len() {
+        let _ = s.nodes[i].start_bootstrap()
+        let _ = settle(mut s)
+    }
+    s.results.clear()
+}
+
+/// The `k` honest servers nearest to `key`, except node `me`, by looking at all of them.
+priv fn truly_closest(s: Sim, key: [u8], k: u64, me: u64) -> Vec<p2p.peer.PeerId> {
+    let target = Key.of(key)
+    let all: Vec<(Key, u64)> = []
+    for i in 0..s.nodes.len() {
+        if i != me && s.manners[i] == .Honest && s.nodes[i].is_server() { all.push((Key.of(s.ids[i].to_bytes()), i)) }
+    }
+    all.sort_by { a, b => target.nearer(a.0, b.0) }
+    all.truncate(k)
+    [s.ids[a.1].clone() for a in all]
+}
+
+/// Members of one address range
+priv fn in_range(t: Table, range: IpRange) -> u64 {
+    let n: u64 = 0
+    for b in t.buckets { for x in b.nodes { if x.range == .Some(range) { n += 1 } } }
+    n
+}

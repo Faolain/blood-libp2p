@@ -1,0 +1,241 @@
+/// TLS below a WebSocket, for `/wss` and `/tls/ws`, with ordinary web certificates. That is what lets browsers
+/// and proxies take part. Who the peer is still comes from the libp2p handshake inside. TURN servers over TLS use the
+/// client's half.
+///
+/// The TLS is Anomaly's. Its values have to be given back one by one, which a connection table can't
+/// promise, so they live in the layer behind [[SockCalls]] and connections know them by number.
+namespace p2p.swarm
+
+/// Why TLS below a WebSocket failed.
+@derive(Copy, Eq, Show)
+pub enum WssFault {
+    /// `Config.web_roots` isn't set, so there is nothing to check a server's certificate against.
+    NoRoots
+    /// The address names no host that a certificate could be for.
+    BadName
+    /// The server's certificate isn't good for that name.
+    Certificate(tls.CertError)
+    /// The other side refused, with this TLS alert. A listener gets one if the dialer doesn't like its
+    /// certificate.
+    Refused(u8)
+    /// The other side broke the rules of TLS, or has only versions before 1.3.
+    Broken
+}
+
+/// The authorities whose certificates count when we dial `/wss`.
+pub struct WebRoots { priv store: tls.TrustStore }
+
+/// Those that this machine trusts
+pub fn WebRoots.system() -> WebRoots needs { std.sys.TlsRoots } fails { tls.Error } { WebRoots { store: tls.TrustStore.system()? } }
+
+/// Only those in `pem`, for tests and closed networks. It fails if there are none.
+pub fn WebRoots.only(pem: [u8]) -> WebRoots fails { tls.Error } {
+    let store: tls.TrustStore = tls.TrustStore.from_pem(pem)?
+    if store.len() == 0 { fail .Cert { fault: .BadEncoding, depth: 0 } }
+    WebRoots { store }
+}
+
+/// How far one side of a connection has come
+@derive(Copy, Eq)
+pub enum WssState { Shaking, Open, Closed }
+
+/// At most one of these holds one value. They are lists because Blood can't edit an enum's payload in place.
+priv linear struct WssSlot {
+    used: bool
+    roots: Vec<std.sync.Shared<tls.TrustStore>>
+    server: Vec<tls.TlsServer>
+    dialing: Vec<tls.TlsHandshake>
+    accepting: Vec<tls.ServerHandshake>
+    running: Vec<tls.Session>
+}
+
+/// Everything in use, by number less one. 0 stands for none.
+priv linear struct WssTable { slots: Vec<WssSlot> }
+
+priv fn wss_table() -> std.sync.Mutex<WssTable> { std.sync.Mutex.new(move WssTable { slots: Vec.new_linear() }) }
+
+priv fn wss_end(move cell: std.sync.Mutex<WssTable>) {
+    let WssTable { slots } = std.sync.Mutex.into_inner(move cell)
+    for s in move slots {
+        wss_free(mut s)
+        let WssSlot { roots, server, dialing, accepting, running, .. } = s
+        Vec.drain_with(move roots) { move x => std.sync.Shared.release(move x) }
+        Vec.drain_with(move server) { move x => tls.TlsServer.close(move x) }
+        Vec.drain_with(move dialing) { move x => { let _ = tls.TlsHandshake.abort(move x) } }
+        Vec.drain_with(move accepting) { move x => { let _ = tls.ServerHandshake.abort(move x) } }
+        Vec.drain_with(move running) { move x => tls.Session.abort(move x) }
+    }
+}
+
+/// Gives back what a slot holds. The next may have it.
+priv fn wss_free(mut s: WssSlot) {
+    s.used = false
+    while s.roots.try_pop() is .Some(x) { std.sync.Shared.release(move x) }
+    while s.server.try_pop() is .Some(x) { tls.TlsServer.close(move x) }
+    while s.dialing.try_pop() is .Some(x) { let _ = tls.TlsHandshake.abort(move x) }
+    while s.accepting.try_pop() is .Some(x) { let _ = tls.ServerHandshake.abort(move x) }
+    while s.running.try_pop() is .Some(x) { tls.Session.abort(move x) }
+}
+
+/// The number of a free slot, which is taken now
+priv fn wss_slot(mut t: WssTable) -> u64 {
+    for i in 0..t.slots.len() {
+        if !t.slots[i].used {
+            t.slots[i].used = true
+            return i + 1
+        }
+    }
+    t.slots.push(move WssSlot { used: true, roots: Vec.new_linear(), server: Vec.new_linear(), dialing: Vec.new_linear(), accepting: Vec.new_linear(), running: Vec.new_linear() })
+    t.slots.len()
+}
+
+priv fn wss_dial(mut t: WssTable, roots: u64, name: str, protocols: Vec<str>, seed: [u8; 32], unix_s: u64) -> Option<u64> {
+    if roots == 0 || roots > t.slots.len() || t.slots[roots - 1].roots.is_empty() { return .None }
+    let .Ok(host) = try tls.ServerName.parse(name) else { return .None }
+    let client: tls.Client = tls.Client.from_shared(host, std.sync.Shared.share(t.slots[roots - 1].roots[0]), protocols.clone(), [])
+    let now = std.time.Timestamp { ns: std.num.min(unix_s, 9_000_000_000).to_i64() * 1_000_000_000 }
+    let hs: tls.TlsHandshake = client.handshake(seed, now)
+    tls.Client.close(move client)
+    let id: u64 = wss_slot(mut t)
+    t.slots[id - 1].dialing.push(move hs)
+    .Some(id)
+}
+
+priv fn wss_accept(mut t: WssTable, server: u64, seed: [u8; 32]) -> Option<u64> {
+    if server == 0 || server > t.slots.len() || t.slots[server - 1].server.is_empty() { return .None }
+    let hs: tls.ServerHandshake = t.slots[server - 1].server[0].handshake(seed)
+    let id: u64 = wss_slot(mut t)
+    t.slots[id - 1].accepting.push(move hs)
+    .Some(id)
+}
+
+/// Takes what has arrived in `rx` as far as it goes. What was inside goes to `plain`, and what to send
+/// to `tx`, also when it fails.
+priv fn wss_run(mut t: WssTable, id: u64, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> WssState fails { WssFault } {
+    if id == 0 || id > t.slots.len() { fail .Broken }
+    let i: u64 = id - 1
+    if t.slots[i].dialing.try_pop() is .Some(hs) {
+        match move (try tls.TlsHandshake.step(move hs, mut rx, mut tx)) {
+            .Ok(p) => match move p {
+                .NeedMore { hs: more } => t.slots[i].dialing.push(move more)
+                .Established { session, .. } => t.slots[i].running.push(move session)
+            }
+            .Err(e) => fail wss_fault(e)
+        }
+    } else if t.slots[i].accepting.try_pop() is .Some(hs) {
+        match move (try tls.ServerHandshake.step(move hs, mut rx, mut tx)) {
+            .Ok(p) => match move p {
+                .NeedMore { hs: more } => t.slots[i].accepting.push(move more)
+                .Established { session, .. } => t.slots[i].running.push(move session)
+            }
+            .Err(e) => fail wss_fault(e)
+        }
+    }
+    if t.slots[i].running.is_empty() { return if t.slots[i].dialing.is_empty() && t.slots[i].accepting.is_empty() { fail .Broken } else { .Shaking } }
+    loop {
+        match (try t.slots[i].running[0].open(mut rx, mut plain, mut tx)) {
+            .Ok(.NeedMore) => return .Open
+            .Ok(.PeerClosed) => return .Closed
+            .Ok(.Data | .Handled) => {}
+            .Err(e) => fail wss_fault(e)
+        }
+    }
+}
+
+priv fn wss_seal(mut t: WssTable, id: u64, plain: [u8], mut tx: std.bytes.Bytes) fails { WssFault } {
+    if id == 0 || id > t.slots.len() || t.slots[id - 1].running.is_empty() { fail .Broken }
+    tx.reserve(tls.sealed_len(plain.len()))
+    if t.slots[id - 1].running[0].seal(plain, mut tx) is .Err(e) { fail wss_fault(e) }
+}
+
+/// Says goodbye, if there is still somebody to say it to, and frees the slot.
+priv fn wss_close(mut t: WssTable, id: u64, mut tx: std.bytes.Bytes) {
+    if id == 0 || id > t.slots.len() { return }
+    if !t.slots[id - 1].running.is_empty() { t.slots[id - 1].running[0].close_notify_in_place(mut tx) }
+    wss_free(mut t.slots[id - 1])
+}
+
+priv fn wss_fault(e: tls.Error) -> WssFault {
+    match e {
+        .Cert { fault, .. } => .Certificate(fault)
+        .Alert { code, .. } => .Refused(code)
+        .Protocol | .Truncated | .Io => .Broken
+    }
+}
+
+/// Serves `/wss` and `/tls/ws` with this certificate chain, leaf first, and its key, both in PEM. Listeners can
+/// be opened then. Call it again with a new certificate before the old one runs out: connections
+/// that come later get it. The addresses of the listeners have IP addresses, for which few certificates
+/// are good, so give the name with [[Node.add_external]], or listen on `/ip4/0.0.0.0/tcp/443/tls/sni/NAME/ws`.
+pub fn Node.serve_wss(mut n: Node, chain: [u8], key: [u8]) needs { SockCalls } fails { Error } {
+    let .Ok(own) = try tls.ServerIdentity.from_pem(chain, key, []) else { fail .BadCertificate }
+    let .Some(id) = SockCalls.wss_serve(move own) else { fail .BadCertificate }
+    let old: u64 = n.wss_own
+    n.wss_own = id
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    if old != 0 { SockCalls.wss_close(old, mut rest) }
+}
+
+/// The name that a server's certificate has to be for.
+priv fn wss_name(a: p2p.multi.Multiaddr) -> Option<str> {
+    if !(a.transport() is .Wss) { return .None }
+    if a.value_of(p2p.multi.P_SNI) is .Some(raw) { return (try std.text.from_utf8(raw)).ok() }
+    match a.host()? {
+        .Ip(ip) => .Some(ip.text())
+        .Name { name, .. } => .Some(name)
+    }
+}
+
+/// Starts TLS on a new connection. Answers why if that fails at once.
+priv fn wss_begin(mut n: Node, c: u64, name: Option<str>) -> Option<WssFault> needs { std.sys.Random, SockCalls } {
+    if !has_sockets() { return .Some(.Broken) }
+    if name is .Some(host) {
+        n.conns[c].wss = wss_client(mut n, host, ["http/1.1"]) catch { why => return .Some(why) }
+    } else {
+        let .Some(seed) = fresh_seed() else { return .Some(.Broken) }
+        n.conns[c].wss = SockCalls.wss_accept(n.wss_own, seed) ?? 0
+        if n.conns[c].wss == 0 { return .Some(.Broken) }
+    }
+    wss_read(mut n, c)
+    .None
+}
+
+/// Starts TLS with a server whose certificate has to be for `host`. Answers its number at [[SockCalls]].
+priv fn wss_client(mut n: Node, host: str, protocols: Vec<str>) -> u64 needs { std.sys.Random, SockCalls } fails { WssFault } {
+    let .Some(seed) = fresh_seed() else { fail .Broken }
+    if n.wss_roots == 0 && n.cfg.web_roots is .Some(roots) { n.wss_roots = SockCalls.wss_trust(roots.store) }
+    if n.wss_roots == 0 { fail .NoRoots }
+    let .Some(id) = SockCalls.wss_dial(n.wss_roots, host, protocols, seed, n.unix_s) else { fail .BadName }
+    id
+}
+
+/// Decrypts what a connection has received.
+priv fn wss_read(mut n: Node, c: u64) needs { SockCalls } {
+    if !has_sockets() { return }
+    match (try SockCalls.wss_run(n.conns[c].wss, mut n.conns[c].wire_rx, mut n.conns[c].link.outer_rx, mut n.conns[c].wire_tx.data)) {
+        .Ok(state) => {
+            n.conns[c].wss_state = state
+            if state is .Closed && n.conns[c].ending is .None { n.conns[c].ending = .Some(.Remote) }
+        }
+        .Err(why) => {
+            // What is in `wire_tx` is the last word to the peer, worth one try.
+            n.conns[c].ending = .Some(.Wss(why))
+            n.conns[c].drain_by = 0
+            n.conns[c].wss_state = .Closed
+        }
+    }
+}
+
+/// Encrypts what is ready.
+priv fn wss_write(mut n: Node, c: u64) needs { SockCalls } {
+    if !has_sockets() { return }
+    let count: u64 = n.conns[c].link.outer_tx.pending()
+    if count == 0 || !(n.conns[c].wss_state is .Open) { return }
+    let from: u64 = n.conns[c].link.outer_tx.from
+    let done: Result<(), WssFault> = try SockCalls.wss_seal(n.conns[c].wss, n.conns[c].link.outer_tx.data.view_range(from, from + count), mut n.conns[c].wire_tx.data)
+    n.conns[c].link.outer_tx.sent(count)
+    if done is .Err(why) {
+        n.conns[c].ending = .Some(.Wss(why))
+        n.conns[c].drain_by = 0
+    }
+}

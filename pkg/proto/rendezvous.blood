@@ -1,0 +1,676 @@
+/// `/rendezvous/1.0.0`: peers register under a namespace at a meeting point, and others find them.
+/// Spec: `rendezvous/README.md`.
+namespace p2p.proto.rendezvous
+
+pub const PROTOCOL: str = "/rendezvous/1.0.0"
+
+/// The largest answer, as in rust-libp2p, and the largest request.
+pub const MAX_MESSAGE: u64 = 1_048_576
+pub const MAX_REQUEST: u64 = 16_384
+pub const MAX_NAMESPACE: u64 = 255
+/// The largest signed peer record a server keeps.
+pub const MAX_RECORD: u64 = 4_096
+/// The most registrations in one answer.
+pub const MAX_FOUND: u64 = 1_000
+/// The largest answer we send: about `MAX_FOUND` records of the usual size. Whoever wants more asks
+/// again with the cookie, so a request of a few bytes can't cost us a megabyte.
+pub const MAX_ANSWER: u64 = 262_144
+
+pub const DEFAULT_TTL_S: u64 = 7_200
+/// The longest registration the specification recommends. A client believes no longer one.
+pub const MAX_TTL_S: u64 = 259_200
+pub const TIMEOUT_NS: u64 = 10_000_000_000
+pub const IDLE_NS: u64 = 60_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ok
+    InvalidNamespace
+    InvalidRecord
+    InvalidTtl
+    InvalidCookie
+    NotAuthorized
+    InternalError
+    Unavailable
+    /// Not in the specification
+    Other(i32)
+}
+
+pub fn Status.code(s: Status) -> i32 {
+    match s {
+        .Ok => 0
+        .InvalidNamespace => 100
+        .InvalidRecord => 101
+        .InvalidTtl => 102
+        .InvalidCookie => 103
+        .NotAuthorized => 200
+        .InternalError => 300
+        .Unavailable => 400
+        .Other(n) => n
+    }
+}
+
+pub fn Status.from_code(n: i32) -> Status {
+    match n {
+        0 => .Ok
+        100 => .InvalidNamespace
+        101 => .InvalidRecord
+        102 => .InvalidTtl
+        103 => .InvalidCookie
+        200 => .NotAuthorized
+        300 => .InternalError
+        400 => .Unavailable
+        _ => .Other(n)
+    }
+}
+
+@derive(Eq)
+pub struct Registration {
+    pub ns: str = ""
+    /// A sealed peer record.
+    pub record: Vec<u8> = []
+    pub ttl_s: Option<u64> = .None
+}
+
+@derive(Eq)
+pub enum Message {
+    Register(Registration)
+    Registered { status: i32, ttl_s: u64 }
+    Unregister(str)
+    Discover { ns: str, limit: u64, cookie: Vec<u8> }
+    Discovered { status: i32, found: Vec<Registration>, cookie: Vec<u8> }
+}
+
+priv fn registration_body(r: Registration) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, r.ns)
+    w.bytes(2, r.record)
+    if r.ttl_s is .Some(t) { w.present_uint64(3, t) }
+    w.finish()
+}
+
+/// `type` is always written: rust-libp2p treats a message without it as malformed.
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let body = proto.Writer.new()
+    match m {
+        .Register(r) => {
+            w.present_enum_i32(1, 0)
+            w.message(2, registration_body(r))
+        }
+        .Registered { status, ttl_s } => {
+            w.present_enum_i32(1, 1)
+            body.present_enum_i32(1, status)
+            if status == 0 { body.present_uint64(3, ttl_s) }
+            w.message(3, body.view_of())
+        }
+        .Unregister(ns) => {
+            w.present_enum_i32(1, 2)
+            body.present_string(1, ns)
+            w.message(4, body.view_of())
+        }
+        .Discover { ns, limit, cookie } => {
+            w.present_enum_i32(1, 3)
+            body.string(1, ns)
+            body.uint64(2, limit)
+            body.bytes(3, cookie)
+            w.message(5, body.view_of())
+        }
+        .Discovered { status, found, cookie } => {
+            w.present_enum_i32(1, 4)
+            for r in found { body.message(1, registration_body(r)) }
+            body.bytes(2, cookie)
+            body.present_enum_i32(3, status)
+            w.message(6, body.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn Message.decode(data: [u8], max: u64) -> Message fails { p2p.proto.Error } {
+    let got: Option<Message> = read_message(data, max) catch { proto.Error { .. } => fail .BadMessage }
+    if move got is .Some(m) { m } else { fail .BadMessage }
+}
+
+priv fn read_registration(data: [u8], mut r: proto.Reader) -> Registration fails { proto.Error } {
+    let out = Registration {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.ns = r.string(data, f)?
+            2 => out.record = r.bytes(data, f)?
+            3 => out.ttl_s = .Some(r.uint64(data, f)?)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `.None` when the part that `type` announces is missing.
+priv fn read_message(data: [u8], max: u64) -> Option<Message> fails { proto.Error } {
+    let kind: i32 = 0
+    let parts: [Option<Message>; 5] = [.None, .None, .None, .None, .None]
+    let r = proto.Reader.new(data, p2p.proto.wire_options(max))?
+    while r.next(data)? is .Some(f) {
+        let n: u32 = f.number()
+        if n == 1 { kind = r.enum_i32(data, f)? }
+        if n < 2 || n > 6 { continue }
+        let sub = r.child(data, f)?
+        if n == 2 {
+            parts[0] = .Some(.Register(read_registration(data, mut sub)?))
+            continue
+        }
+        let status: i32 = 0
+        let ttl_s: u64 = 0
+        let limit: u64 = 0
+        let ns: str = ""
+        let cookie: Vec<u8> = []
+        let found: Vec<Registration> = []
+        while sub.next(data)? is .Some(g) {
+            match (n, g.number()) {
+                (3, 1) | (6, 3) => status = sub.enum_i32(data, g)?
+                (3, 3) => ttl_s = sub.uint64(data, g)?
+                (4, 1) | (5, 1) => ns = sub.string(data, g)?
+                (5, 2) => limit = sub.uint64(data, g)?
+                (5, 3) | (6, 2) => cookie = sub.bytes(data, g)?
+                (6, 1) => {
+                    let one = sub.child(data, g)?
+                    let got: Registration = read_registration(data, mut one)?
+                    if found.len() < MAX_FOUND { found.push(got) }
+                }
+                _ => {}
+            }
+        }
+        match n {
+            3 => parts[1] = .Some(.Registered { status, ttl_s })
+            4 => parts[2] = .Some(.Unregister(ns))
+            5 => parts[3] = .Some(.Discover { ns, limit, cookie })
+            _ => parts[4] = .Some(.Discovered { status, found, cookie })
+        }
+    }
+    if kind < 0 || kind > 4 { return .None }
+    std.mem.take(mut parts[kind.to_u64()])
+}
+
+/// A peer that a server told us about. Its record was verified.
+@derive(Eq)
+pub struct Found {
+    pub ns: str
+    pub peer: p2p.peer.PeerId
+    pub addrs: Vec<p2p.multi.Multiaddr>
+    pub seq: u64
+    /// Seconds until the registration ends.
+    pub ttl_s: u64
+}
+
+@derive(Eq)
+pub enum Event {
+    /// We are registered for this many seconds; register again before they are over.
+    Registered(u64)
+    /// Records that didn't verify are left out. Pass `cookie` to the next `discover` with the same
+    /// namespace to get only what is new.
+    Discovered { found: Vec<Found>, cookie: Vec<u8> }
+    Refused(Status)
+    Failed(p2p.proto.Error)
+}
+
+@derive(Copy, Eq)
+priv enum Want { Registered, Discovered }
+
+/// One request, on a stream of its own that we opened to a server.
+pub struct Client {
+    priv want: Want
+    priv ns: str
+    /// Records to verify at most, whatever the server sends.
+    priv most: u64
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+/// Registers us under `ns`. `record` is our sealed peer record.
+pub fn Client.register(
+    ns: str,
+    record: Vec<u8>,
+    ttl_s: Option<u64>,
+    mut tx: std.bytes.Bytes,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> Client {
+    let m = Message.Register(Registration { ns: ns.clone(), record: record.clone(), ttl_s })
+    p2p.multi.put_frame(mut tx, m.encode())
+    Client { want: .Registered, ns: ns.clone(), most: 0, link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+/// Removes our registration. The server doesn't answer, so send `tx`, close the stream, and that
+/// is all.
+pub fn unregister(ns: str, mut tx: std.bytes.Bytes) {
+    p2p.multi.put_frame(mut tx, Message.Unregister(ns.clone()).encode())
+}
+
+priv fn page(limit: u64) -> u64 { if limit == 0 { MAX_FOUND } else { std.num.min(limit, MAX_FOUND) } }
+
+/// Asks who is registered under `ns`, or under any namespace when it is empty. `limit` 0 leaves
+/// the number to the server, and an empty `cookie` starts from the beginning.
+pub fn Client.discover(
+    ns: str,
+    limit: u64,
+    cookie: Vec<u8>,
+    mut tx: std.bytes.Bytes,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> Client {
+    p2p.multi.put_frame(mut tx, Message.Discover { ns: ns.clone(), limit, cookie: cookie.clone() }.encode())
+    Client { want: .Discovered, ns: ns.clone(), most: page(limit), link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+pub fn Client.receive(mut c: Client, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, _now_ns: u64) {
+    if !c.link.live() { return }
+    let got: Option<Message> = next_message(mut rx, MAX_MESSAGE) catch { e => return Client.fail_with(mut c, e) }
+    let .Some(m) = got else { return }
+    let event: Event = match m {
+        .Registered { status, ttl_s } if c.want is .Registered => {
+            if status == 0 { .Registered(std.num.min(ttl_s, MAX_TTL_S)) } else { .Refused(Status.from_code(status)) }
+        }
+        .Discovered { status, found, cookie } if c.want is .Discovered => {
+            if status == 0 { .Discovered { found: verified(found, c.ns, c.most), cookie } } else { .Refused(Status.from_code(status)) }
+        }
+        _ => return Client.fail_with(mut c, .Unexpected)
+    }
+    c.link.next = .Done
+    c.events.push_back(event)
+}
+
+priv fn verified(list: Vec<Registration>, ns: str, most: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for i in 0..std.num.min(list.len(), most) {
+        let r = list[i]
+        if !ns.is_empty() && r.ns != ns { continue }
+        let .Some(rec) = (try p2p.peer.PeerRecord.open(r.record)).ok() else { continue }
+        out.push(Found {
+            ns: r.ns.clone()
+            peer: rec.peer.clone()
+            addrs: [a.clone() for a in rec.addrs if p2p.proto.addr.leads_to(a, rec.peer)]
+            seq: rec.seq
+            ttl_s: std.num.min(r.ttl_s ?? 0, MAX_TTL_S)
+        })
+    }
+    out
+}
+
+pub fn Client.remote_closed(mut c: Client) {
+    if c.link.live() { Client.fail_with(mut c, .Closed) }
+}
+
+pub fn Client.expired(mut c: Client, now_ns: u64) -> bool {
+    if !c.link.overdue(now_ns) { return false }
+    Client.fail_with(mut c, .TimedOut)
+    true
+}
+
+pub fn Client.deadline(c: Client) -> u64 { c.link.deadline }
+
+pub fn Client.next(c: Client) -> p2p.proto.Next { c.link.next }
+
+pub fn Client.poll(mut c: Client) -> Option<Event> { c.events.pop_front() }
+
+priv fn Client.fail_with(mut c: Client, e: p2p.proto.Error) {
+    c.link.next = .Reset
+    c.events.push_back(.Failed(e))
+}
+
+priv fn next_message(mut rx: std.bytes.Bytes, max: u64) -> Option<Message> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, max)? else { return .None }
+    .Some(Message.decode(body, max)?)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub min_ttl_s: u64 = 7_200
+    pub max_ttl_s: u64 = MAX_TTL_S
+    pub max_per_peer: u64 = 1_000
+    /// When there are so many, or they take so much room, whoever has the most gives one up for somebody with fewer: first
+    /// among the IP addresses that peers come from, since a peer ID costs nothing, then among the peers at the same address.
+    pub max_total: u64 = 10_000
+    pub max_bytes: u64 = 16_777_216
+    /// Also take the kind of peer record that go-libp2p and js-libp2p write. rust-libp2p reads only the RFC's kind, so by
+    /// default no other gets in.
+    pub any_record: bool = false
+}
+
+/// What an entry takes besides its record and namespace, about.
+priv const ENTRY_BYTES: u64 = 256
+
+priv struct Entry {
+    ns: str
+    peer: p2p.peer.PeerId
+    /// Where the peer came from
+    source: Vec<u8>
+    record: Vec<u8>
+    expire_s: u64
+}
+
+priv fn Entry.size(e: Entry) -> u64 { size_of(e.ns, e.record) }
+
+priv fn size_of(ns: str, record: Vec<u8>) -> u64 { ENTRY_BYTES + ns.len() + record.len() }
+
+/// The registrations at a meeting point. One per node.
+pub struct Server {
+    priv config: Config
+    priv key: std.crypto.SipKey
+    /// By `seq`.
+    priv entries: Map<u64, Entry> = Map.new()
+    /// The keys of `entries`, growing: all of them, and those of each namespace.
+    priv order: Vec<u64> = []
+    priv spaces: std.SecureMap<str, Vec<u64>>
+    /// The registration of each peer in each namespace, and how many each peer and each source has.
+    priv owned: std.SecureMap<Vec<u8>, u64>
+    priv counts: std.SecureMap<Vec<u8>, u64>
+    priv sources: std.SecureMap<Vec<u8>, u64>
+    priv bytes: u64 = 0
+    priv last_seq: u64
+    /// Nothing expires before this.
+    priv expiry_s: u64 = std.u64.MAX
+}
+
+/// Requests answered in one call of `Serve.receive`.
+priv const MAX_REQUESTS: u64 = 64
+
+/// Cookies hold a sequence number. It starts from the clock, so that one from before a restart
+/// doesn't hide registrations made after it.
+/// `key` must be random: peers choose what goes into the maps.
+pub fn Server.new(move config: Config, key: std.crypto.SipKey, unix_s: u64) -> Server {
+    Server {
+        config
+        key
+        spaces: std.SecureMap.with_key(key)
+        owned: std.SecureMap.with_key(key)
+        counts: std.SecureMap.with_key(key)
+        sources: std.SecureMap.with_key(key)
+        last_seq: std.num.min(unix_s, 1 << 40) << 20
+    }
+}
+
+/// Drops what has expired. Requests do so too; a timer is only good for the memory.
+pub fn Server.expire(mut n: Server, unix_s: u64) {
+    if unix_s < n.expiry_s { return }
+    let dead: Vec<u64> = []
+    n.expiry_s = std.u64.MAX
+    for seq in n.order {
+        let .Some(e) = n.entries.get_view(seq) else { continue }
+        if e.expire_s <= unix_s { dead.push(seq) } else { n.expiry_s = std.num.min(n.expiry_s, e.expire_s) }
+    }
+    for seq in dead { Server.drop_entry(mut n, seq) }
+}
+
+pub fn Server.len(n: Server) -> u64 { n.entries.len() }
+
+/// About how much memory the registrations take.
+pub fn Server.bytes(n: Server) -> u64 { n.bytes }
+
+/// A peer ID says how long it is, so what follows can't be mistaken for part of it.
+priv fn owned_key(peer: p2p.peer.PeerId, ns: str) -> Vec<u8> {
+    let out: Vec<u8> = peer.to_bytes()
+    out.push_bytes(std.bytes.of_str(ns))
+    out
+}
+
+/// The first index in `list`, which grows, of a number over `after`.
+priv fn index_after(list: Vec<u64>, after: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = list.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if list[mid] <= after { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn take_out(mut list: Vec<u64>, seq: u64) {
+    let i: u64 = index_after(list, seq)
+    if i > 0 && list[i - 1] == seq { let _ = list.try_remove(i - 1) }
+}
+
+priv fn Server.drop_entry(mut n: Server, seq: u64) {
+    let .Some(e) = move n.entries.remove(seq) else { return }
+    take_out(mut n.order, seq)
+    let rest: Vec<u64> = n.spaces.remove(e.ns) ?? []
+    take_out(mut rest, seq)
+    if !rest.is_empty() { n.spaces.insert(e.ns.clone(), rest) }
+    let _ = n.owned.remove(owned_key(e.peer, e.ns))
+    n.bytes -= e.size()
+    count_down(mut n.counts, e.peer.to_bytes())
+    count_down(mut n.sources, e.source)
+}
+
+priv fn count_up(mut counts: std.SecureMap<Vec<u8>, u64>, who: Vec<u8>) {
+    let count: u64 = counts.get_cloned(who) ?? 0
+    counts.insert(who.clone(), count + 1)
+}
+
+priv fn count_down(mut counts: std.SecureMap<Vec<u8>, u64>, who: Vec<u8>) {
+    let count: u64 = counts.get_cloned(who) ?? 0
+    if count <= 1 { let _ = counts.remove(who) } else { counts.insert(who.clone(), count - 1) }
+}
+
+/// Whoever has the most, if that is more than `least`.
+priv fn richest(counts: std.SecureMap<Vec<u8>, u64>, least: u64) -> Option<Vec<u8>> {
+    let most: u64 = least
+    let top: Option<Vec<u8>> = .None
+    counts.for_each { who, count =>
+        if count > most {
+            most = count
+            top = .Some(who.clone())
+        }
+    }
+    top
+}
+
+/// Drops the oldest registration of a source that has at least two more than the one that wants room, or if there is none, of a
+/// peer from the same source that has. A few can't shut out all others that way, nor take from others by using many peer IDs.
+priv fn Server.make_room(mut n: Server, peer: p2p.peer.PeerId, source: Vec<u8>) -> bool {
+    let from: Option<Vec<u8>> = richest(n.sources, (n.sources.get_cloned(source) ?? 0) + 1)
+    let who: Option<Vec<u8>> = .None
+    if from is .None {
+        let near: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(n.key)
+        for seq in n.order {
+            if n.entries.get_view(seq) is .Some(e) && e.source == source { count_up(mut near, e.peer.to_bytes()) }
+        }
+        who = richest(near, (near.get_cloned(peer.to_bytes()) ?? 0) + 1)
+        if who is .None { return false }
+    }
+    for seq in n.order {
+        let .Some(e) = n.entries.get_view(seq) else { continue }
+        let theirs: bool = if from is .Some(x) { e.source == x } else { e.source == source && who == .Some(e.peer.to_bytes()) }
+        if !theirs { continue }
+        Server.drop_entry(mut n, seq)
+        return true
+    }
+    false
+}
+
+/// Keeps the registration for the seconds in the result.
+priv fn Server.register(mut n: Server, peer: p2p.peer.PeerId, source: Vec<u8>, r: Registration, unix_s: u64) -> Result<u64, Status> {
+    if r.ns.is_empty() || r.ns.len() > MAX_NAMESPACE { return .Err(.InvalidNamespace) }
+    let ttl_s: u64 = r.ttl_s ?? DEFAULT_TTL_S
+    if ttl_s < n.config.min_ttl_s || ttl_s > n.config.max_ttl_s { return .Err(.InvalidTtl) }
+    if r.record.len() > MAX_RECORD { return .Err(.InvalidRecord) }
+    let opened = if n.config.any_record { try p2p.peer.PeerRecord.open(r.record) } else { try p2p.peer.PeerRecord.open_rfc(r.record) }
+    let .Some(rec) = opened.ok() else { return .Err(.InvalidRecord) }
+    if rec.peer != peer { return .Err(.NotAuthorized) }
+    n.expire(unix_s)
+    let key: Vec<u8> = owned_key(peer, r.ns)
+    if !n.owned.contains(key) && (n.counts.get_cloned(peer.to_bytes()) ?? 0) >= n.config.max_per_peer { return .Err(.Unavailable) }
+    let size: u64 = size_of(r.ns, r.record)
+    loop {
+        // What it replaces, if that is still there
+        let had: Option<u64> = n.owned.get_cloned(key)
+        let old: u64 = if had is .Some(seq) && n.entries.get_view(seq) is .Some(e) { e.size() } else { 0 }
+        let full: bool = had is .None && n.entries.len() >= n.config.max_total
+        if !full && n.bytes - old + size <= n.config.max_bytes {
+            if had is .Some(seq) { Server.drop_entry(mut n, seq) }
+            break
+        }
+        if !Server.make_room(mut n, peer, source) { return .Err(.Unavailable) }
+    }
+    n.last_seq += 1
+    let seq: u64 = n.last_seq
+    let expire_s: u64 = unix_s.saturating_add(ttl_s)
+    n.expiry_s = std.num.min(n.expiry_s, expire_s)
+    n.entries.insert(seq, Entry { ns: r.ns.clone(), peer: peer.clone(), source: source.clone(), record: r.record.clone(), expire_s })
+    n.order.push(seq)
+    let list: Vec<u64> = n.spaces.remove(r.ns) ?? []
+    list.push(seq)
+    n.spaces.insert(r.ns.clone(), list)
+    n.owned.insert(move key, seq)
+    n.bytes += size
+    count_up(mut n.counts, peer.to_bytes())
+    count_up(mut n.sources, source)
+    .Ok(ttl_s)
+}
+
+/// Drops `peer`'s registration under `ns`.
+pub fn Server.unregister(mut n: Server, peer: p2p.peer.PeerId, ns: str) {
+    if n.owned.get_cloned(owned_key(peer, ns)) is .Some(seq) { Server.drop_entry(mut n, seq) }
+}
+
+/// The cookie is the last sequence number seen, then the namespace: the layout of rust-libp2p,
+/// whose client refuses others.
+priv fn cookie_for(seq: u64, ns: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(seq)
+    out.push_bytes(ns)
+    out.into_vec()
+}
+
+priv fn no_discovery(s: Status) -> Message { .Discovered { status: s.code(), found: [], cookie: [] } }
+
+priv fn Server.later_in(n: Server, ns: str, after: u64) -> Vec<u64> {
+    let .Some(list) = n.spaces.get_cloned(ns) else { return [] }
+    list.slice(index_after(list, after), list.len())
+}
+
+priv fn Server.discover(mut n: Server, ns: str, limit: u64, cookie: Vec<u8>, unix_s: u64) -> Message {
+    if ns.len() > MAX_NAMESPACE { return no_discovery(.InvalidNamespace) }
+    let after: u64 = 0
+    if !cookie.is_empty() {
+        if cookie.len() < 8 { return no_discovery(.InvalidCookie) }
+        after = std.bytes.load_u64_be(cookie, 0)
+        if after > n.last_seq || cookie != cookie_for(after, ns) { return no_discovery(.InvalidCookie) }
+    }
+    n.expire(unix_s)
+    let max: u64 = page(limit)
+    let found: Vec<Registration> = []
+    let size: u64 = 1_024
+    let last: u64 = n.last_seq
+    let shown: u64 = after
+    let from: Vec<u64> = if ns.is_empty() { n.order.slice(index_after(n.order, after), n.order.len()) } else { Server.later_in(n, ns, after) }
+    for seq in from {
+        let .Some(e) = n.entries.get_view(seq) else { continue }
+        size += e.record.len() + e.ns.len() + 32
+        if found.len() == max || size > MAX_ANSWER {
+            // There is more, so the next request goes on from the last one in this answer.
+            last = shown
+            break
+        }
+        shown = seq
+        found.push(Registration { ns: e.ns.clone(), record: e.record.clone(), ttl_s: .Some(e.expire_s - unix_s) })
+    }
+    .Discovered { status: 0, found, cookie: cookie_for(last, ns) }
+}
+
+@derive(Eq)
+pub enum ServeEvent {
+    /// The peer registered under this namespace.
+    Registered(str)
+    Failed(p2p.proto.Error)
+}
+
+/// A stream that a peer opened to a server. It may carry several requests.
+pub struct Serve {
+    priv peer: p2p.peer.PeerId
+    priv source: Vec<u8>
+    priv idle_ns: u64
+    /// Requests wait in `rx` for the answers before them to be sent.
+    priv stalled: bool = false
+    priv ended: bool = false
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<ServeEvent> = std.VecDeque.new()
+}
+
+/// `peer` is who the connection's handshake proved to be at the other end, and `source` the IP address that it comes from, or the
+/// network that one person may have all of.
+pub fn Serve.new(peer: p2p.peer.PeerId, source: [u8], now_ns: u64, idle_ns: u64) -> Serve {
+    Serve { peer: peer.clone(), source: source.to_vec(), idle_ns, link: p2p.proto.Link.within(now_ns, idle_ns) }
+}
+
+/// Answers what is in `rx`, but only so much in one call; see `Serve.stalled`.
+pub fn Serve.receive(
+    mut s: Serve,
+    mut n: Server,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    now_ns: u64,
+    unix_s: u64,
+) {
+    if !s.link.live() { return }
+    s.stalled = false
+    for turn in 0..=MAX_REQUESTS {
+        if tx.len() >= p2p.proto.MAX_PENDING || (turn == MAX_REQUESTS && !rx.is_empty()) {
+            s.stalled = true
+            return
+        }
+        let got: Option<Message> = next_message(mut rx, MAX_REQUEST) catch { e => return Serve.fail_with(mut s, e) }
+        let .Some(m) = got else { break }
+        s.link.deadline = now_ns.saturating_add(s.idle_ns)
+        match m {
+            .Register(r) => {
+                let result: Result<u64, Status> = Server.register(mut n, s.peer, s.source, r, unix_s)
+                let answer: Message = match result {
+                    .Ok(ttl_s) => .Registered { status: 0, ttl_s }
+                    .Err(status) => .Registered { status: status.code(), ttl_s: 0 }
+                }
+                p2p.multi.put_frame(mut tx, answer.encode())
+                if result is .Ok(_) { s.events.push_back(.Registered(r.ns.clone())) }
+            }
+            .Unregister(ns) => n.unregister(s.peer, ns)
+            .Discover { ns, limit, cookie } => {
+                let answer: Message = Server.discover(mut n, ns, limit, cookie, unix_s)
+                p2p.multi.put_frame(mut tx, answer.encode())
+            }
+            _ => return Serve.fail_with(mut s, .Unexpected)
+        }
+    }
+    if s.ended { Serve.end(mut s, rx.is_empty()) }
+}
+
+/// Requests may wait in `rx`: call `receive` again once `tx` has drained, or at the next chance if
+/// it is empty.
+pub fn Serve.stalled(s: Serve) -> bool { s.stalled }
+
+/// Requests that still wait in `rx` are answered by later calls of `receive`.
+pub fn Serve.remote_closed(mut s: Serve, rx: std.bytes.Bytes) {
+    if !s.link.live() { return }
+    s.ended = true
+    if !s.stalled { Serve.end(mut s, rx.is_empty()) }
+}
+
+priv fn Serve.end(mut s: Serve, clean: bool) {
+    if clean { s.link.next = .Done } else { Serve.fail_with(mut s, .Closed) }
+}
+
+/// An idle stream ends without an error.
+pub fn Serve.expired(mut s: Serve, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    s.link.next = .Done
+    true
+}
+
+pub fn Serve.deadline(s: Serve) -> u64 { s.link.deadline }
+
+pub fn Serve.next(s: Serve) -> p2p.proto.Next { s.link.next }
+
+pub fn Serve.poll(mut s: Serve) -> Option<ServeEvent> { s.events.pop_front() }
+
+priv fn Serve.fail_with(mut s: Serve, e: p2p.proto.Error) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}

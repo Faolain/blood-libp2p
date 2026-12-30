@@ -1,0 +1,40 @@
+/// Turns single answers about reachability into a verdict.
+namespace p2p.proto.reach
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Unknown, Public, Private }
+
+/// How many different peers must agree. go-libp2p and rust-libp2p want as many answers.
+pub const AGREE: u64 = 3
+priv const MAX_VOTES: u64 = 16
+
+priv struct Vote {
+    peer: p2p.peer.PeerId
+    reachable: bool
+}
+
+/// One per address for AutoNAT v2, and one per node for v1. One peer has one vote.
+pub struct Tally {
+    priv votes: Vec<Vote> = []
+}
+
+pub fn Tally.new() -> Tally { Tally {} }
+
+/// What `peer` found. It replaces what the same peer found earlier.
+pub fn Tally.vote(mut t: Tally, peer: p2p.peer.PeerId, reachable: bool) {
+    t.votes.retain { v => v.peer != peer }
+    // The oldest goes first.
+    if t.votes.len() == MAX_VOTES { t.votes.remove(0) catch { std.NotFound {} => return } }
+    t.votes.push(Vote { peer: peer.clone(), reachable })
+}
+
+pub fn Tally.verdict(t: Tally) -> Verdict {
+    let yes: u64 = 0
+    for v in t.votes {
+        if v.reachable { yes += 1 }
+    }
+    let no: u64 = t.votes.len() - yes
+    if yes >= AGREE && yes > no { return .Public }
+    if no >= AGREE && no > yes { return .Private }
+    .Unknown
+}

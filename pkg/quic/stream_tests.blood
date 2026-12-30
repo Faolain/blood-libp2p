@@ -1,0 +1,401 @@
+/// Streams over the simulated network.
+namespace p2p.quic
+
+/// Bytes `from..to` of a sequence that repeats with no short period.
+priv fn pattern(from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..to { out.push((((i * 0x9e37_79b1) >> 13) & 0xff).to_u8()) }
+    out
+}
+
+/// One side of a transfer both ways: sends `total` bytes of the pattern, checks what comes.
+@derive(Copy)
+priv struct Pump { sent: u64, got: u64, ended: bool, finished: bool, wrong: u64 }
+
+priv fn pump_new() -> Pump { Pump { sent: 0, got: 0, ended: false, finished: false, wrong: 0 } }
+
+priv fn pump_send(mut p: Pump, mut e: Endpoint, conn: u64, id: u64, total: u64) needs { Native } fails { Error } {
+    while p.sent < total {
+        let want = std.num.min(total, p.sent + 50_000)
+        let n = e.write(conn, id, pattern(p.sent, want))?
+        p.sent += n
+        if p.sent < want { return }
+    }
+    if !p.finished {
+        e.close_write(conn, id)?
+        p.finished = true
+    }
+}
+
+/// Handles one stream event. Reads in odd sizes.
+priv fn pump_hear(mut p: Pump, mut e: Endpoint, conn: u64, ev: StreamEvent, total: u64) needs { Native } fails { Error } {
+    match ev {
+        .Readable(id) => {
+            let into = std.bytes.Bytes.new()
+            let n = e.read(conn, id, mut into, 77_777)?
+            if into.view_of() != pattern(p.got, p.got + n)[..] { p.wrong += 1 }
+            p.got += n
+        }
+        .RemoteClosed(_) => { p.ended = true }
+        .Opened(id) => pump_send(mut p, mut e, conn, id, total)?
+        .Writable(id) => pump_send(mut p, mut e, conn, id, total)?
+        _ => { p.wrong += 1 }
+    }
+}
+
+/// Sends `total` bytes each way over one stream and returns the virtual time it took in ms.
+priv fn transfer(mut w: World, total: u64) -> u64 needs { Native } fails { Error } {
+    let (ours, theirs) = world_connect(mut w)?
+    let start = w.now
+    let id = w.a.open(ours)?
+    let a = pump_new()
+    let b = pump_new()
+    pump_send(mut a, mut w.a, ours, id, total)?
+    let limit = w.now + 600_000 * MS
+    while !(a.ended && b.ended) && world_step(mut w, limit) {
+        while w.a_events.pop_front() is .Some(ev) {
+            match ev {
+                .Stream { event, .. } => pump_hear(mut a, mut w.a, ours, event, total)?
+                .InboundFailed { .. } => ()
+                _ => fail Error.NoConnection
+            }
+        }
+        while w.b_events.pop_front() is .Some(ev) {
+            match ev {
+                .Stream { event, .. } => pump_hear(mut b, mut w.b, theirs, event, total)?
+                .InboundFailed { .. } => ()
+                _ => fail Error.NoConnection
+            }
+        }
+    }
+    assert a.got == total && b.got == total && a.wrong == 0 && b.wrong == 0
+    assert a.ended && b.ended
+    let took = (w.now - start) / MS
+    world_run(mut w, 2000)
+    assert w.a.stream_count(ours)? == 0 && w.b.stream_count(theirs)? == 0
+    took
+}
+
+test "bytes arrive in order, then the end, and the stream is forgotten" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 20)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        let id = w.a.open(ours)?
+        assert id == 0
+        assert w.a.write(ours, id, b"hello")? == 5
+        assert await_b(mut w, .Readable(id))
+        let into = std.bytes.Bytes.new()
+        assert w.b.read(theirs, id, mut into, 2)? == 2
+        assert await_b(mut w, .Readable(id))
+        assert w.b.read(theirs, id, mut into, 100)? == 3
+        assert into.view_of() == b"hello"
+        assert w.b.read(theirs, id, mut into, 100)? == 0
+        w.a.close_write(ours, id)?
+        assert await_b(mut w, .RemoteClosed(id))
+        assert failed_with(try w.a.write(ours, id, b"more"), .WriteClosed)
+        // The other direction still works.
+        assert w.b.write(theirs, id, b"answer")? == 6
+        w.b.close_write(theirs, id)?
+        assert await_a(mut w, .Readable(id))
+        assert w.a.read(ours, id, mut into, 100)? == 6
+        assert await_a(mut w, .RemoteClosed(id))
+        world_run(mut w, 1000)
+        assert w.a.stream_count(ours)? == 0 && w.b.stream_count(theirs)? == 0
+        assert failed_with(try w.a.read(ours, id, mut into, 1), .NoStream)
+        assert w.b.open(theirs)? == 1
+    }
+}
+
+test "large transfers both ways survive loss, duplication, reordering and damage" {
+    provide { Native } {
+        for seed in 30u64..34 {
+            let w = world_new(Config.default(), Config.default(), Weather { loss: 5, twice: 5, delay_ms: 10, jitter_ms: 15, damage: 5 }, seed)?
+            defer world_end(move w)
+            // Handshakes under damage have their own test.
+            w.damage_after = w.now + 1000 * MS
+            let _ = transfer(mut w, 1_500_000)?
+        }
+    }
+}
+
+test "path MTU discovery raises the datagram size, up to the limit" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 37)?
+        defer world_end(move w)
+        let _ = transfer(mut w, 4_000_000)?
+        assert w.largest > 1200 && w.largest <= 1452
+    }
+}
+
+test "a reader that does not read stops the writer, within the windows" {
+    provide { Native } {
+        let tight = Config { stream_window: 65_536, max_stream_window: 65_536, connection_window: 100_000, max_connection_window: 100_000 }
+        let w = world_new(Config.default(), tight, Weather {}, 38)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        let first = w.a.open(ours)?
+        let second = w.a.open(ours)?
+        let total: u64 = 1_000_000
+        let data = pattern(0, total)
+        let queued = w.a.write(ours, first, data)?
+        assert queued < total
+        assert w.a.write(ours, first, data)? == 0
+        let _ = w.a.write(ours, second, data)?
+        world_run(mut w, 3000)
+        let into = std.bytes.Bytes.new()
+        let one = w.b.read(theirs, first, mut into, total)?
+        let two = w.b.read(theirs, second, mut into, total)?
+        // Together what the connection allows, and neither more than a stream may.
+        assert one + two == 100_000 && one <= 65_536 && two <= 65_536
+        // Reading lets it go on.
+        assert await_a(mut w, .Writable(first))
+        world_run(mut w, 1000)
+        assert w.b.read(theirs, first, mut into, total)? > 0
+    }
+}
+
+test "a reset tells the code and ends both directions at both ends" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 39)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        let id = w.a.open(ours)?
+        let _ = w.a.write(ours, id, pattern(0, 200_000))?
+        assert await_b(mut w, .Readable(id))
+        w.a.reset(ours, id, 0x1234)?
+        assert failed_with(try w.a.write(ours, id, b"x"), .NoStream)
+        assert failed_with(try w.a.reset(ours, id, 0), .NoStream)
+        assert await_b(mut w, .Reset { id, code: 0x1234 })
+        let into = std.bytes.Bytes.new()
+        assert failed_with(try w.b.read(theirs, id, mut into, 1), .NoStream)
+        assert failed_with(try w.b.write(theirs, id, b"x"), .NoStream)
+        world_run(mut w, 3000)
+        assert w.b_events.len() == 0
+        assert w.a.stream_count(ours)? == 0 && w.b.stream_count(theirs)? == 0
+        // The connection's window was given back.
+        let next = w.a.open(ours)?
+        assert w.a.write(ours, next, b"still here")? == 10
+        assert await_b(mut w, .Readable(next))
+    }
+}
+
+test "the peer's stream limit holds, and finished streams make room" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config { max_streams: 3 }, Weather {}, 40)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        for _ in 0..3 {
+            let id = w.a.open(ours)?
+            let _ = w.a.write(ours, id, b"x")?
+            w.a.close_write(ours, id)?
+        }
+        assert failed_with(try w.a.open(ours), .TooManyStreams)
+        world_run(mut w, 500)
+        // Finished for QUIC, but nobody has read them: they still count.
+        for id in [0u64, 4, 8] { w.b.close_write(theirs, id)? }
+        world_run(mut w, 500)
+        assert w.a.streams_left(ours)? == 0
+        assert w.b.stream_count(theirs)? == 3
+        let into = std.bytes.Bytes.new()
+        for id in [0u64, 4, 8] { assert w.b.read(theirs, id, mut into, 10)? == 1 }
+        world_run(mut w, 500)
+        assert w.a.streams_left(ours)? == 3
+        assert w.b.stream_count(theirs)? == 0
+    }
+}
+
+test "many streams at once keep their bytes apart" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { loss: 2, jitter_ms: 10 }, 41)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        for i in 0u64..200 {
+            let id = w.a.open(ours)?
+            assert id == 4 * i
+            assert w.a.write(ours, id, pattern(id, id + 5000))? == 5000
+            w.a.close_write(ours, id)?
+        }
+        let got: Map<u64, u64> = Map.new()
+        let ended: u64 = 0
+        while ended < 200 {
+            let ev = next_b(mut w, 20_000) ?? break
+            match ev {
+                .Stream { event: .Readable(id), .. } => {
+                    let into = std.bytes.Bytes.new()
+                    let n = w.b.read(theirs, id, mut into, 100_000)?
+                    let at = got.lookup(id) ?? 0
+                    assert into.view_of() == pattern(id + at, id + at + n)[..]
+                    got.insert(id, at + n)
+                }
+                .Stream { event: .RemoteClosed(id), .. } => {
+                    assert got.lookup(id) == .Some(5000)
+                    ended += 1
+                }
+                _ => ()
+            }
+        }
+        assert ended == 200
+    }
+}
+
+test "streams need a connection that is up" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 42)?
+        defer world_end(move w)
+        let conn = w.a.dial(a_to_b(), .None, w.now)?
+        assert failed_with(try w.a.open(conn), .NotReady)
+        assert failed_with(try w.a.open(99), .NoConnection)
+        world_run(mut w, 1000)
+        let into = std.bytes.Bytes.new()
+        for id in [0u64, 1, 2, 3, 1 << 61, 1 << 62, std.u64.MAX] {
+            assert failed_with(try w.a.write(conn, id, b"x"), .NoStream)
+            assert failed_with(try w.a.read(conn, id, mut into, 1), .NoStream)
+            assert failed_with(try w.a.reset(conn, id, 0), .NoStream)
+        }
+        w.a.close(conn, 77, w.now)?
+        assert failed_with(try w.a.open(conn), .NoConnection)
+        w.a_events = std.VecDeque.new()
+        w.b_events = std.VecDeque.new()
+        assert reason_of(next_b(mut w, 1000)) == .Some(.Remote { app: true, code: 77 })
+        world_run(mut w, 5000)
+        assert w.a_events.len() == 0 && w.a.routes.len() == 0 && w.b.routes.len() == 0
+    }
+}
+
+test "a connection tells how much its streams hold" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 43)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        let one = w.a.open(ours)?
+        let two = w.a.open(ours)?
+        assert w.a.write(ours, one, pattern(0, 3000))? == 3000
+        assert w.a.write(ours, two, pattern(0, 500))? == 500
+        assert data_held(w.a, ours) == 3500 && w.a.stream_held(ours, one) == 3000
+        assert w.a.unsent(ours) == 3500 && w.b.unsent(theirs) == 0
+        world_run(mut w, 1000)
+        // Delivered and acknowledged: now the other side holds it, until it is read or given up.
+        assert data_held(w.a, ours) == 0 && w.a.unsent(ours) == 0
+        assert data_held(w.b, theirs) == 3500 && w.b.stream_held(theirs, two) == 500
+        let into = std.bytes.Bytes.new()
+        assert w.b.read(theirs, one, mut into, 1000)? == 1000
+        assert data_held(w.b, theirs) == 2500 && w.b.stream_held(theirs, one) == 2000
+        w.b.reset(theirs, one, 0)?
+        assert data_held(w.b, theirs) == 500 && w.b.stream_held(theirs, one) == 0
+        assert w.b.held(99) == 0 && w.b.unsent(99) == 0 && w.b.stream_held(theirs, std.u64.MAX) == 0 && w.b.stream_held(theirs, 400) == 0
+    }
+}
+
+/// Drops everything on its way to `b`, or to `a`.
+priv fn lose(mut w: World, to_a: bool) fails { std.NotFound } {
+    let i: u64 = 0
+    while i < w.air.len() { if w.air[i].to_a == to_a { let _ = w.air.remove(i)? } else { i += 1 } }
+}
+
+test "data behind a gap counts as held" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { delay_ms: 50 }, 44)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        world_run(mut w, 1000)
+        w.b_events = std.VecDeque.new()
+        let rest = w.b.held(theirs)
+        // What an idle connection takes.
+        assert rest > 1000 && rest < 100_000
+        let id = w.a.open(ours)?
+        assert w.a.write(ours, id, pattern(0, 1200))? == 1200
+        world_run(mut w, 1)
+        lose(mut w, false)?
+        assert w.a.write(ours, id, pattern(1200, 10_200))? == 9000
+        world_run(mut w, 60)
+        // The stream shows nothing yet, and gives nothing out.
+        assert w.b.stream_held(theirs, id) == 0
+        let most = w.b.held(theirs)
+        assert most >= rest + 9000
+        world_run(mut w, 3000)
+        assert w.b.stream_held(theirs, id) == 10_200
+        let into = std.bytes.Bytes.new()
+        assert w.b.read(theirs, id, mut into, 100_000)? == 10_200
+        assert into.into_vec() == pattern(0, 10_200)
+        // What was behind the gap is free again.
+        assert w.b.held(theirs) + 8192 <= most
+        assert w.a.held(ours) < 100_000 && w.a.unsent(ours) == 0
+    }
+}
+
+test "a packet that comes before its keys counts as held" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { delay_ms: 50 }, 45)?
+        defer world_end(move w)
+        let conn = w.a.dial(a_to_b(), .None, w.now)?
+        world_run(mut w, 10)
+        let before = w.a.held(conn)
+        assert before > 0
+        // A short header with the ID that `a` chose for itself.
+        let early = std.bytes.Bytes.zeroed(1000).into_vec()
+        early[0] = 0x40
+        let cid = w.a.links[0].cids[0].clone()
+        for i in 0..cid.len() { early[1 + i] = cid[i] }
+        for n in 1u64..40 {
+            w.a.receive(early, a_to_b(), w.now)
+            assert w.a.held(conn) >= before + 1000 * std.num.min(n, 32)
+        }
+        assert w.a.held(conn) < before + 40_000
+    }
+}
+
+/// One message to `b`, short of any window, and the virtual time until all of it is there.
+priv fn light_round(mut w: World, ours: u64, theirs: u64, id: u64) -> u64 needs { Native } fails { Error } {
+    let start = w.now
+    let got: u64 = 0
+    assert w.a.write(ours, id, pattern(0, 3000))? == 3000
+    while got < 3000 && world_step(mut w, start + 5000 * MS) {
+        while w.b_events.pop_front() is .Some(ev) {
+            if ev is .Stream { event: .Readable(from), .. } {
+                let into = std.bytes.Bytes.new()
+                got += w.b.read(theirs, from, mut into, 100_000)?
+            }
+        }
+    }
+    assert got == 3000
+    let took = w.now - start
+    // Long enough for acknowledgements, too short for a pacer that is far behind.
+    world_run(mut w, 3)
+    w.a_events = std.VecDeque.new()
+    took
+}
+
+test "light traffic is not held to the pace of a slow handshake" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { delay_ms: 100 }, 44)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        world_run(mut w, 1000)
+        w.weather = Weather { delay_ms: 1 }
+        let id = w.a.open(ours)?
+        for _ in 0..60 { let _ = light_round(mut w, ours, theirs, id)? }
+        for _ in 0..10 { assert light_round(mut w, ours, theirs, id)? < 5 * MS }
+    }
+}
+
+test "the end of a stream goes out in the packet with its last bytes" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 20)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        world_run(mut w, 1000)
+        while w.b_events.pop_front() is .Some(_) {}
+        let id = w.a.open(ours)?
+        assert w.a.write(ours, id, pattern(0, 136))? == 136
+        w.a.close_write(ours, id)?
+        let out = std.bytes.Bytes.new()
+        let .Some(path) = w.a.transmit(mut out, w.now) else { assert false }
+        w.b.receive(out, Path { local: path.remote, remote: path.local }, w.now)
+        let into = std.bytes.Bytes.new()
+        assert w.b.read(theirs, id, mut into, 1000)? == 136
+        let ended = false
+        while w.b.poll() is .Some(e) { if e is .Stream { event: .RemoteClosed(_), .. } { ended = true } }
+        assert ended
+    }
+}

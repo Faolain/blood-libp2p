@@ -1,0 +1,1087 @@
+/// The QUIC engine behind one UDP socket. It listens and dials on the same port, and owns no socket
+/// and no clock.
+///
+/// The loop, after anything that touched the endpoint: [[Endpoint.poll]] until `.None`, then
+/// [[Endpoint.transmit]] until `.None`, then sleep until [[Endpoint.deadline]] or the next datagram.
+namespace p2p.quic
+
+/// The most datagrams waiting that belong to no connection: Retry, refusals, hole punching.
+priv const MAX_LOOSE: u64 = 256
+priv const MAX_CLOSING: u64 = 256
+/// How many Initials wait in `Endpoint.ahead`, and how long.
+priv const MAX_AHEAD: u64 = 32
+priv const AHEAD_FOR_NS: u64 = 1_000_000_000
+priv const MAX_PUNCHES: u64 = 64
+priv const MAX_CIDS: u64 = 16
+/// Room for a Retry, a Version Negotiation or a close packet.
+priv const REPLY_MAX: u64 = 1200
+/// A stateless reset token, and the least a packet that ends in one can measure (RFC 9000 §10.3).
+priv const RESET_TOKEN: u64 = 16
+priv const RESET_MIN: u64 = 21
+priv const NEVER: u64 = std.u64.MAX
+/// RFC 9000 §20.1.
+priv const CONNECTION_REFUSED: u64 = 0x02
+priv const INVALID_TOKEN: u64 = 0x0b
+/// How long. The size and pace are also go-libp2p's and rust-libp2p's hole punchers.
+priv const PUNCH_FOR_NS: u64 = 5_000_000_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// One live connection. Its native handle is freed exactly once, by [[link_free]].
+priv linear struct Link {
+    id: u64
+    ptr: std.ffi.MutPtr<u8>
+    path: Path
+    dialed: bool
+    expect: Option<p2p.peer.PeerId>
+    /// Set when the certificate passed. Before that the native side hands out no stream.
+    who: Option<p2p.tls.Peer>
+    connected: bool
+    /// Speaks HTTP/3.
+    web: bool
+    /// SHA-256 of the certificates a WebTransport server may have, and the one it had.
+    hashes: Vec<Vec<u8>>
+    cert: Vec<u8>
+    /// An inbound client that has yet to prove who it is. Counted in `Endpoint.half_open`.
+    pending: bool
+    /// Set if an inbound client showed that it gets what is sent to its address.
+    proven: bool
+    /// Waiting in `Endpoint.ready`.
+    queued: bool
+    deadline: u64
+    /// Every connection ID routed here.
+    cids: Vec<Vec<u8>>
+    /// The ID an inbound client made up. Routed for good: a late copy of its first packet must not
+    /// open a second connection.
+    first_cid: Vec<u8>
+    /// Its keys in `Endpoint.resets`.
+    resets: Vec<u64>
+    /// What it holds in `Endpoint.unsent`
+    unsent: u64
+}
+
+/// What is left of a connection this side closed: the close packet, repeated to a peer that keeps
+/// sending because it missed the first (RFC 9000 §10.2.1).
+priv struct Closing {
+    packet: Vec<u8>
+    path: Path
+    until: u64
+    heard: u64
+    cids: Vec<Vec<u8>>
+}
+
+priv struct Loose { path: Path, bytes: Vec<u8> }
+
+/// A client's Initial that cannot open a connection, but may belong to one that the next one opens.
+priv struct Ahead { dcid: Vec<u8>, path: Path, until: u64, bytes: Vec<u8> }
+
+priv struct Punch { path: Path, next: u64, until: u64, sent: u64 }
+
+pub linear struct Endpoint {
+    priv tls: std.ffi.MutPtr<u8>
+    /// The TLS contexts for WebTransport: of our server, and of our clients.
+    priv web_tls: Option<std.ffi.MutPtr<u8>>
+    priv web_client: Option<std.ffi.MutPtr<u8>>
+    priv cfg: Config
+    priv raw: RawConfig
+    priv rng: p2p.multi.Prng
+    /// Encrypts Retry tokens.
+    priv secret: [u8; 32]
+    /// Wall time at `start_ns`, to date certificates by.
+    priv start_unix_s: u64
+    priv start_ns: u64
+    /// The latest time heard. ngtcp2 aborts the process if time runs backwards.
+    priv clock_ns: u64
+    priv next_id: u64
+    /// Inbound handshakes under way, and all inbound connections.
+    priv half_open: u64
+    priv inbound: u64
+    priv links: Vec<Link>
+    priv slots: Map<u64, u64>
+    /// Connection ID to connection. The first ID of an inbound connection is the client's choice.
+    priv routes: std.SecureMap<Vec<u8>, u64>
+    /// The stateless reset tokens peers gave us, as keyed hashes, to their connections. So a lookup
+    /// costs little and its time tells nothing about a token.
+    priv resets: Map<u64, u64>
+    priv reset_key: std.crypto.SipKey
+    priv closing: std.OrderedMap<u64, Closing>
+    priv ready: std.VecDeque<u64>
+    priv loose: std.VecDeque<Loose>
+    priv ahead: Vec<Ahead>
+    priv punches: Vec<Punch>
+    priv events: std.VecDeque<Event>
+    /// Connections we closed that `events` may still speak of
+    priv hushed: Set<u64>
+    /// What connections that have gone did
+    priv past: Traffic
+    /// Bytes written on all connections and not acknowledged
+    priv unsent: u64
+}
+
+// ---- opening and closing ----
+
+/// An endpoint for the peer `key` belongs to. `seed` is 32 fresh random bytes; `unix_s` is the wall
+/// time at `now_ns`. OpenSSL draws its own randomness from the system besides.
+pub fn Endpoint.new(key: p2p.peer.Keypair, config: Config, seed: [u8; 32], now_ns: u64, unix_s: u64) -> Endpoint needs { Native } fails { Error } {
+    let rng = p2p.multi.Prng.new(seed)
+    let identity = p2p.tls.Identity.generate(key, rng.next_seed(), unix_s) catch {
+        _ => fail Error.Native { detail: "the host key cannot sign" }
+    }
+    let secret = identity.key_pkcs8() catch { _ => fail Error.Native { detail: "no certificate key" } }
+    let made = try endpoint_with(identity.cert_der(), secret, ALPN, config, rng.next_seed(), now_ns, unix_s)
+    std.mem.volatile_zero(mut secret)
+    identity.wipe()
+    match move made {
+        .Ok(e) => e
+        .Err(why) => fail why
+    }
+}
+
+/// [[Endpoint.new]] with certificates and a protocol of the caller's.
+priv fn endpoint_with(certs: [u8], key: [u8], alpn: str, cfg: Config, seed: [u8; 32], now_ns: u64, unix_s: u64) -> Endpoint needs { Native } fails { Error } {
+    let raw = config_raw(cfg)?
+    let rng = p2p.multi.Prng.new(seed)
+    let tls = tls_with(certs, key, alpn, false)?
+    let hash_key: [u8; 16] = [0; 16]
+    rng.fill(mut hash_key)
+    let reset_key: [u8; 16] = [0; 16]
+    rng.fill(mut reset_key)
+    let secret = rng.next_seed()
+    Endpoint {
+        tls, web_tls: .None, web_client: .None, raw, rng, secret, cfg: cfg.clone()
+        start_unix_s: unix_s, start_ns: now_ns, clock_ns: now_ns
+        next_id: 1, half_open: 0, inbound: 0, ahead: []
+        links: Vec.new_linear()
+        slots: Map.new()
+        routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(hash_key))
+        resets: Map.new()
+        reset_key: std.crypto.SipKey.from_bytes(reset_key)
+        closing: std.OrderedMap.new()
+        ready: std.VecDeque.new()
+        loose: std.VecDeque.new()
+        punches: []
+        events: std.VecDeque.new(), hushed: Set.new(), past: Traffic {}, unsent: 0
+    }
+}
+
+priv fn tls_with(certs: [u8], key: [u8], alpn: str, web: bool) -> std.ffi.MutPtr<u8> needs { Native } fails { Error } {
+    let wire: Vec<u8> = [alpn.len().to_u8()]
+    wire.push_bytes(std.bytes.of_str(alpn))
+    let text: [u8; 256] = [0; 256]
+    let text_len = std.ffi.CSize.from_u64(0)
+    Native.tls_new(certs, key, wire, if web { 1 } else { 0 }, mut text, mut text_len) ?? fail Error.Native { detail: native_text(text, text_len) }
+}
+
+/// Frees everything without a word to any peer. To part politely, [[Endpoint.close]] each
+/// connection and [[Endpoint.transmit]] first.
+pub fn Endpoint.destroy(move e: Endpoint) needs { Native } {
+    let Endpoint { tls, web_tls, web_client, links, .. } = move e
+    for link in move links { link_free(move link) }
+    Native.tls_free(tls)
+    if web_tls is .Some(t) { Native.tls_free(t) }
+    if web_client is .Some(t) { Native.tls_free(t) }
+}
+
+priv fn link_free(move link: Link) needs { Native } {
+    let Link { ptr, .. } = move link
+    Native.conn_free(ptr)
+}
+
+/// Starts a connection to `path.remote` from this socket and answers its ID. A `Connected` or a
+/// `Closed` follows. With `expect`, only that peer will do.
+pub fn Endpoint.dial(mut e: Endpoint, path: Path, expect: Option<p2p.peer.PeerId>, now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let text: [u8; 256] = [0; 256]
+    let text_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.conn_client_new(
+        e.tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, 0, b"", mut text, mut text_len,
+    ) else {
+        fail .Native { detail: native_text(text, text_len) }
+    }
+    dialed(mut e, ptr, path, expect)
+}
+
+priv fn dialed(mut e: Endpoint, ptr: std.ffi.MutPtr<u8>, path: Path, expect: Option<p2p.peer.PeerId>) -> u64 needs { Native } {
+    let slot = link_add(mut e, ptr, path, true, expect, [])
+    let id = e.links[slot].id
+    routes_sync(mut e, slot)
+    wake(mut e, slot)
+    id
+}
+
+/// How many inbound connections to take from now on. Those there are stay.
+pub fn Endpoint.set_max_inbound(mut e: Endpoint, most: u64) { e.cfg.max_inbound = most }
+
+// ---- WebTransport ----
+
+/// From now on also takes clients that offer HTTP/3 and not libp2p, and shows them this certificate
+/// (DER, with its key as PKCS#8). They have none. Call it again to change the certificate, which
+/// connections that stand already don't notice.
+pub fn Endpoint.web_listen(mut e: Endpoint, cert_der: [u8], key_pkcs8: [u8]) needs { Native } fails { Error } {
+    let fresh = tls_with(cert_der, key_pkcs8, ALPN_WEB, true)?
+    let old = e.web_tls
+    e.web_tls = .Some(fresh)
+    if old is .Some(t) { Native.tls_free(t) }
+}
+
+/// Dials a WebTransport server, whose certificate must have one of the SHA-256 `hashes`. `name` is
+/// the server name to ask for, or empty. A `WebConnected` or a `Closed` follows.
+pub fn Endpoint.web_dial(mut e: Endpoint, path: Path, name: str, hashes: Vec<Vec<u8>>, now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    if e.web_client is .None { e.web_client = .Some(tls_with(b"", b"", ALPN_WEB, true)?) }
+    let .Some(tls) = e.web_client else { fail .BadConfig }
+    let text: [u8; 256] = [0; 256]
+    let text_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.conn_client_new(
+        tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, 1, std.bytes.of_str(name), mut text, mut text_len,
+    ) else {
+        fail .Native { detail: native_text(text, text_len) }
+    }
+    let id = dialed(mut e, ptr, path, .None)
+    let slot = slot_of(e, id)?
+    e.links[slot].web = true
+    e.links[slot].hashes = hashes.clone()
+    id
+}
+
+/// The peer of a WebTransport connection has proven who it is. Until then it can send 64 KiB in all, and an
+/// inbound connection counts as an unfinished handshake. That has no other limit of time: it is the
+/// caller's to set.
+pub fn Endpoint.web_ready(mut e: Endpoint, conn: u64) needs { Native } fails { Error } {
+    let slot = slot_of(e, conn)?
+    settled(mut e, slot)
+    Native.conn_web_known(e.links[slot].ptr)
+    wake(mut e, slot)
+}
+
+priv fn settled(mut e: Endpoint, slot: u64) {
+    if e.links[slot].pending {
+        e.links[slot].pending = false
+        e.half_open -= 1
+    }
+}
+
+/// [[Endpoint.open]] for a stream that only we write to. libp2p's own connections allow none.
+pub fn Endpoint.open_uni(mut e: Endpoint, conn: u64) -> u64 needs { Native } fails { Error } {
+    let slot = open_slot(e, conn)?
+    stream_open(mut e, slot, 1)?
+}
+
+/// Ends a connection with an application code, 0 for none in particular. Data still queued is lost:
+/// finish the streams first. Send what [[Endpoint.transmit]] then has.
+pub fn Endpoint.close(mut e: Endpoint, conn: u64, code: u64, now: u64) needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = slot_of(e, conn)?
+    let packet = std.bytes.Bytes.zeroed(REPLY_MAX)
+    let n = std.ffi.CSize.from_u64(0)
+    let _ = Native.conn_close(e.links[slot].ptr, std.num.min(code, VARINT_MAX), mut packet.slice_mut(0, REPLY_MAX), now_ns, mut n)
+    packet.truncate(n.to_u64())
+    if !e.events.is_empty() { let _ = e.hushed.insert(conn) }
+    retire(mut e, slot, packet.into_vec(), now_ns)
+}
+
+/// Sends random datagrams to `path.remote` for five seconds, or until a connection with it stands,
+/// so that a NAT here lets its packets in. For the side of DCUtR that then waits to be dialed.
+pub fn Endpoint.punch(mut e: Endpoint, path: Path, now: u64) {
+    let now_ns = clock(mut e, now)
+    for p in e.punches { if p.path == path { return } }
+    if e.punches.len() == MAX_PUNCHES { return }
+    e.punches.push(Punch { path, next: now_ns, until: std.u64.saturating_add(now_ns, PUNCH_FOR_NS), sent: 0 })
+    punch_due(mut e, now_ns)
+}
+
+priv fn punch_due(mut e: Endpoint, now_ns: u64) {
+    e.punches.retain { p => p.until > now_ns }
+    for i in 0..e.punches.len() {
+        if e.punches[i].next <= now_ns {
+            let bytes: [u8; 64] = [0; 64]
+            e.rng.fill(mut bytes)
+            e.punches[i].sent += 1
+            let sent = e.punches[i].sent
+            let spread = std.num.min(10 * sent * sent, 200)
+            let wait = 10 + e.rng.below(spread)
+            e.punches[i].next = std.u64.saturating_add(now_ns, wait * NS_PER_MS)
+            let path = e.punches[i].path
+            loose_add(mut e, path, bytes[..].to_vec())
+        }
+    }
+}
+
+// ---- links and routes ----
+
+/// Time as the native side may see it: never earlier than before.
+priv fn clock(mut e: Endpoint, now_ns: u64) -> u64 {
+    e.clock_ns = std.num.max(e.clock_ns, std.num.min(now_ns, VARINT_MAX))
+    e.clock_ns
+}
+
+priv fn slot_of(e: Endpoint, conn: u64) -> u64 fails { Error } { e.slots.lookup(conn) ?? fail Error.NoConnection }
+
+priv fn link_add(mut e: Endpoint, ptr: std.ffi.MutPtr<u8>, path: Path, dialed: bool, expect: Option<p2p.peer.PeerId>, move first_cid: Vec<u8>) -> u64 {
+    let id = e.next_id
+    e.next_id += 1
+    let slot = e.links.len_linear()
+    if !dialed {
+        e.inbound += 1
+        e.half_open += 1
+    }
+    e.links.push_linear(Link {
+        id, ptr, path, dialed, expect: expect.clone(), who: .None, connected: false, proven: false
+        web: false, hashes: [], cert: [], pending: !dialed
+        queued: false, deadline: NEVER, cids: [], first_cid, resets: [], unsent: 0
+    })
+    e.slots.insert(id, slot)
+    slot
+}
+
+/// Forgets a connection and frees it, answering the IDs that led to it, which stay routed.
+priv fn link_drop(mut e: Endpoint, slot: u64) -> Vec<Vec<u8>> needs { Native } {
+    let popped = try e.links.pop_linear()
+    let .Ok(tail) = move popped else { return [] }
+    let gone = if slot == e.links.len_linear() { tail } else {
+        let old = std.mem.replace(mut e.links[slot], move tail)
+        let moved = e.links[slot].id
+        e.slots.insert(moved, slot)
+        old
+    }
+    let Link { id, ptr, dialed, pending, cids, resets, unsent, .. } = move gone
+    e.unsent -= unsent
+    for key in resets { let _ = e.resets.remove(key) }
+    let _ = e.slots.remove(id)
+    if !dialed {
+        e.inbound -= 1
+        if pending { e.half_open -= 1 }
+    }
+    count_link(mut e.past, raw_info(ptr))
+    Native.conn_free(ptr)
+    cids
+}
+
+priv fn unroute(mut e: Endpoint, cids: Vec<Vec<u8>>) {
+    for cid in cids { let _ = e.routes.remove(cid) }
+}
+
+/// Points exactly the connection's current IDs at it, and the reset tokens of the peer's.
+priv fn routes_sync(mut e: Endpoint, slot: u64) needs { Native } {
+    let raw: [u8; 320] = [0; 320]
+    let lens: [u8; 16] = [0; 16]
+    let n = Native.conn_scids(e.links[slot].ptr, mut raw, std.ffi.CSize.from_u64(MAX_CIDS), mut lens).to_u64()
+    let fresh: Vec<Vec<u8>> = []
+    for i in 0..n { fresh.push(raw[i * CID_MAX..i * CID_MAX + lens[i].to_u64()].to_vec()) }
+    let id = e.links[slot].id
+    if e.links[slot].first_cid.len() > 0 { fresh.push(e.links[slot].first_cid.clone()) }
+    let old = std.mem.replace(mut e.links[slot].cids, fresh.clone())
+    for cid in old { if !fresh.contains(cid) { let _ = e.routes.remove(cid) } }
+    for cid in move fresh { e.routes.insert(move cid, id) }
+
+    let tokens: [u8; 128] = [0; 128]
+    let given = Native.conn_reset_tokens(e.links[slot].ptr, mut tokens, std.ffi.CSize.from_u64(8)).to_u64()
+    let keys: Vec<u64> = []
+    for i in 0..given { keys.push(e.reset_key.hash24(tokens[i * RESET_TOKEN..(i + 1) * RESET_TOKEN])) }
+    for key in std.mem.replace(mut e.links[slot].resets, keys.clone()) { let _ = e.resets.remove(key) }
+    for key in keys { e.resets.insert(key, id) }
+}
+
+/// Puts a connection in line to send.
+priv fn wake(mut e: Endpoint, slot: u64) {
+    if e.links[slot].queued { return }
+    e.links[slot].queued = true
+    let id = e.links[slot].id
+    e.ready.push_back(id)
+}
+
+priv fn loose_add(mut e: Endpoint, path: Path, move bytes: Vec<u8>) {
+    if e.loose.len() < MAX_LOOSE { e.loose.push_back(Loose { path, bytes }) }
+}
+
+// ---- endings ----
+
+/// Drops a connection. With a close packet, keeps that for three probe timeouts.
+priv fn retire(mut e: Endpoint, slot: u64, move packet: Vec<u8>, now_ns: u64) needs { Native } {
+    let id = e.links[slot].id
+    let path = e.links[slot].path
+    let linger = 3 * std.num.min(raw_info(e.links[slot].ptr).pto_ns, 1_000_000_000)
+    let cids = link_drop(mut e, slot)
+    if packet.len() == 0 || e.closing.len() >= MAX_CLOSING {
+        unroute(mut e, cids)
+    } else {
+        e.closing.insert(id, Closing { packet: packet.clone(), path, until: std.u64.saturating_add(now_ns, linger), heard: 0, cids })
+    }
+    if packet.len() > 0 { loose_add(mut e, path, move packet) }
+}
+
+priv fn tell_ended(mut e: Endpoint, slot: u64, move reason: Reason) {
+    let conn = e.links[slot].id
+    let path = e.links[slot].path
+    let known = e.links[slot].dialed || e.links[slot].connected
+    if !known { e.past.failed += 1 }
+    e.events.push_back(if known { .Closed { conn, reason } } else { .InboundFailed { path, reason } })
+}
+
+/// Closes a connection that broke a rule and tells the peer: TLS alert `alert`, or for 0 the code
+/// of what ngtcp2 failed with, which then is the reason reported.
+priv fn abort(mut e: Endpoint, slot: u64, alert: u32, move reason: Option<Reason>, now_ns: u64) needs { Native } {
+    let packet = std.bytes.Bytes.zeroed(REPLY_MAX)
+    let n = std.ffi.CSize.from_u64(0)
+    let code: u64 = 0
+    let _ = Native.conn_abort(e.links[slot].ptr, alert, mut packet.slice_mut(0, REPLY_MAX), now_ns, mut n, mut code)
+    packet.truncate(n.to_u64())
+    let why = match move reason {
+        .Some(r) => r
+        .None => Reason.Failed { code }
+    }
+    tell_ended(mut e, slot, move why)
+    retire(mut e, slot, packet.into_vec(), now_ns)
+}
+
+/// Ends a connection for a native failure.
+priv fn fell(mut e: Endpoint, slot: u64, rc: i32, now_ns: u64) needs { Native } {
+    let silent: Option<Reason> = if rc == RC_DRAINING {
+        let info = raw_info(e.links[slot].ptr)
+        .Some(.Remote { app: info.close_is_app != 0, code: info.close_code })
+    } else if rc == RC_IDLE_CLOSE || rc == RC_HANDSHAKE_TIMEOUT {
+        .Some(.Timeout)
+    } else if rc == RC_VERSION_NEG {
+        .Some(.Version)
+    } else if rc == RC_DROP_CONN {
+        .Some(.Failed { code: 0 })
+    } else {
+        .None
+    }
+    let .Some(reason) = move silent else { return abort(mut e, slot, 0, .None, now_ns) }
+    tell_ended(mut e, slot, move reason)
+    retire(mut e, slot, [], now_ns)
+}
+
+// ---- datagrams in ----
+
+/// Takes one datagram as it came from the socket. What belongs to no connection and opens none is
+/// ignored, as any host can send it.
+pub fn Endpoint.receive(mut e: Endpoint, datagram: [u8], path: Path, now: u64) needs { Native } { e.receive_train(datagram, datagram.len(), path, now) }
+
+/// The same for datagrams that came together from one sender, each of `size` bytes but for a shorter last one.
+pub fn Endpoint.receive_train(mut e: Endpoint, data: [u8], size: u64, path: Path, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    let at: u64 = 0
+    while at < data.len() { at += receive_some(mut e, data[at..data.len()], std.num.max(size, 1), path, now_ns) }
+}
+
+/// Takes the first of them, with those behind it for the same connection. Answers how many bytes that were.
+priv fn receive_some(mut e: Endpoint, data: [u8], size: u64, path: Path, now_ns: u64) -> u64 needs { Native } {
+    let datagram: [u8] = data[0..std.num.min(size, data.len())]
+    let route = RawRoute { dcid: [0; 20], dcid_len: 0, kind: 0 }
+    if Native.route(datagram, mut route) != RC_OK { return datagram.len() }
+    let dcid = route.dcid[0..std.num.min(route.dcid_len.to_u64(), CID_MAX)]
+    if route.kind == 2 {
+        version_reply(mut e, datagram, path)
+    } else if e.routes.index_of_slice_opt(dcid) is .Some(at) {
+        let id = e.routes.values_view()[at]
+        match e.slots.lookup(id) {
+            .Some(slot) => return feed(mut e, slot, data[0..Native.alike(data, std.ffi.CSize.from_u64(size)).to_u64()], size, path, now_ns)
+            .None => closing_heard(mut e, id)
+        }
+    } else if route.kind == 1 {
+        accept(mut e, datagram, path, dcid.to_vec(), now_ns)
+    } else {
+        reset_heard(mut e, datagram, path, now_ns)
+    }
+    datagram.len()
+}
+
+/// A packet for no connection may be a stateless reset (RFC 9000 §10.3): the peer lost its state, as after
+/// a restart, and has only the token left to say so. The connection then ends like one the peer closed.
+priv fn reset_heard(mut e: Endpoint, datagram: [u8], path: Path, now_ns: u64) needs { Native } {
+    if datagram.len() < RESET_MIN || datagram[0] & 0x80 != 0 || e.resets.len() == 0 { return }
+    let key = e.reset_key.hash24(datagram[datagram.len() - RESET_TOKEN..datagram.len()])
+    let .Some(id) = e.resets.lookup(key) else { return }
+    // ngtcp2 compares the token itself, in constant time, and the address.
+    if e.slots.lookup(id) is .Some(slot) { let _ = feed(mut e, slot, datagram, datagram.len(), path, now_ns) }
+}
+
+priv fn version_reply(mut e: Endpoint, datagram: [u8], path: Path) needs { Native } {
+    // A shorter one opens no connection in any version, and the answer must not be the longer.
+    if datagram.len() < REPLY_MAX { return }
+    let out = std.bytes.Bytes.zeroed(REPLY_MAX)
+    let n = std.ffi.CSize.from_u64(0)
+    if Native.write_version_neg(datagram, mut out.slice_mut(0, REPLY_MAX), mut n) != RC_OK { return }
+    out.truncate(n.to_u64())
+    loose_add(mut e, path, out.into_vec())
+}
+
+/// Repeats the close packet, after ever more packets.
+priv fn closing_heard(mut e: Endpoint, id: u64) {
+    let .Some(c) = e.closing.remove(id) else { return }
+    c.heard += 1
+    if c.heard & (c.heard - 1) == 0 { loose_add(mut e, c.path, c.packet.clone()) }
+    e.closing.insert(id, move c)
+}
+
+/// Has a connection read datagrams that are [[Native.alike]], and answers how many bytes of them it has.
+priv fn feed(mut e: Endpoint, slot: u64, data: [u8], size: u64, path: Path, now_ns: u64) -> u64 needs { Native } {
+    let conn = e.links[slot].id
+    let r = read_train(e.links[slot].ptr, data, size, path, now_ns)
+    if r.fine { settle(mut e, slot, now_ns) }
+    if r.code != RC_OK && r.code != RC_DISCARD && e.slots.lookup(conn) is .Some(still) { fell(mut e, still, r.code, now_ns) }
+    r.read
+}
+
+/// How many bytes were read, whether there was anything in them, and what came of the last datagram
+@derive(Copy)
+priv struct Reading { read: u64, fine: bool, code: i32 }
+
+priv fn read_train(ptr: std.ffi.MutPtr<u8>, data: [u8], size: u64, path: Path, now_ns: u64) -> Reading needs { Native } {
+    let n = std.ffi.CSize.from_u64(0)
+    let fine: u32 = 0
+    let code = Native.conn_read_train(ptr, data, std.ffi.CSize.from_u64(size), raw_addr_of(path.local), raw_addr_of(path.remote), now_ns, mut n, mut fine)
+    Reading { read: std.num.max(n.to_u64(), 1), fine: fine != 0, code }
+}
+
+/// Answers a client's first packet without keeping anything: a Retry for `code` 0, else a refusal.
+priv fn initial_reply(mut e: Endpoint, datagram: [u8], path: Path, code: u64, now_ns: u64) needs { Native } {
+    let out = std.bytes.Bytes.zeroed(REPLY_MAX)
+    let n = std.ffi.CSize.from_u64(0)
+    if Native.initial_reply(e.secret, datagram, raw_addr_of(path.remote), code, now_ns, mut out.slice_mut(0, REPLY_MAX), mut n) != RC_OK { return }
+    out.truncate(n.to_u64())
+    loose_add(mut e, path, out.into_vec())
+}
+
+priv fn accept(mut e: Endpoint, datagram: [u8], path: Path, move dcid: Vec<u8>, now_ns: u64) needs { Native } {
+    let .Some((slot, checked)) = opens(mut e, datagram, path, dcid.clone(), now_ns) else { return }
+    let id = e.links[slot].id
+    let rc = read_train(e.links[slot].ptr, datagram, datagram.len(), path, now_ns).code
+    if rc != RC_OK { return opened_badly(mut e, slot, rc, checked, datagram, path, now_ns) }
+    settle(mut e, slot, now_ns)
+    ahead_take(mut e, id, dcid, path, now_ns)
+}
+
+/// The connection that a client's first packet opens, which it has yet to read, and what [[Native.initial_check]] said. Or none, and
+/// then the packet has its answer.
+priv fn opens(mut e: Endpoint, datagram: [u8], path: Path, move dcid: Vec<u8>, now_ns: u64) -> Option<(u64, i32)> needs { Native } {
+    let checked = Native.initial_check(e.secret, datagram, raw_addr_of(path.remote), now_ns)
+    if checked == RC_TOKEN || checked < 0 {
+        if checked == RC_TOKEN { initial_reply(mut e, datagram, path, INVALID_TOKEN, now_ns) }
+        return .None
+    }
+    let refusal: Option<u64> = if e.inbound >= e.cfg.max_inbound {
+        .Some(CONNECTION_REFUSED)
+    } else if pending_full(e, path.remote, checked != 0) {
+        .Some(if checked == 0 { 0 } else { CONNECTION_REFUSED })
+    } else if checked == 0 && e.half_open >= e.cfg.retry_after { .Some(0) } else { .None }
+    if refusal is .Some(code) {
+        if code == CONNECTION_REFUSED { e.past.refused += 1 }
+        initial_reply(mut e, datagram, path, code, now_ns)
+        return .None
+    }
+
+    let text: [u8; 256] = [0; 256]
+    let text_len = std.ffi.CSize.from_u64(0)
+    let ptr = Native.conn_server_new(
+        e.tls, e.web_tls, e.secret, datagram, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, mut text, mut text_len,
+    )?
+    let slot = link_add(mut e, ptr, path, false, .None, move dcid)
+    e.links[slot].proven = checked != 0
+    routes_sync(mut e, slot)
+    .Some((slot, checked))
+}
+
+/// A connection's first packet failed with `rc`.
+priv fn opened_badly(mut e: Endpoint, slot: u64, rc: i32, checked: i32, datagram: [u8], path: Path, now_ns: u64) needs { Native } {
+    if rc != RC_DISCARD && rc != RC_RETRY { return fell(mut e, slot, rc, now_ns) }
+    let dcid: Vec<u8> = e.links[slot].first_cid.clone()
+    // Garbage in the shape of an Initial, or a ClientHello that doesn't begin in this datagram.
+    retire(mut e, slot, [], now_ns)
+    if rc == RC_RETRY && !ahead_add(mut e, move dcid, path, datagram, now_ns) && checked == 0 { initial_reply(mut e, datagram, path, 0, now_ns) }
+}
+
+/// Keeps a client's Initial for the connection that another one may open soon. A ClientHello with a
+/// post-quantum key takes two datagrams, and ngtcp2 1.27 refuses to start with the second. Without this,
+/// a client whose datagrams change places waits for its timer, and then starts to send very slowly.
+/// False if there is no room.
+priv fn ahead_add(mut e: Endpoint, move dcid: Vec<u8>, path: Path, datagram: [u8], now_ns: u64) -> bool {
+    e.ahead.retain { a => a.until > now_ns }
+    if e.ahead.len() == MAX_AHEAD || datagram.len() > e.cfg.max_datagram { return false }
+    e.ahead.push(Ahead { dcid: move dcid, path, until: std.u64.saturating_add(now_ns, AHEAD_FOR_NS), bytes: datagram.to_vec() })
+    true
+}
+
+/// Gives a new connection what came ahead of the datagram that opened it.
+priv fn ahead_take(mut e: Endpoint, conn: u64, dcid: [u8], path: Path, now_ns: u64) needs { Native } {
+    e.ahead.retain { a => a.until > now_ns }
+    let i: u64 = 0
+    while i < e.ahead.len() {
+        if e.ahead[i].path != path || e.ahead[i].dcid[..] != dcid { i += 1; continue }
+        let .Ok(a) = try e.ahead.remove(i) else { return }
+        let .Some(slot) = e.slots.lookup(conn) else { return }
+        let _ = feed(mut e, slot, a.bytes, a.bytes.len(), path, now_ns)
+    }
+}
+
+/// Whether the host at `from` has used up its unfinished handshakes: those with a proven address or
+/// those without, which are counted apart.
+priv fn pending_full(e: Endpoint, from: std.sys.SocketAddr, proven: bool) -> bool {
+    let free = std.num.max(e.cfg.pending_per_host / 2, 1)
+    let most = if proven { std.u64.saturating_sub(e.cfg.pending_per_host, free) } else { free }
+    if e.half_open < most { return false }
+    let host = host_of(from.ip())
+    if host.loopback && !e.cfg.limit_loopback { return false }
+    let count: u64 = 0
+    for i in 0..e.links.len_linear() {
+        if !e.links[i].pending || e.links[i].proven != proven { continue }
+        if host_of(e.links[i].path.remote.ip()) == host { count += 1 }
+    }
+    count >= most
+}
+
+/// An IPv4 address, or the /64 that one IPv6 host usually has to itself.
+@derive(Copy, Eq)
+priv struct Host { v6: bool, net: u64, loopback: bool }
+
+priv fn host_of(ip: std.sys.IpAddr) -> Host {
+    match ip {
+        .V4(a) => Host { v6: false, net: std.bytes.load_u32_be(a.octets(), 0).to_u64(), loopback: a.octets()[0] == 127 }
+        .V6(a) => {
+            let raw: [u8; 16] = a.octets()
+            let (high, low): (u64, u64) = (std.bytes.load_u64_be(raw, 0), std.bytes.load_u64_be(raw, 8))
+            // An IPv4 client of a socket that takes both
+            if high == 0 && low >> 32 == 0xffff {
+                return Host { v6: false, net: low & 0xffff_ffff, loopback: raw[12] == 127 }
+            }
+            Host { v6: true, net: high, loopback: high == 0 && low == 1 }
+        }
+    }
+}
+
+// ---- after every step of a connection ----
+
+/// Brings routes, the peer's identity and events up to date, and puts the connection in line.
+priv fn settle(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
+    let ptr = e.links[slot].ptr
+    let info = raw_info(ptr)
+    count_unsent(mut e, slot, info.unsent)
+    if info.scids_changed != 0 { routes_sync(mut e, slot) }
+    if info.web != 0 { e.links[slot].web = true }
+    // Judged before anything is sent, so a dialer never shows its own certificate to a wrong peer.
+    if info.peer_cert_len > 0 && e.links[slot].web {
+        let der = peer_cert(ptr, info.peer_cert_len.to_u64())
+        let hash = std.crypto.sha256(der.view_of())
+        if !e.links[slot].hashes.contains(hash[..].to_vec()) { return abort(mut e, slot, 42, .Some(.CertHash), now_ns) }
+        e.links[slot].cert = der.into_vec()
+        Native.conn_accept_peer(ptr)
+    } else if info.peer_cert_len > 0 {
+        let judged = try judge(ptr, e.links[slot].expect, info.peer_cert_len.to_u64(), wall(e, now_ns))
+        match move judged {
+            .Ok(who) => {
+                e.links[slot].who = .Some(who)
+                Native.conn_accept_peer(ptr)
+            }
+            .Err(reason) => {
+                let alert = refusal_alert(reason)
+                return abort(mut e, slot, alert, .Some(reason), now_ns)
+            }
+        }
+    }
+    let local = raw_addr_zero()
+    let remote = raw_addr_zero()
+    if Native.conn_path(ptr, mut local, mut remote) == RC_OK {
+        let old = e.links[slot].path
+        e.links[slot].path = Path { local: socket_addr_of(local) ?? old.local, remote: socket_addr_of(remote) ?? old.remote }
+    }
+    events_drain(mut e, slot)
+    wake(mut e, slot)
+}
+
+/// The libp2p checks (specs/tls/tls.md) on the one certificate the peer sent. That it is the only
+/// one, and that the peer signed the handshake with its key, is checked natively.
+priv fn judge(ptr: std.ffi.MutPtr<u8>, expect: Option<p2p.peer.PeerId>, len: u64, unix_s: u64) -> p2p.tls.Peer needs { Native } fails { Reason } {
+    let who = p2p.tls.verify_peer_certificate(peer_cert(ptr, len), unix_s) catch { fault => fail Reason.Certificate { fault } }
+    if expect is .Some(want) && who.id != want { fail Reason.PeerMismatch { found: who.id.clone() } }
+    who
+}
+
+/// The wall time, to date certificates by
+priv fn wall(e: Endpoint, now_ns: u64) -> u64 { std.u64.saturating_add(e.start_unix_s, std.u64.saturating_sub(now_ns, e.start_ns) / 1_000_000_000) }
+
+priv fn peer_cert(ptr: std.ffi.MutPtr<u8>, len: u64) -> std.bytes.Bytes needs { Native } {
+    let der = std.bytes.Bytes.zeroed(len)
+    let n = Native.conn_peer_cert(ptr, mut der.slice_mut(0, len)).to_u64()
+    der.truncate(n)
+    der
+}
+
+/// The alert p2p.tls answers the same refusal with, or bad_certificate.
+priv fn refusal_alert(reason: Reason) -> u32 {
+    let same: p2p.tls.Error = match reason {
+        .Certificate(fault) => .Certificate { fault }
+        _ => .PeerMismatch
+    }
+    (same.alert() ?? 42).to_u32()
+}
+
+priv fn events_drain(mut e: Endpoint, slot: u64) needs { Native } {
+    let ptr = e.links[slot].ptr
+    let conn = e.links[slot].id
+    let ev = RawEvent { kind: 0, extra: 0, stream_id: 0, code: 0 }
+    while Native.conn_next_event(ptr, mut ev) == 1 {
+        let id = ev.stream_id.to_u64()
+        let code = ev.code
+        if ev.kind == EV_CONNECTED {
+            connected(mut e, slot)
+        } else if ev.kind == EV_OPENED {
+            tell(mut e, conn, .Opened(id))
+        } else if ev.kind == EV_READABLE {
+            readable(mut e, conn, ptr, id)
+        } else if ev.kind == EV_WRITABLE {
+            tell(mut e, conn, .Writable(id))
+        } else if ev.kind == EV_STOP_SENDING {
+            tell(mut e, conn, .Stopped { id, code })
+        } else if ev.kind == EV_DATAGRAMS {
+            e.events.push_back(.Datagrams { conn })
+        } else if ev.kind == EV_DATAGRAM_LOST {
+            e.events.push_back(.DatagramLost { conn, id: code })
+        } else if ev.kind == EV_RESET {
+            // QUIC resets one direction; libp2p gives up the stream. The code goes back as an echo.
+            let _ = Native.stream_reset(ptr, ev.stream_id, code)
+            tell(mut e, conn, .Reset { id, code })
+        }
+    }
+}
+
+priv fn tell(mut e: Endpoint, conn: u64, event: StreamEvent) { e.events.push_back(.Stream { conn, event }) }
+
+priv fn connected(mut e: Endpoint, slot: u64) needs { Native } {
+    let conn = e.links[slot].id
+    let inbound = !e.links[slot].dialed
+    let remote = e.links[slot].path.remote
+    if e.links[slot].web {
+        e.links[slot].connected = true
+        e.events.push_back(.WebConnected { conn, inbound, cert: e.links[slot].cert.clone() })
+        return
+    }
+    let .Some(who) = e.links[slot].who.clone() else { return }
+    e.links[slot].connected = true
+    settled(mut e, slot)
+    e.punches.retain { p => p.path.remote != remote }
+    e.events.push_back(.Connected { conn, peer: who.id, inbound })
+}
+
+/// Reports data, or the end of the stream if all of it has been read.
+priv fn readable(mut e: Endpoint, conn: u64, ptr: std.ffi.MutPtr<u8>, id: u64) needs { Native } {
+    let waiting = std.ffi.CSize.from_u64(0)
+    let fin: u32 = 0
+    if Native.stream_readable(ptr, id.to_i64(), mut waiting, mut fin) != RC_OK { return }
+    if waiting.to_u64() > 0 {
+        tell(mut e, conn, .Readable(id))
+    } else if fin != 0 {
+        tell(mut e, conn, .RemoteClosed(id))
+    }
+}
+
+// ---- out, time and events ----
+
+/// Puts the next datagram to send in `out`, which it clears, and answers where to. Call it until
+/// `.None`. A datagram the socket cannot take may be dropped: QUIC sends again.
+pub fn Endpoint.transmit(mut e: Endpoint, mut out: std.bytes.Bytes, now: u64) -> Option<Path> needs { Native } {
+    let room = e.cfg.max_datagram
+    let .Some(t) = e.transmit_train(mut out, 1, room, now) else {
+        out.clear()
+        return .None
+    }
+    out.truncate(t.len)
+    .Some(t.path)
+}
+
+/// The least datagrams of one connection in a train while others wait. Each train is a call into the system, which costs
+/// more than what is in it.
+priv const TRAIN_SHARE: u64 = 32
+
+/// Like [[Endpoint.transmit]], but for up to `most` datagrams to the same place, which fit into one call of the
+/// system (UDP segmentation offload). They lie at the start of `out`, `room` bytes at most. `out` only grows, and
+/// what lies behind them means nothing.
+pub fn Endpoint.transmit_train(mut e: Endpoint, mut out: std.bytes.Bytes, most: u64, room: u64, now: u64) -> Option<Train> needs { Native } {
+    let now_ns = clock(mut e, now)
+    let cap = e.cfg.max_datagram
+    // A connection that fails here leaves a loose datagram behind, hence the outer loop.
+    while e.loose.len() > 0 || e.ready.len() > 0 {
+        // With many connections each gets less at a time, so that none waits long for its turn.
+        let share = std.num.min(most, std.num.max(most / std.num.max(e.ready.len(), 1), TRAIN_SHARE))
+        let need = std.num.max(std.num.min(share * cap, room), cap)
+        if out.len() < need { out.resize(need, 0) }
+        if e.loose.pop_front() is .Some(d) {
+            if out.len() < d.bytes.len() { out.resize(d.bytes.len(), 0) }
+            out.copy_from_slice(0, d.bytes, 0, d.bytes.len())
+            return .Some(Train { path: d.path, len: d.bytes.len(), size: d.bytes.len() })
+        }
+        let .Some(id) = e.ready.pop_front() else { continue }
+        let .Some(slot) = e.slots.lookup(id) else { continue }
+        let ptr = e.links[slot].ptr
+        e.links[slot].queued = false
+        let n = std.ffi.CSize.from_u64(0)
+        let size = std.ffi.CSize.from_u64(0)
+        let local = raw_addr_zero()
+        let remote = raw_addr_zero()
+        let rc = Native.conn_write_train(ptr, mut out.slice_mut(0, need), std.ffi.CSize.from_u64(cap), std.ffi.CSize.from_u64(share), now_ns, mut n, mut size, mut local, mut remote)
+        if rc != RC_OK {
+            fell(mut e, slot, rc, now_ns)
+            continue
+        }
+        if raw_info(ptr).scids_changed != 0 { routes_sync(mut e, slot) }
+        if n.to_u64() == 0 {
+            e.links[slot].deadline = Native.conn_expiry(ptr)
+            continue
+        }
+        // To the back of the line: connections take turns.
+        wake(mut e, slot)
+        let known = e.links[slot].path
+        return .Some(Train { path: Path { local: socket_addr_of(local) ?? known.local, remote: socket_addr_of(remote) ?? known.remote }, len: n.to_u64(), size: size.to_u64() })
+    }
+    .None
+}
+
+/// When [[Endpoint.tick]] next has something to do. 0 while [[Endpoint.transmit]] has.
+pub fn Endpoint.deadline(e: Endpoint) -> Option<u64> {
+    if e.ready.len() > 0 || e.loose.len() > 0 { return .Some(0) }
+    let at = NEVER
+    for link in e.links { at = std.num.min(at, link.deadline) }
+    for p in e.punches { at = std.num.min(at, std.num.min(p.next, p.until)) }
+    e.closing.for_each { _, c => at = std.num.min(at, c.until) }
+    if at == NEVER { .None } else { .Some(at) }
+}
+
+/// Does what is due: retransmissions, pings, timeouts, hole punching.
+pub fn Endpoint.tick(mut e: Endpoint, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    // From the end: a connection that ends is replaced by the last one, which has had its turn.
+    let slot = e.links.len_linear()
+    while slot > 0 {
+        slot -= 1
+        if e.links[slot].deadline > now_ns { continue }
+        e.links[slot].deadline = NEVER
+        let rc = Native.conn_handle_expiry(e.links[slot].ptr, now_ns)
+        if rc == RC_OK { settle(mut e, slot, now_ns) } else { fell(mut e, slot, rc, now_ns) }
+    }
+    let over: Vec<u64> = []
+    e.closing.for_each { id, c => if c.until <= now_ns { over.push(id) } }
+    for id in over { if e.closing.remove(id) is .Some(c) { unroute(mut e, c.cids) } }
+    punch_due(mut e, now_ns)
+}
+
+pub fn Endpoint.poll(mut e: Endpoint) -> Option<Event> {
+    while e.events.pop_front() is .Some(event) {
+        // Whoever has closed a connection wants to hear no more of it.
+        let old: bool = match event {
+            .Connected { conn, .. } | .WebConnected { conn, .. } | .Stream { conn, .. } | .Closed { conn, .. } | .Datagrams { conn } | .DatagramLost { conn, .. } => e.hushed.contains(conn)
+            .InboundFailed { .. } => false
+        }
+        if !old { return .Some(event) }
+    }
+    e.hushed.clear()
+    .None
+}
+
+// ---- streams ----
+
+/// The slot of a connection whose peer is known.
+priv fn open_slot(e: Endpoint, conn: u64) -> u64 fails { Error } {
+    let slot = slot_of(e, conn)?
+    if !e.links[slot].connected { fail .NotReady }
+    slot
+}
+
+priv fn stream_failure(rc: i32) -> Error {
+    if rc == RC_STREAM_LIMIT { return .TooManyStreams }
+    if rc == RC_STREAM_STATE { return .WriteClosed }
+    // The shim calls an ID beyond QUIC's range an invalid argument.
+    if rc == RC_STREAM_NOT_FOUND || rc == RC_INVALID_ARG { return .NoStream }
+    .Native { detail: "code $rc" }
+}
+
+/// The native form of a stream ID. No stream has one beyond QUIC's range.
+priv fn raw_id(id: u64) -> i64 fails { Error } {
+    if id > VARINT_MAX { fail .NoStream }
+    id.to_i64()
+}
+
+/// Opens a stream. The peer hears of it with the first bytes written.
+pub fn Endpoint.open(mut e: Endpoint, conn: u64) -> u64 needs { Native } fails { Error } {
+    let slot = open_slot(e, conn)?
+    stream_open(mut e, slot, 0)?
+}
+
+priv fn stream_open(mut e: Endpoint, slot: u64, uni: u32) -> u64 needs { Native } fails { Error } {
+    let id: i64 = 0
+    let rc = Native.stream_open(e.links[slot].ptr, uni, mut id)
+    if rc != RC_OK { fail stream_failure(rc) }
+    id.to_u64()
+}
+
+/// What a connection may hold of unacknowledged data however much others do
+priv const LEAST_UNSENT: u64 = 65_536
+
+priv fn count_unsent(mut e: Endpoint, slot: u64, now: u64) {
+    e.unsent = e.unsent - e.links[slot].unsent + now
+    e.links[slot].unsent = now
+}
+
+/// Queues bytes and answers how many were taken. Fewer than given: wait for `Writable`.
+pub fn Endpoint.write(mut e: Endpoint, conn: u64, id: u64, data: [u8]) -> u64 needs { Native } fails { Error } {
+    let slot = open_slot(e, conn)?
+    stream_write(mut e, slot, id, data, 0)?
+}
+
+/// Ends our direction once everything queued is sent.
+pub fn Endpoint.close_write(mut e: Endpoint, conn: u64, id: u64) needs { Native } fails { Error } {
+    let slot = open_slot(e, conn)?
+    let _ = stream_write(mut e, slot, id, b"", 1)?
+}
+
+priv fn stream_write(mut e: Endpoint, slot: u64, id: u64, data: [u8], fin: u32) -> u64 needs { Native } fails { Error } {
+    let raw = raw_id(id)?
+    let n = std.ffi.CSize.from_u64(0)
+    let ptr = e.links[slot].ptr
+    Native.conn_limit_send(ptr, std.num.max(e.cfg.send_memory.saturating_sub(e.unsent), LEAST_UNSENT))
+    let rc = Native.stream_write(ptr, raw, data, fin, mut n)
+    count_unsent(mut e, slot, Native.conn_unsent(ptr))
+    if rc != RC_OK { fail stream_failure(rc) }
+    wake(mut e, slot)
+    n.to_u64()
+}
+
+/// Appends up to `max` waiting bytes to `into` and answers how many. The peer may send as much again.
+pub fn Endpoint.read(mut e: Endpoint, conn: u64, id: u64, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Native } fails { Error } {
+    let slot = open_slot(e, conn)?
+    let ptr = e.links[slot].ptr
+    let waiting = std.ffi.CSize.from_u64(0)
+    let fin: u32 = 0
+    let raw = raw_id(id)?
+    let rc = Native.stream_readable(ptr, raw, mut waiting, mut fin)
+    if rc != RC_OK { fail stream_failure(rc) }
+    let want = std.num.min(max, waiting.to_u64())
+    let taken = std.ffi.CSize.from_u64(0)
+    if want > 0 {
+        let start = into.len()
+        into.resize(start + want, 0)
+        let got = Native.stream_read(ptr, raw, mut into.slice_mut(start, start + want), mut taken, mut fin)
+        into.truncate(start + taken.to_u64())
+        if got != RC_OK { fail stream_failure(got) }
+        wake(mut e, slot)
+    }
+    if fin != 0 {
+        tell(mut e, conn, .RemoteClosed(id))
+    } else if want > 0 && want < waiting.to_u64() {
+        tell(mut e, conn, .Readable(id))
+    }
+    taken.to_u64()
+}
+
+/// Gives the stream up in both directions, telling the peer `code`. go-libp2p and rust-libp2p use 0.
+pub fn Endpoint.reset(mut e: Endpoint, conn: u64, id: u64, code: u64) needs { Native } fails { Error } {
+    let slot = open_slot(e, conn)?
+    let rc = Native.stream_reset(e.links[slot].ptr, raw_id(id)?, std.num.min(code, VARINT_MAX))
+    if rc != RC_OK { fail stream_failure(rc) }
+    wake(mut e, slot)
+}
+
+// ---- datagrams of a connection (RFC 9221) ----
+
+/// Queues a DATAGRAM frame and answers its number. It is sent once, in its turn with the streams, and under the
+/// same congestion control. Nobody says that it has arrived, but see `Event.DatagramLost`.
+pub fn Endpoint.send_datagram(mut e: Endpoint, conn: u64, data: [u8]) -> u64 needs { Native } fails { Error } {
+    let slot = open_slot(e, conn)?
+    let id: u64 = 0
+    match Native.datagram_send(e.links[slot].ptr, data, mut id) {
+        RC_OK => ()
+        RC_INVALID_STATE => fail .NoDatagrams
+        RC_DATAGRAM_SIZE => fail .TooLarge
+        RC_WOULD_BLOCK => fail .Full
+        rc => fail .Native { detail: "code $rc" }
+    }
+    wake(mut e, slot)
+    id
+}
+
+/// The longest datagram that can be sent now, 0 if there can be none. It may grow with path MTU discovery, and
+/// shrink when the peer changes its address.
+pub fn Endpoint.datagram_room(e: Endpoint, conn: u64) -> u64 needs { Native } {
+    let .Ok(slot) = try open_slot(e, conn) else { return 0 }
+    Native.datagram_room(e.links[slot].ptr).to_u64()
+}
+
+/// The next datagram that has come
+pub fn Endpoint.take_datagram(mut e: Endpoint, conn: u64) -> Option<Vec<u8>> needs { Native } {
+    let .Ok(slot) = try open_slot(e, conn) else { return .None }
+    let len = Native.datagram_waiting(e.links[slot].ptr)
+    if len < 0 { return .None }
+    let out = std.bytes.Bytes.zeroed(len.to_u64())
+    if Native.datagram_take(e.links[slot].ptr, mut out.slice_mut(0, len.to_u64())) != RC_OK { return .None }
+    .Some(out.into_vec())
+}
+
+/// How many datagrams have come and were dropped, because `Config.datagrams` were waiting to be taken
+pub fn Endpoint.datagrams_dropped(e: Endpoint, conn: u64) -> u64 needs { Native } {
+    let .Some(slot) = e.slots.lookup(conn) else { return 0 }
+    Native.datagram_dropped(e.links[slot].ptr)
+}
+
+// ---- questions ----
+
+/// Who the peer proved to be, once connected.
+pub fn Endpoint.remote(e: Endpoint, conn: u64) -> Option<p2p.tls.Peer> {
+    let slot = e.slots.lookup(conn)?
+    if e.links[slot].connected { e.links[slot].who.clone() } else { .None }
+}
+
+/// The path in use. A client behind a NAT may move to another remote address.
+pub fn Endpoint.path(e: Endpoint, conn: u64) -> Option<Path> {
+    let slot = e.slots.lookup(conn)?
+    .Some(e.links[slot].path)
+}
+
+/// Smoothed round-trip time.
+pub fn Endpoint.rtt_ns(e: Endpoint, conn: u64) -> Option<u64> needs { Native } {
+    let slot = e.slots.lookup(conn)?
+    .Some(raw_info(e.links[slot].ptr).smoothed_rtt_ns)
+}
+
+/// Streams we may still open before the peer's limit.
+pub fn Endpoint.streams_left(e: Endpoint, conn: u64) -> u64 needs { Native } fails { Error } {
+    let slot = slot_of(e, conn)?
+    raw_info(e.links[slot].ptr).streams_bidi_left
+}
+
+/// Streams of a connection that have state here, those finished but not yet acknowledged included.
+pub fn Endpoint.stream_count(e: Endpoint, conn: u64) -> u64 needs { Native } fails { Error } {
+    let slot = slot_of(e, conn)?
+    raw_info(e.links[slot].ptr).tracked_streams
+}
+
+/// Memory a connection takes: bytes received and not read, bytes written but not yet acknowledged, and all
+/// that ngtcp2 keeps, such as data that arrived behind a gap. A connection at rest holds some too.
+/// 0 for a connection that has gone.
+pub fn Endpoint.held(e: Endpoint, conn: u64) -> u64 needs { Native } {
+    let .Some(slot) = e.slots.lookup(conn) else { return 0 }
+    Native.conn_held(e.links[slot].ptr, -1)
+}
+
+/// Bytes written on all streams of a connection, ended ones included, and not yet acknowledged.
+pub fn Endpoint.unsent(e: Endpoint, conn: u64) -> u64 needs { Native } {
+    let .Some(slot) = e.slots.lookup(conn) else { return 0 }
+    Native.conn_unsent(e.links[slot].ptr)
+}
+
+/// Bytes of one stream received and not read, and written but not yet acknowledged. Data behind a gap is
+/// only in [[Endpoint.held]].
+pub fn Endpoint.stream_held(e: Endpoint, conn: u64, id: u64) -> u64 needs { Native } {
+    let .Some(slot) = e.slots.lookup(conn) else { return 0 }
+    if id > VARINT_MAX { return 0 }
+    Native.conn_held(e.links[slot].ptr, id.to_i64())
+}
+
+/// Live connections, handshakes included.
+pub fn Endpoint.connection_count(e: Endpoint) -> u64 { e.links.len_linear() }
+
+/// How many entries each of its lists has, by name. For whoever watches memory.
+pub fn Endpoint.counts(e: Endpoint) -> Vec<(str, u64)> {
+    [
+        ("quic.conns", e.links.len_linear()), ("quic.routes", e.routes.len()), ("quic.resets", e.resets.len()), ("quic.closing", e.closing.len())
+        ("quic.queued", e.ready.len() + e.loose.len() + e.ahead.len() + e.events.len()), ("quic.punches", e.punches.len()), ("quic.hushed", e.hushed.len())
+    ]
+}

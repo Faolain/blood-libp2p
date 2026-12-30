@@ -1,0 +1,147 @@
+namespace p2p.kad
+
+priv fn small_store() -> Store {
+    let raw: [u8; 16] = [3; 16]
+    let limits = StoreLimits { max_records: 2, max_value: 16, record_ttl_ns: 100, max_provider_keys: 2, max_providers: 2, provider_ttl_ns: 100, provider_addrs_ns: 10 }
+    Store.new(move limits, std.crypto.SipKey.from_bytes(raw), store_owner())
+}
+
+/// The node whose store it is.
+priv fn store_owner() -> p2p.peer.PeerId { random_peer(mut seeded(90)) }
+
+/// Keys from the nearest to our ID to the farthest.
+priv fn keys_by_distance(n: u64) -> Vec<Vec<u8>> {
+    let centre = Key.of(store_owner().to_bytes())
+    let out: Vec<Vec<u8>> = [std.bytes.of_str("key number $i") for i in 0..n]
+    out.sort_by { a, b => centre.nearer(Key.of(a), Key.of(b)) }
+    out
+}
+
+test "records expire and are bounded in size and number" {
+    let s = small_store()
+    let them = random_peer(mut seeded(8))
+    let k = keys_by_distance(4)
+    s.put(them, k[1], b"1", 0, 1_000)?
+    s.put(them, k[2], b"2", 50, 1_000)?
+    // Full: what is farther from our ID than all there is stays out, and what is nearer gets in.
+    assert try { s.put(them, k[3], b"3", 60, 1_000)?; false } catch { e => e == StoreError.Full }
+    s.put(them, k[0], b"0", 60, 1_000)?
+    assert s.get(k[2], 60).is_none() && s.record_count() == 2
+    // Replacing one is no growth.
+    s.put(them, k[0], b"00", 60, 1_001)?
+    assert try { s.put(them, k[1], b"12345678901234567", 60, 1_000)?; false } catch { e => e == StoreError.TooLarge }
+    assert s.get(k[1], 99) is .Some(h) && h.0 == [49] && h.1 == 1_000
+    assert s.get(k[1], 100).is_none()
+    // An expired one makes room at the next sweep.
+    s.expire(100)
+    s.put(them, k[3], b"3", 100, 1_000)?
+    assert s.record_count() == 2
+}
+
+test "providers expire, lose their addresses sooner, and are bounded" {
+    let rng = seeded(9)
+    let s = small_store()
+    let c = some_contacts(mut rng, 3)
+    let k = keys_by_distance(3)
+    s.add_provider(k[1], c[0], 0)?
+    s.add_provider(k[1], c[1], 5)?
+    // A third is refused rather than pushing one out.
+    assert try { s.add_provider(k[1], c[2], 6)?; false } catch { e => e == StoreError.Full }
+    assert s.providers_of(k[1], 6) == [c[0].clone(), c[1].clone()]
+    assert s.providers_of(k[1], 12) == [Contact { peer: c[0].peer.clone() }, c[1].clone()]
+    // Announcing again renews it.
+    s.add_provider(k[1], c[0], 90)?
+    assert s.providers_of(k[1], 110) == [Contact { peer: c[0].peer.clone() }]
+    s.add_provider(k[0], c[2], 110)?
+    assert try { s.add_provider(k[2], c[2], 111)?; false } catch { e => e == StoreError.Full }
+    s.expire(1_000)
+    assert s.provider_key_count() == 0
+    assert s.provider_shelf.bytes == 0 && s.provider_shelf.peers.len() == 0 && s.provider_shelf.far.len() == 0
+}
+
+test "our own entries always have room and are never pushed out" {
+    let rng = seeded(10)
+    let s = small_store()
+    let c = some_contacts(mut rng, 3)
+    let k = keys_by_distance(12)
+    let me = store_owner()
+    for i in 0..2u64 {
+        s.put(c[0].peer, k[i], b"x", 0, 0)?
+        s.add_provider(k[i], c[0], 0)?
+        s.add_provider(k[i], c[1], 0)?
+    }
+    for i in 0..12u64 {
+        s.put(me, k[i], b"us", 1, 0)?
+        s.add_provider(k[i], Contact { peer: me.clone() }, 1)?
+    }
+    for i in 0..12u64 {
+        assert s.get(k[i], 2) is .Some(h) && h.0 == b"us"
+        assert s.providers_of(k[i], 2).any { p => p.peer == me }
+    }
+    // The two we replaced are ours now, and so stay whoever sends a better one.
+    assert s.record_shelf.far.len() == 0
+    s.put(c[0].peer, k[11], b"new", 3, 0)?
+    assert owner_of(s, k[11]) == .Some(me.clone()) && s.record_shelf.far.len() == 0
+    assert s.providers_of(k[0], 2).len() == 3
+}
+
+test "one peer has its share, by number and by bytes" {
+    let raw: [u8; 16] = [3; 16]
+    let limits = StoreLimits { max_peer_records: 3, max_peer_provider_keys: 3, max_peer_bytes: 2000 }
+    let s = Store.new(limits, std.crypto.SipKey.from_bytes(raw), store_owner())
+    let rng = seeded(11)
+    let c = some_contacts(mut rng, 2)
+    // Nearest last, which doesn't help it.
+    let k = keys_by_distance(10)
+    k.reverse()
+    for i in 0..10u64 {
+        assert (try s.put(c[0].peer, k[i], b"x", 0, 0)).is_ok() == (i < 3)
+        assert (try s.add_provider(k[i], c[0], 0)).is_ok() == (i < 3)
+    }
+    s.put(c[1].peer, k[9], b"x", 0, 0)?
+    s.add_provider(k[9], c[1], 0)?
+    // A record that doesn't fit leaves the one it would replace.
+    assert (try s.put(c[1].peer, k[9], Vec.filled(1900, 1u8), 0, 0)).is_err()
+    assert s.get(k[9], 0) is .Some(h) && h.0 == b"x"
+    // It can take over another's record, which frees the other's share.
+    s.put(c[1].peer, k[0], b"y", 0, 0)?
+    s.put(c[0].peer, k[5], b"x", 0, 0)?
+}
+
+/// Many peers put, provide, withdraw and expire at random. The books must match the entries.
+test "the store's books stay right" {
+    let raw: [u8; 16] = [3; 16]
+    let limits = StoreLimits { max_records: 12, max_provider_keys: 12, max_providers: 3, max_peer_records: 5, max_peer_provider_keys: 5, max_bytes: 6000, max_peer_bytes: 2500, record_ttl_ns: 900, provider_ttl_ns: 900 }
+    let s = Store.new(limits, std.crypto.SipKey.from_bytes(raw), store_owner())
+    let rng = seeded(12)
+    let c = some_contacts(mut rng, 8)
+    c.push(Contact { peer: store_owner() })
+    let k = keys_by_distance(30)
+    for now in 0..6000u64 {
+        let who = c[rng.below(9)].clone()
+        let key = k[rng.below(30)].clone()
+        match rng.below(12) {
+            0 => s.remove_provider(key, who.peer),
+            1 => { let _ = take_held(mut s, spot_of(s, key)) },
+            2 => s.expire(now),
+            3 | 4 | 5 | 6 => { let _ = (try s.add_provider(key, who, now)).is_ok() },
+            _ => { let _ = (try s.put(who.peer, key, Vec.filled(rng.below(1500), 1u8), now, 0)).is_ok() },
+        }
+        check_shelf(s.record_shelf)
+        check_shelf(s.provider_shelf)
+    }
+    s.expire(std.u64.MAX)
+    assert s.record_shelf.bytes == 0 && s.provider_shelf.bytes == 0 && s.record_shelf.peers.len() == 0 && s.provider_shelf.far.len() == 0
+}
+
+priv fn check_shelf(shelf: Shelf) {
+    assert shelf.far.len() <= 12 && shelf.bytes <= 6000
+    let (entries, bytes): (u64, u64) = (0, 0)
+    for id in shelf.peers.keys() {
+        let one = shelf.peers.get_cloned(id) ?? Share {}
+        assert one.entries > 0 && one.entries <= 5 && one.bytes <= 2500
+        entries += one.entries
+        bytes += one.bytes
+    }
+    assert bytes == shelf.bytes && entries >= shelf.far.len()
+}

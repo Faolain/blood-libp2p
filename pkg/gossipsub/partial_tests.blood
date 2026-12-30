@@ -1,0 +1,358 @@
+/// The Partial Messages extension: who gets what, and what one peer can cost us.
+namespace p2p.gossipsub
+
+/// A 1.3 peer that has the extension and is subscribed to `t`, wanting parts or only able to send them.
+priv fn add_partial_peer(mut b: Bench, wants: bool) -> u64 {
+    let i: u64 = join_as(mut b, .V13, .Outbound, [])
+    give(mut b, i, Rpc { extensions: .Some(Extensions { partial: true }), subscriptions: [partial_sub("t", wants, true)] })
+    i
+}
+
+priv fn partial_sub(topic: str, requests_partial: bool, supports_partial: bool) -> Subscription {
+    Subscription { subscribe: true, topic: topic.clone(), requests_partial, supports_partial }
+}
+
+priv fn partial_bench(mode: PartialMode, c: PartialConfig) -> Bench fails { ConfigError, PartialError } {
+    let b = bench(Config { partial: .Some(c), score: .Some(strict_scores()), ..test_config() })?
+    b.r.set_partial("t", mode, b.now)?
+    let _ = b.r.subscribe("t", b.now)
+    b
+}
+
+priv fn parts_of(group: [u8], parts: Option<Vec<u8>>, metadata: Option<Vec<u8>>) -> Rpc {
+    Rpc { partial: .Some(Partial { topic: "t", group: group.to_vec(), parts: parts.clone(), metadata: metadata.clone() }) }
+}
+
+/// Partial messages sent, and to whom.
+priv fn partials(b: Bench) -> Vec<(u64, Partial)> {
+    let out: Vec<(u64, Partial)> = []
+    for s in b.sent { if s.rpc.partial is .Some(p) { out.push((s.to, p.clone())) } }
+    out
+}
+
+priv fn heard(b: Bench) -> Vec<Partial> {
+    let out: Vec<Partial> = []
+    for e in b.events { if e is .Partial { partial, .. } { out.push(partial.clone()) } }
+    out
+}
+
+test "a subscription says how we take part, to those on 1.3" {
+    let b = partial_bench(.Requests, PartialConfig {})?
+    let _ = join_as(mut b, .V13, .Inbound, [])
+    let _ = join_as(mut b, .V12, .Inbound, [])
+    pump(mut b)
+    assert b.sent[0].rpc.subscriptions == [partial_sub("t", true, true)]
+    assert b.sent[1].rpc.subscriptions == [partial_sub("t", false, false)]
+    b.sent.clear()
+    b.r.set_partial("t", .Requests, b.now)?
+    pump(mut b)
+    assert b.sent.is_empty()
+    b.r.set_partial("t", .Supports, b.now)?
+    pump(mut b)
+    assert b.sent.len() == 1 && b.sent[0].to == 0 && b.sent[0].rpc.subscriptions == [partial_sub("t", false, true)]
+    b.sent.clear()
+    b.r.set_partial("t", .Off, b.now)?
+    pump(mut b)
+    assert b.sent.len() == 1 && b.sent[0].rpc.subscriptions == [partial_sub("t", false, false)]
+    b.r.set_partial("t", .Requests, b.now)?
+    pump(mut b)
+    b.sent.clear()
+    let _ = b.r.unsubscribe("t", b.now)
+    pump(mut b)
+    assert b.sent.len() == 2
+    for s in b.sent { assert s.rpc.subscriptions == [Subscription { subscribe: false, topic: "t" }] }
+}
+
+test "without the setting everything is refused" {
+    let b = bench(test_config())?
+    let _ = b.r.subscribe("t", b.now)
+    assert (try b.r.set_partial("t", .Requests, b.now)).err() == .Some(PartialError.NotEnabled)
+    assert (try b.r.offer_partial("t", [1], [1], b.now)).err() == .Some(PartialError.NotEnabled)
+    assert (try b.r.partial_peers("t", [1], b.now)).is_err()
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    assert (try b.r.send_partial(b.ids[i], "t", [1], PartialSend {})).err() == .Some(PartialError.NotEnabled)
+    give(mut b, i, Rpc { extensions: .Some(BOTH), subscriptions: [partial_sub("t", true, true)] })
+    give(mut b, i, parts_of([1], .Some([1]), .Some([1])))
+    assert heard(b).is_empty()
+    // And it still gets whole messages.
+    b.sent.clear()
+    let _ = b.r.publish("t", [1], b.now)?
+    pump(mut b)
+    assert receivers(b) == [i]
+    let off = partial_bench(.Requests, PartialConfig {})?
+    assert (try off.r.offer_partial("other", [1], [1], off.now)).err() == .Some(PartialError.NotEnabled)
+}
+
+test "settings that make no sense" {
+    for c in [PartialConfig { max_group_bytes: 0 }, PartialConfig { max_peer_groups: 0 }, PartialConfig { max_offers: 0 }, PartialConfig { group_ttl: 0 }] {
+        assert (try Config { partial: .Some(c), ..test_config() }.check()).is_err()
+    }
+}
+
+test "whoever wants parts gets no whole message, IHAVE or IDONTWANT of it" {
+    let b = partial_bench(.Requests, PartialConfig {})?
+    let wants: u64 = add_partial_peer(mut b, true)
+    let whole: u64 = add_partial_peer(mut b, false)
+    let old: u64 = join_as(mut b, .V12, .Outbound, [])
+    give(mut b, old, topic_rpc(["t"]))
+    beat(mut b)
+    assert mesh_has(b, "t", wants) && mesh_has(b, "t", whole) && mesh_has(b, "t", old)
+    b.sent.clear()
+    let _ = b.r.publish("t", [1], b.now)?
+    pump(mut b)
+    assert receivers(b) == [whole, old]
+    // One from elsewhere, large enough for IDONTWANT, which only the 1.2 peer hears.
+    let from: u64 = join_as(mut b, .V11, .Outbound, [])
+    give(mut b, from, topic_rpc(["t"]))
+    b.sent.clear()
+    give(mut b, from, Rpc { publish: [note("t", [7u8; 5000])] })
+    assert receivers(b) == [whole, old]
+    assert [s.to for s in b.sent if !s.rpc.idontwant.is_empty()] == [old]
+}
+
+test "a peer outside the mesh that wants parts gets metadata as gossip, not IHAVE" {
+    let b = bench(Config { partial: .Some(PartialConfig {}), d: 0, d_low: 0, d_high: 0, d_score: 0, d_out: 0, flood_publish: false, ..test_config() })?
+    b.r.set_partial("t", .Supports, b.now)?
+    let _ = b.r.subscribe("t", b.now)
+    let wants: u64 = add_partial_peer(mut b, true)
+    let old: u64 = join_as(mut b, .V12, .Outbound, [])
+    give(mut b, old, topic_rpc(["t"]))
+    let _ = b.r.publish("t", [1], b.now)?
+    assert b.r.offer_partial("t", [1], [5], b.now)? == 0
+    b.sent.clear()
+    beat(mut b)
+    assert gossiped(b) == [old]
+    assert partials(b) == [(wants, Partial { topic: "t", group: [1], metadata: .Some([5]) })]
+    // Told once is enough, until there is something new.
+    b.sent.clear()
+    beat(mut b)
+    assert partials(b).is_empty()
+    let _ = b.r.offer_partial("t", [1], [7], b.now)?
+    beat(mut b)
+    assert partials(b).len() == 1
+}
+
+test "an offer goes to the mesh once, and to latecomers" {
+    let b = partial_bench(.Requests, PartialConfig {})?
+    let i: u64 = add_partial_peer(mut b, true)
+    let k: u64 = add_partial_peer(mut b, false)
+    b.sent.clear()
+    assert b.r.offer_partial("t", [1], [5], b.now)? == 2
+    assert b.r.offer_partial("t", [1], [5], b.now)? == 0
+    pump(mut b)
+    assert [x.0 for x in partials(b)] == [i, k]
+    let late: u64 = add_partial_peer(mut b, true)
+    b.sent.clear()
+    beat(mut b)
+    assert [x.0 for x in partials(b)] == [late]
+    // A peer whose stream was replaced may have forgotten.
+    b.r.stream_reopened(b.ids[i], .V13)
+    pump(mut b)
+    b.sent.clear()
+    beat(mut b)
+    assert [x.0 for x in partials(b)] == [i]
+}
+
+test "parts go only to those who asked" {
+    let b = partial_bench(.Requests, PartialConfig {})?
+    let wants: u64 = add_partial_peer(mut b, true)
+    let whole: u64 = add_partial_peer(mut b, false)
+    let old: u64 = join_as(mut b, .V12, .Outbound, [])
+    give(mut b, old, topic_rpc(["t"]))
+    let plain: u64 = join_as(mut b, .V13, .Outbound, [])
+    // Flags without the extension say nothing.
+    give(mut b, plain, Rpc { subscriptions: [partial_sub("t", true, true)] })
+    b.sent.clear()
+    let p = PartialSend { parts: .Some([9]) }
+    b.r.send_partial(b.ids[wants], "t", [1], p)?
+    assert (try b.r.send_partial(b.ids[whole], "t", [1], p)).err() == .Some(PartialError.NotWanted)
+    b.r.send_partial(b.ids[whole], "t", [1], PartialSend { metadata: .Some([1]) })?
+    for i in [old, plain] {
+        assert (try b.r.send_partial(b.ids[i], "t", [1], PartialSend { metadata: .Some([1]) })).err() == .Some(PartialError.NotSupported)
+    }
+    assert (try b.r.send_partial(fake_id(900), "t", [1], p)).err() == .Some(PartialError.NotSupported)
+    b.r.send_partial(b.ids[wants], "t", [1], PartialSend {})?
+    let zeros: Vec<u8> = []
+    for _ in 0..b.r.cfg.limits.rpc_bytes { zeros.push(0) }
+    assert (try b.r.send_partial(b.ids[wants], "t", [1], PartialSend { parts: .Some(zeros.clone()) })).err() == .Some(PartialError.TooLarge)
+    assert (try b.r.offer_partial("t", [1], zeros, b.now)).err() == .Some(PartialError.TooLarge)
+    pump(mut b)
+    assert partials(b) == [(wants, Partial { topic: "t", group: [1], parts: .Some([9]) }), (whole, Partial { topic: "t", group: [1], metadata: .Some([1]) })]
+    // Whole messages do reach the one without the extension.
+    b.sent.clear()
+    let _ = b.r.publish("t", [1], b.now)?
+    pump(mut b)
+    assert receivers(b) == [whole, old, plain]
+}
+
+test "a peer changes its mind by subscribing again" {
+    let b = partial_bench(.Supports, PartialConfig {})?
+    let i: u64 = add_partial_peer(mut b, false)
+    b.sent.clear()
+    let _ = b.r.publish("t", [1], b.now)?
+    give(mut b, i, Rpc { subscriptions: [partial_sub("t", true, false)] })
+    let _ = b.r.publish("t", [2], b.now)?
+    pump(mut b)
+    assert receivers(b) == [i]
+    assert b.r.partial_peers("t", [1], b.now)?[0].wants_parts
+    give(mut b, i, Rpc { subscriptions: [partial_sub("t", false, false)] })
+    let _ = b.r.publish("t", [3], b.now)?
+    pump(mut b)
+    assert receivers(b) == [i, i] && b.r.partial_peers("t", [1], b.now)?.is_empty()
+}
+
+test "what a peer has is remembered, replaced and forgotten" {
+    let b = partial_bench(.Requests, PartialConfig { group_ttl: 2 })?
+    let i: u64 = add_partial_peer(mut b, true)
+    give(mut b, i, parts_of([1], .None, .Some([1])))
+    give(mut b, i, parts_of([1], .Some([4]), .Some([3])))
+    give(mut b, i, parts_of([1], .Some([5]), .None))
+    assert [p.metadata.clone() for p in heard(b)] == [.Some([1]), .Some([3]), .None]
+    assert b.r.partial_peers("t", [1], b.now)?[0].metadata == .Some([3])
+    assert b.r.partial_peers("t", [2], b.now)?[0].metadata.is_none()
+    b.r.send_partial(b.ids[i], "t", [1], PartialSend { parts: .Some([6]), known: .Some([7]) })?
+    assert b.r.partial_peers("t", [1], b.now)?[0].metadata == .Some([7])
+    for _ in 0..2 { beat(mut b) }
+    assert b.r.partial_peers("t", [1], b.now)?[0].metadata.is_none()
+    // While we offer the group it stays.
+    give(mut b, i, parts_of([1], .None, .Some([1])))
+    for _ in 0..5 {
+        let _ = b.r.offer_partial("t", [1], [1], b.now)?
+        beat(mut b)
+    }
+    assert b.r.partial_peers("t", [1], b.now)?[0].metadata == .Some([1])
+    b.r.stream_closed(b.ids[i], (0, 0))
+    assert b.r.partial_peers("t", [1], b.now)?.is_empty()
+}
+
+test "a peer that isn't subscribed can hand us parts, and hears back" {
+    let b = partial_bench(.Requests, PartialConfig {})?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    give(mut b, i, Rpc { extensions: .Some(Extensions { partial: true }) })
+    give(mut b, i, parts_of([1], .Some([4]), .Some([3])))
+    assert heard(b).len() == 1
+    let near = b.r.partial_peers("t", [1], b.now)?
+    assert near.len() == 1 && !near[0].wants_parts && near[0].metadata == .Some([3])
+    assert b.r.offer_partial("t", [1], [1], b.now)? == 1
+}
+
+test "a publisher that isn't subscribed uses its fanout" {
+    let b = bench(Config { partial: .Some(PartialConfig {}), ..test_config() })?
+    b.r.set_partial("t", .Supports, b.now)?
+    let i: u64 = add_partial_peer(mut b, true)
+    assert b.r.offer_partial("t", [1], [1], b.now)? == 1
+    b.r.send_partial(b.ids[i], "t", [1], PartialSend { parts: .Some([1]) })?
+    pump(mut b)
+    assert partials(b).len() == 2
+}
+
+test "parts we didn't ask for" {
+    for blame in [false, true] {
+        let (one, two): (f64, f64) = if blame { (PENALTY, 4.0 * PENALTY) } else { (0.0, 0.0) }
+        let b = partial_bench(.Requests, PartialConfig { blame_unasked: blame })?
+        let i: u64 = add_partial_peer(mut b, true)
+        b.r.set_partial("t", .Supports, b.now)?
+        // They may have been under way, so there is no blame for a while; metadata always counts.
+        give(mut b, i, parts_of([1], .Some([4]), .Some([3])))
+        give(mut b, i, parts_of([1], .Some([4]), .None))
+        assert heard(b) == [Partial { topic: "t", group: [1], metadata: .Some([3]) }] && rating(b, i) == 0.0
+        b.now += 61 * SECOND
+        give(mut b, i, parts_of([1], .Some([4]), .None))
+        assert rating(b, i) == one
+        // So for a topic we never spoke of.
+        give(mut b, i, Rpc { partial: .Some(Partial { topic: "nowhere", group: [1], parts: .Some([1]) }) })
+        assert rating(b, i) == two
+        assert heard(b).len() == 1 && topic_row(b.r, "nowhere") == NONE
+        // Metadata alone is no offence anywhere.
+        give(mut b, i, Rpc { partial: .Some(Partial { topic: "nowhere", group: [1], metadata: .Some([1]) }) })
+        assert rating(b, i) == two
+    }
+}
+
+test "verdicts on parts reach the score" {
+    let s = strict_scores()
+    let t = TopicScore { topic_weight: 1.0, first_message_deliveries_weight: 1.0, first_message_deliveries_cap: 10.0, invalid_message_deliveries_weight: -5.0, ..quiet_topic() }
+    s.topics.insert("t", t)
+    let b = bench(Config { partial: .Some(PartialConfig {}), score: .Some(s), ..test_config() })?
+    b.r.set_partial("t", .Requests, b.now)?
+    let _ = b.r.subscribe("t", b.now)
+    let i: u64 = add_partial_peer(mut b, true)
+    b.r.judge_partial(b.ids[i], "t", .Accept)
+    b.r.judge_partial(b.ids[i], "t", .Accept)
+    b.r.judge_partial(b.ids[i], "t", .Ignore)
+    assert rating(b, i) == 2.0
+    b.r.judge_partial(b.ids[i], "t", .Reject)
+    assert rating(b, i) == -3.0
+    b.r.judge_partial(fake_id(900), "t", .Reject)
+    b.r.judge_partial(b.ids[i], "nowhere", .Reject)
+    assert rating(b, i) == -3.0
+}
+
+test "one peer's groups take bounded memory, and only its own" {
+    let c = PartialConfig { max_peer_groups: 4, max_offers: 3, max_messages: 100_000 }
+    let b = partial_bench(.Requests, c)?
+    let good: u64 = add_partial_peer(mut b, true)
+    let bad: u64 = add_partial_peer(mut b, true)
+    give(mut b, good, parts_of([1, 1], .None, .Some([9])))
+    let _ = b.r.offer_partial("t", [2, 2], [1], b.now)?
+    give(mut b, bad, parts_of([2, 2], .None, .Some([8])))
+    for k in 0u64..5000 { give(mut b, bad, parts_of([5, (k / 256).to_u8(), (k % 256).to_u8()], .None, .Some([1]))) }
+    let at: u64 = table_find(b.r.topics[0].partial.heard, handle(b.r, b.ids[bad].view_bytes()))
+    assert b.r.topics[0].partial.heard.rows[at].len() == 5
+    // What we offer isn't pushed out, nor what another peer said.
+    assert b.r.partial_peers("t", [2, 2], b.now)?[1].metadata == .Some([8])
+    assert b.r.partial_peers("t", [1, 1], b.now)?[0].metadata == .Some([9])
+    for k in 0u8..100 { let _ = b.r.offer_partial("t", [k], [1], b.now)? }
+    assert b.r.topics[0].partial.offers.len() == 3
+    for _ in 0..12 { beat(mut b) }
+    assert b.r.topics[0].partial.offers.is_empty() && b.r.topics[0].partial.heard.rows.is_empty()
+}
+
+test "sizes, bytes and counts are limited, without blame" {
+    let c = PartialConfig { max_group_bytes: 10, max_metadata_bytes: 100, max_messages: 6, max_message_bytes: 3000, max_peer_bytes: 400, blame_unasked: true }
+    let b = partial_bench(.Requests, c)?
+    let i: u64 = add_partial_peer(mut b, true)
+    give(mut b, i, parts_of([1u8; 11], .Some([1]), .None))
+    give(mut b, i, parts_of([1], .None, .Some([0u8; 101].to_vec())))
+    assert heard(b).is_empty()
+    beat(mut b)
+    // Passed on, but only two are kept.
+    for k in 0u8..3 { give(mut b, i, parts_of([k], .None, .Some([0u8; 100].to_vec()))) }
+    assert heard(b).len() == 3
+    assert b.r.partial_peers("t", [1], b.now)?[0].metadata.is_some() && b.r.partial_peers("t", [2], b.now)?[0].metadata.is_none()
+    // Saying it anew takes no more room.
+    give(mut b, i, parts_of([1], .None, .Some([1u8; 100].to_vec())))
+    assert b.r.partial_peers("t", [1], b.now)?[0].metadata == .Some([1u8; 100].to_vec())
+    for _ in 0..5 { give(mut b, i, parts_of([1], .Some([1]), .None)) }
+    assert heard(b).len() == 6
+    beat(mut b)
+    give(mut b, i, parts_of([1], .Some([1u8; 2900].to_vec()), .None))
+    give(mut b, i, parts_of([1], .Some([1u8; 200].to_vec()), .None))
+    assert heard(b).len() == 7 && rating(b, i) == 0.0
+}
+
+test "partial messages without a topic, a group or sense" {
+    let b = partial_bench(.Requests, PartialConfig { blame_unasked: true })?
+    let i: u64 = add_partial_peer(mut b, true)
+    let bodies: Vec<Vec<u8>> = [[], [10, 1, 116], [18, 1, 1], [10, 1, 255, 18, 1, 1], [10, 1, 116, 18, 1, 1]]
+    for x in bodies { give_on(mut b, i, 0, .V13, field(10, x)) }
+    assert heard(b).is_empty() && rating(b, i) == 0.0
+    // Two in one RPC: the last counts.
+    let two: Vec<u8> = parts_of([1], .Some([1]), .None).encode()
+    let second: Vec<u8> = parts_of([2], .Some([2]), .None).encode()
+    two.append_move(second)
+    give_on(mut b, i, 0, .V13, two)
+    assert heard(b) == [Partial { topic: "t", group: [2], parts: .Some([2]) }]
+}
+
+test "partial messages from a peer that never named the extension, or that we ignore" {
+    let b = partial_bench(.Requests, PartialConfig { blame_unasked: true })?
+    let i: u64 = join_as(mut b, .V13, .Inbound, [])
+    give(mut b, i, topic_rpc(["t"]))
+    give(mut b, i, parts_of([1], .Some([4]), .Some([3])))
+    assert heard(b).is_empty() && rating(b, i) == 0.0
+    let k: u64 = add_partial_peer(mut b, true)
+    b.r.set_app_score(b.ids[k], -5.0)
+    give(mut b, k, parts_of([1], .Some([4]), .Some([3])))
+    assert heard(b).is_empty()
+}

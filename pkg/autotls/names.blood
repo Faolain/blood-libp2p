@@ -1,0 +1,35 @@
+/// The names that go with a certificate: `*.<peer ID in base36>.<domain>`, where the broker's DNS server turns the first
+/// label, an IP address with dashes, into that address.
+namespace p2p.autotls
+
+/// The peer ID as a label for DNS. `.None` if it has more than the 63 characters that a label may have. No key's has.
+pub fn peer_label(peer: p2p.peer.PeerId) -> Option<str> {
+    let text: str = peer.to_label()
+    if text.len() > 63 { .None } else { .Some(text) }
+}
+
+/// `1-2-3-4` or `2001-db8--1`. A label can't begin or end with a dash, so there is a `0` then.
+pub fn ip_label(ip: std.sys.IpAddr) -> str {
+    let text: str = ip.text().replace(":", "-").replace(".", "-")
+    if text.starts_with("-") { text = "0$text" }
+    if text.ends_with("-") { text.push("0") }
+    text
+}
+
+/// Whether the broker can dial `a` to see that it's us: a public IP address, not one of a relay, and not one that stands for
+/// an IPv4 address behind somebody's NAT64.
+pub fn is_provable(a: p2p.multi.Multiaddr) -> bool {
+    let nat64: bool = a.ip() is .Some(.V6(x)) && std.bytes.eq(x.octets()[0..12], [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0])
+    !nat64 && p2p.proto.addr.is_public(a)
+}
+
+/// The address of a WebSocket listener with TLS, `a`, under a name that a certificate for `*.zone` is good for: `/ip4/1.2.3.4/tcp/443/tls/sni/1-2-3-4.ZONE/ws`, or in
+/// the `short` form `/dns4/1-2-3-4.ZONE/tcp/443/tls/ws`. `.None` for one without an IP address and a port.
+pub fn named(a: p2p.multi.Multiaddr, zone: str, short: bool) -> Option<p2p.multi.Multiaddr> {
+    let ip: std.sys.IpAddr = a.ip()?
+    let port: u16 = a.port()?
+    let name: str = "${ip_label(ip)}.$zone"
+    let (long, brief): (str, str) = if ip is .V4(_) { ("ip4", "dns4") } else { ("ip6", "dns6") }
+    let text: str = if short { "/$brief/$name/tcp/$port/tls/ws" } else { "/$long/${ip.text()}/tcp/$port/tls/sni/$name/ws" }
+    (try p2p.multi.Multiaddr.parse(text)).ok()
+}

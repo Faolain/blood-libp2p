@@ -1,0 +1,166 @@
+/// One long-lived node that serves everything and writes down what it holds.
+namespace p2p.soak
+
+/// The DHT's name and the topic of the other peers under `interop/`.
+priv const KAD: str = "/interop/kad/1.0.0"
+priv const TOPIC: str = "interop"
+priv const MS: u64 = 1_000_000
+
+pub struct Stop { message: str }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    provide { p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, p2p.engines.QuicEngines(), Heap } {
+        try {
+            let a: Args = Args.parse(std.os.args()) catch { Usage { message } => fail Stop { message } }
+            if a.mode == "churn" { churn(a)? } else { node(a)? }
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}
+
+priv fn stop(what: str) -> Stop { Stop { message: what.clone() } }
+
+priv fn seed_of(n: u64) -> [u8; 32] {
+    let rng = p2p.multi.Prng.new([7; 32])
+    let out: [u8; 32] = rng.next_seed()
+    for i in 0..8 { out[i] = out[i] ^ (n >> (8 * i) & 0xff).to_u8() }
+    out
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Stop } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail stop("no randomness") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// Takes whatever anybody stores. Only for closed networks.
+priv fn any_record(_key: [u8], _value: [u8], _unix_s: u64) -> bool { true }
+priv fn first_stays(_key: [u8], _old: [u8], _new: [u8]) -> bool { false }
+
+priv fn start_services(mut n: p2p.swarm.Node, on: str, server: bool) fails { Stop } {
+    if has(on, "gossip") {
+        let score = p2p.gossipsub.ScoreConfig {}
+        let cfg = p2p.gossipsub.Config { key: p2p.peer.Keypair.ed25519([0; 32]), ids: .Origin, score: if has(on, "score") { .Some(score) } else { .None } }
+        n.start_gossip(move cfg) catch { _ => fail stop("no pubsub") }
+        let _ = n.subscribe(TOPIC) catch { _ => fail stop("no topic") }
+    }
+    if has(on, "kad") {
+        let cfg = p2p.kad.Config { server, validators: [p2p.kad.Validator { name: "interop", check: any_record, better: first_stays }] }
+        n.start_kad(KAD, move cfg, true) catch { _ => fail stop("no DHT") }
+    }
+    if has(on, "relay") { n.serve_relay(p2p.proto.relay.Config { allow_private: true }) catch { _ => fail stop("no relay") } }
+    if has(on, "autonat") { n.serve_autonat(p2p.proto.autonat2.Config {}) }
+    if has(on, "reach") { n.check_reach(true) }
+}
+
+priv fn address(text: str) -> p2p.multi.Multiaddr fails { Stop } { p2p.multi.Multiaddr.parse(text) catch { _ => fail stop("bad address $text") } }
+
+priv fn peer_in(addr: p2p.multi.Multiaddr) -> Option<p2p.peer.PeerId> { (try p2p.peer.PeerId.from_bytes(addr.peer_id_bytes()?)).ok() }
+
+/// What has happened since the start
+@derive(Copy)
+priv struct Tally {
+    connected: u64 = 0
+    disconnected: u64 = 0
+    dial_failed: u64 = 0
+    messages: u64 = 0
+    kad: u64 = 0
+    reservations: u64 = 0
+    errors: u64 = 0
+}
+
+priv fn Tally.hear(mut t: Tally, e: p2p.swarm.Event) {
+    match e {
+        .Connected(_) => t.connected += 1
+        .Disconnected { .. } => t.disconnected += 1
+        .DialFailed { .. } => t.dial_failed += 1
+        .GossipMessage { .. } => t.messages += 1
+        .Kad(_) => t.kad += 1
+        .RelayReserved { .. } => t.reservations += 1
+        .RelayLost { .. } | .PingFailed { .. } | .IdentifyFailed { .. } => t.errors += 1
+        _ => {}
+    }
+}
+
+priv fn node(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, p2p.swarm.SockCalls, p2p.swarm.Quic, Heap } fails { Stop } {
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(seed_of(a.seed)), agent_version: "soak" }
+    let n: p2p.swarm.Node = p2p.swarm.Node.new(move cfg, random_seed()?) catch { _ => fail stop("no node") }
+    let ways: Vec<(str, str)> = [
+        ("tcp", "/tcp/${a.port}"), ("ws", "/tcp/${a.port + 1}/ws"), ("quic", "/udp/${a.port}/quic-v1")
+        ("webtransport", "/udp/${a.port}/quic-v1/webtransport"), ("webrtc", "/udp/${a.port}/webrtc-direct")
+    ]
+    for (kind, tail) in ways {
+        if !has(a.on, kind) { continue }
+        let bound = n.listen(address("/ip4/${a.ip}$tail")?) catch { _ => fail stop("can't listen for $kind") }
+        say("{\"listening\":\"${bound.to_text()}/p2p/${n.peer_id().to_text()}\"}")
+    }
+    start_services(mut n, a.on, true)?
+    let friends: Vec<p2p.multi.Multiaddr> = [address(x)? for x in parts(a.join)]
+    let relay: Option<p2p.multi.Multiaddr> = if a.relay.is_empty() { .None } else { .Some(address(a.relay)?) }
+    if relay is .Some(r) { friends.push(r.clone()) }
+    let stopping = std.sys.Signals.open([.Term, .Int]) catch { _ => fail stop("no signals") }
+    defer { stopping.close() ?? () }
+    let start: u64 = std.sys.Clock.now()
+    let end: u64 = start.saturating_add(a.run.saturating_mul(1000 * MS))
+    let t: Tally = Tally {}
+    let (count_at, join_at, publish_at, provide_at): (u64, u64, u64, u64) = (start, start, start, start)
+    let made: u64 = 0
+    while std.sys.Clock.now() < end && (std.sys.Signals.try_recv(stopping) ?? .None) is .None {
+        let now: u64 = std.sys.Clock.now()
+        if now >= count_at {
+            count_at = now + a.every * 1000 * MS
+            write_counts(n, t, (now - start) / (1000 * MS))
+        }
+        if now >= join_at {
+            join_at = now + 5000 * MS
+            for f in friends { if peer_in(f) is .Some(id) && n.connections(id).is_empty() { let _ = try n.dial(f) } }
+        }
+        if a.publish > 0 && now >= publish_at {
+            publish_at = now + a.publish * MS
+            made += 1
+            let _: Option<p2p.gossipsub.Published> = try n.publish(TOPIC, std.bytes.of_str("${a.seed}-$made-${"x".repeat(made * 37 % 2000)}"))
+        }
+        if a.provide > 0 && now >= provide_at {
+            provide_at = now + a.provide * MS
+            made += 1
+            let key: Vec<u8> = p2p.multi.Multihash.sha256(std.bytes.of_str("${a.seed}-${made % 500}")).to_bytes()
+            let _: Option<u64> = try n.ask_kad(match made % 4 {
+                0 => .Provide { key }
+                1 => .FindProviders { key, want: 0 }
+                2 => .Put { key: std.bytes.of_str("/interop/${a.seed}-${made % 500}"), value: std.bytes.of_str("v$made") }
+                _ => .Closest { key }
+            })
+        }
+        if (n.poll(.Some(50 * MS)) catch { _ => fail stop("the reactor failed") }) is .Some(e) {
+            t.hear(e)
+            if e is .Connected(c) && relay is .Some(r) && peer_in(r) == .Some(c.peer.clone()) { let _ = try n.reserve(c.peer) }
+        }
+    }
+    write_counts(n, t, (std.sys.Clock.now() - start) / (1000 * MS))
+    Heap.trim()
+    write_counts(n, t, (std.sys.Clock.now() - start) / (1000 * MS))
+    n.kill()
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+/// One line of JSON: seconds since the start, what the system and the allocator say, what has happened, and
+/// how much the node has of everything.
+priv fn write_counts(n: p2p.swarm.Node, t: Tally, at: u64) needs { std.sys.Stdio, std.sys.Fs, p2p.swarm.Quic, Heap } {
+    let status: str = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    let heap: [u64; 3] = [0; 3]
+    Heap.heap(mut heap)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"t\":$at,\"rss\":${kb_of(status, "VmRSS:")},\"heap_used\":${heap[0]},\"heap_size\":${heap[1]},\"heap_free\":${heap[2]}")
+    out.push_str(",\"connected\":${t.connected},\"disconnected\":${t.disconnected},\"dial_failed\":${t.dial_failed},\"messages\":${t.messages}")
+    out.push_str(",\"kad_events\":${t.kad},\"reservations\":${t.reservations},\"errors\":${t.errors}")
+    for (name, count) in n.counts() { out.push_str(",\"$name\":$count") }
+    out.push_str("}\n")
+    std.sys.Stdio.write_out(out) ?? ()
+}

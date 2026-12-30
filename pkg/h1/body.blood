@@ -1,0 +1,179 @@
+/// The body of a message, by length, in chunks or up to the end of the connection. It is taken from the buffer only as somebody
+/// reads it, so that whoever sends it has to wait.
+namespace p2p.h1
+
+/// A line that says how long a chunk is
+priv const MAX_CHUNK_LINE: u64 = 256
+/// Headers after the last chunk, which nobody gets to see
+priv const MAX_TRAILER: u64 = 4096
+
+/// How the end of a body is known
+@derive(Copy, Eq, Show)
+pub enum Framing { None, Length(u64), Chunked, ToEnd }
+
+/// How much of the body is still to come
+@derive(Copy, Eq)
+priv enum Rest {
+    Bytes(u64)
+    /// Up to the end of the connection
+    All
+    /// In chunks: before the line with the size, within one, before the line break after it, and after the last
+    ChunkLine
+    Chunk(u64)
+    ChunkEnd
+    Trailer(u64)
+    Done
+}
+
+pub struct Body {
+    priv rest: Rest
+    /// How much more it may turn out to have
+    priv left: u64
+    priv strict: bool
+}
+
+pub fn Body.nothing() -> Body { Body { rest: .Done, left: 0, strict: true } }
+
+/// A body that may have `most` bytes. It fails if it already says that it has more.
+pub fn Body.new(framing: Framing, most: u64) -> Body fails { Error } {
+    let b = Body { rest: .Done, left: most, strict: true }
+    match framing {
+        .None => {}
+        .Length(size) => {
+            if size > most { fail .TooLarge }
+            if size > 0 { b.rest = .Bytes(size) }
+        }
+        .Chunked => b.rest = .ChunkLine
+        .ToEnd => b.rest = .All
+    }
+    b
+}
+
+/// Ends with the last chunk, whatever follows it, and allows for spaces after a size.
+priv fn lenient_body(framing: Framing, most: u64) -> Body fails { Error } {
+    let b: Body = Body.new(framing, most)?
+    b.strict = false
+    b
+}
+
+pub fn Body.is_done(b: Body) -> bool { b.rest == .Done }
+
+/// Moves up to `max` bytes of the body from `rx` to the end of `out`, and answers how many. 0 takes only what stands between the
+/// bytes of the body, after which [[Body.is_ready]] tells whether there are any.
+pub fn Body.read(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, max: u64) -> u64 fails { Error } {
+    let at: u64 = 0
+    let took: u64 = take(mut b, rx, mut at, mut out, max)?
+    // Once for all of it: this moves the rest, and there may be thousands of tiny chunks.
+    if at > 0 { rx.consume(at) }
+    took
+}
+
+/// Whether [[Body.read]] would give something now. Only right after it was called.
+pub fn Body.is_ready(b: Body, rx: std.bytes.Bytes) -> bool {
+    match b.rest {
+        .Bytes(_) | .Chunk(_) | .All => !rx.is_empty()
+        .ChunkLine | .ChunkEnd | .Trailer(_) | .Done => false
+    }
+}
+
+/// Nothing more will come, and everything that came has been read.
+pub fn Body.end(mut b: Body) fails { Error } {
+    if b.rest == .Done { return }
+    if b.rest != .All { fail .Bad }
+    b.rest = .Done
+}
+
+priv fn take(mut b: Body, d: [u8], mut at: u64, mut out: std.bytes.Bytes, max: u64) -> u64 fails { Error } {
+    let took: u64 = 0
+    while frame(mut b, d, mut at)? {}
+    loop {
+        let here: u64 = match b.rest {
+            .Bytes(left) | .Chunk(left) => std.num.min(left, d.len() - at)
+            .All => d.len() - at
+            .ChunkLine | .ChunkEnd | .Trailer(_) | .Done => return took
+        }
+        let count: u64 = std.num.min(here, max - took)
+        if count == 0 { return took }
+        if b.rest == .All {
+            if count > b.left { fail .TooLarge }
+            b.left -= count
+        }
+        out.push_bytes(d[at..at + count])
+        at += count
+        took += count
+        match b.rest {
+            .Bytes(left) => b.rest = if count == left { .Done } else { .Bytes(left - count) }
+            .Chunk(left) => b.rest = if count == left { .ChunkEnd } else { .Chunk(left - count) }
+            _ => {}
+        }
+        while frame(mut b, d, mut at)? {}
+    }
+}
+
+/// Takes one thing that stands between chunks. False if there is none, or not yet all of it.
+priv fn frame(mut b: Body, d: [u8], mut at: u64) -> bool fails { Error } {
+    match b.rest {
+        .Bytes(_) | .Chunk(_) | .All | .Done => false
+        .ChunkEnd => {
+            if d.len() - at < 2 { return false }
+            if d[at] != '\r' || d[at + 1] != '\n' { fail .Bad }
+            at += 2
+            b.rest = .ChunkLine
+            true
+        }
+        .ChunkLine => {
+            let .Some(end) = line_end(d, at, MAX_CHUNK_LINE)? else { return false }
+            let size: u64 = chunk_size(d[at..end], b.strict)?
+            if size > b.left { fail .TooLarge }
+            b.left -= size
+            at = end + 2
+            b.rest = if size > 0 { .Chunk(size) } else if b.strict { .Trailer(0) } else { .Done }
+            true
+        }
+        .Trailer(seen) => {
+            let .Some(end) = line_end(d, at, MAX_TRAILER - seen)? else { return false }
+            let _ = if end > at { header_line(d[at..end])? } else { ("", "") }
+            b.rest = if end == at { .Done } else { .Trailer(seen + end - at) }
+            at = end + 2
+            true
+        }
+    }
+}
+
+/// Where the line that begins at `at` ends. It may have `most` bytes.
+priv fn line_end(d: [u8], at: u64, most: u64) -> Option<u64> fails { Error } {
+    let to: u64 = std.num.min(d.len(), at + most + 2)
+    let end: u64 = at + find(d[at..to], b"\r\n")
+    if end < to { return .Some(end) }
+    if to - at >= most + 2 { fail .TooLarge }
+    .None
+}
+
+/// In hex, before any `;`
+priv fn chunk_size(line: [u8], strict: bool) -> u64 fails { Error } {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for b in line {
+        let d: u8 = std.enc.HEX_VALUES[b.to_u64()]
+        if d > 15 {
+            if b == ';' || b == ' ' && !strict { break }
+            fail .Bad
+        }
+        if digits == 15 { fail .TooLarge }
+        size = size * 16 + d.to_u64()
+        digits += 1
+    }
+    if digits == 0 || strict && !is_text(line) { fail .Bad }
+    size
+}
+
+pub fn put_chunk(mut out: std.bytes.Bytes, data: [u8]) {
+    // An empty one would be the last.
+    if data.is_empty() { return }
+    out.push_hex(data.len(), 1, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+}
+
+pub fn put_last_chunk(mut out: std.bytes.Bytes) { out.push_str("0\r\n\r\n") }

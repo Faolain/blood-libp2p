@@ -1,0 +1,117 @@
+/// What kind of router is in front of this machine, seen from two ports of the relay's machine.
+namespace p2p.homepunch
+
+/// How a router gives out its ports. That decides whether others can guess where to knock.
+@derive(Copy, Eq, Show)
+pub enum Ports {
+    /// There is no router that changes addresses.
+    Own
+    /// One port for everybody, and the same number as inside
+    Kept
+    /// One port for everybody, with another number
+    Same
+    /// Another port for each partner: nobody can tell the next one
+    Changing
+    /// Nothing gets through this way, or nobody could tell.
+    Unknown
+}
+
+/// Our network over UDP or TCP, and whether strangers get in, if that is known.
+@derive(Copy, Eq, Show)
+pub struct Nat { pub ports: Ports = .Unknown, pub open: Option<bool> = .None }
+
+/// For the other program: two words that mean the same in every version
+pub fn Nat.word(n: Nat) -> str {
+    let first: str = match n.ports {
+        .Own => "own"
+        .Kept => "kept"
+        .Same => "same"
+        .Changing => "changing"
+        .Unknown => "unknown"
+    }
+    "$first/${match n.open { .Some(true) => "open", .Some(false) => "shut", .None => "unknown" }}"
+}
+
+pub fn Nat.read(text: str) -> Nat {
+    let two: Vec<str> = text.split("/")
+    let n = Nat {}
+    n.ports = match two[0] {
+        "own" => .Own
+        "kept" => .Kept
+        "same" => .Same
+        "changing" => .Changing
+        _ => .Unknown
+    }
+    if two.len() == 2 { n.open = match two[1] { "open" => .Some(true), "shut" => .Some(false), _ => .None } }
+    n
+}
+
+pub fn Nat.describe(n: Nat) -> str {
+    let kind: str = match n.ports {
+        .Own => "no router in between"
+        .Kept => "easy router (keeps the port)"
+        .Same => "easy router (one port for everybody)"
+        .Changing => "strict router (a new port for each partner)"
+        .Unknown => return "unknown, or blocked"
+    }
+    let door: str = match n.open {
+        .Some(true) => ", strangers get in"
+        .Some(false) => ", strangers are kept out"
+        .None => ""
+    }
+    "$kind$door"
+}
+
+/// From where two observers saw the port `own`
+priv fn judge(own: u16, first: std.sys.SocketAddr, second: std.sys.SocketAddr, here: Vec<std.sys.IpAddr>) -> Ports {
+    if first != second { return .Changing }
+    if here.contains(first.ip()) { return .Own }
+    if first.port() == own { .Kept } else { .Same }
+}
+
+priv fn seen_at(observed: Option<p2p.multi.Multiaddr>) -> Option<std.sys.SocketAddr> { observed?.socket_addr() }
+
+/// Connects to both of the relay's nodes from one port, compares where they see us, and then asks the second one to
+/// knock from a port that we have never sent anything to.
+priv fn look(a: Args, r: RelayAt, way: Way, port: u64) -> Nat needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let near: bool = is_near(r.at)
+    let n = plain_node(random_seed()?, p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(random_seed()?), agent_version: AGENT.clone(), hole_punching: true, punch_private: near })?
+    let own: u16 = listen_at(mut n, way, port)?
+    let here: Vec<std.sys.IpAddr> = []
+    for x in n.addresses() { if x.ip() is .Some(ip) { here.push(ip) } }
+    let tries: u64 = 0
+    n.dial(r.addr(way, 0)) catch { _ => return Nat {} }
+    n.dial(address(r.at, way, 1)) catch { _ => return Nat {} }
+    let (first, second): (Option<p2p.multi.Multiaddr>, Option<p2p.multi.Multiaddr>) = (.None, .None)
+    let end: u64 = std.sys.Clock.now() + 12 * SECOND
+    let nat = Nat {}
+    let asked: bool = false
+    while std.sys.Clock.now() < end {
+        let .Some(e) = turn(mut n, end.saturating_sub(std.sys.Clock.now()))? else { continue }
+        match e {
+            .Identified { info, .. } => if info.peer == r.peer { first = info.observed_addr.clone() } else { second = info.observed_addr.clone() }
+            .Reach { addr: .Some(_), reachable, .. } => {
+                nat.open = .Some(reachable)
+                break
+            }
+            .DialFailed { peer, .. } => {
+                // A lost packet or two shouldn't look like a closed door.
+                tries += 1
+                let to = if peer == .Some(r.peer.clone()) { r.addr(way, 0) } else { address(r.at, way, 1) }
+                if tries > 4 || (try n.dial(to)).is_err() { break }
+            }
+            _ => {}
+        }
+        if asked { continue }
+        let .Some(p) = seen_at(first) else { continue }
+        let .Some(q) = seen_at(second) else { continue }
+        nat.ports = judge(own, p, q, here)
+        // With a new port for each partner there is no address to knock at.
+        if nat.ports is .Changing { break }
+        n.add_external(address(q, way, 0))
+        n.check_reach(near)
+        asked = true
+    }
+    leave(mut n)?
+    nat
+}

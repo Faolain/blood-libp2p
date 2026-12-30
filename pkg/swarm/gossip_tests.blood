@@ -1,0 +1,350 @@
+/// Pubsub between whole nodes over the simulated network.
+namespace p2p.swarm
+
+/// Nodes with pubsub, all listening. Which of them connect is up to the test.
+pub struct Crowd { nodes: Vec<Node>, seen: Vec<Watch>, at: Vec<p2p.multi.Multiaddr> }
+
+priv fn gossip_cfg() -> p2p.gossipsub.Config { p2p.gossipsub.Config { key: p2p.peer.Keypair.ed25519(test_seed(99)) } }
+
+pub fn Crowd.new(count: u64, move g: p2p.gossipsub.Config) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0..count {
+        let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+        n.start_gossip(p2p.gossipsub.Config { key: g.key.clone(), validate: g.validate })?
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    w
+}
+
+pub fn Crowd.join(mut w: Crowd, a: u64, b: u64) fails { Error } {
+    let _ = w.nodes[a].dial_peer(w.nodes[b].peer_id(), [w.at[b].clone()])?
+}
+
+pub fn Crowd.run(mut w: Crowd, ms: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    for _ in 0..ms / 10 {
+        for i in 0..w.nodes.len() { spin(mut w.nodes[i], mut w.seen[i])? }
+        std.sim.Env.advance_ns(10 * MS)
+    }
+}
+
+pub fn Crowd.count(w: Crowd, i: u64, line: str) -> u64 { [l.clone() for l in w.seen[i].log if l == line].len() }
+
+test "a message passes through a node between two others, once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = Crowd.new(3, gossip_cfg())?
+        for i in 0..3 { assert w.nodes[i].subscribe("news")? }
+        assert !w.nodes[0].subscribe("news")?
+        w.join(0, 1)?
+        w.join(1, 2)?
+        w.run(3000)?
+        assert w.count(0, "subscribed news") == 1 && w.count(1, "subscribed news") == 2
+        assert w.nodes[1].topic_peers("news").len() == 2
+        assert w.nodes[0].publish("news", b"hello")?.peers == 1
+        w.run(3000)?
+        assert w.count(0, "message news hello") == 0
+        assert w.count(1, "message news hello") == 1 && w.count(2, "message news hello") == 1
+        assert w.nodes[2].unsubscribe("news")? && !w.nodes[2].unsubscribe("news")?
+        w.run(100)?
+        assert w.count(1, "unsubscribed news") == 1
+    }
+}
+
+test "messages go on over another connection when the first ends, and after a reconnect" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = Crowd.new(2, gossip_cfg())?
+        for i in 0..2 { w.nodes[i].subscribe("t")? }
+        // Both dial at once, so there are two connections.
+        w.join(0, 1)?
+        w.join(1, 0)?
+        w.run(2000)?
+        assert w.nodes[0].connections(w.nodes[1].peer_id()).len() == 2
+        for round in 0..2 {
+            let ids: Vec<ConnId> = w.nodes[0].connections(w.nodes[1].peer_id())
+            w.nodes[0].disconnect(ids[0])?
+            w.run(200)?
+            if round == 1 { w.join(1, 0)? }
+            w.run(2500)?
+            assert w.nodes[0].publish("t", std.bytes.of_str("a$round"))?.peers == 1
+            assert w.nodes[1].publish("t", std.bytes.of_str("b$round"))?.peers == 1
+            w.run(500)?
+        }
+        for round in 0..2 {
+            assert w.count(1, "message t a$round") == 1 && w.count(0, "message t b$round") == 1
+        }
+    }
+}
+
+test "a node without pubsub is left alone, and one with it needs starting" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = Crowd.new(1, gossip_cfg())?
+        w.nodes.push(sim_node(9, Limits {})?)
+        w.seen.push(new_watch())
+        assert (try w.nodes[1].subscribe("t")) is .Err(.NoGossip)
+        w.nodes[0].subscribe("t")?
+        w.nodes[1].dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        w.run(5000)?
+        assert w.nodes[1].connections(w.nodes[0].peer_id()).len() == 1
+        assert w.nodes[0].topic_peers("t").is_empty() && w.nodes[0].gossip[0].out.is_empty()
+        assert w.nodes[0].publish("t", b"x")?.peers == 0
+    }
+}
+
+test "a message that waits for a verdict goes on only when accepted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        let g = gossip_cfg()
+        g.validate = true
+        let w: Crowd = Crowd.new(3, move g)?
+        for i in 0..3 { w.nodes[i].subscribe("t")? }
+        w.join(0, 1)?
+        w.join(1, 2)?
+        w.run(3000)?
+        for (text, verdict) in [("good", p2p.gossipsub.Verdict.Accept), ("bad", .Reject)] {
+            w.nodes[0].publish("t", std.bytes.of_str(text))?
+            let asked: bool = false
+            for _ in 0..200 {
+                for i in 0..3 {
+                    while w.nodes[i].poll(.Some(0))? is .Some(e) {
+                        if e is .GossipValidate { id, .. } {
+                            if i == 1 {
+                                asked = true
+                                assert w.nodes[i].validated(id, verdict)?
+                                assert !w.nodes[i].validated(id, verdict)?
+                            }
+                        }
+                        note(mut w.seen[i].log, e)
+                    }
+                }
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert asked
+        }
+        assert w.count(1, "message t good") == 1 && w.count(1, "message t bad") == 0
+        assert w.count(2, "validate t") == 1
+    }
+}
+
+/// A peer that agrees on pubsub and then sends `junk`.
+priv fn spoil(junk: [u8], seed: u64) -> bool needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError, p2p.gossipsub.PublishError } { spoil_as("/meshsub/1.2.0", gossip_cfg(), junk, seed)? }
+
+/// Against nodes with the settings `g`, on a stream of `protocol`.
+priv fn spoil_as(protocol: str, g: p2p.gossipsub.Config, junk: [u8], seed: u64) -> bool needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError, p2p.gossipsub.PublishError } {
+    std.sim.Env.seed(seed)
+    let w = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0u8..2 {
+        let n: Node = sim_node(i + 1, Limits {})?
+        n.start_gossip(p2p.gossipsub.Config { key: g.key.clone(), test_extension: g.test_extension, partial: g.partial })?
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    // The spoiler speaks the protocol through the application, not the router.
+    let bad: Node = sim_node(8, Limits {})?
+    bad.handle(protocol)?
+    w.nodes.push(move bad)
+    w.seen.push(new_watch())
+    for i in 0..2 { w.nodes[i].subscribe("t")? }
+    w.join(0, 1)?
+    w.nodes[2].dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+    w.run(1000)?
+    let s: StreamId = w.nodes[2].open_stream(w.nodes[0].peer_id(), [protocol.clone()])?
+    let sent: u64 = 0
+    for _ in 0..400 {
+        // It fails once the stream is gone.
+        if sent < junk.len() { sent += w.nodes[2].write(s, junk[sent..]) ?? junk.len() }
+        w.run(10)?
+    }
+    // A reset can overtake the answer to our proposal.
+    let refused: bool = w.count(2, "reset") + w.count(2, "stream failed") > 0
+    // Nobody else notices, and the connection stands.
+    w.nodes[1].publish("t", b"still here")?
+    w.run(1000)?
+    assert w.count(0, "message t still here") == 1
+    assert w.nodes[2].connections(w.nodes[0].peer_id()).len() == 1
+    refused
+}
+
+test "broken and oversized RPCs cost their sender the stream" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        // Not protobuf
+        assert spoil(b"\x03\xff\xff\xff", 1)?
+        // One byte over the largest RPC
+        let big: std.bytes.Bytes = std.bytes.Bytes.new()
+        p2p.multi.put_uvarint(mut big, 1_048_577)
+        assert spoil(big.view_of(), 2)?
+        // A length that never ends
+        assert spoil([0xffu8; 20], 3)?
+        // An empty RPC, and a large one of unknown fields, are fine.
+        assert !spoil([0u8, 0, 0], 4)?
+        let odd: std.bytes.Bytes = std.bytes.Bytes.new()
+        p2p.multi.put_uvarint(mut odd, 300_005)
+        odd.push_bytes([0x7au8])
+        p2p.multi.put_uvarint(mut odd, 300_001)
+        for _ in 0..300_001 { odd.push_byte(1) }
+        assert !spoil(odd.view_of(), 5)?
+    }
+}
+
+test "a peer that stops reading loses messages, not our memory" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(6)
+        let w: Crowd = Crowd.new(3, gossip_cfg())?
+        for i in 0..3 { w.nodes[i].subscribe("t")? }
+        w.join(0, 1)?
+        w.join(0, 2)?
+        w.run(2000)?
+        let part: Vec<u8> = [7u8; 100_000].to_vec()
+        for i in 0..150 {
+            part[0] = i.to_u8()
+            w.nodes[0].publish("t", part)?
+            // Node 2 gets no turns.
+            for k in 0..2 { spin(mut w.nodes[k], mut w.seen[k])? }
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        let stuck: GossipOut = gossip_out(w.nodes[0], w.nodes[2].peer_id()) ?? GossipOut { stream: .None, ready: false, known: false, heard: false }
+        let .Some(id) = stuck.stream else { assert false }
+        let held: u64 = w.nodes[0].conns[id.conn.raw & SLOT_MASK].streams[id.slot.to_u64()].io.tx.len()
+        assert held > GOSSIP_QUEUE / 2 && held <= 2 * GOSSIP_QUEUE
+        assert [l.clone() for l in w.seen[1].log if l.starts_with("message t")].len() == 150
+        // It recovers once it reads again.
+        w.run(3000)?
+        w.nodes[0].publish("t", b"after")?
+        w.run(1000)?
+        assert w.count(2, "message t after") == 1
+    }
+}
+
+test "a peer that opens a second stream hears our subscriptions again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(7)
+        let w: Crowd = Crowd.new(1, gossip_cfg())?
+        // This one speaks the protocol through the application.
+        let plain: Node = sim_node(8, Limits {})?
+        plain.handle("/meshsub/1.2.0")?
+        w.nodes.push(move plain)
+        w.seen.push(new_watch())
+        w.nodes[0].subscribe("t")?
+        w.nodes[1].dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+        w.run(1000)?
+        let theirs: StreamId = w.seen[1].streams[0]
+        let sizes: Vec<u64> = []
+        for _ in 0..3 {
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            sizes.push(w.nodes[1].read(theirs, mut got, 1000)?)
+            let _ = w.nodes[1].open_stream(w.nodes[0].peer_id(), ["/meshsub/1.2.0"])?
+            w.run(1000)?
+        }
+        // The first stream says nothing new, the second does.
+        assert sizes[0] > 0 && sizes[1] == 0 && sizes[2] == sizes[0]
+    }
+}
+
+/// Node 0 with pubsub, subscribed to `t`, and node 1 without, connected and past its refusal.
+priv fn late_pair(seed: u64) -> Crowd needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError } {
+    std.sim.Env.seed(seed)
+    let w: Crowd = Crowd.new(1, gossip_cfg())?
+    w.nodes.push(sim_node(9, Limits {})?)
+    w.seen.push(new_watch())
+    w.nodes[0].subscribe("t")?
+    w.nodes[1].dial_peer(w.nodes[0].peer_id(), [w.at[0].clone()])?
+    w.run(3000)?
+    let c: u64 = direct(w.nodes[0], w.nodes[1].peer_id()) ?? 0
+    assert w.nodes[0].conns[c].gossip_fails == 1 && w.nodes[0].gossip[0].out.is_empty()
+    w
+}
+
+/// Both hear each other.
+pub fn Crowd.talks(mut w: Crowd, text: str) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.gossipsub.PublishError } {
+    for i in 0..2 { w.nodes[i].publish("t", std.bytes.of_str("$text$i"))? }
+    w.run(1000)?
+    w.count(0, "message t ${text}1") == 1 && w.count(1, "message t ${text}0") == 1
+}
+
+test "a peer that turns pubsub on after connecting is taken in, by its push or by its stream" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let w: Crowd = late_pair(8)?
+        w.nodes[1].start_gossip(gossip_cfg())?
+        w.nodes[1].subscribe("t")?
+        w.run(2500)?
+        assert w.talks("a")?
+        // The push alone: this one opens no stream itself.
+        let p: Crowd = late_pair(9)?
+        p.nodes[1].handle("/meshsub/1.2.0")?
+        p.run(2500)?
+        assert p.count(1, "opened /meshsub/1.2.0 Side.Listener") == 1
+        // The stream alone: this one takes ours, but its push never says so.
+        let q: Crowd = late_pair(10)?
+        q.nodes[1].handled.push("/meshsub/1.2.0")
+        let s: StreamId = q.nodes[1].open_stream(q.nodes[0].peer_id(), ["/meshsub/1.2.0"])?
+        let hello = p2p.gossipsub.Rpc { subscriptions: [p2p.gossipsub.Subscription { subscribe: true, topic: "t" }] }
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        p2p.multi.put_frame(mut raw, hello.encode())
+        assert q.nodes[1].write(s, raw)? == raw.len()
+        q.run(2500)?
+        assert q.count(1, "opened /meshsub/1.2.0 Side.Listener") == 1 && q.count(1, "reset") == 0
+        // What it said before we knew it counts.
+        assert q.nodes[0].topic_peers("t").len() == 1
+    }
+}
+
+test "a peer that opens pubsub streams and always refuses ours makes us try ever less" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let w: Crowd = late_pair(11)?
+        let c: u64 = direct(w.nodes[0], w.nodes[1].peer_id()) ?? 0
+        let tries: u64 = 0
+        let last: u64 = w.nodes[0].conns[c].gossip_last
+        let held: Vec<StreamId> = [w.nodes[1].open_stream(w.nodes[0].peer_id(), ["/meshsub/1.2.0"])?]
+        let quiet: u64 = 0
+        for i in 0..6000 {
+            // For the second half it opens and drops streams as fast as it can, and pushes too.
+            if i >= 3000 {
+                let _ = w.nodes[1].reset(held.try_pop() ?? held[0]) ?? ()
+                held = [w.nodes[1].open_stream(w.nodes[0].peer_id(), ["/meshsub/1.2.0"])?]
+                changed(mut w.nodes[1])
+            }
+            w.run(10)?
+            if w.nodes[0].conns[c].gossip_last != last {
+                last = w.nodes[0].conns[c].gossip_last
+                tries += 1
+            }
+            if i == 2999 { quiet = tries }
+        }
+        // 30 s of doubling pauses, then once a heartbeat for 30 s.
+        assert quiet >= 3 && quiet <= 6
+        assert tries - quiet > 5 && tries - quiet <= 31
+        assert w.nodes[0].connections(w.nodes[1].peer_id()).len() == 1 && w.nodes[0].topic_peers("t").is_empty()
+    }
+}
+
+test "a peer that drops pubsub and takes it up again is forgotten and taken in again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let w: Crowd = late_pair(12)?
+        for round in 0..3 {
+            w.nodes[1].start_gossip(gossip_cfg())?
+            w.nodes[1].subscribe("t")?
+            w.run(2500)?
+            assert w.nodes[0].topic_peers("t").len() == 1
+            assert w.talks("r$round")?
+            let c: u64 = direct(w.nodes[1], w.nodes[0].peer_id()) ?? 0
+            for s in 0..w.nodes[1].conns[c].streams.len() {
+                if w.nodes[1].conns[c].streams[s].live && w.nodes[1].conns[c].streams[s].handler is .GossipIn | .GossipOut { reset_stream(mut w.nodes[1], c, s) }
+            }
+            wake(mut w.nodes[1], c)
+            w.nodes[1].gossip = []
+            changed(mut w.nodes[1])
+            w.run(5000)?
+            assert w.nodes[0].topic_peers("t").is_empty() && w.nodes[0].gossip[0].out.is_empty()
+        }
+    }
+}

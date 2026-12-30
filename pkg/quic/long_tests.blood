@@ -1,0 +1,560 @@
+/// Large transfers over long round trips, in virtual time.
+namespace p2p.quic
+
+/// What a stream may hold in any case.
+priv const OWN_BUFFER: u64 = 524_288
+
+/// Sends `size` bytes on `id` as fast as the engine takes them, and answers how long all of it took to
+/// arrive, or `most_ms`. Asserts on every step that `a` holds no more than `hold`.
+priv fn long_send(mut w: World, conns: (u64, u64), id: u64, size: u64, most_ms: u64, hold: u64) -> u64 needs { Native } fails { Error } {
+    let start = w.now
+    let limit = w.now + most_ms * MS
+    let sent: u64 = 0
+    let got: u64 = 0
+    let chunk = pattern(0, 65_536)
+    while got < size {
+        while sent < size {
+            let n = std.num.min(size - sent, chunk.len())
+            let took = w.a.write(conns.0, id, chunk[0..n])?
+            sent += took
+            if took < n { break }
+        }
+        assert w.a.unsent(conns.0) <= hold
+        if !world_step(mut w, limit) { break }
+        w.a_events = std.VecDeque.new()
+        while w.b_events.pop_front() is .Some(ev) {
+            if ev is .Stream { event: .Readable(from), .. } {
+                let into = std.bytes.Bytes.new()
+                got += w.b.read(conns.1, from, mut into, 100_000_000)?
+            }
+        }
+    }
+    (w.now - start) / MS
+}
+
+/// Two connected endpoints, `a`'s with this configuration, and a stream.
+priv fn long_world(cfg: Config, delay_ms: u64, seed: u64) -> (World, (u64, u64), u64) needs { Native } fails { Error } {
+    let w = world_new(cfg, Config.default(), Weather { delay_ms }, seed)?
+    errdefer world_end(move w)
+    let conns = world_connect(mut w)?
+    world_run(mut w, 1000)
+    w.a_events = std.VecDeque.new()
+    w.b_events = std.VecDeque.new()
+    let id = w.a.open(conns.0)?
+    (move w, conns, id)
+}
+
+/// Writes until the engine takes nothing more, and answers how much that was.
+priv fn fill(mut w: World, conn: u64, id: u64) -> u64 needs { Native } fails { Error } {
+    let sum: u64 = 0
+    let chunk = pattern(0, 65_536)
+    loop {
+        let took = w.a.write(conn, id, chunk)?
+        sum += took
+        if took < chunk.len() { break }
+    }
+    sum
+}
+
+test "what a stream sends in a round trip grows with the path" {
+    provide { Native } {
+        for congestion in [Congestion.Cubic, Congestion.Bbr] {
+            let (w, conns, id) = long_world(Config { congestion }, 100, 60)?
+            defer world_end(move w)
+            let _ = long_send(mut w, conns, id, 1_000_000, 10_000, 8_388_608)?
+            // Half a megabyte in each round trip of 200 ms would take three seconds.
+            assert long_send(mut w, conns, id, 8_000_000, 60_000, 8_388_608)? < 1200
+        }
+    }
+}
+
+test "a peer that acknowledges nothing makes us hold no more" {
+    provide { Native } {
+        let (w, conns, id) = long_world(Config.default(), 50, 61)?
+        defer world_end(move w)
+        w.cut = true
+        assert fill(mut w, conns.0, id)? == OWN_BUFFER
+        for _ in 0..5 {
+            world_run(mut w, 1000)
+            assert fill(mut w, conns.0, id)? == 0
+        }
+    }
+}
+
+test "all streams together hold no more than the send buffer beyond their own" {
+    provide { Native } {
+        for most in [0u64, 3_000_000] {
+            let (w, conns, id) = long_world(Config { send_buffer: most }, 100, 62)?
+            defer world_end(move w)
+            let room = std.num.max(most, OWN_BUFFER)
+            let took = long_send(mut w, conns, id, 8_000_000, 60_000, room)?
+            assert took > 1000 && took < 5000
+            w.cut = true
+            let _ = fill(mut w, conns.0, id)?
+            assert w.a.unsent(conns.0) == room
+            for n in 1..4 {
+                let other = w.a.open(conns.0)?
+                assert fill(mut w, conns.0, other)? == OWN_BUFFER
+                assert w.a.unsent(conns.0) == room + n * OWN_BUFFER
+            }
+        }
+    }
+}
+
+/// How many datagrams `a` sends at once when it comes `ms` late and everything was acknowledged.
+priv fn burst_after(mut w: World, conns: (u64, u64), id: u64, ms: u64) -> u64 needs { Native } fails { Error } {
+    world_run(mut w, 1000)
+    w.now += ms * MS
+    let _ = fill(mut w, conns.0, id)?
+    let before = w.air.len()
+    world_flush(mut w)
+    w.air.len() - before
+}
+
+test "connections that send at once share the memory for it" {
+    provide { Native } {
+        let (w, conns, first) = long_world(Config { send_memory: 1_000_000 }, 50, 63)?
+        defer world_end(move w)
+        let ids: Vec<(u64, u64)> = [(conns.0, first)]
+        while ids.len() < 6 {
+            let _ = w.a.dial(a_to_b(), .None, w.now)?
+            world_run(mut w, 1000)
+            while w.a_events.pop_front() is .Some(ev) {
+                if ev is .Connected { conn, .. } { ids.push((conn, w.a.open(conn)?)) }
+            }
+        }
+        // Nothing arrives, so all of it stays.
+        w.cut = true
+        let sum: u64 = 0
+        for (conn, id) in ids {
+            let took: u64 = 0
+            loop {
+                let n = w.a.write(conn, id, pattern(0, 1000))?
+                took += n
+                if n < 1000 { break }
+            }
+            assert took >= 65_536
+            sum += took
+        }
+        assert sum <= 1_000_000 + 6 * 65_536
+        w.cut = false
+        world_run(mut w, 5000)
+        // It has gone out, and there is room again for whoever waited.
+        for (conn, _) in ids { assert w.a.unsent(conn) == 0 }
+        let woken: Set<u64> = Set.new()
+        while w.a_events.pop_front() is .Some(ev) { if ev is .Stream { conn, event: .Writable(_) } { let _ = woken.insert(conn) } }
+        assert woken.len() == 6
+        assert fill(mut w, conns.0, first)? > 65_536
+    }
+}
+
+test "a sender that comes late may catch up on a very fast path, but not on others" {
+    provide { Native } {
+        for (delay_ms, low, high) in [(1u64, 40u64, 46u64), (10, 8, 20), (100, 8, 11)] {
+            let (w, conns, id) = long_world(Config.default(), delay_ms, 100)?
+            defer world_end(move w)
+            if delay_ms < 100 { let _ = long_send(mut w, conns, id, 5_000_000 / delay_ms, 10_000, 8_912_896)? }
+            let n = burst_after(mut w, conns, id, 5)?
+            assert n >= low
+            assert n <= high
+        }
+    }
+}
+
+test "a writer hears of room in pieces worth a write" {
+    provide { Native } {
+        let (w, conns, id) = long_world(Config { send_buffer: 0 }, 1, 101)?
+        defer world_end(move w)
+        let sent: u64 = fill(mut w, conns.0, id)?
+        let told: u64 = 0
+        let limit = w.now + 10_000 * MS
+        while sent < 20_000_000 && world_step(mut w, limit) {
+            while w.a_events.pop_front() is .Some(ev) {
+                if ev is .Stream { event: .Writable(_), .. } {
+                    told += 1
+                    sent += fill(mut w, conns.0, id)?
+                }
+            }
+            while w.b_events.pop_front() is .Some(ev) {
+                if ev is .Stream { event: .Readable(from), .. } {
+                    let into = std.bytes.Bytes.new()
+                    let _ = w.b.read(conns.1, from, mut into, 100_000_000)?
+                }
+            }
+        }
+        assert sent >= 20_000_000
+        assert told <= 320
+    }
+}
+
+test "packets that change places do not count as lost" {
+    provide { Native } {
+        let slow: u64 = 0
+        for seed in 61..77 {
+            let (w, conns, id) = long_world(Config.default(), 50, seed)?
+            defer world_end(move w)
+            w.weather.jitter_ms = 5
+            let _ = long_send(mut w, conns, id, 500_000, 10_000, 8_912_896)?
+            if long_send(mut w, conns, id, 5_000_000, 60_000, 8_912_896)? >= 1000 { slow += 1 }
+        }
+        // About one transfer in a thousand still takes a late packet for a lost one.
+        assert slow <= 1
+    }
+}
+
+test "packets that change places on a short path do not count as lost" {
+    provide { Native } {
+        let took: Vec<u64> = []
+        for seed in 160..184 {
+            let (w, conns, id) = long_world(Config.default(), 1, seed)?
+            defer world_end(move w)
+            w.weather = Weather { delay_ms: 0, delay_us: 350, jitter_us: 300 }
+            took.push(long_send(mut w, conns, id, 10_000_000, 60_000, 8_912_896)?)
+        }
+        took.sort()
+        // Three in four take up to 60 ms. It was 88 when acknowledgements were read whole on such paths, and 147 when
+        // they were kept for a millisecond here too.
+        assert took[18] < 74
+    }
+}
+
+test "a packet that 130 later ones overtake is not lost" {
+    provide { Native } {
+        let (w, conns, id) = long_world(Config.default(), 50, 104)?
+        defer world_end(move w)
+        let _ = long_send(mut w, conns, id, 5_000_000, 10_000, 8_912_896)?
+        world_run(mut w, 1000)
+        w.air.clear()
+        let start = w.now
+        assert w.a.write(conns.0, id, pattern(0, 300_000))? == 300_000
+        while w.air.len() < 160 && world_step(mut w, start + 40 * MS) {}
+        assert w.air.len() >= 160
+        w.air[0].at = w.air[150].at + 1
+        let got: u64 = 0
+        while got < 300_000 && world_step(mut w, start + 5000 * MS) {
+            while w.b_events.pop_front() is .Some(ev) {
+                if ev is .Stream { event: .Readable(from), .. } {
+                    let into = std.bytes.Bytes.new()
+                    got += w.b.read(conns.1, from, mut into, 1_000_000)?
+                }
+            }
+        }
+        assert got == 300_000
+        // It arrives with the others. Sent again it would take a round trip more.
+        assert (w.now - start) / MS < 100
+    }
+}
+
+test "packets that come a round trip late do not count as lost for long" {
+    provide { Native } {
+        let took: Vec<u64> = []
+        for seed in 200..209 {
+            let (w, conns, id) = long_world(Config.default(), 10, seed)?
+            defer world_end(move w)
+            w.weather.jitter_us = 20_000
+            let _ = long_send(mut w, conns, id, 500_000, 60_000, 8_912_896)?
+            took.push(long_send(mut w, conns, id, 5_000_000, 60_000, 8_912_896)?)
+        }
+        took.sort()
+        // It took 6.5 s when a gap was old after an eighth of a round trip however late packets came.
+        assert took[4] < 4500
+    }
+}
+
+test "what comes below the ranges that ngtcp2 remembers is acknowledged too" {
+    provide { Native } {
+        let took: Vec<u64> = []
+        for seed in 220..223 {
+            let (w, conns, id) = long_world(Config.default(), 50, seed)?
+            defer world_end(move w)
+            w.weather.jitter_ms = 10
+            let _ = long_send(mut w, conns, id, 2_000_000, 60_000, 8_912_896)?
+            took.push(long_send(mut w, conns, id, 10_000_000, 60_000, 8_912_896)?)
+        }
+        took.sort()
+        // It took 955 when they were not, and the sender took them for lost.
+        assert took[1] < 500
+    }
+}
+
+test "acknowledgements with a gap are not kept long while the window is full" {
+    provide { Native } {
+        let sum: u64 = 0
+        for seed in 90..114 {
+            let (w, conns, id) = long_world(Config.default(), 2, seed)?
+            defer world_end(move w)
+            w.weather.loss = 3
+            sum += long_send(mut w, conns, id, 2_000_000, 60_000, 8_912_896)?
+        }
+        // With so small a window, a gap often has no later acknowledgement to release the kept one.
+        // Waiting the peer's longest delay for it too, six round trips here, made this 27 s and not 20.
+        assert sum < 23_500
+    }
+}
+
+test "a loss at the end of a burst is found before the timer for silence" {
+    provide { Native } {
+        // Which packet from the end is lost. The three after it are enough to tell. With `twice` the
+        // last but one is lost too, which only the second acknowledgement shows. That gap must not start the
+        // wait anew. ngtcp2 makes such gaps itself: it leaves out a packet number at random.
+        for (back, twice) in [(3u64, false), (4, false), (6, false), (3, true), (4, true), (6, true)] {
+            let (w, conns, id) = long_world(Config.default(), 100, 63)?
+            defer world_end(move w)
+            let start = w.now
+            // About ten packets, all under way before the first arrives.
+            assert w.a.write(conns.0, id, pattern(0, 13_000))? == 13_000
+            world_run(mut w, 50)
+            let last = w.air.len() - 1
+            assert last > 7
+            if twice { let _ = w.air.remove(last - 1)? }
+            let _ = w.air.remove(last - back)?
+            let got: u64 = 0
+            while got < 13_000 && world_step(mut w, start + 5000 * MS) {
+                while w.b_events.pop_front() is .Some(ev) {
+                    if ev is .Stream { event: .Readable(from), .. } {
+                        let into = std.bytes.Bytes.new()
+                        got += w.b.read(conns.1, from, mut into, 100_000)?
+                    }
+                }
+            }
+            assert got == 13_000
+            // There, back, an eighth and the peer's longest delay, and there again: 350. The last but one has
+            // a single packet after it, so it counts as lost after 9/8 of the latest round trip. That one was
+            // 243, from 7 to 250, which makes 373.
+            assert (w.now - start) / MS < if twice { 380 } else { 370 }
+        }
+    }
+}
+
+test "the first data may overtake the end of the handshake" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { delay_ms: 50 }, 80)?
+        defer world_end(move w)
+        let ours = match world_dial(mut w, .None)? {
+            .Connected { conn, .. } => conn
+            _ => fail Error.NoConnection
+        }
+        // The last handshake packet is on its way, and all of the first data comes before it.
+        for i in 0..w.air.len() { w.air[i].at += 20 * MS }
+        let id = w.a.open(ours)?
+        assert w.a.write(ours, id, pattern(0, 9000))? == 9000
+        let start = w.now
+        let got: u64 = 0
+        while got < 9000 && world_step(mut w, start + 5000 * MS) {
+            while w.b_events.pop_front() is .Some(ev) {
+                if ev is .Stream { conn, event: .Readable(from) } {
+                    let into = std.bytes.Bytes.new()
+                    got += w.b.read(conn, from, mut into, 100_000)?
+                }
+            }
+        }
+        // Nothing had to be sent twice.
+        assert got == 9000 && (w.now - start) / MS < 100
+    }
+}
+
+test "the two halves of a ClientHello may change places" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { delay_ms: 50 }, 81)?
+        defer world_end(move w)
+        let start = w.now
+        let _ = w.a.dial(a_to_b(), .None, w.now)?
+        world_flush(mut w)
+        assert w.air.len() == 2
+        w.air[0].at += MS
+        while w.a_events.len() == 0 && world_step(mut w, start + 5000 * MS) {}
+        // One round trip, without a wait for the timer.
+        assert w.a_events.pop_front() is .Some(.Connected { .. })
+        assert (w.now - start) / MS < 110
+    }
+}
+
+test "a path that loses nothing has nothing sent twice, however short it is" {
+    provide { Native } {
+        let twice: u64 = 0
+        for seed in 120..136 {
+            let (w, conns, id) = long_world(Config.default(), 1, seed)?
+            defer world_end(move w)
+            w.weather.delay_ms = 0
+            w.keep = true
+            let _ = long_send(mut w, conns, id, 8_000_000, 60_000, 8_912_896)?
+            let sum: u64 = 0
+            for f in w.log { if !f.to_a { sum += f.bytes.len() } }
+            // Headers take 3%. ngtcp2 leaves packet numbers out, which must not look like losses.
+            if sum > 8_300_000 { twice += 1 }
+        }
+        assert twice == 0
+    }
+}
+
+/// Sends the datagrams of a train from `a`, one by one as the system would.
+priv fn cut_train(mut w: World, t: Train, out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < t.len {
+        let end = std.num.min(at + t.size, t.len)
+        world_launch(mut w, false, t.path, out.view_of()[at..end])
+        at = end
+    }
+}
+
+/// Reads all that waits at `b`, adds it up by stream, and answers how much it was.
+priv fn gather_reads(mut w: World, conn: u64, mut got: Map<u64, u64>) -> u64 needs { Native } fails { Error } {
+    let sum: u64 = 0
+    while w.b_events.pop_front() is .Some(ev) {
+        if ev is .Stream { event: .Readable(from), .. } {
+            let into = std.bytes.Bytes.new()
+            let n: u64 = w.b.read(conn, from, mut into, 100_000_000)?
+            got.insert(from, (got.lookup(from) ?? 0) + n)
+            sum += n
+        }
+    }
+    sum
+}
+
+test "a train has datagrams of one size for one place, and all of them arrive" {
+    provide { Native } {
+        let (w, conns, id) = long_world(Config.default(), 20, 140)?
+        defer world_end(move w)
+        let _ = long_send(mut w, conns, id, 5_000_000, 10_000, 8_912_896)?
+        let out = std.bytes.Bytes.new()
+        let got: u64 = 0
+        let sent: u64 = 0
+        let longest: u64 = 0
+        let most: u64 = 10
+        let limit = w.now + 10_000 * MS
+        while got < 3_000_000 && w.now < limit {
+            if sent < 3_000_000 { sent += w.a.write(conns.0, id, pattern(0, std.num.min(65_536, 3_000_000 - sent)))? }
+            while w.a.transmit_train(mut out, most, 9000, w.now) is .Some(t) {
+                assert t.len > 0 && t.len <= 9000 && t.size <= 1452
+                let count = (t.len + t.size - 1) / t.size
+                assert count <= most
+                longest = std.num.max(longest, count)
+                cut_train(mut w, t, out)
+            }
+            let _ = world_step(mut w, limit)
+            while w.b_events.pop_front() is .Some(ev) {
+                if ev is .Stream { event: .Readable(from), .. } {
+                    let into = std.bytes.Bytes.new()
+                    got += w.b.read(conns.1, from, mut into, 100_000_000)?
+                }
+            }
+        }
+        assert got == 3_000_000
+        // Six of 1452 bytes fit into the room.
+        assert longest == 6
+    }
+}
+
+test "a train may mix connections and hold damaged and foreign datagrams" {
+    provide { Native } {
+        for way in [1u64, 2] {
+            let (w, conns, id) = long_world(Config.default(), 5, 142)?
+            defer world_end(move w)
+            let _ = w.a.dial(a_to_b(), .None, w.now)?
+            world_run(mut w, 1000)
+            let other: u64 = conns.0
+            while w.a_events.pop_front() is .Some(ev) { if ev is .Connected { conn, .. } { other = conn } }
+            let second = w.a.open(other)?
+            w.b_events = std.VecDeque.new()
+            let parts: Vec<Vec<Vec<u8>>> = []
+            for (conn, stream) in [(conns.0, id), (other, second)] {
+                assert w.a.write(conn, stream, pattern(0, 8000))? == 8000
+                let own: Vec<Vec<u8>> = []
+                let out = std.bytes.Bytes.new()
+                while w.a.transmit(mut out, w.now) is .Some(_) { own.push(out.view_of().to_vec()) }
+                assert own.len() > 4
+                parts.push(own)
+            }
+            let size = parts[0][0].len()
+            let bad = parts[0][1].clone()
+            bad[size - 1] ^= 1
+            let foreign = parts[0][0].clone()
+            foreign[1] ^= 1
+            // The first two of one, two of the other, what is for nobody, and then the rest, of which only the last is short.
+            let mail: Vec<Vec<u8>> = [parts[0][0].clone(), move bad, parts[1][0].clone(), parts[1][1].clone(), move foreign, parts[0][1].clone()]
+            let flights: Vec<Flight> = []
+            for bytes in move mail { flights.push(Flight { at: 0, to_a: false, path: b_to_a(), bytes }) }
+            for k in 0..2 { for i in 2..parts[k].len() { flights.push(Flight { at: 0, to_a: false, path: b_to_a(), bytes: parts[k][i].clone() }) } }
+            arrive(mut w.b, flights, way, w.now)
+            let got: Map<u64, u64> = Map.new()
+            while w.b.poll() is .Some(ev) {
+                if ev is .Stream { conn, event: .Readable(from) } {
+                    let into = std.bytes.Bytes.new()
+                    assert w.b.read(conn, from, mut into, 100_000)? == 8000
+                    assert into.view_of() == pattern(0, 8000)[..]
+                    got.insert(conn, 1)
+                }
+            }
+            assert got.len() == 2
+        }
+    }
+}
+
+test "connections share the way out, whatever one of them has to send" {
+    provide { Native } {
+        let (w, conns, id) = long_world(Config.default(), 20, 141)?
+        defer world_end(move w)
+        let _ = w.a.dial(a_to_b(), .None, w.now)?
+        world_run(mut w, 1000)
+        let other: u64 = conns.0
+        while w.a_events.pop_front() is .Some(ev) { if ev is .Connected { conn, .. } { other = conn } }
+        assert other != conns.0
+        let _ = long_send(mut w, conns, id, 5_000_000, 10_000, 8_912_896)?
+        world_run(mut w, 1000)
+        let second = w.a.open(other)?
+        let _ = fill(mut w, conns.0, id)?
+        assert w.a.write(other, second, pattern(0, 1000))? == 1000
+        let out = std.bytes.Bytes.new()
+        // Half of the most goes to the first, and then it's the turn of the second.
+        let .Some(first) = w.a.transmit_train(mut out, 40, 64_000, w.now) else { fail Error.NoConnection }
+        assert first.len > 2000 && first.len <= 20 * first.size
+        let .Some(next) = w.a.transmit_train(mut out, 40, 64_000, w.now) else { fail Error.NoConnection }
+        assert next.len > 1000 && next.len < 1200
+    }
+}
+
+/// Eight new streams with much to send, and a small one that comes late. Answers the least and the most that one
+/// of the eight had delivered at the end, and how much came of others while the small one was on its way. Datagrams go
+/// in trains of up to `most`.
+priv fn shares(most: u64) -> (u64, u64, u64) needs { Native } fails { Error } {
+    let (w, conns, first) = long_world(Config.default(), 5, 150)?
+    defer world_end(move w)
+    let _ = long_send(mut w, conns, first, 2_000_000, 10_000, 8_912_896)?
+    let ids: Vec<u64> = []
+    while ids.len() < 8 { ids.push(w.a.open(conns.0)?) }
+    let got: Map<u64, u64> = Map.new()
+    let (small, had, waited): (u64, u64, u64) = (0, 0, 0)
+    let out = std.bytes.Bytes.new()
+    let limit = w.now + 10_000 * MS
+    let sum: u64 = 0
+    while sum < 8_000_000 && w.now < limit {
+        for id in ids { let _ = fill(mut w, conns.0, id)? }
+        if small == 0 && sum > 4_000_000 {
+            small = w.a.open(conns.0)?
+            had = sum
+            assert w.a.write(conns.0, small, pattern(0, 1000))? == 1000
+        }
+        while w.a.transmit_train(mut out, most, 64_000, w.now) is .Some(t) { cut_train(mut w, t, out) }
+        let _ = world_step(mut w, limit)
+        sum += gather_reads(mut w, conns.1, mut got)?
+        if small != 0 && waited == 0 && got.contains(small) { waited = sum - had }
+    }
+    let least: u64 = std.u64.MAX
+    let greatest: u64 = 0
+    for id in ids {
+        let n: u64 = got.lookup(id) ?? 0
+        least = std.num.min(least, n)
+        greatest = std.num.max(greatest, n)
+    }
+    (least, greatest, waited)
+}
+
+test "streams of a connection get even shares in trains too, and a small one doesn't wait" {
+    provide { Native } {
+        for most in [1u64, 40] {
+            let (least, greatest, waited) = shares(most)?
+            assert greatest - least <= greatest / 50
+            assert waited > 0 && waited < 1_500_000
+        }
+    }
+}

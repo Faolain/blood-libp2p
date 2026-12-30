@@ -1,0 +1,105 @@
+namespace p2p.multi
+
+test "multihash: known digests" {
+    // Digests computed with shasum.
+    assert std.enc.hex_str(Multihash.sha256(b"Multihash").to_bytes())
+        == "1220c41c14b8fc273fe25168ec2c2cb1e497edd9d4d954ff3493ae98f9031b63022b"
+    assert std.enc.hex_str(Multihash.sha512(b"abc").to_bytes())
+        == "1340ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    assert std.enc.hex_str(Multihash.identity(b"abc").to_bytes()) == "0003616263"
+    assert Multihash.identity([]).to_bytes() == hex("0000")
+}
+
+test "multihash: the length has to fill the input exactly" {
+    let raw: Vec<u8> = Multihash.sha256(b"x").to_bytes()
+    assert Multihash.from_bytes(raw)? == Multihash.sha256(b"x")
+    for cut in 0..raw.len() {
+        assert (try Multihash.from_bytes(raw.view_of()[..cut])).err() == .Some(.Truncated)
+    }
+    raw.push(0)
+    assert (try Multihash.from_bytes(raw)).err() == .Some(.Trailing)
+    assert (try Multihash.from_bytes(hex("920000"))).err() == .Some(.BadVarint)
+    assert (try Multihash.from_bytes(hex("12ffffffffffffffff7f00"))).err() == .Some(.Truncated)
+}
+
+test "multihash: matches only a full digest of a known function" {
+    for m in [Multihash.identity(b"x"), Multihash.sha256(b"x"), Multihash.sha512(b"x")] {
+        assert m.matches(b"x") && !m.matches(b"y")
+    }
+    assert !Multihash { code: HASH_SHA2_256, digest: [] }.matches(b"x")
+    assert !Multihash { code: 0x1e, digest: b"x" }.matches(b"x")
+}
+
+test "cid: the peer ID specification's examples" {
+    // specs/peer-ids/peer-ids.md, "Decoding".
+    let sha: Cid = Cid.parse("bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe")?
+    assert sha.version() == 1 && sha.codec == CODEC_LIBP2P_KEY && sha.hash.code == HASH_SHA2_256
+    assert sha.to_text() == "bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe"
+    assert base58_encode(sha.hash.to_bytes()) == "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"
+    let key: Multihash = Multihash.from_bytes(base58_decode("12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA")?)?
+    assert key.code == HASH_IDENTITY && key.digest.len() == 36
+}
+
+test "cid: both versions round trip" {
+    let old: Cid = Cid.parse("QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N")?
+    assert old.version() == 0 && old.codec == CODEC_DAG_PB && old.to_bytes().len() == 34
+    assert old.to_text() == "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"
+    assert Cid.from_bytes(old.to_bytes())? == old
+    assert Cid.v0(Multihash.sha256(b"x")).is_some() && Cid.v0(Multihash.sha512(b"x")).is_none()
+    let c: Cid = Cid.v1(CODEC_RAW, Multihash.sha256(b"x"))
+    for b in [Base.Base16, .Base32, .Base36, .Base58Btc, .Base64Url] {
+        assert Cid.parse(multibase_encode(b, c.to_bytes()))? == c
+    }
+    let raw: Vec<u8> = c.to_bytes()
+    for cut in 0..raw.len() { assert (try Cid.from_bytes(raw.view_of()[..cut])).is_err() }
+}
+
+test "cid: refuses malformed input" {
+    let v0: Vec<u8> = Multihash.sha256(b"x").to_bytes()
+    assert (try Cid.parse(multibase_encode(.Base58Btc, v0))).err() == .Some(.BadVersion)
+    assert (try Cid.from_bytes(hex("02550000"))).err() == .Some(.BadVersion)
+    assert (try Cid.from_bytes(hex("8100550000"))).err() == .Some(.BadVarint)
+    assert (try Cid.from_bytes(hex("0155000000"))).err() == .Some(.BadHash)
+    assert (try Cid.parse("")).err() == .Some(.BadText)
+    assert (try Cid.parse("Qm")).err() == .Some(.BadText)
+}
+
+test "prng: is the ChaCha20 keystream" {
+    // RFC 8439 appendix A.1, test vectors 1 and 2: a zero key and nonce, blocks 0
+    // and 1. Checked against the RFC on 2026-12-24.
+    let p: Prng = Prng.new([0; 32])
+    let out: [u8; 128] = [0; 128]
+    p.fill(mut out)
+    assert std.enc.hex_str(out) == "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee65869f07e7be5551387a98ba977c732d080dcb0f29a048e3656912c6533e32ee7aed29b721769ce64e43d57133b074d839d531ed1f28510afb45ace10a1f4b794d6f"
+}
+
+test "prng: the split of the output does not matter" {
+    let whole: Prng = Prng.new([3; 32])
+    let split: Prng = Prng.new([3; 32])
+    let a: [u8; 140] = [0; 140]
+    whole.fill(mut a)
+    let b: Vec<u8> = []
+    for _ in 0..4 {
+        let part: [u8; 35] = [0; 35]
+        split.fill(mut part)
+        for x in part { b.push(x) }
+    }
+    assert std.bytes.eq(a, b)
+    let word: Prng = Prng.new([3; 32])
+    assert word.next_u64() == std.bytes.load_u64_le(a, 0)
+    let child: Prng = Prng.new([3; 32])
+    assert std.bytes.eq(child.next_seed(), a[..32])
+    let other: Prng = Prng.new([4; 32])
+    assert other.next_u64() != std.bytes.load_u64_le(a, 0)
+}
+
+test "prng: below stays in range and reaches every value evenly" {
+    let p: Prng = Prng.new([9; 32])
+    assert p.below(0) == 0 && p.below(1) == 0
+    let seen: [u64; 6] = [0; 6]
+    for _ in 0..6000 { seen[p.below(6)] += 1 }
+    for n in seen { assert n > 850 && n < 1150 }
+    // More than half of all u64 values are refused here, so the retry runs.
+    let wide: u64 = 0x8000_0000_0000_0001
+    for _ in 0..50 { assert p.below(wide) < wide }
+}

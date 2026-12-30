@@ -1,0 +1,70 @@
+/// Two benches of `--do perf` that need many dialers at one listener, which is started with `--do gossipsub` or `--do kad`:
+/// see interop/cores.
+namespace p2p.peerd
+
+/// How far a dialer may be ahead of the others.
+priv const AHEAD: u64 = 8
+/// Without news for this long, what is missing won't come any more.
+priv const QUIET_NS: u64 = 1_000_000_000
+
+/// `--bench crowd`: `--streams` dialers in one topic. Each publishes `--count` messages of `--bytes`, about as fast as those of the
+/// others come back through the listener. Counts what arrived.
+priv fn crowd_job(mut n: p2p.swarm.Node, a: Args, end: u64, warm_up: bool) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    if warm_up {
+        // Everybody has to be in the listener's mesh, which a heartbeat or two sees to.
+        let ready: u64 = std.sys.Clock.now() + 4_000_000_000
+        while std.sys.Clock.now() < ready { let _ = next(mut n, std.num.min(ready, end))? }
+        return Tally {}
+    }
+    let others: u64 = std.num.max(a.streams, 2) - 1
+    let data: Vec<u8> = [0u8 for _ in 0..std.num.max(a.bytes, 8)]
+    let (sent, got, lost): (u64, u64, u64) = (0, 0, 0)
+    let heard: u64 = std.sys.Clock.now()
+    // Whoever joined last has missed a few, which nobody waits for.
+    while (sent < a.count || got + lost < a.count * others * 98 / 100) && std.sys.Clock.now() < end {
+        while sent < a.count && sent * others <= got + lost + AHEAD * others {
+            for i in 0..8 { data[i] = ((sent >> (56 - 8 * i.to_u32())) & 255).to_u8() }
+            send(mut n, a.topic, data)?
+            sent += 1
+        }
+        match next(mut n, std.num.min(end, heard + QUIET_NS))? {
+            .Some(.GossipMessage { message, .. }) => if message.topic == a.topic {
+                got += 1
+                heard = std.sys.Clock.now()
+            }
+            .Some(.Disconnected { why, .. }) => fail halt("connection", "$why")
+            .Some(_) => {}
+            .None => {
+                if sent == a.count { break }
+                lost += others
+                heard = std.sys.Clock.now()
+            }
+        }
+    }
+    Tally { ops: got, bytes: got * data.len() }
+}
+
+/// `--bench kad`: `--count` searches for records that the listener doesn't have, `--streams` at a time. It is the only server that the
+/// dialer knows, so each is one question.
+priv fn kad_job(mut n: p2p.swarm.Node, a: Args, end: u64, warm_up: bool) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    while n.kad_peers() == 0 { let _ = expect_event(mut n, end)? }
+    let t: Tally = Tally {}
+    let begun: Map<u64, u64> = Map.new()
+    let asked: u64 = 0
+    while t.ops < a.count {
+        while asked < a.count && begun.len() < a.streams {
+            let id: u64 = try { n.ask_kad(.Get { key: std.bytes.of_str("/interop/$warm_up/$asked"), quorum: 0 })? } catch { _ => fail halt("kad", "can't ask") }
+            begun.insert(id, std.sys.Clock.now())
+            asked += 1
+        }
+        match expect_event(mut n, end)? {
+            .Kad(.Value { query, .. }) => if begun.remove(query) is .Some(at) {
+                t.latency_ns.push(std.sys.Clock.now() - at)
+                t.ops += 1
+            }
+            .Disconnected { why, .. } => fail halt("connection", "$why")
+            _ => {}
+        }
+    }
+    t
+}

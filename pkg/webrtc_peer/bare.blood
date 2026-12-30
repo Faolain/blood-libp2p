@@ -1,0 +1,203 @@
+/// For `--transport bare`: one call without libp2p around it, to try ICE restarts with. The program that starts us carries
+/// the signaling, as lines of text, and says when to restart:
+///
+///     call NAME | answer NAME    begin, with a peer whose key has the seed NAME (two hex digits)
+///     here IP                    our address from now on
+///     restart | take             begin a restart, or take the one that the peer has begun
+///     signal HEX | end           what came over the signaling stream, and that it is over
+///     quit
+///
+/// Both ends write one stream of numbers for as long as they are told to, and check that of the other.
+namespace p2p.webrtc_peer
+
+priv const NEVER: u64 = std.u64.MAX
+/// A silence of the peer that is worth a line
+priv const GAP_NS: u64 = 300_000_000
+
+/// The numbers 0, 1, 2 and so on, four bytes each, one way
+@derive(Copy)
+priv struct Flow {
+    id: Option<u64>
+    at: u64
+    ended: bool
+    /// When the last ones came
+    last: u64
+    longest: u64
+}
+
+priv struct Bare {
+    here: str
+    conn: u64
+    peer: p2p.peer.PeerId
+    out: Flow
+    back: Flow
+    start: u64
+    line: std.bytes.Bytes
+}
+
+priv fn flow_new() -> Flow { Flow { id: .None, at: 0, ended: false, last: 0, longest: 0 } }
+
+priv fn run_bare(a: Args, start: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.webrtc.Native } fails { Stop } {
+    let key = p2p.peer.Keypair.ed25519(seed_of(a.seed)?)
+    let raw = std.sys.Random.bytes(32) catch { _ => fail halt("start", "no randomness") }
+    let fresh: [u8; 32] = [0; 32]
+    for i in 0..32 { fresh[i] = raw[i] }
+    let unix_s = std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64()
+    let certificate = p2p.webrtc.Certificate.generate(unix_s) catch { e => fail halt("start", "$e") }
+    // One socket for every address that this machine will have
+    let sock = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0)) catch { _ => fail halt("listen", "can't bind") }
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true) catch { _ => fail halt("listen", "can't set the socket up") }
+    let port = std.sys.Net.local_port(sock) catch { _ => fail halt("listen", "no local port") }
+    let local = std.sys.SocketAddr.unspecified(port)
+    let config = p2p.webrtc.Config { private_addrs: a.near, restarts: true }
+    config.turn_servers = turn_servers(a.turn)?
+    if !a.stun.is_empty() { config.stun_servers = [std.sys.SocketAddr.parse(a.stun) ?? { fail halt("args", "bad --stun") }] }
+    let e = p2p.webrtc.Endpoint.new(key, certificate, config, fresh, start) catch { x => fail halt("start", "$x") }
+    defer e.destroy()
+    let b = Bare { here: a.listen.clone(), conn: 0, peer: key.peer_id(), out: flow_new(), back: flow_new(), start, line: std.bytes.Bytes.new() }
+
+    let poller = std.sys.Poll.open() catch { _ => fail halt("start", "can't poll") }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { _ => fail halt("start", "can't poll") }
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => fail halt("start", "can't poll") }
+    say("ready", ["peer", key.peer_id().to_text()], "", 0)
+    let ready: Vec<std.sys.PollEvent> = []
+    let end = start.saturating_add(a.timeout.saturating_mul(1_000_000_000))
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return bare_report(b) }
+        if ready.any({ r => r.token.raw == 1 }) {
+            if (std.sys.Stdio.read_in(mut b.line) ?? 0) == 0 { return bare_report(b) }
+            loop {
+                let text = std.text.from_utf8_lossy(b.line)
+                let .Ok(n) = (try text.find("\n")) else { break }
+                b.line.consume(n + 1)
+                if text[..n] == "quit" { return bare_report(b) }
+                let line = text[..n].clone()
+                bare_do(mut b, mut e, line.split(" "), local, now)?
+            }
+        }
+        for _ in 0..256 {
+            buf.clear()
+            let .Ok(info) = (try std.sys.Net.recv_from(sock, mut buf, MAX_DATAGRAM)) else { break }
+            e.receive(buf.view_of()[0..info.len], p2p.webrtc.Path { local, remote: info.addr }, now)
+        }
+        if (e.deadline() ?? NEVER) <= now { e.tick(now) }
+        while e.poll() is .Some(ev) { bare_event(mut b, mut e, ev, now)? }
+        bare_write(mut b, a, mut e, now)
+        let hex = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        e.signals(b.conn, mut tx)
+        if !tx.is_empty() {
+            for x in tx.view_of() { hex.push_hex(x.to_u64(), 2, .Lower) }
+            say("signal", ["hex", std.text.from_utf8_lossy(hex)], "", 0)
+        }
+        while e.transmit(mut buf) is .Some(path) { let _ = try std.sys.Net.send_to(sock, path.remote, buf) }
+        let wake = std.num.min(end, e.deadline() ?? end)
+        if b.out.id is .Some(_) && !b.out.ended { wake = std.num.min(wake, now + 5_000_000) }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(wake.saturating_sub(std.sys.Clock.now()))) catch { _ => fail halt("poll", "can't wait") }
+    }
+}
+
+priv fn bare_do(mut b: Bare, mut e: p2p.webrtc.Endpoint, words: Vec<str>, local: std.sys.SocketAddr, now: u64) needs { std.sys.Stdio, p2p.webrtc.Native } fails { Stop } {
+    let more = if words.len() > 1 { words[1].clone() } else { "" }
+    let ip = std.sys.SocketAddr.parse("${b.here}:${local.port()}") ?? { fail halt("args", "no address: ${b.here}") }
+    let here = [p2p.ice.Base { socket: local, addr: ip }]
+    let result: Result<(), p2p.webrtc.Error> = .Ok(())
+    match words[0] {
+        "here" => b.here = more
+        "call" | "answer" => {
+            b.peer = p2p.peer.Keypair.ed25519(seed_of(more.repeat(32))?).peer_id()
+            let begun = if words[0] == "call" { try e.call(b.peer, here, now) } else { try e.answer(b.peer, here, now) }
+            match begun {
+                .Ok(conn) => b.conn = conn
+                .Err(x) => result = .Err(x)
+            }
+        }
+        "restart" => result = try e.restart(b.conn, here, now)
+        "take" => {
+            result = try e.take_restart(b.conn, b.peer, here, now)
+            if result is .Ok(_) { say("taken", [], "ms", (now - b.start) / 1_000_000) }
+        }
+        "signal" => {
+            let rx = std.bytes.Bytes.new()
+            let _ = rx.push_hex_decoded(more) ?? 0
+            result = try e.signal(b.conn, mut rx, now)
+        }
+        "end" => e.signal_ended(b.conn, now)
+        _ => fail halt("args", "unknown command ${words[0]}")
+    }
+    if result is .Err(x) { say("refused", ["what", words[0].clone(), "reason", "$x"], "ms", (now - b.start) / 1_000_000) }
+}
+
+priv fn bare_event(mut b: Bare, mut e: p2p.webrtc.Endpoint, ev: p2p.webrtc.Event, now: u64) needs { std.sys.Stdio, p2p.webrtc.Native } fails { Stop } {
+    let ms = (now - b.start) / 1_000_000
+    let at = if e.path(b.conn) is .Some(p) { "$p" } else { "" }
+    match ev {
+        .Connected { conn, .. } => {
+            say("connected", ["path", at], "ms", ms)
+            b.out.id = .Some(e.open(conn, now) catch { x => fail halt("open", "$x") })
+            b.out.last = now
+        }
+        .Quiet { .. } => say("quiet", ["path", at], "ms", ms)
+        .Restarted { .. } => say("restarted", ["path", at], "ms", ms)
+        .RestartFailed { .. } => say("restart-failed", ["path", at], "ms", ms)
+        .Closed { reason, .. } => {
+            say("closed", ["reason", "$reason"], "ms", ms)
+            b.out.id = .None
+        }
+        .Stream { conn, event: .Opened(id) } => {
+            b.back.id = .Some(id)
+            b.back.last = now
+            bare_read(mut b, mut e, conn, id, now)?
+        }
+        .Stream { conn, event: .Readable(id) } => bare_read(mut b, mut e, conn, id, now)?
+        .Stream { event: .RemoteClosed(id), .. } => if b.back.id == .Some(id) {
+            b.back.ended = true
+            say("all", [], "bytes", b.back.at)
+        }
+        .Stream { event: .Reset(_), .. } => fail halt("stream", "reset")
+        _ => ()
+    }
+}
+
+priv fn bare_read(mut b: Bare, mut e: p2p.webrtc.Endpoint, conn: u64, id: u64, now: u64) needs { std.sys.Stdio, p2p.webrtc.Native } fails { Stop } {
+    if b.back.id != .Some(id) { return }
+    let got = std.bytes.Bytes.new()
+    while (e.read(conn, id, mut got, 65536, now) ?? 0) > 0 {}
+    if got.is_empty() { return }
+    let quiet = now - b.back.last
+    if quiet >= GAP_NS { say("gap", [], "ms", quiet / 1_000_000) }
+    b.back.longest = std.num.max(b.back.longest, quiet)
+    b.back.last = now
+    for x in got.view_of() {
+        if x != number_byte(b.back.at) { fail halt("compare", "wrong byte at ${b.back.at}") }
+        b.back.at += 1
+    }
+}
+
+/// The byte at a place of the stream of numbers, big end first
+priv fn number_byte(at: u64) -> u8 { ((at / 4) >> (8 * (3 - at % 4)) & 0xff).to_u8() }
+
+/// Keeps to `--rate` bytes a second until `--bytes` are out, and catches up after an interruption.
+priv fn bare_write(mut b: Bare, a: Args, mut e: p2p.webrtc.Endpoint, now: u64) needs { p2p.webrtc.Native } {
+    let .Some(id) = b.out.id else { return }
+    if b.out.ended { return }
+    let due = std.num.min(a.bytes, (now - b.out.last) / 1_000_000 * a.rate / 1000)
+    while b.out.at < due {
+        let piece = [number_byte(b.out.at + i) for i in 0..std.num.min(due - b.out.at, 16384)]
+        let n = e.write(b.conn, id, piece, now) ?? 0
+        b.out.at += n
+        if n == 0 { return }
+    }
+    if b.out.at == a.bytes {
+        e.close_write(b.conn, id, now) ?? ()
+        b.out.ended = true
+    }
+}
+
+priv fn bare_report(b: Bare) needs { std.sys.Stdio } {
+    say("report", ["whole", "${b.back.ended}", "sent", "${b.out.at}", "got", "${b.back.at}"], "longest_ms", b.back.longest / 1_000_000)
+}

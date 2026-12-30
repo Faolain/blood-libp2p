@@ -1,0 +1,411 @@
+/// libp2p TLS over a byte stream (`/tls/1.0.0`): `Handshake` under the TLS record layer
+/// (RFC 8446 §5).
+namespace p2p.tls
+
+/// The protocol ID for multistream-select.
+pub const PROTOCOL: str = "/tls/1.0.0"
+
+/// The most content one record carries.
+priv const RECORD_MAX: u64 = 16384
+priv const HEADER_LEN: u64 = 5
+priv const TAG_LEN: u64 = 16
+/// Records under one key (§5.5; AES-GCM is safe to 2^24.5): writing moves to a new key, and
+/// reading asks the peer for one, at the first; reading refuses to go on at the second.
+priv const REKEY_AFTER: u64 = 8_388_608
+priv const READ_LIMIT: u64 = 16_777_216
+/// Records in a row that carry no application data before the peer is just wasting our time.
+priv const MAX_IDLE_RECORDS: u64 = 32
+
+priv const REC_CCS: u8 = 20
+priv const REC_ALERT: u8 = 21
+priv const REC_HANDSHAKE: u8 = 22
+priv const REC_DATA: u8 = 23
+
+pub struct Config {
+    pub key: p2p.peer.Keypair
+    /// The peer that must be at the other end. A dialer that knows it must set it.
+    pub expect: Option<p2p.peer.PeerId>
+    /// Protocol IDs of the stream muxers to negotiate early, most preferred first; may be empty.
+    pub muxers: Vec<str>
+}
+
+/// The keys of one direction. Plain bytes, so a channel stays droppable: `Channel.wipe` zeroes them.
+priv struct Half {
+    /// Whether a key was installed yet, and not wiped.
+    live: bool
+    suite: tls.CipherSuite
+    key: [u8; 32]
+    iv: [u8; 12]
+    seq: u64
+}
+
+pub struct Channel {
+    priv core: Handshake
+    priv muxers: Vec<str>
+    priv read: Half
+    priv write: Half
+    /// Sealed records not yet handed over: alerts and answers `open` has no `tx` for.
+    priv pending: std.bytes.Bytes
+    priv dialer: bool
+    priv sent_ccs: bool
+    priv sent_hello: bool
+    priv idle: u64
+    priv wants_rekey: bool
+    priv peer_closed: bool
+    /// Closed here or failed: nothing more is sent or opened.
+    priv ended: bool
+}
+
+/// A channel with nothing sent yet. `seed` is 32 fresh random bytes, never used twice; `unix_s`
+/// is the wall clock.
+pub fn Channel.new(role: Role, move cfg: Config, seed: [u8; 32], unix_s: u64) -> Channel {
+    let Config { key, expect, muxers } = cfg
+    Channel.with_credential(role, .Host(key), expect, muxers, seed, unix_s)
+}
+
+/// `new`, with a certificate made before by `Identity.generate`, which makes the handshake cheaper.
+pub fn Channel.with_identity(role: Role, move identity: Identity, move expect: Option<p2p.peer.PeerId>, move muxers: Vec<str>, seed: [u8; 32], unix_s: u64) -> Channel {
+    Channel.with_credential(role, .Ready(identity), expect, muxers, seed, unix_s)
+}
+
+priv fn Channel.with_credential(role: Role, move credential: Credential, move expect: Option<p2p.peer.PeerId>, move muxers: Vec<str>, seed: [u8; 32], unix_s: u64) -> Channel {
+    let alpn = muxers.clone()
+    alpn.push("libp2p")
+    let dialer = role is .Dialer
+    Channel {
+        core: Handshake.new(role, Settings { credential, expect, alpn }, seed, unix_s),
+        muxers, read: half_none(), write: half_none(), pending: std.bytes.Bytes.new(), dialer,
+        sent_ccs: false, sent_hello: false, idle: 0, wants_rekey: false, peer_closed: false, ended: false,
+    }
+}
+
+/// Starts. A dialer writes its ClientHello; a listener writes nothing but must still be started.
+pub fn Channel.start(mut c: Channel, mut tx: std.bytes.Bytes) fails { Error } {
+    c.core.start()?
+    run_events(mut c)
+    hand_over(mut c, mut tx)
+}
+
+/// Reads whole records from `rx` and answers in `tx`; true once the peer is authenticated. What
+/// is left in `rx` then is application data for `open`. On a failure the alert is in `tx`: send it.
+///
+/// A dialer is done before the listener has judged the dialer's certificate. A refusal arrives
+/// later, as `Error.Alert` from `open`.
+pub fn Channel.handshake(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { Error } {
+    if c.ended { fail .Closed }
+    let scratch = std.bytes.Bytes.new()
+    let at: u64 = 0
+    try {
+        while !c.core.is_done() {
+            if !take_record(mut c, rx, mut at, mut scratch)? { break }
+            if c.peer_closed { fail Error.Alert { code: 0 } }
+        }
+    } catch {
+        e => {
+            rx.consume(at)
+            end_with(mut c, e)
+            hand_over(mut c, mut tx)
+            fail e
+        }
+    }
+    rx.consume(at)
+    hand_over(mut c, mut tx)
+    c.core.is_done()
+}
+
+/// The authenticated peer, once the handshake is done.
+pub fn Channel.remote_key(c: Channel) -> Option<p2p.peer.PublicKey> { c.core.remote() }
+
+pub fn Channel.remote_peer(c: Channel) -> Option<p2p.peer.PeerId> {
+    if c.core.remote() is .Some(key) { .Some(key.peer_id()) } else { .None }
+}
+
+/// The muxer agreed on during the handshake, or `None` when it must be negotiated afterwards.
+pub fn Channel.muxer(c: Channel) -> Option<str> {
+    let .Some(name) = c.core.protocol() else { return .None }
+    if c.muxers.contains(name) { .Some(name) } else { .None }
+}
+
+/// Appends `plain` to `tx` as sealed records, after anything `flush` would send.
+pub fn Channel.seal(mut c: Channel, plain: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    if c.ended { fail .Closed }
+    if !c.core.is_done() { fail .NotReady }
+    c.flush(mut tx)
+    let at: u64 = 0
+    while at < plain.len() {
+        if c.write.seq >= REKEY_AFTER {
+            c.core.update_keys(false)?
+            run_events(mut c)
+            hand_over(mut c, mut tx)
+        }
+        let n = std.num.min(plain.len() - at, RECORD_MAX)
+        seal_record(mut c.write, REC_DATA, plain[at..at + n], mut tx)
+        at += n
+    }
+}
+
+/// Opens every whole record in `rx` and appends the application data to `out`. A partial record
+/// stays. Call `flush` afterwards: answering the peer's KeyUpdate and refusing a bad record both
+/// need something sent. After the peer's close_notify (`is_peer_closed`) the rest is discarded.
+pub fn Channel.open(mut c: Channel, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Error } {
+    if c.ended { fail .Closed }
+    if !c.core.is_done() { fail .NotReady }
+    let at: u64 = 0
+    try {
+        while !c.peer_closed && take_record(mut c, rx, mut at, mut out)? {}
+    } catch {
+        e => {
+            rx.consume(at)
+            end_with(mut c, e)
+            fail e
+        }
+    }
+    if c.peer_closed { rx.clear() } else { rx.consume(at) }
+}
+
+/// Appends what this side owes the peer to `tx`: the alert of a failed `open`, or a KeyUpdate.
+pub fn Channel.flush(mut c: Channel, mut tx: std.bytes.Bytes) {
+    if !c.ended && c.core.is_done() && (c.wants_rekey || c.core.owes_update()) {
+        // It refuses only before the handshake is done.
+        if (try c.core.update_keys(c.wants_rekey)).is_ok() { run_events(mut c) }
+        c.wants_rekey = false
+    }
+    hand_over(mut c, mut tx)
+}
+
+/// Whether the peer ended its side with close_notify. A stream that ends without one may have
+/// been cut short by an attacker.
+pub fn Channel.is_peer_closed(c: Channel) -> bool { c.peer_closed }
+
+/// Ends this side: writes close_notify and zeroes the keys. Nothing can be sent or opened after.
+pub fn Channel.close(mut c: Channel, mut tx: std.bytes.Bytes) {
+    if !c.ended {
+        push_alert(mut c, 1, tls.Alert.CloseNotify.code())
+        c.wipe()
+    }
+    hand_over(mut c, mut tx)
+}
+
+/// Zeroes every secret without telling the peer.
+pub fn Channel.wipe(mut c: Channel) {
+    c.ended = true
+    c.core.wipe()
+    wipe_half(mut c.read)
+    wipe_half(mut c.write)
+}
+
+// ---- records ----
+
+priv fn wipe_half(mut h: Half) {
+    h.live = false
+    std.mem.volatile_zero(mut h.key)
+    std.mem.volatile_zero(mut h.iv)
+}
+
+priv fn hand_over(mut c: Channel, mut tx: std.bytes.Bytes) {
+    tx.push_bytes(c.pending)
+    c.pending.clear()
+}
+
+/// Queues the alert that answers `e` and ends the channel.
+priv fn end_with(mut c: Channel, e: Error) {
+    run_events(mut c)
+    if e.alert() is .Some(code) { push_alert(mut c, 2, code) }
+    c.wipe()
+}
+
+priv fn push_alert(mut c: Channel, level: u8, code: u8) {
+    if c.write.live {
+        seal_record(mut c.write, REC_ALERT, [level, code], mut c.pending)
+    } else {
+        tls.push_plain_record(tls.RecordKind.Alert, 0x0303, [level, code], mut c.pending)
+    }
+}
+
+priv fn half_none() -> Half { Half { live: false, suite: .Aes128GcmSha256, key: [0; 32], iv: [0; 12], seq: 0 } }
+
+priv fn half_new(suite: tls.CipherSuite, secret: [u8]) -> Half {
+    let h = Half { live: true, suite, key: [0; 32], iv: [0; 12], seq: 0 }
+    tls.hkdf_expand_label(suite.hash(), secret, "key", "", mut h.key[0..suite.aead().key_len()])
+    tls.hkdf_expand_label(suite.hash(), secret, "iv", "", mut h.iv)
+    h
+}
+
+/// The record's nonce: its number, XORed into the end of the IV (§5.3).
+priv fn half_nonce(h: Half) -> [u8; 12] {
+    let n = h.iv
+    std.bytes.store_u64_be_slice(mut n, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+    n
+}
+
+/// Does what the handshake asks, in its order, into `pending`.
+priv fn run_events(mut c: Channel) {
+    while c.core.poll() is .Some(event) {
+        match event {
+            .Send(bytes) => push_handshake(mut c, bytes)
+            .WriteSecret { suite, secret } => {
+                wipe_half(mut c.write)
+                c.write = half_new(suite, secret)
+                secret.zeroize()
+            }
+            .ReadSecret { suite, secret } => {
+                wipe_half(mut c.read)
+                c.read = half_new(suite, secret)
+                secret.zeroize()
+            }
+            // Records without data were part of the handshake until now.
+            .Done => { c.idle = 0 }
+        }
+    }
+}
+
+/// Handshake bytes as records, with the one change_cipher_spec of middlebox compatibility (§D.4):
+/// a dialer's before its second flight, a listener's after its first message.
+priv fn push_handshake(mut c: Channel, bytes: [u8]) {
+    if c.dialer && c.sent_hello { push_ccs(mut c) }
+    if c.write.live {
+        let at: u64 = 0
+        while at < bytes.len() {
+            let n = std.num.min(bytes.len() - at, RECORD_MAX)
+            seal_record(mut c.write, REC_HANDSHAKE, bytes[at..at + n], mut c.pending)
+            at += n
+        }
+    } else {
+        // 0x0301 on the first hello only, as old middleboxes expect (§5.1).
+        let version: u16 = if c.dialer && !c.sent_hello { 0x0301 } else { 0x0303 }
+        tls.push_plain_record(tls.RecordKind.Handshake, version, bytes, mut c.pending)
+    }
+    c.sent_hello = true
+    if !c.dialer { push_ccs(mut c) }
+}
+
+priv fn push_ccs(mut c: Channel) {
+    if c.sent_ccs { return }
+    c.sent_ccs = true
+    c.pending.push_bytes([REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01])
+}
+
+/// Appends one sealed record (§5.2), without padding. Does nothing without a key, which no
+/// caller lets happen.
+priv fn seal_record(mut h: Half, kind: u8, content: [u8], mut out: std.bytes.Bytes) {
+    if !h.live { return }
+    let inner = std.bytes.Bytes.with_capacity(content.len() + 1)
+    inner.push_bytes(content)
+    inner.push_byte(kind)
+    let n = inner.len() + TAG_LEN
+    let header: [u8; 5] = [REC_DATA, 0x03, 0x03, (n >> 8).to_u8(), (n & 0xff).to_u8()]
+    out.reserve(HEADER_LEN + n)
+    out.push_bytes(header)
+    let nonce = half_nonce(h)
+    let klen = h.suite.aead().key_len()
+    // The key length and the content's bound are fixed above, so neither call can refuse.
+    if h.suite is .ChaCha20Poly1305Sha256 {
+        std.crypto.chacha20_poly1305_seal(h.key, nonce, header, inner, mut out) catch { _ => assert false }
+    } else {
+        std.crypto.aes_gcm_seal(h.key[0..klen], nonce, header, inner, mut out) catch { _ => assert false }
+    }
+    // Checked: it traps before a nonce could repeat, 2^41 records after the key changed.
+    h.seq += 1
+}
+
+/// Opens `record`, a whole one, onto the end of `out` with its content type still last. Leaves
+/// `out` as it was on failure.
+priv fn open_record(mut h: Half, record: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if !h.live { fail broken(.UnexpectedMessage) }
+    if h.seq >= READ_LIMIT { fail broken(.SeqOverflow) }
+    let header = record[0..HEADER_LEN]
+    let body = record[HEADER_LEN..]
+    let nonce = half_nonce(h)
+    if h.suite is .ChaCha20Poly1305Sha256 {
+        std.crypto.chacha20_poly1305_open(h.key, nonce, header, body, mut out) catch { _ => fail broken(.BadRecordMac) }
+    } else {
+        std.crypto.aes_gcm_open(h.key[0..h.suite.aead().key_len()], nonce, header, body, mut out) catch { _ => fail broken(.BadRecordMac) }
+    }
+    h.seq += 1
+}
+
+/// Takes the record at `at` in `rx`, and moves `at` past it; false when a whole one has not arrived.
+/// The caller consumes once, because each `consume` moves the tail. Application data goes to
+/// `out`; everything else is dealt with here.
+priv fn take_record(mut c: Channel, rx: std.bytes.Bytes, mut at: u64, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    let frame = tls.record_frame(rx.view_range(at, rx.len())) catch { tls.RuleBroken { rule } => fail broken(rule) }
+    let .Whole { kind, len } = frame else { return false }
+    let from = at
+    at += HEADER_LEN + len
+    let outer = kind.code()
+    if outer != REC_DATA {
+        let body = std.slice.to_vec(rx.view_range(from + HEADER_LEN, at))
+        take_plain(mut c, outer, body)?
+        return true
+    }
+    let mark = out.len()
+    open_record(mut c.read, rx.view_range(from, at), mut out)?
+    // Whatever the record carries, so the one that reaches the mark cannot slip past it.
+    if c.read.seq == REKEY_AFTER { c.wants_rekey = true }
+    // The type is the last byte that is not padding (§5.4).
+    let end = out.len()
+    while end > mark && out.byte(end - 1) == 0 { end -= 1 }
+    if end == mark {
+        out.truncate_zeroize(mark)
+        fail broken(.BadRecord)
+    }
+    let inner = out.byte(end - 1)
+    let n = end - 1 - mark
+    if n > RECORD_MAX {
+        out.truncate_zeroize(mark)
+        fail broken(.RecordOverflow)
+    }
+    if inner == REC_DATA {
+        out.truncate_zeroize(end - 1)
+        // Nothing but handshake may arrive before Finished, or inside a split message.
+        if !c.core.is_done() || c.core.is_mid_message() {
+            out.truncate_zeroize(mark)
+            fail broken(.UnexpectedMessage)
+        }
+        if n == 0 { count_idle(mut c)? } else { c.idle = 0 }
+        return true
+    }
+    let content = std.slice.to_vec(out.view_range(mark, end - 1))
+    out.truncate_zeroize(mark)
+    if n == 0 || (inner != REC_HANDSHAKE && inner != REC_ALERT) { fail broken(.BadRecord) }
+    if inner == REC_ALERT { take_alert(mut c, content)? } else { take_handshake(mut c, content)? }
+    true
+}
+
+/// A record that was not encrypted: fine for hellos, for the ignored change_cipher_spec, and for
+/// the alert of a peer that failed before it had keys.
+priv fn take_plain(mut c: Channel, kind: u8, body: [u8]) fails { Error } {
+    if c.core.is_done() { fail broken(.UnexpectedMessage) }
+    if kind == REC_CCS {
+        // Only after a hello went one way or the other (§5).
+        if body.len() != 1 || body[0] != 1 || !c.sent_hello { fail broken(.BadChangeCipherSpec) }
+        count_idle(mut c)?
+    } else if kind == REC_ALERT {
+        take_alert(mut c, body)?
+    } else {
+        if c.read.live { fail broken(.UnexpectedMessage) }
+        take_handshake(mut c, body)?
+    }
+}
+
+priv fn take_handshake(mut c: Channel, content: [u8]) fails { Error } {
+    if c.core.is_done() { count_idle(mut c)? }
+    c.core.receive(content)?
+    run_events(mut c)
+}
+
+priv fn take_alert(mut c: Channel, body: [u8]) fails { Error } {
+    if body.len() != 2 { fail broken(.Decode) }
+    if c.core.is_mid_message() { fail broken(.UnexpectedMessage) }
+    match body[1] {
+        0 => { c.peer_closed = true }
+        // user_canceled: a close_notify follows (§6.1).
+        90 => count_idle(mut c)?
+        code => fail Error.Alert { code }
+    }
+}
+
+priv fn count_idle(mut c: Channel) fails { Error } {
+    c.idle += 1
+    if c.idle > MAX_IDLE_RECORDS { fail broken(.UnexpectedMessage) }
+}

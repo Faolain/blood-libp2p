@@ -1,0 +1,29 @@
+/// `p2p.secp_native`: secp256k1 signing and verification by bitcoin-core's libsecp256k1. A leaf that
+/// nothing else in the workspace needs; it runs native code, so a dependent writes `allow_ffi: true`.
+Package {
+    name: "p2p.secp_native"
+    version: "0.1.0"
+    caps: []
+    test_deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+    ]
+    test_caps: [.Fs]
+    ffi: Ffi {
+        symbols: [
+            "secp256k1_context_create"
+            "secp256k1_context_destroy"
+            "secp256k1_context_randomize"
+            "secp256k1_ec_seckey_verify"
+            "secp256k1_ec_pubkey_create"
+            "secp256k1_ec_pubkey_parse"
+            "secp256k1_ec_pubkey_serialize"
+            "secp256k1_ecdsa_sign"
+            "secp256k1_ecdsa_signature_parse_der"
+            "secp256k1_ecdsa_signature_serialize_der"
+            "secp256k1_ecdsa_verify"
+        ]
+        macos: Link { libs: ["secp256k1"] }
+        linux: Link { libs: ["secp256k1"] }
+    }
+}

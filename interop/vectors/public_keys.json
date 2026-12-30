@@ -1,0 +1,306 @@
+{
+ "about": "Public key protobufs. peer_id is null when the key is rejected.",
+ "agreed_by": {
+  "ecdsa-garbage": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ed25519-identity-point": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ed25519-long": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ed25519-short": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ed25519-small-order-zero": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "empty": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "extra-unknown-field": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "fields-reversed": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "no-data": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "no-type": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "nonminimal-type-varint": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "rsa-garbage": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "secp256k1-not-on-curve": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "secp256k1-uncompressed-length": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "spec-ecdsa": {
+   "reencoded": [
+    "go",
+    "rust"
+   ]
+  },
+  "spec-ed25519": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "spec-rsa": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "spec-secp256k1": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "truncated": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "type-twice-last-wins": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "reencoded": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "unknown-type": {
+   "peer_id": [
+    "go",
+    "js",
+    "rust"
+   ]
+  }
+ },
+ "cases": {
+  "ecdsa-garbage": {
+   "input": "08031204deadbeef",
+   "peer_id": null
+  },
+  "ed25519-identity-point": {
+   "input": "080112200100000000000000000000000000000000000000000000000000000000000000",
+   "peer_id": "12D3KooW9tGaPdJo5jmCpadQ971nfiq4kLcQjeBPYTfutBTtckPH",
+   "reencoded": "080112200100000000000000000000000000000000000000000000000000000000000000"
+  },
+  "ed25519-long": {
+   "input": "080112211ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e00",
+   "peer_id": null
+  },
+  "ed25519-short": {
+   "input": "0801121fd1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+   "peer_id": null
+  },
+  "ed25519-small-order-zero": {
+   "input": "080112200000000000000000000000000000000000000000000000000000000000000000",
+   "peer_id": "12D3KooW9pNAk8aiBuGVQtWRdbkLmo5qVL3e2h5UxbN2Nz9ttwiw",
+   "reencoded": "080112200000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "empty": {
+   "input": "",
+   "peer_id": null
+  },
+  "extra-unknown-field": {
+   "input": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1a0100",
+   "peer_id": "12D3KooWBtg3aaRMjxwedh83aGiUkwSxDwUZkzuJcfaqUmo7R3pq",
+   "reencoded": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+  },
+  "fields-reversed": {
+   "input": "12201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e0801",
+   "peer_id": "12D3KooWBtg3aaRMjxwedh83aGiUkwSxDwUZkzuJcfaqUmo7R3pq",
+   "reencoded": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+  },
+  "no-data": {
+   "input": "0801",
+   "peer_id": null
+  },
+  "no-type": {
+   "input": "12201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+   "peer_id": null
+  },
+  "nonminimal-type-varint": {
+   "input": "08810012201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+   "peer_id": "12D3KooWBtg3aaRMjxwedh83aGiUkwSxDwUZkzuJcfaqUmo7R3pq",
+   "reencoded": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+  },
+  "rsa-garbage": {
+   "input": "08001204deadbeef",
+   "peer_id": null
+  },
+  "secp256k1-not-on-curve": {
+   "input": "0802122102ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "peer_id": null
+  },
+  "secp256k1-uncompressed-length": {
+   "input": "080212410411111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+   "peer_id": null
+  },
+  "spec-ecdsa": {
+   "input": "0803125b3059301306072a8648ce3d020106082a8648ce3d03010703420004de3d300fa36ae0e8f5d530899d83abab44abf3161f162a4bc901d8e6ecda020e8b6d5f8da30525e71d6851510c098e5c47c646a597fb4dcec034e9f77c409e62",
+   "reencoded": "0803125b3059301306072a8648ce3d020106082a8648ce3d03010703420004de3d300fa36ae0e8f5d530899d83abab44abf3161f162a4bc901d8e6ecda020e8b6d5f8da30525e71d6851510c098e5c47c646a597fb4dcec034e9f77c409e62"
+  },
+  "spec-ed25519": {
+   "input": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+   "peer_id": "12D3KooWBtg3aaRMjxwedh83aGiUkwSxDwUZkzuJcfaqUmo7R3pq",
+   "reencoded": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+  },
+  "spec-rsa": {
+   "input": "080012a60430820222300d06092a864886f70d01010105000382020f003082020a0282020100e1beab071d08200bde24eef00d049449b07770ff9910257b2d7d5dda242ce8f0e2f12e1af4b32d9efd2c090f66b0f29986dbb645dae9880089704a94e5066d594162ae6ee8892e6ec70701db0a6c445c04778eb3de1293aa1a23c3825b85c6620a2bc3f82f9b0c309bc0ab3aeb1873282bebd3da03c33e76c21e9beb172fd44c9e43be32e2c99827033cf8d0f0c606f4579326c930eb4e854395ad941256542c793902185153c474bed109d6ff5141ebf9cd256cf58893a37f83729f97e7cb435ec679d2e33901d27bb35aa0d7e20561da08885ef0abbf8e2fb48d6a5487047a9ecb1ad41fa7ed84f6e3e8ecd5d98b3982d2a901b4454991766da295ab78822add5612a2df83bcee814cf50973e80d7ef38111b1bd87da2ae92438a2c8cbcc70b31ee319939a3b9c761dbc13b5c086d6b64bf7ae7dacc14622375d92a8ff9af7eb962162bbddebf90acb32adb5e4e4029f1c96019949ecfbfeffd7ac1e3fbcc6b6168c34be3d5a2e5999fcbb39bba7adbca78eab09b9bc39f7fa4b93411f4cc175e70c0a083e96bfaefb04a9580b4753c1738a6a760ae1afd851a1a4bdad231cf56e9284d832483df215a46c1c21bdf0c6cfe951c18f1ee4078c79c13d63edb6e14feaeffabc90ad317e4875fe648101b0864097e998f0ca3025ef9638cd2b0caecd3770ab54a1d9c6ca959b0f5dcbc90caeefc4135baca6fd475224269bbe1b0203010001",
+   "peer_id": "QmaeANgBs1DTSxWSrPPtobgQuxW8XTfsS4ydbK4rCHzqxG",
+   "reencoded": "080012a60430820222300d06092a864886f70d01010105000382020f003082020a0282020100e1beab071d08200bde24eef00d049449b07770ff9910257b2d7d5dda242ce8f0e2f12e1af4b32d9efd2c090f66b0f29986dbb645dae9880089704a94e5066d594162ae6ee8892e6ec70701db0a6c445c04778eb3de1293aa1a23c3825b85c6620a2bc3f82f9b0c309bc0ab3aeb1873282bebd3da03c33e76c21e9beb172fd44c9e43be32e2c99827033cf8d0f0c606f4579326c930eb4e854395ad941256542c793902185153c474bed109d6ff5141ebf9cd256cf58893a37f83729f97e7cb435ec679d2e33901d27bb35aa0d7e20561da08885ef0abbf8e2fb48d6a5487047a9ecb1ad41fa7ed84f6e3e8ecd5d98b3982d2a901b4454991766da295ab78822add5612a2df83bcee814cf50973e80d7ef38111b1bd87da2ae92438a2c8cbcc70b31ee319939a3b9c761dbc13b5c086d6b64bf7ae7dacc14622375d92a8ff9af7eb962162bbddebf90acb32adb5e4e4029f1c96019949ecfbfeffd7ac1e3fbcc6b6168c34be3d5a2e5999fcbb39bba7adbca78eab09b9bc39f7fa4b93411f4cc175e70c0a083e96bfaefb04a9580b4753c1738a6a760ae1afd851a1a4bdad231cf56e9284d832483df215a46c1c21bdf0c6cfe951c18f1ee4078c79c13d63edb6e14feaeffabc90ad317e4875fe648101b0864097e998f0ca3025ef9638cd2b0caecd3770ab54a1d9c6ca959b0f5dcbc90caeefc4135baca6fd475224269bbe1b0203010001"
+  },
+  "spec-secp256k1": {
+   "input": "08021221037777e994e452c21604f91de093ce415f5432f701dd8cd1a7a6fea0e630bfca99",
+   "peer_id": "16Uiu2HAmLhLvBoYaoZfaMUKuibM6ac163GwKY74c5kiSLg5KvLpY",
+   "reencoded": "08021221037777e994e452c21604f91de093ce415f5432f701dd8cd1a7a6fea0e630bfca99"
+  },
+  "truncated": {
+   "input": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce2",
+   "peer_id": null
+  },
+  "type-twice-last-wins": {
+   "input": "0800080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+   "peer_id": "12D3KooWBtg3aaRMjxwedh83aGiUkwSxDwUZkzuJcfaqUmo7R3pq",
+   "reencoded": "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+  },
+  "unknown-type": {
+   "input": "080412201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+   "peer_id": null
+  }
+ },
+ "disagree": {
+  "spec-ecdsa": {
+   "peer_id": {
+    "go": "QmVMT29id3TUASyfZZ6k9hmNyc2nYabCo4uMSpDw4zrgDk",
+    "js": null,
+    "rust": "QmVMT29id3TUASyfZZ6k9hmNyc2nYabCo4uMSpDw4zrgDk"
+   }
+  }
+ },
+ "status": "disagreeing",
+ "versions": {
+  "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0",
+  "js": "libp2p 3.6.1, @libp2p/noise 17.0.15, @libp2p/tls 3.1.19, @libp2p/yamux 8.0.15, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7",
+  "rust": "libp2p 0.57.1 (crates.io)"
+ }
+}

@@ -1,0 +1,142 @@
+/// Taking inbound connections: who gets a place, and what happens when there is none.
+namespace p2p.swarm
+
+/// Connections accepted from one listener before other sockets get their turn.
+priv const ACCEPT_BATCH: u64 = 64
+/// How long a listener rests when the system can't give us another socket.
+priv const ACCEPT_REST_NS: u64 = 200_000_000
+
+priv struct Listening {
+    fd: i32
+    addr: p2p.multi.Multiaddr
+    /// Whether it takes WebSockets
+    web: bool
+    /// And TLS below them
+    secure: bool
+    /// Whether it takes ordinary HTTP, over TLS
+    http: bool
+    /// When to accept again, or 0 while the poller watches the listener.
+    resume_at: u64 = 0
+}
+
+/// Whose connection it is, as far as limits go: an IPv4 address, or the /64 that one IPv6 host
+/// usually has to itself.
+@derive(Copy, Eq)
+priv struct Origin { v6: bool, net: u64 }
+
+/// `.None` for an address without limits.
+priv fn origin(n: Node, ip: std.sys.IpAddr) -> Option<Origin> {
+    if is_loopback(ip) && !n.cfg.limits.limit_loopback { .None } else { .Some(network(ip)) }
+}
+
+priv fn network(ip: std.sys.IpAddr) -> Origin {
+    match ip {
+        .V4(a) => Origin { v6: false, net: std.bytes.load_u32_be(a.octets(), 0).to_u64() }
+        .V6(a) => Origin { v6: true, net: std.bytes.load_u64_be(a.octets(), 0) }
+    }
+}
+
+priv fn accept_all(mut n: Node, l: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    if l >= n.listeners.len() || n.listeners[l].resume_at != 0 { return }
+    for _ in 0..ACCEPT_BATCH {
+        match sock_accept(n.listeners[l].fd) {
+            .Got(fd) => if n.listeners[l].http { admit_web(mut n, fd) } else { admit(mut n, fd, n.listeners[l].web, n.listeners[l].secure) }
+            .Nothing => return
+            .Failed => {
+                rest(mut n, l)
+                return
+            }
+        }
+    }
+}
+
+/// Stops watching a listener for a moment. The connection that can't be accepted stays in its queue,
+/// so the poller would report it again at once, for as long as descriptors are short.
+priv fn rest(mut n: Node, l: u64) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut n.poller, n.listeners[l].fd) ?? ()
+    n.listeners[l].resume_at = n.now.saturating_add(ACCEPT_REST_NS)
+}
+
+priv fn resume_listeners(mut n: Node) needs { std.sys.Poll } {
+    for l in 0..n.listeners.len() {
+        let at: u64 = n.listeners[l].resume_at
+        if at == 0 || n.now < at { continue }
+        let tag: std.sys.Token = token(TOKEN_LISTENER, l)
+        let watched: bool = (try std.sys.Poll.register(mut n.poller, n.listeners[l].fd, tag, std.sys.Interest.of(.Readable))).is_ok()
+        n.listeners[l].resume_at = if watched { 0 } else { n.now.saturating_add(ACCEPT_REST_NS) }
+    }
+}
+
+/// Starts on a new connection, or closes it if there is no place for it.
+priv fn admit(mut n: Node, fd: i32, web: bool, secure: bool) needs { std.sys.Net, std.sys.Random, SockCalls } {
+    let lim: Limits = n.cfg.limits.clone()
+    // Without a certificate, or with one that has run out, there is nothing to say to anybody.
+    let mute: bool = secure && n.wss_own == 0
+    let guest: bool = has_guests(n) && SockCalls.peer(fd) is .Some(who) && is_guest(n, .Some(who.ip()))
+    if mute || n.connection_count() >= lim.connections || !guest && (n.inbound >= lim.inbound || n.upgrading >= lim.upgrading) {
+        saw_refused(mut n, if mute { "no_certificate" } else { full_name(n) })
+        sock_close(fd)
+        return
+    }
+    let addr: p2p.multi.Multiaddr = p2p.multi.Multiaddr.empty()
+    let from: Option<Origin> = .None
+    let seen: Option<std.sys.IpAddr> = .None
+    if SockCalls.peer(fd) is .Some(at) {
+        let ip: std.sys.IpAddr = plain_ip(at.ip())
+        seen = .Some(ip)
+        addr = p2p.multi.Multiaddr.from_ip(ip).with_tcp(at.port())
+        if web { addr = web_addr(addr, secure) }
+        from = origin(n, ip)
+    }
+    let crowded: bool = !guest && from is .Some(o) && is_crowd(n, o)
+    if crowded || bars_address(n, seen, false) {
+        saw_refused(mut n, if crowded { "per_ip" } else { "blocked" })
+        sock_close(fd)
+        return
+    }
+    if add_conn(mut n, fd, .Listener, addr, .None, 0, from, if web { .Some(p2p.ws.Config {}) } else { .None }) is .Some(c) && secure {
+        if wss_begin(mut n, c, .None) is .Some(why) { n.conns[c].ending = .Some(.Wss(why)) }
+    }
+}
+
+/// The same for a client of our web server.
+priv fn admit_web(mut n: Node, fd: i32) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let at: Option<std.sys.IpAddr> = if SockCalls.peer(fd) is .Some(to) { .Some(plain_ip(to.ip())) } else { .None }
+    if bars_address(n, at, true) { return sock_close(fd) }
+    let from: Option<Origin> = if at is .Some(ip) { origin(n, ip) } else { .None }
+    let (all, same): (u64, u64) = (0, 0)
+    for w in n.webs {
+        if !w.inbound { continue }
+        all += 1
+        if from.is_some() && w.from == from { same += 1 }
+    }
+    if n.wss_own == 0 || n.http.is_empty() || all >= n.http[0].cfg.web || same >= n.http[0].cfg.per_peer { sock_close(fd) } else { accept_web(mut n, fd, at, from) }
+}
+
+priv fn web_addr(tcp: p2p.multi.Multiaddr, secure: bool) -> p2p.multi.Multiaddr {
+    let base: p2p.multi.Multiaddr = if secure { tcp.with(p2p.multi.P_TLS, []) ?? tcp } else { tcp }
+    base.with(p2p.multi.P_WS, []) ?? tcp
+}
+
+/// Whether one origin has all the inbound connections it may have, or all the unfinished ones.
+priv fn is_crowd(n: Node, from: Origin) -> bool {
+    let (all, upgrading): (u64, u64) = (0, 0)
+    for conn in n.conns {
+        if conn.state is .Free || conn.origin != .Some(from) { continue }
+        all += 1
+        if conn.state is .Upgrading { upgrading += 1 }
+    }
+    all >= n.cfg.limits.per_ip || upgrading >= n.cfg.limits.upgrading_per_ip
+}
+
+/// IPv4 peers of an IPv6 socket show up as `::ffff:a.b.c.d`.
+priv fn plain_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let .V6(v6) = ip else { return ip }
+    let raw: [u8; 16] = v6.octets()
+    for i in 0..12 {
+        let want: u8 = if i < 10 { 0 } else { 0xff }
+        if raw[i] != want { return ip }
+    }
+    .V4(std.sys.Ipv4Addr.from_octets([raw[12], raw[13], raw[14], raw[15]]))
+}

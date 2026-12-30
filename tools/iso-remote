@@ -1,0 +1,28 @@
+#!/bin/sh
+# tools/iso, but blood runs in the project's boat VM. Same arguments:
+#   tools/iso-remote AGENT VERB pkg/NAME [pkg/NAME...] [-- extra blood args]
+# Syncs the agent's private mirror to ~/iso/AGENT in the VM and runs blood there.
+# Unchanged files keep their times, so the VM's own .blood store stays warm.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+box="${ISO_BOX:?names the VM}"
+
+# rsync calls its transport as: SCRIPT HOST COMMAND...
+if [ "${ISO_RSH:-}" = 1 ]; then
+  host=$1; shift
+  exec boat ssh "$host" -- "$@"
+fi
+
+[ $# -ge 3 ] || { sed -n '2,5p' "$0" >&2; exit 2; }
+agent=$1 verb=$2
+for x in "$@"; do
+  case "$x" in *[!A-Za-z0-9_.,:=/@%+-]*) echo "unsupported character in argument: $x" >&2; exit 2;; esac
+done
+
+mirror=$(ISO_MIRROR_ONLY=1 "$here/iso" "$@")
+shift 2
+boat ssh "$box" -- mkdir -p "iso/$agent" </dev/null
+ISO_RSH=1 rsync -az --delete --exclude .blood --exclude .locksum --exclude package.lock \
+  -e "$here/iso-remote" "$mirror/pkg" "$mirror/workspace.blood" "$box:iso/$agent/"
+ISO_RSH=1 rsync -az -e "$here/iso-remote" "$here/iso-run.sh" "$box:iso/"
+exec boat ssh "$box" -- sh "iso/iso-run.sh" "$agent" "$verb" "$@" </dev/null

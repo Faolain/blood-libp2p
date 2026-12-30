@@ -1,0 +1,63 @@
+namespace p2p.plaintext
+
+priv fn pair(n: u8) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([n; 32]) }
+
+priv fn channel(expect: Option<p2p.peer.PeerId>) -> Channel { Channel.new(expect) }
+
+test "plaintext: both sides learn what the other says, and data may follow at once" {
+    let (a, b) = (channel(.Some(pair(2).peer_id())), channel(.None))
+    let (to_b, to_a) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    Channel.new(.None).start(pair(1).public_key(), mut to_b)
+    Channel.new(.None).start(pair(2).public_key(), mut to_a)
+    to_b.push_str("data")
+    let rx = std.bytes.Bytes.new()
+    for i in 0..to_b.len() {
+        let done = b.handshake(mut rx)?
+        assert done == (i >= to_b.len() - 4) && b.claimed_peer().is_some() == done
+        rx.push_byte(to_b.byte(i))
+    }
+    assert b.handshake(mut rx)? && b.claimed_peer() == .Some(pair(1).peer_id()) && rx.to_str()? == "data"
+    assert a.handshake(mut to_a)? && a.claimed_peer() == .Some(pair(2).peer_id()) && to_a.is_empty()
+}
+
+test "plaintext: the message is the one of the spec" {
+    let tx = std.bytes.Bytes.new()
+    Channel.new(.None).start(pair(1).public_key(), mut tx)
+    let id = std.enc.hex_str(pair(1).peer_id().to_bytes())
+    let key = std.enc.hex_str(pair(1).public_key().to_proto())
+    assert std.enc.hex_str(tx) == "4e0a26${id}1224${key}" && no_encryption_no_identity().name() == "/plaintext/2.0.0"
+}
+
+priv fn verdict(raw: [u8], expect: Option<p2p.peer.PeerId>) -> Option<Error> {
+    let rx = std.bytes.Bytes.new()
+    p2p.multi.put_frame(mut rx, raw)
+    let c = channel(expect)
+    (try c.handshake(mut rx)).err()
+}
+
+test "plaintext: another peer, a false ID and broken messages are refused" {
+    let good = write_exchange(pair(1).public_key())
+    assert verdict(good, .None) == .None && verdict(good, .Some(pair(2).peer_id())) == .Some(.WrongPeer)
+    let mixed = good.clone()
+    mixed[20] = mixed[20] ^ 1
+    assert verdict(mixed, .None) == .Some(.Mismatch)
+    assert verdict([], .None) == .Some(.BadExchange) && verdict(good[..40], .None) == .Some(.BadExchange) && verdict(good[40..], .None) == .Some(.BadExchange)
+    let more = good.clone()
+    for b in [0x1au8, 0x01, 0x00] { more.push(b) }
+    assert verdict(more, .None) == .None
+    more.push(0x20)
+    assert verdict(more, .None) == .Some(.BadExchange)
+    let rx = std.bytes.Bytes.new()
+    p2p.multi.put_uvarint(mut rx, 4097)
+    let c = channel(.None)
+    assert (try c.handshake(mut rx)) is .Err(.BadExchange)
+    // Every cut and every changed byte
+    for at in 0..good.len() {
+        assert verdict(good[..at], .None).is_some()
+        for v in [0u8, 1, 127, 128, 255] {
+            let bad = good.clone()
+            bad[at] = v
+            assert bad == good || verdict(bad, .None).is_some()
+        }
+    }
+}

@@ -1,0 +1,11 @@
+{
+ "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0, go-libp2p-pubsub-router v0.6.0, go-libp2p-mplex v0.11.0",
+ "rust": "libp2p 0.57.1 (crates.io), with libp2p-rendezvous 0.18.0, libp2p-mplex 0.44.0, libp2p-plaintext 0.44.0",
+ "js": "libp2p 3.6.2, @libp2p/noise 17.0.16, @libp2p/tls 3.1.20, @libp2p/yamux 8.0.16, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7, @libp2p/fetch 4.1.22, @libp2p/mplex 12.0.44, @libp2p/plaintext 3.0.36",
+ "raw": "plain TCP, Go standard library",
+ "builds": {
+  "go": "go build, no flags",
+  "rust": "cargo build --release, default profile, tokio multi-thread runtime",
+  "js": "node, NODE_ENV=production in bench"
+ }
+}

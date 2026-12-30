@@ -1,0 +1,79 @@
+/// Peer IDs: the multihash of a deterministic public key message.
+namespace p2p.peer
+
+/// A key message up to this long is carried whole, in an identity multihash.
+priv const MAX_INLINE_KEY: u64 = 42
+/// The longest text of a peer ID: the 46 bytes of a CID in hex, and its prefix. Decoding base58
+/// takes time quadratic in its length, so longer text is refused before that.
+priv const MAX_ID_TEXT: u64 = 93
+
+/// Ordered by its bytes. Shown in base58btc.
+@derive(Eq, Ord, Hash)
+pub struct PeerId { priv raw: Vec<u8> }
+
+impl std.Show for PeerId {
+    fn show(x: Self, mut s: str) { s.push(x.to_text()) }
+}
+
+priv fn peer_id_of(message: [u8]) -> PeerId {
+    let hash = if message.len <= MAX_INLINE_KEY { p2p.multi.Multihash.identity(message) } else { p2p.multi.Multihash.sha256(message) }
+    PeerId { raw: hash.to_bytes() }
+}
+
+/// Reads a binary peer ID, which must fill `src`: a whole sha2-256 multihash, or an identity one of
+/// at most 42 bytes. As in rust-libp2p the identity bytes need not be a key, so a random ID is legal.
+pub fn PeerId.from_bytes(src: [u8]) -> PeerId fails { KeyError } {
+    let hash = p2p.multi.Multihash.from_bytes(src) catch { _ => { fail KeyError.BadPeerId } }
+    let ok = match hash.code {
+        p2p.multi.HASH_IDENTITY => hash.digest.len() <= MAX_INLINE_KEY
+        p2p.multi.HASH_SHA2_256 => hash.digest.len() == 32
+        _ => false
+    }
+    if !ok { fail .BadPeerId }
+    PeerId { raw: src.to_vec() }
+}
+
+pub fn PeerId.to_bytes(p: PeerId) -> Vec<u8> { p.raw.clone() }
+
+/// The binary form, borrowed.
+pub fn PeerId.view_bytes(p: PeerId) -> [u8] from { p } { p.raw.view_of() }
+
+/// Reads either text form: a base58btc multihash (`1...` or `Qm...`), or a CIDv1 with the
+/// libp2p-key codec in any multibase.
+pub fn PeerId.parse(text: str) -> PeerId fails { KeyError } {
+    if text.len() > MAX_ID_TEXT { fail .BadPeerId }
+    if text.starts_with("1") || text.starts_with("Qm") {
+        let raw = p2p.multi.base58_decode(text) catch { _ => { fail KeyError.BadPeerId } }
+        return PeerId.from_bytes(raw)?
+    }
+    let cid = p2p.multi.Cid.parse(text) catch { _ => { fail KeyError.BadPeerId } }
+    if cid.version() != 1 || cid.codec != p2p.multi.CODEC_LIBP2P_KEY { fail .BadPeerId }
+    PeerId.from_bytes(cid.hash.to_bytes())?
+}
+
+/// The base58btc form libp2p shows by default.
+pub fn PeerId.to_text(p: PeerId) -> str { p2p.multi.base58_encode(p.raw) }
+
+/// The CIDv1 form, in lowercase base32.
+pub fn PeerId.to_cid_text(p: PeerId) -> str {
+    // The header of a valid peer ID is two bytes: a hash code, and a length of at most 42.
+    let hash = p2p.multi.Multihash { code: p.raw[0].to_u64(), digest: p.raw[2..].to_vec() }
+    p2p.multi.Cid.v1(p2p.multi.CODEC_LIBP2P_KEY, move hash).to_text()
+}
+
+/// The same in base36, which is short enough for a label in DNS and doesn't mind upper or lower case
+pub fn PeerId.to_label(p: PeerId) -> str {
+    let hash = p2p.multi.Multihash { code: p.raw[0].to_u64(), digest: p.raw[2..].to_vec() }
+    p2p.multi.multibase_encode(.Base36, p2p.multi.Cid.v1(p2p.multi.CODEC_LIBP2P_KEY, move hash).to_bytes())
+}
+
+/// The peer that an address names in its last `/p2p`, or `.None` if it names none.
+pub fn PeerId.of_addr(a: p2p.multi.Multiaddr) -> Option<PeerId> { (try PeerId.from_bytes(a.peer_id_bytes()?)).ok() }
+
+/// The key inside an identity peer ID. `.None` for a hashed ID, and for identity bytes that are not
+/// the canonical message of a key.
+pub fn PeerId.public_key(p: PeerId) -> Option<PublicKey> {
+    if p.raw[0] != 0 { return .None }
+    let key = (try PublicKey.from_proto(p.raw[2..])).ok()
+    if key is .Some(k) && k.peer_id() == p { key } else { .None }
+}

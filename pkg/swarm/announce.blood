@@ -1,0 +1,56 @@
+/// Announcing many keys in the DHT: see [[p2p.kad.Dht.announce]].
+namespace p2p.swarm
+
+/// Announces that this node provides these keys, which are multihashes, now and then again in every `provide_interval_ns` until
+/// [[Node.stop_announcing]]. One search serves all keys near it, so this is the way for more than a few keys. For one
+/// that has to be found at once, [[KadQuery.Provide]] is as fast and says which peers have it. Gives how many keys are new, or
+/// fails and takes none. `.Kad(.Announced)` comes when all have been announced. If there is a DHT of the local network, they
+/// are announced in both, and each has its own such event: [[Node.announcing]] and [[Node.lan_announcing]] tell which one is done.
+pub fn Node.announce_kad(mut n: Node, keys: [Vec<u8>]) -> u64 fails { Error, p2p.kad.StartError } {
+    let fresh: Vec<p2p.kad.Announcement> = [p2p.kad.Announcement { key: k.clone() } for k in keys]
+    n.resume_announcing(fresh)?
+}
+
+/// Goes on with the keys that [[Node.announcements]] gave in an earlier run, and announces those at once that have missed
+/// their turn since. In the DHT of the local network all are announced at once, for these times aren't its own.
+pub fn Node.resume_announcing(mut n: Node, saved: [p2p.kad.Announcement]) -> u64 fails { Error, p2p.kad.StartError } {
+    if n.kad.is_empty() { fail Error.NoKad }
+    if !has_two(n) { return go_on_with(mut n, saved)? }
+    // Both take them, or neither does.
+    let near: Vec<p2p.kad.Announcement> = [p2p.kad.Announcement { key: s.key.clone() } for s in saved]
+    n.lan.kad[0].dht.may_resume(near)?
+    let count: u64 = go_on_with(mut n, saved)?
+    flip(mut n)
+    let done = try go_on_with(mut n, near)
+    flip(mut n)
+    let _ = done?
+    count
+}
+
+priv fn go_on_with(mut n: Node, saved: [p2p.kad.Announcement]) -> u64 fails { p2p.kad.StartError } {
+    n.kad[0].dht.tick(n.now)
+    kad_here(mut n)
+    let count: u64 = n.kad[0].dht.resume_announcing(saved)?
+    pump_kad(mut n)
+    count
+}
+
+/// What others have of these keys expires by itself.
+pub fn Node.stop_announcing(mut n: Node, keys: [Vec<u8>]) fails { Error } {
+    if n.kad.is_empty() { fail .NoKad }
+    n.kad[0].dht.stop_announcing(keys)
+    if has_two(n) { n.lan.kad[0].dht.stop_announcing(keys) }
+}
+
+/// How far the announcements are
+pub fn Node.announcing(n: Node) -> p2p.kad.Announcing { if n.kad.is_empty() { p2p.kad.Announcing {} } else { n.kad[0].dht.announcing() } }
+
+/// The same for the DHT of the local network
+pub fn Node.lan_announcing(n: Node) -> p2p.kad.Announcing { if has_two(n) { n.lan.kad[0].dht.announcing() } else { p2p.kad.Announcing {} } }
+
+/// All keys and when each was last announced, to be saved for [[Node.resume_announcing]]. [[Node.state_changes]] has them too, so with
+/// `p2p.keep` there is nothing to do.
+pub fn Node.announcements(n: Node) -> Vec<p2p.kad.Announcement> { if n.kad.is_empty() { [] } else { n.kad[0].dht.announcements() } }
+
+/// About how many servers the DHT has: see [[p2p.kad.Dht.network_size]].
+pub fn Node.kad_size(n: Node) -> Option<u64> { if n.kad.is_empty() { .None } else { n.kad[0].dht.network_size() } }

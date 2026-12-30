@@ -1,0 +1,171 @@
+/// Protocol versions and router settings.
+namespace p2p.gossipsub
+
+/// What was negotiated with a peer. Later versions can do all that earlier ones can.
+@derive(Copy, Eq, Ord, Show)
+pub enum Protocol {
+    /// `/floodsub/1.0.0`
+    Floodsub
+    /// `/meshsub/1.0.0`
+    V10
+    /// `/meshsub/1.1.0`
+    V11
+    /// `/meshsub/1.2.0`
+    V12
+    /// `/meshsub/1.3.0`
+    V13
+}
+
+pub fn Protocol.name(p: Protocol) -> str {
+    match p {
+        .Floodsub => "/floodsub/1.0.0",
+        .V10 => "/meshsub/1.0.0",
+        .V11 => "/meshsub/1.1.0",
+        .V12 => "/meshsub/1.2.0",
+        .V13 => "/meshsub/1.3.0",
+    }
+}
+
+pub fn Protocol.parse(name: str) -> Option<Protocol> {
+    for p in [Protocol.V13, .V12, .V11, .V10, .Floodsub] {
+        if p.name() == name { return .Some(p) }
+    }
+    .None
+}
+
+/// The versions to offer, best first. 1.3 does nothing that 1.2 doesn't unless an extension is on, so
+/// it is offered when one is, or when `versions` names it.
+pub fn Config.offers(c: Config) -> Vec<Protocol> {
+    let out: Vec<Protocol> = c.versions.clone()
+    if (c.partial.is_some() || c.test_extension) && !out.contains(.V13) { out.push(.V13) }
+    out.sort_by { a, b => b.cmp(a) }
+    out
+}
+
+priv fn mesh_of(c: Config) -> MeshSize { MeshSize { d: c.d, d_low: c.d_low, d_high: c.d_high, d_score: c.d_score, d_out: c.d_out, d_lazy: c.d_lazy } }
+
+priv fn has_closed(c: Config) -> bool { c.topics.values_view().any { t => t.peers.is_some() } }
+
+/// Times are in nanoseconds. The defaults are the spec's.
+pub struct Config {
+    /// This node's identity, which also signs.
+    pub key: p2p.peer.Keypair
+    pub policy: Policy = .StrictSign
+    pub ids: IdScheme = .Origin
+    /// Settings of single topics, subscribed or not. [[Router.configure_topic]] changes them later.
+    pub topics: Map<str, TopicConfig> = Map.new()
+    /// The versions to speak, in any order. An extension that is on adds 1.3.
+    pub versions: Vec<Protocol> = [.V12, .V11, .V10, .Floodsub]
+    /// Protocol IDs of a network that has its own, best first, and what each speaks. They take the place of `versions`.
+    pub protocol_ids: Vec<(str, Protocol)> = []
+    /// Turns on the Partial Messages extension of 1.3; [[Router.set_partial]] then picks the topics.
+    pub partial: Option<PartialConfig> = .None
+    /// Turns on 1.3's test extension, which does nothing but show that both sides have it.
+    pub test_extension: bool = false
+    /// Wait for [[Router.validated]] before a message is delivered and forwarded.
+    pub validate: bool = false
+    /// How long a message may wait for that. Then, at the next heartbeat, it is as if ignored. 0 lets it wait for `seen_ttl`.
+    pub validate_timeout: u64 = 0
+
+    /// Mesh degree: wanted, low mark, high mark, kept by score, and outbound at least.
+    pub d: u64 = 6
+    pub d_low: u64 = 4
+    pub d_high: u64 = 12
+    pub d_score: u64 = 4
+    pub d_out: u64 = 2
+    pub d_lazy: u64 = 6
+    pub gossip_factor: f64 = 0.25
+
+    /// How often the caller runs [[Router.heartbeat]].
+    pub heartbeat_interval: u64 = 1_000_000_000
+    pub fanout_ttl: u64 = 60_000_000_000
+    pub seen_ttl: u64 = 120_000_000_000
+    /// Heartbeats a message stays available, and for how many of them it is gossiped.
+    pub history_length: u64 = 5
+    pub history_gossip: u64 = 3
+
+    pub flood_publish: bool = true
+    /// Offer other peers in a PRUNE. For bootstrappers.
+    pub do_px: bool = false
+    /// Peers offered in a PRUNE and taken from one; 0 also ignores what others offer.
+    pub prune_peers: u64 = 16
+    /// Peers taken from others' offers in one heartbeat, in all.
+    pub max_offered_peers: u64 = 128
+    pub prune_backoff: u64 = 60_000_000_000
+    pub unsubscribe_backoff: u64 = 10_000_000_000
+    /// A GRAFT this soon after a PRUNE counts as two offences.
+    pub graft_flood_threshold: u64 = 10_000_000_000
+    pub opportunistic_graft_ticks: u64 = 60
+    pub opportunistic_graft_peers: u64 = 2
+    pub explicit_peer_ticks: u64 = 300
+
+    pub max_ihave_messages: u64 = 10
+    pub max_ihave_length: u64 = 5000
+    pub gossip_retransmission: u64 = 3
+    pub iwant_followup: u64 = 3_000_000_000
+    /// Bytes of messages sent for one peer's IWANTs in one heartbeat.
+    pub max_iwant_bytes: u64 = 16_777_216
+
+    /// Announce messages with this much data by IDONTWANT.
+    pub idontwant_threshold: u64 = 1024
+    /// Do so for messages we publish as well, so that nobody sends us our own while we are still sending it.
+    pub idontwant_on_publish: bool = false
+    /// IDs taken from one peer's IDONTWANTs in one heartbeat, and how long they hold.
+    pub max_idontwant_ids: u64 = 1000
+    pub idontwant_ttl: u64 = 3_000_000_000
+
+    /// What a received RPC may hold. `limits.rpc_bytes` also bounds what is sent.
+    pub limits: Limits = Limits {}
+    pub max_topics_per_peer: u64 = 5000
+    pub max_topic_bytes_per_peer: u64 = 1_048_576
+    /// What a topic counts for in that besides its name.
+    pub topic_overhead: u64 = 0
+    /// The topics that count, for us and for what peers say.
+    pub filter: Option<TopicFilter> = .None
+    /// The same, but we may subscribe to others, which then stay silent. js-libp2p has it like this.
+    pub allowed_topics: Option<Set<str>> = .None
+    /// Take messages that others say we wrote. For nodes that share a key.
+    pub allow_own: bool = false
+    /// Refuse messages that have been round before, once they are forgotten here.
+    pub replay: Option<ReplayConfig> = .None
+    /// Drop messages of poor senders first when there are more than we can validate.
+    pub gater: Option<GaterConfig> = .None
+    /// Record what happens, for as many bytes as may wait for [[Router.take_trace]]. 0 records nothing.
+    pub trace_bytes: u64 = 0
+    /// Tell of peers met, mesh links made and ended, and heartbeats.
+    pub report_mesh: bool = false
+    pub max_seen: u64 = 1_000_000
+    /// Counts each message as 512 bytes more than it has, for what keeping it costs.
+    pub max_cache_bytes: u64 = 67_108_864
+    pub max_validating: u64 = 4096
+    pub max_validating_bytes: u64 = 67_108_864
+    pub max_backoffs_per_topic: u64 = 10_000
+    /// Bad signatures from one peer in one heartbeat before its other messages are left unread.
+    pub max_forgeries: u64 = 32
+    /// [[Router.receive]] refuses more while this many events wait.
+    pub max_events: u64 = 16_384
+
+    /// No scoring when absent: every score is 0 and no threshold is crossed.
+    pub score: Option<ScoreConfig> = .None
+}
+
+pub fn Config.check(c: Config) fails { ConfigError } {
+    mesh_of(c).check()?
+    for t in c.topics.values_view() { t.check()? }
+    need(c.gossip_factor >= 0.0 && c.gossip_factor <= 1.0, "gossip_factor")?
+    need(c.heartbeat_interval > 0, "heartbeat_interval")?
+    need(c.history_length > 0, "history_length")?
+    need(c.history_gossip <= c.history_length, "history_gossip")?
+    need(c.prune_backoff > 0 && c.prune_backoff <= MAX_REMOTE_BACKOFF * SECOND, "prune_backoff")?
+    need(c.unsubscribe_backoff > 0 && c.unsubscribe_backoff <= MAX_REMOTE_BACKOFF * SECOND, "unsubscribe_backoff")?
+    need(c.opportunistic_graft_ticks > 0, "opportunistic_graft_ticks")?
+    need(c.explicit_peer_ticks > 0, "explicit_peer_ticks")?
+    need(c.limits.rpc_bytes >= 100, "limits.rpc_bytes")?
+    need(c.max_seen > 0, "max_seen")?
+    need(c.max_events > 0, "max_events")?
+    need(!c.versions.is_empty() || !c.protocol_ids.is_empty(), "versions")?
+    if c.partial is .Some(p) { p.check()? }
+    if c.score is .Some(s) { s.check()? }
+    if c.gater is .Some(g) { g.check()? }
+    if c.replay is .Some(p) { need(p.max_authors > 0, "replay.max_authors")? }
+}

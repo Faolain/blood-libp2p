@@ -1,0 +1,81 @@
+/// The command line: `node` or `churn`, then options that each take a value.
+namespace p2p.soak
+
+pub struct Args {
+    /// `node`: runs one node. `churn`: many short-lived ones.
+    pub mode: str = ""
+    /// Seconds
+    pub run: u64 = 60
+    pub every: u64 = 10
+    /// `node`: its IPv4 address and first port, a number for its key, and which transports and services it has
+    pub ip: str = "127.0.0.1"
+    pub port: u64 = 4000
+    pub seed: u64 = 1
+    pub on: str = "tcp,ws,quic,webtransport,webrtc,gossip,kad,relay,autonat"
+    /// Peers to stay connected with, and a relay to hold a slot at
+    pub join: str = ""
+    pub relay: str = ""
+    /// Milliseconds between messages it publishes and between keys it provides or looks for, or 0
+    pub publish: u64 = 0
+    pub provide: u64 = 0
+    /// `churn`: where to go, taken in turn
+    pub to: str = ""
+    /// Peers a second in thousandths, how many at once, and how long each stays, in milliseconds
+    pub rate: u64 = 1000
+    pub most: u64 = 50
+    pub stay: u64 = 1000
+    /// Peers in all, or 0
+    pub count: u64 = 0
+    /// What they do besides ping and identify: some of gossip, kad, reserve and push, or none
+    pub acts: str = "gossip,kad"
+    /// One in so many vanishes without a goodbye, or 0
+    pub vanish: u64 = 4
+    /// Whether each has an address of its own, from 45.0.0.0 up
+    pub spread: u64 = 0
+}
+
+pub struct Usage { pub message: str }
+
+pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
+    if argv.is_empty() || argv.len() % 2 == 0 { fail Usage { message: "node or churn, then options with values" } }
+    let a: Args = Args { mode: argv[0].clone() }
+    if a.mode != "node" && a.mode != "churn" { fail Usage { message: "node or churn" } }
+    loop (i: u64 = 1) {
+        if i >= argv.len() { break }
+        let (name, v): (str, str) = (argv[i].clone(), argv[i + 1].clone())
+        match name {
+            "--ip" => a.ip = v
+            "--on" => a.on = v
+            "--join" => a.join = v
+            "--relay" => a.relay = v
+            "--to" => a.to = v
+            "--acts" => a.acts = v
+            _ => {
+                let n: u64 = std.num.parse_u64(v) catch { _ => fail Usage { message: "$name needs a number" } }
+                match name {
+                    "--for" => a.run = n
+                    "--every" => a.every = n
+                    "--port" => a.port = n
+                    "--seed" => a.seed = n
+                    "--publish" => a.publish = n
+                    "--provide" => a.provide = n
+                    "--rate" => a.rate = n
+                    "--most" => a.most = n
+                    "--stay" => a.stay = n
+                    "--count" => a.count = n
+                    "--vanish" => a.vanish = n
+                    "--spread" => a.spread = n
+                    _ => fail Usage { message: "unknown option $name" }
+                }
+            }
+        }
+        continue(i + 2)
+    }
+    a
+}
+
+/// Whether a list with commas has this word.
+pub fn has(list: str, word: str) -> bool { list.split(",").contains(word) }
+
+/// The parts of a list with commas.
+pub fn parts(list: str) -> Vec<str> { if list.is_empty() { [] } else { list.split(",") } }

@@ -1,0 +1,155 @@
+/// Datagrams of a session (RFC 9297)
+namespace p2p.h3
+
+/// What one side has been told to hand to its application since the last look
+fn End.datagrams(mut e: End) -> Vec<Vec<u8>> {
+    let _ = e.drain()
+    let out: Vec<Vec<u8>> = []
+    for ev in e.log { if ev is .Datagram { bytes } { out.push(bytes.clone()) } }
+    e.log.clear()
+    out
+}
+
+fn wrap(c: Conn, data: [u8]) -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.from_vec(c.datagram_head()?)
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+fn no_datagrams(c: Conn, want: Error) -> bool {
+    let r: Result<Vec<u8>, Error> = try c.datagram_head()
+    r.err() is .Some(e) && e == want
+}
+
+fn failed(mut e: End) -> Option<u64> {
+    let _ = e.drain()
+    for ev in e.log { if ev is .Failed { code, .. } { return .Some(code) } }
+    .None
+}
+
+test "datagrams of the open session pass both ways, and those of others don't" {
+    let (c, s) = pair()?
+    for data in [hex("6869"), hex(""), hex("00ff")] {
+        s.conn.receive_datagram(wrap(c.conn, data)?)
+        c.conn.receive_datagram(wrap(s.conn, data)?)
+        assert s.datagrams() == [data.clone()] && c.datagrams() == [data.clone()]
+    }
+    // The number may be written longer than it has to be (RFC 9000 §16).
+    s.conn.receive_datagram(hex("4000 61"))
+    assert s.datagrams() == [std.bytes.of_str("a")]
+    for other in ["01 61", "05", "cfffffffffffffff 61"] {
+        s.conn.receive_datagram(hex(other))
+        assert s.datagrams().is_empty() && s.conn.is_open()
+    }
+}
+
+test "a datagram that isn't one ends the connection" {
+    // Nothing, a number cut short, and one above 2^60 - 1
+    for bad in ["", "40", "c0000000000000", "d000000000000000", "ffffffffffffffff 61"] {
+        for open in [true, false] {
+            let (_, s) = pair()?
+            if !open { s = server() }
+            s.conn.receive_datagram(hex(bad))
+            assert failed(mut s) == .Some(DATAGRAM_ERROR)
+            s.conn.receive_datagram(hex("00 61"))
+            assert s.datagrams().is_empty()
+        }
+    }
+}
+
+test "datagrams ahead of their session wait, but not many" {
+    // Ahead of everything, even of the client's settings
+    let c = End.new(false)
+    let s = End.new(true)
+    s.conn.receive_datagram(hex("00 31"))
+    s.conn.receive_datagram(hex("01 32"))
+    settle(mut c, mut s)
+    c.conn.connect(0, "a:1", PATH)?
+    // A client may send at once, and its server only once it has said yes.
+    assert c.conn.datagram_head()? == [0]
+    settle(mut c, mut s)
+    assert no_datagrams(s.conn, .BadState)
+    s.conn.receive_datagram(hex("00 33"))
+    s.conn.receive_datagram(hex("01 34"))
+    assert s.datagrams().is_empty()
+    s.conn.accept(0)?
+    // The answer is still under way.
+    c.conn.receive_datagram(wrap(s.conn, b"early")?)
+    c.conn.receive_datagram(hex("01 35"))
+    assert c.datagrams().is_empty()
+    let out = s.drain()
+    let place: Vec<bool> = [ev is .Datagram { .. } for ev in s.log]
+    assert s.log.contains(.Opened) && !place[0]
+    assert s.datagrams() == [std.bytes.of_str("1"), std.bytes.of_str("3")]
+    carry(out, mut c)
+    assert c.datagrams() == [std.bytes.of_str("early")]
+
+    let full = server()
+    for i in 0..100u64 { full.conn.receive_datagram([0, i.to_u8()]) }
+    assert full.conn.early.len() == MAX_EARLY_DATAGRAMS
+    let large = server()
+    let big: Vec<u8> = [0 for _ in 0..1201]
+    for _ in 0..100 { large.conn.receive_datagram(big) }
+    let held: u64 = 0
+    for (_, b) in large.conn.early { held += b.len() }
+    assert large.conn.early.len() == 13 && held <= MAX_EARLY_BYTES
+}
+
+test "a client keeps nothing for a session it has not asked for" {
+    let c = End.new(false)
+    c.conn.receive_datagram(hex("00 31"))
+    assert c.conn.early.is_empty() && failed(mut c) is .None
+    assert no_datagrams(c.conn, .BadState)
+}
+
+test "a refused session takes its datagrams along" {
+    let c = End.new(false)
+    let s = End.new(true)
+    settle(mut c, mut s)
+    c.conn.connect(0, "a:1", PATH)?
+    settle(mut c, mut s)
+    s.conn.receive_datagram(hex("00 31"))
+    s.conn.receive_datagram(hex("01 32"))
+    assert s.conn.early.len() == 1
+    s.conn.refuse(0, 404)?
+    assert s.conn.early.is_empty()
+    // The next one may be ahead of its request again.
+    s.conn.receive_datagram(hex("01 33"))
+    settle(mut c, mut s)
+    c.conn.connect(4, "a:1", PATH)?
+    settle(mut c, mut s)
+    s.conn.accept(4)?
+    assert s.datagrams() == [std.bytes.of_str("3")] && s.conn.datagram_head()? == [1]
+}
+
+test "after the session there are no datagrams" {
+    for by_client in [true, false] {
+        let (c, s) = pair()?
+        let head = wrap(c.conn, b"late")?
+        if by_client { c.conn.close(0, "") } else { s.conn.close(0, "") }
+        assert no_datagrams(if by_client { c.conn.clone() } else { s.conn.clone() }, .BadState)
+        settle(mut c, mut s)
+        for _ in 0..3 { s.conn.receive_datagram(head); c.conn.receive_datagram(head) }
+        assert s.datagrams().is_empty() && c.datagrams().is_empty()
+        assert s.conn.early.is_empty() && c.conn.early.is_empty()
+        assert failed(mut s) is .None && failed(mut c) is .None
+        assert no_datagrams(s.conn, .BadState) && no_datagrams(c.conn, .BadState)
+    }
+}
+
+test "nothing is sent to a peer that hasn't said it takes datagrams" {
+    // Our own settings, with SETTINGS_H3_DATAGRAM left out or 0
+    for setting in ["", "33 00"] {
+        let s = End.new(true)
+        let body = hex("08 01")
+        body.push_bytes(hex(setting))
+        let b = std.bytes.Bytes.new()
+        put_varint(mut b, UNI_CONTROL)
+        put_frame(mut b, FRAME_SETTINGS, body)
+        s.arrive(2, b.view_of(), false)
+        s.arrive(0, ask("CONNECT", "webtransport"), false)
+        let _ = s.drain()
+        s.conn.accept(0)?
+        assert s.conn.is_open() && no_datagrams(s.conn, .Unsupported)
+    }
+}

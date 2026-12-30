@@ -1,0 +1,76 @@
+/// A chat over gossipsub: what is typed here goes to everybody in the topic, whoever they are connected to. The input's
+/// end, Ctrl-D, ends it.
+///
+///     blood run p2p.examples.chat.main -- /ip4/127.0.0.1/tcp/0
+///     blood run p2p.examples.chat.main -- /ip4/127.0.0.1/tcp/0 ADDRESS_OF_ANOTHER...
+namespace p2p.examples.chat
+
+priv const TOPIC: str = "guide-chat"
+/// How long what is typed may wait until we look
+priv const LOOK_NS: u64 = 50_000_000
+
+@derive(Show)
+pub struct Stop { why: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// The end of a peer ID, enough to tell a few people apart
+priv fn short(peer: p2p.peer.PeerId) -> str {
+    let id = peer.to_text()
+    id[std.num.max(id.len(), 6) - 6..].clone()
+}
+
+/// A message as text for a terminal, where control characters of a stranger could do harm
+priv fn harmless(text: [u8]) -> str { std.text.from_utf8_lossy([if b < 32 || b == 127 { ' ' } else { b } for b in text]) }
+
+priv fn hear(e: p2p.swarm.Event) needs { std.sys.Stdio } fails { std.sys.IoError, p2p.peer.KeyError } {
+    match e {
+        // The node has checked that the author signed it. `peer` only passed it on.
+        .GossipMessage { message, .. } => if message.author is .Some(id) {
+            say("${short(p2p.peer.PeerId.from_bytes(id)?)}: ${harmless(message.payload())}")?
+        }
+        .GossipSubscribed { peer, .. } => say("${short(peer)} is here")?
+        .Disconnected { peer, .. } => say("${short(peer)} is gone")?
+        .DialFailed { failures, .. } => say("can't connect: ${[f.why for f in failures]}")?
+        _ => {}
+    }
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, std.Malformed, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error, p2p.gossipsub.ConfigError, p2p.gossipsub.PublishError } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env } fails { Stop, std.sys.IoError, std.os.Errno, std.Malformed, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error, p2p.gossipsub.ConfigError, p2p.gossipsub.PublishError } {
+    let args = std.os.args()
+    if args.is_empty() { fail Stop { why: "usage: chat ADDRESS [ADDRESS_OF_ANOTHER...]" } }
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key: key.clone() }, p2p.swarm.random_seed()?)?
+    n.start_gossip(p2p.gossipsub.Config { key })?
+    n.subscribe(TOPIC)?
+    n.listen(p2p.multi.Multiaddr.parse(args[0])?)?
+    for a in n.addresses() { say("${a.to_text()}/p2p/${n.peer_id().to_text()}")? }
+    for other in args.slice(1, args.len()) { n.dial(p2p.multi.Multiaddr.parse(other)?)? }
+
+    // The node waits only for its own sockets. So it gets a short time limit, and between two polls we look at the keyboard.
+    let keyboard = std.sys.Poll.open()?
+    std.sys.Poll.register(mut keyboard, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let typed = std.bytes.Bytes.new()
+    while true {
+        if n.poll(.Some(LOOK_NS))? is .Some(e) { hear(e)? }
+        if std.sys.Poll.wait(mut keyboard, mut ready, .Some(0))? == 0 { continue }
+        if std.sys.Stdio.read_in(mut typed)? == 0 { break }
+        if typed.view_of()[typed.len() - 1] != '\n' { continue }
+        for line in typed.to_str()?.lines() {
+            if n.publish(TOPIC, std.bytes.of_str(line))?.peers == 0 { say("nobody is here yet")? }
+        }
+        typed.clear()
+    }
+    n.stop(1_000_000_000)?
+}

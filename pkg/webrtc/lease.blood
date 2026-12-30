@@ -1,0 +1,308 @@
+/// Addresses at TURN servers for calls that find no direct path. A server knows us by our socket, so all calls of
+/// a socket share one address there. It is asked for with the first call and given back after the last.
+///
+/// For everything else such an address is like a socket of ours: datagrams have it as the local end of their path.
+/// Only here, and where [[Endpoint.transmit]] and [[Endpoint.receive]] meet the network, is that turned into
+/// what goes to and comes from the server. Nothing but calls can come in that way.
+///
+/// Servers over TCP or TLS are for networks that let no UDP out. They are asked only if none over UDP has answered
+/// soon, so that they cost nothing where UDP works. `line.blood` has the streams to them.
+namespace p2p.webrtc
+
+priv struct Lease {
+    server: std.sys.SocketAddr
+    via: p2p.ice.TurnVia
+    /// Ours that the server knows, or over a stream the one whose calls it is for
+    socket: std.sys.SocketAddr
+    /// The number of the stream, or 0 if there is none
+    line: u64
+    since: u64
+    relay: p2p.ice.Relay
+    addr: Option<std.sys.SocketAddr>
+    outside: Option<std.sys.SocketAddr>
+    /// The server was of no use. Not to be asked again before `look_at`
+    failed: bool
+    /// When to see whether anybody still needs it
+    look_at: u64
+}
+
+/// How often to see that
+priv const LEASE_LOOK: u64 = 10_000_000_000
+/// After a call that came to nothing an address is kept for this long, as there may be another try. After one that
+/// worked it goes at once, for the program may be about to end.
+priv const LEASE_REST: u64 = 5_000_000_000
+/// How long after a call has found its path. The peer may still choose a better one.
+priv const LEASE_CHOICE: u64 = 2_000_000_000
+/// How long to leave a server alone that didn't answer or had no room, and one that doesn't want us
+/// (RFC 8656 §7.4)
+priv const RETRY_SOON: u64 = 60_000_000_000
+priv const RETRY_LATE: u64 = 600_000_000_000
+/// The same after a stream broke that had worked. Calls that look for their path wait for the next.
+priv const RETRY_BROKEN: u64 = 2_000_000_000
+/// How long servers over UDP have for their answer before those on streams are asked
+priv const STREAMS_AFTER: u64 = 500_000_000
+
+/// Whose address at a TURN server this is.
+priv fn lease_at(e: Endpoint, addr: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..e.leases.len() { if e.leases[i].addr == .Some(addr) { return .Some(i) } }
+    .None
+}
+
+priv fn is_stream(x: Lease) -> bool { x.via != p2p.ice.TurnVia.Udp }
+
+/// How far an address counts behind one at a server over UDP: each datagram waits there for those before it, and TLS
+/// adds its own work.
+priv fn lease_rank(x: Lease) -> u64 {
+    match x.via {
+        .Udp => 0
+        .Tcp => 100
+        .Tls(_) => 200
+    }
+}
+
+/// Sees to an address at every server for a call that begins. For those on streams there may be time.
+priv fn lease_for(mut e: Endpoint, slot: u64, now_ns: u64) {
+    let servers = e.cfg.turn_servers.clone()
+    let streams_at = now_ns
+    for t in servers {
+        if t.via != p2p.ice.TurnVia.Udp { continue }
+        if lease_from(mut e, slot, t, now_ns) is .Some(i) && !e.leases[i].failed { streams_at = std.num.max(streams_at, e.leases[i].since + STREAMS_AFTER) }
+    }
+    // One that is in use says that UDP was no good lately.
+    if e.leases.any({ x => is_stream(x) && x.addr is .Some(_) }) { streams_at = now_ns }
+    e.links[slot].call[0].streams_at = streams_at
+    if streams_at == now_ns { lease_streams(mut e, slot, now_ns) }
+}
+
+/// Whether a call looks for a path, for the first time or again.
+priv fn is_looking(e: Endpoint, slot: u64) -> bool { e.links[slot].stage != Stage.Open || is_restarting(e, slot) }
+
+/// Whether one of a call's ICE sessions uses this socket of ours.
+priv fn is_on(e: Endpoint, slot: u64, socket: std.sys.SocketAddr) -> bool {
+    !e.links[slot].call.is_empty() && e.links[slot].call[0].talks.any({ t => t.sockets.contains(socket) })
+}
+
+/// The ICE session that looks, which is the last one
+priv fn seeker(e: Endpoint, slot: u64) -> u64 { e.links[slot].call[0].talks.len() - 1 }
+
+/// The same for servers on streams, unless the call has its path or a server has answered over UDP.
+priv fn lease_streams(mut e: Endpoint, slot: u64, now_ns: u64) {
+    e.links[slot].call[0].streams_at = NEVER
+    if e.links[slot].stage != Stage.Checking && !is_restarting(e, slot) { return }
+    // Over UDP an address proves nothing during a restart: the server may be what has died.
+    if !is_restarting(e, slot) { for x in e.leases { if !is_stream(x) && x.addr is .Some(_) && is_on(e, slot, x.socket) { return } } }
+    let servers = e.cfg.turn_servers.clone()
+    for t in servers { if t.via != p2p.ice.TurnVia.Udp { let _ = lease_from(mut e, slot, t, now_ns) } }
+}
+
+/// The lease at this server that a call can use, a new one if there is none.
+priv fn lease_from(mut e: Endpoint, slot: u64, t: p2p.ice.TurnServer, now_ns: u64) -> Option<u64> {
+    let socket = e.links[slot].call[0].talks[seeker(e, slot)].sockets.find({ s => s.is_v4() == t.addr.is_v4() })?
+    for i in 0..e.leases.len() {
+        if e.leases[i].server != t.addr || e.leases[i].via != t.via || e.leases[i].socket != socket { continue }
+        if e.leases[i].addr is .Some(addr) {
+            let (outside, behind) = (e.leases[i].outside, lease_rank(e.leases[i]))
+            e.links[slot].call[0].talks[seeker(e, slot)].ice.add_relay(addr, socket, outside, now_ns, behind)
+            // One that has forgotten us says so now and not when the address runs out.
+            if is_restarting(e, slot) { e.leases[i].relay.renew(now_ns) }
+        }
+        return .Some(i)
+    }
+    let fresh = lease_new(mut e, t, socket, now_ns)
+    e.leases.push(fresh)
+    .Some(e.leases.len() - 1)
+}
+
+priv fn lease_new(mut e: Endpoint, t: p2p.ice.TurnServer, socket: std.sys.SocketAddr, now_ns: u64) -> Lease {
+    let relay = p2p.ice.Relay.new(t, e.rng.next_seed(), now_ns)
+    let line = line_new(mut e, t)
+    Lease { server: t.addr, via: t.via.clone(), socket, line, since: now_ns, relay, addr: .None, outside: .None, failed: false, look_at: now_ns + LEASE_LOOK }
+}
+
+/// Asks again at the same server if a call still needs it. False if none does.
+priv fn lease_renew(mut e: Endpoint, i: u64, now_ns: u64) -> bool {
+    if !is_needed(e, i) { return false }
+    let (server, socket) = (e.leases[i].server, e.leases[i].socket)
+    let via = e.leases[i].via.clone()
+    let .Some(t) = e.cfg.turn_servers.find({ t => t.addr == server && t.via == via }) else { return false }
+    line_end(mut e, i)
+    e.leases[i] = lease_new(mut e, t, socket, now_ns)
+    true
+}
+
+priv fn lease_drop(mut e: Endpoint, i: u64) {
+    line_end(mut e, i)
+    let _ = try e.leases.swap_remove(i)
+}
+
+/// Whether a call looks for its path or has it over this address. One that has gone another way needs it no more.
+priv fn is_needed(e: Endpoint, i: u64) -> bool {
+    for slot in 0..e.links.len_linear() {
+        if !is_on(e, slot, e.leases[i].socket) { continue }
+        if is_looking(e, slot) || e.leases[i].addr == .Some(e.links[slot].path.local) { return true }
+    }
+    false
+}
+
+/// Has us look `after` some time whether anybody still needs the addresses.
+priv fn lease_soon(mut e: Endpoint, after: u64) {
+    let at = e.clock_ns + after
+    for x in mut e.leases { if !x.failed { x.look_at = std.num.min(x.look_at, at) } }
+}
+
+/// The next datagram for a server. Gives back what isn't needed first.
+priv fn lease_transmit(mut e: Endpoint, mut out: std.bytes.Bytes) -> Option<Path> {
+    for i in 0..e.leases.len() {
+        // A goodbye to the peer goes before the one to the server.
+        let due = !e.leases[i].failed && e.leases[i].look_at <= e.clock_ns && !e.leases[i].relay.has_output()
+        if due { lease_look(mut e, i, e.clock_ns) }
+        if is_stream(e.leases[i]) { continue }
+        if e.leases[i].relay.transmit() is .Some(b) {
+            out.push_bytes(b)
+            return .Some(Path { local: e.leases[i].socket, remote: e.leases[i].server })
+        }
+    }
+    .None
+}
+
+priv fn lease_look(mut e: Endpoint, i: u64, now_ns: u64) {
+    e.leases[i].look_at = now_ns + LEASE_LOOK
+    if is_needed(e, i) { return }
+    if e.leases[i].addr is .Some(addr) {
+        // Those that are open have another path, which they keep.
+        for slot in 0..e.links.len_linear() { relay_gone(mut e, slot, addr, now_ns) }
+    }
+    e.leases[i].addr = .None
+    e.leases[i].relay.leave(now_ns)
+    // Then there was nothing to give back, and the stream can close at the next tick.
+    if is_stream(e.leases[i]) && e.leases[i].relay.is_over() { e.leases[i].look_at = now_ns }
+}
+
+priv fn lease_tick(mut e: Endpoint, now_ns: u64) needs { Native } {
+    for slot in 0..e.links.len_linear() { if !e.links[slot].call.is_empty() && now_ns >= e.links[slot].call[0].streams_at { lease_streams(mut e, slot, now_ns) } }
+    // From the end, as they go.
+    let i = e.leases.len()
+    while i > 0 {
+        i -= 1
+        if e.leases[i].failed {
+            // It may still be giving back an address that was of no use.
+            e.leases[i].relay.tick(now_ns)
+            lease_over(mut e, i, now_ns)
+            if now_ns >= e.leases[i].look_at && !lease_renew(mut e, i, now_ns) { lease_drop(mut e, i) }
+            continue
+        }
+        if now_ns >= e.leases[i].look_at { lease_look(mut e, i, now_ns) }
+        e.leases[i].relay.tick(now_ns)
+        lease_news(mut e, i, now_ns)
+        lease_over(mut e, i, now_ns)
+    }
+}
+
+/// Lets go of an address that has been given back. A call may have come since that wants one.
+priv fn lease_over(mut e: Endpoint, i: u64, now_ns: u64) {
+    if !e.leases[i].relay.is_over() { return }
+    line_end(mut e, i)
+    if !e.leases[i].failed && !lease_renew(mut e, i, now_ns) { lease_drop(mut e, i) }
+}
+
+/// Takes what came from a TURN server. False if it is something else, like the answer to a question for STUN.
+priv fn from_server(mut e: Endpoint, b: [u8], path: Path, now_ns: u64) -> bool needs { Native } {
+    let .Some(i) = lease_with(e, path) else { return false }
+    if !e.leases[i].relay.receive(b, now_ns) { return false }
+    lease_news(mut e, i, now_ns)
+    lease_over(mut e, i, now_ns)
+    true
+}
+
+priv fn lease_with(e: Endpoint, path: Path) -> Option<u64> {
+    for i in 0..e.leases.len() { if e.leases[i].server == path.remote && e.leases[i].socket == path.local && !e.leases[i].failed && !is_stream(e.leases[i]) { return .Some(i) } }
+    .None
+}
+
+/// Whether a datagram is WebRTC's by where it comes from. [[is_ours]] can't tell: what a TURN server passes on may
+/// begin like QUIC. A program whose socket serves both has to ask this too.
+pub fn Endpoint.is_from_relay(e: Endpoint, path: Path) -> bool { lease_with(e, path) is .Some(_) }
+
+priv fn lease_news(mut e: Endpoint, i: u64, now_ns: u64) needs { Native } {
+    while e.leases[i].relay.poll() is .Some(event) {
+        match event {
+            .Ready { addr, outside: seen } => {
+                let (socket, behind) = (e.leases[i].socket, lease_rank(e.leases[i]))
+                // Where the server sees the end of a stream is no place for datagrams.
+                let outside: Option<std.sys.SocketAddr> = if is_stream(e.leases[i]) { .None } else { seen }
+                e.leases[i].addr = .Some(addr)
+                e.leases[i].outside = outside
+                for conn in callers(e, socket) {
+                    let .Some(slot) = e.slots.lookup(conn) else { continue }
+                    if !is_looking(e, slot) { continue }
+                    e.links[slot].call[0].talks[seeker(e, slot)].ice.add_relay(addr, socket, outside, now_ns, behind)
+                    call_news(mut e, slot, now_ns)
+                }
+            }
+            .Data { from, bytes } => if e.leases[i].addr is .Some(addr) { on_relayed(mut e, bytes, Path { local: addr, remote: from }, now_ns) }
+            .Failed(why) => {
+                e.leases[i].failed = true
+                e.leases[i].look_at = now_ns + (match why {
+                    .Broken | .Expired if e.leases[i].addr is .Some(_) => RETRY_BROKEN
+                    .NoAnswer | .Expired | .Broken => RETRY_SOON
+                    .Refused(code) if code == 437 || code == 486 || code == 508 => 2 * RETRY_SOON
+                    _ => RETRY_LATE
+                })
+                let addr = e.leases[i].addr
+                e.leases[i].addr = .None
+                if addr is .Some(gone) { lease_lost(mut e, gone, e.leases[i].socket, now_ns) }
+                return
+            }
+        }
+    }
+}
+
+/// The connections that began as calls with this socket.
+priv fn callers(e: Endpoint, socket: std.sys.SocketAddr) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for slot in 0..e.links.len_linear() {
+        if is_on(e, slot, socket) { out.push(e.links[slot].id) }
+    }
+    out
+}
+
+/// No path of a call can begin at this address any more.
+priv fn relay_gone(mut e: Endpoint, slot: u64, addr: std.sys.SocketAddr, now_ns: u64) {
+    if e.links[slot].call.is_empty() { return }
+    if e.links[slot].path.local == addr { e.links[slot].call[0].cut = true }
+    for t in mut e.links[slot].call[0].talks { t.ice.drop_relay(addr, now_ns) }
+}
+
+/// The server has taken an address back, and with it every path over it.
+priv fn lease_lost(mut e: Endpoint, addr: std.sys.SocketAddr, socket: std.sys.SocketAddr, now_ns: u64) needs { Native } {
+    for conn in callers(e, socket) {
+        let .Some(slot) = e.slots.lookup(conn) else { continue }
+        relay_gone(mut e, slot, addr, now_ns)
+        call_news(mut e, slot, now_ns)
+    }
+    for _ in 0..e.out.len() { if e.out.pop_front() is .Some(d) { if d.path.local != addr { e.out.push_back(d) } } }
+}
+
+/// Takes what a peer sent to our address at a TURN server: checks and DTLS of a call, and nothing else.
+priv fn on_relayed(mut e: Endpoint, b: [u8], path: Path, now_ns: u64) needs { Native } {
+    if !is_ours(b) { return }
+    if is_stun(b[0]) {
+        if p2p.ice.stun_read(b) is .Some(m) { let _ = on_call_stun(mut e, b, m, path, now_ns) }
+        return
+    }
+    let .Some(id) = e.routes.get_cloned(address_key(path.remote)) else { return }
+    let .Some(slot) = e.slots.lookup(id) else { return }
+    if !e.links[slot].call.is_empty() { call_data(mut e, slot, b, path.remote, now_ns) }
+}
+
+/// DTLS for a connection that began as a call.
+priv fn call_data(mut e: Endpoint, slot: u64, b: [u8], from: std.sys.SocketAddr, now_ns: u64) needs { Native } {
+    // Its path has been proven, and only its own checks change that.
+    if e.links[slot].stage != Stage.Checking {
+        let conn = e.links[slot].id
+        let used = e.links[slot].path.remote == from
+        if feed(mut e, slot, b, now_ns) && used && e.slots.lookup(conn) == .Some(slot) { e.links[slot].call[0].talks[0].ice.alive(now_ns) }
+    } else if e.links[slot].call[0].early.len() < EARLY_MAX {
+        e.links[slot].call[0].early.push(b.to_vec())
+    }
+}

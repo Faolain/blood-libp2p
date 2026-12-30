@@ -1,0 +1,28 @@
+/// The beginning and the end of a node, over real sockets
+namespace p2p.swarm
+
+test "seeds differ" {
+    provide { std.sys.Random.Live } { assert random_seed()? != random_seed()? }
+}
+
+test "a node that stops says goodbye, and is done at once if nobody is there" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Clock.Live, HostSockets, NoQuic } {
+        let (a, b) = (test_node(1)?, test_node(2)?)
+        let (log_a, log_b): (Vec<str>, Vec<str>) = ([], [])
+        b.dial(a.listen(loopback()?)?)?
+        assert run_until(mut a, mut b, mut log_a, mut log_b, "connected in", "connected out")?
+        let start: u64 = std.sys.Clock.now()
+        b.stop(500 * MS)?
+        assert b.connection_count() == 0 && std.sys.Clock.now() - start < 5000 * MS
+        let refused: bool = try { b.listen(loopback()?)?; false } catch { Error.Shutdown => true, _ => ? }
+        assert refused
+        for _ in 0..2000 {
+            if a.poll(.Some(MS))? is .Some(e) { note(mut log_a, e) }
+            if log_a.contains("disconnected Reason.Remote") { break }
+        }
+        assert log_a.contains("disconnected Reason.Remote")
+        start = std.sys.Clock.now()
+        a.stop(60_000 * MS)?
+        assert std.sys.Clock.now() - start < 5000 * MS
+    }
+}

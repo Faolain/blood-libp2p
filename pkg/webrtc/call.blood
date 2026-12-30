@@ -1,0 +1,477 @@
+/// Calls: WebRTC between two peers of which neither may be reachable (specs/webrtc/webrtc.md). They know each
+/// other over a relay, where a stream of [[SIGNALING_PROTOCOL]] carries descriptions and candidates, and
+/// `p2p.ice` finds the direct path. From then on it is a connection like the others.
+///
+/// The one who opened the stream uses [[Endpoint.call]], the other [[Endpoint.answer]]. Then both move bytes
+/// between the stream and [[Endpoint.signal]] and [[Endpoint.signals]] until `Connected` or `Closed`.
+///
+/// The relayed connection must have proven the peer: what it says there about its certificate is believed,
+/// and there is no Noise handshake afterwards.
+namespace p2p.webrtc
+
+/// Candidates to look at in one call, those of no use included.
+priv const WORDS_MAX: u64 = 64
+/// Addresses of a peer that DTLS is taken from before it has chosen one
+priv const CLAIMS_MAX: u64 = 16
+/// Datagrams to keep until the path is known: a browser's first flight takes two.
+priv const EARLY_MAX: u64 = 4
+/// Calls of one peer to us that may be on their way at once
+priv const PER_PEER: u64 = 2
+
+/// All calls together may send this many checks a second, after a burst of a second's worth, and to one host
+/// this many. An answer gives its check back, so only checks into the void add up.
+priv const ALL_COST: u64 = 1_000_000_000 / 200
+priv const ALL_BURST: u64 = 200 * ALL_COST
+priv const HOST_COST: u64 = 1_000_000_000 / 5
+priv const HOST_BURST: u64 = 64 * HOST_COST
+priv const HOSTS_MAX: u64 = 1024
+/// How long an answer to [[Endpoint]]'s question for a sign of life may take.
+priv const ANSWER_TIME: u64 = 2_000_000_000
+/// How long an answer to a check is recognised, at least.
+priv const ASK_LIFE: u64 = 10_000_000_000
+
+/// What a connection has besides if it began over a relay.
+priv struct Call {
+    /// The ICE session in use, and during a restart the one that is to take its place: see `restart.blood`
+    talks: Vec<Talk>
+    peer: p2p.peer.PeerId
+    /// We are the DTLS client. Known once both descriptions are.
+    client: bool
+    /// The section's name in both descriptions, and whether it is in a bundle
+    mid: str
+    bundled: bool
+    /// What our descriptions have as their number, and how many there were (RFC 3264 §8)
+    number: u64
+    versions: u64
+    /// DTLS that came before we knew of the path
+    early: Vec<Vec<u8>>
+    /// When to ask TURN servers on streams too
+    streams_at: u64
+    /// The path in use is gone for good, so nothing is sent until there is another.
+    cut: bool
+    /// Until when the restarts that the peer has begun are paid for
+    paid: u64
+    /// When the peer had last spoken, when we told of the silence since then
+    told: u64
+}
+
+/// One ICE session of a call, and what is said about it on a signaling stream.
+priv struct Talk {
+    ice: p2p.ice.Agent
+    /// Our own sockets that it may use
+    sockets: Vec<std.sys.SocketAddr>
+    /// We make the offer.
+    offered: bool
+    /// Our description has gone, and the peer's has come.
+    told: bool
+    heard: bool
+    /// Our candidates that wait for our description to go first
+    held: Vec<p2p.ice.Candidate>
+    /// For the signaling stream
+    tx: std.bytes.Bytes
+    words: u64
+    /// When a restart has taken too long
+    until: u64
+}
+
+priv fn talk_new(move ice: p2p.ice.Agent, here: [p2p.ice.Base], offered: bool, until: u64) -> Talk {
+    Talk { ice, sockets: [x.socket for x in here], offered, told: false, heard: false, held: [], tx: std.bytes.Bytes.new(), words: 0, until }
+}
+
+/// A check on its way: whose, and whether it has been paid for
+@derive(Copy)
+priv struct Ask { conn: u64, paid: bool }
+
+/// What all calls share.
+priv struct Calls {
+    /// Our name for a call, with which the peer's checks begin, to connection
+    names: std.SecureMap<Vec<u8>, u64>
+    /// Numbers of checks on their way to connection: those since `asked_at`, and those before
+    asked: std.SecureMap<Vec<u8>, Ask>
+    asked_before: std.SecureMap<Vec<u8>, Ask>
+    asked_at: u64
+    /// Until when checks sent so far are paid for, in all and by host
+    paid: u64
+    paid_by: std.SecureMap<Vec<u8>, u64>
+}
+
+priv fn calls_new(sip: std.crypto.SipKey) -> Calls {
+    Calls {
+        names: std.SecureMap.with_key(sip), asked: std.SecureMap.with_key(sip), asked_before: std.SecureMap.with_key(sip)
+        asked_at: 0, paid: 0, paid_by: std.SecureMap.with_key(sip)
+    }
+}
+
+// ---- for the application ----
+
+/// Calls `peer`, to whom a signaling stream is open over a relay, and answers the connection's ID. `here`
+/// are our sockets and their addresses, best first; the peer is told all of them. Fails with `Calling` if a
+/// call with this peer is under way, whoever made it.
+pub fn Endpoint.call(mut e: Endpoint, peer: p2p.peer.PeerId, here: [p2p.ice.Base], now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    if calling(e, peer) is .Some(_) { fail .Calling }
+    let slot = call_begin(mut e, peer, here, true, now_ns)?
+    describe(mut e, slot, 0, .Either)
+    let conn = e.links[slot].id
+    call_news(mut e, slot, now_ns)
+    conn
+}
+
+/// Takes a call: `peer` has opened a signaling stream to us over a relay. If it fails, reset the stream.
+///
+/// If we are calling that peer at the same time, only the call of the one with the greater ID goes on: this
+/// fails with `Calling`, or closes ours as `Busy`. The peer comes to the same end when our offer reaches it.
+pub fn Endpoint.answer(mut e: Endpoint, peer: p2p.peer.PeerId, here: [p2p.ice.Base], now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let all: u64 = 0
+    let theirs: u64 = 0
+    for i in 0..e.links.len_linear() {
+        if e.links[i].call.is_empty() || e.links[i].dialed || e.links[i].stage == Stage.Open { continue }
+        all += 1
+        if e.links[i].call[0].peer == peer { theirs += 1 }
+    }
+    // Relays let strangers in, so calls get only a part of the places for unfinished handshakes.
+    if theirs >= PER_PEER || all >= std.num.max(e.cfg.max_pending / 4, 1) || e.inbound >= e.cfg.max_inbound { fail .TooManyCalls }
+    if calling(e, peer) is .Some(ours) {
+        if e.links[ours].dialed {
+            if std.bytes.cmp(e.key.peer_id().to_bytes(), peer.to_bytes()) == std.Ordering.Greater { fail .Calling }
+            fell(mut e, ours, .Busy)
+        }
+    }
+    let slot = call_begin(mut e, peer, here, false, now_ns)?
+    let conn = e.links[slot].id
+    call_news(mut e, slot, now_ns)
+    conn
+}
+
+/// Takes what came over the signaling stream, all of it but the start of a message that isn't whole. What
+/// comes once the connection is up is ignored, unless there is a restart.
+pub fn Endpoint.signal(mut e: Endpoint, conn: u64, mut rx: std.bytes.Bytes, now: u64) needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = slot_of(e, conn)?
+    if e.links[slot].call.is_empty() { fail .NoConnection }
+    while talking(e, slot) is .Some(t) {
+        let taken = try p2p.multi.take_frame(mut rx, SIGNAL_MAX)
+        let good = match move taken {
+            .Ok(.None) => return
+            .Ok(.Some(b)) => on_word(mut e, slot, t, b, now_ns)
+            .Err(_) => false
+        }
+        if !good {
+            if t == 0 { return fell(mut e, slot, .Signaling) }
+            restart_failed(mut e, slot)
+            break
+        }
+        call_news(mut e, slot, now_ns)
+        if e.slots.lookup(conn) != .Some(slot) { return }
+    }
+    rx.clear()
+}
+
+/// Which ICE session the signaling stream is about: that of the call until it is up, and then that of a restart.
+priv fn talking(e: Endpoint, slot: u64) -> Option<u64> {
+    if e.links[slot].stage != Stage.Open { return .Some(0) }
+    if is_restarting(e, slot) { .Some(1) } else { .None }
+}
+
+/// Appends what is to be sent over the signaling stream. After `Connected` or `Closed`, or the end of a restart, there
+/// is no more.
+pub fn Endpoint.signals(mut e: Endpoint, conn: u64, mut tx: std.bytes.Bytes) {
+    let .Some(slot) = e.slots.lookup(conn) else { return }
+    if e.links[slot].call.is_empty() { return }
+    for t in mut e.links[slot].call[0].talks {
+        tx.push_bytes(t.tx)
+        t.tx.clear()
+    }
+}
+
+/// The peer has ended the signaling stream, or it broke. That doesn't matter once descriptions have been
+/// exchanged: then the peer may just be connected before we are.
+pub fn Endpoint.signal_ended(mut e: Endpoint, conn: u64, now: u64) needs { Native } {
+    let _ = clock(mut e, now)
+    let .Some(slot) = e.slots.lookup(conn) else { return }
+    if e.links[slot].call.is_empty() { return }
+    let .Some(t) = talking(e, slot) else { return }
+    if e.links[slot].call[0].talks[t].heard { return }
+    if t == 0 { fell(mut e, slot, .Signaling) } else { restart_failed(mut e, slot) }
+}
+
+// ---- descriptions and candidates ----
+
+priv fn call_begin(mut e: Endpoint, peer: p2p.peer.PeerId, here: [p2p.ice.Base], caller: bool, now_ns: u64) -> u64 needs { Native } fails { Error } {
+    if here.is_empty() { fail .NoAddress }
+    let session = session_bare(e.cfg, e.rng.next_seed())?
+    let ice = p2p.ice.Agent.new(p2p.ice.Config {
+        controlling: caller, private_addrs: e.cfg.private_addrs, keepalive_ns: e.cfg.keepalive_ns, consent_ns: e.cfg.idle_timeout_ns
+    }, here, e.cfg.stun_servers, e.rng.next_seed(), now_ns)
+    let .Some(ptr) = Native.conn_new(e.ctx) else { fail .Native }
+    let nowhere = if here[0].socket.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let slot = link_add(mut e, ptr, Path { local: here[0].socket, remote: nowhere }, caller, move session, now_ns)
+    e.calls.names.insert(ice.ufrag(), e.links[slot].id)
+    let number = e.rng.next_u64() >> 1
+    e.links[slot].call.push(Call {
+        talks: [talk_new(move ice, here, caller, NEVER)], peer: peer.clone(), client: false, mid: "0", bundled: true, number, versions: 1, early: [], streams_at: NEVER, cut: false, paid: 0, told: NEVER
+    })
+    lease_for(mut e, slot, now_ns)
+    slot
+}
+
+/// Queues a message for the signaling stream.
+priv fn say(mut e: Endpoint, slot: u64, t: u64, kind: u64, text: str) {
+    let conn = e.links[slot].id
+    if e.links[slot].call[0].talks[t].tx.is_empty() { e.events.push_back(.Signal { conn }) }
+    e.links[slot].call[0].talks[t].tx.push_bytes(word_frame(kind, text))
+}
+
+/// Sends our offer or answer, and the candidates that waited for it.
+priv fn describe(mut e: Endpoint, slot: u64, t: u64, setup: Setup) {
+    let (mid, bundled) = (e.links[slot].call[0].mid.clone(), e.links[slot].call[0].bundled)
+    let ice = e.links[slot].call[0].talks[t].ice
+    // An answer gives credit only to a caller that gives it too.
+    let credit: Option<u64> = if e.cfg.credit != 0 && (e.links[slot].call[0].talks[t].offered || e.links[slot].session.allowance is .Some(_)) { .Some(e.links[slot].session.credit) } else { .None }
+    let d = Description { ufrag: std.text.from_utf8_lossy(ice.ufrag()), pwd: std.text.from_utf8_lossy(ice.pwd()), certs: [e.hash], setup, mid, bundled, credit }
+    e.links[slot].call[0].versions += 1
+    let text = sdp_write(d, e.links[slot].call[0].number, e.links[slot].call[0].versions)
+    say(mut e, slot, t, if e.links[slot].call[0].talks[t].offered { WORD_OFFER } else { WORD_ANSWER }, text)
+    e.links[slot].call[0].talks[t].told = true
+    let held = std.mem.take(mut e.links[slot].call[0].talks[t].held)
+    for c in held { say_candidate(mut e, slot, t, c) }
+}
+
+priv fn say_candidate(mut e: Endpoint, slot: u64, t: u64, c: p2p.ice.Candidate) {
+    let mid = e.links[slot].call[0].mid.clone()
+    say(mut e, slot, t, WORD_CANDIDATE, candidate_json(c, mid))
+}
+
+/// Handles one message. False if it makes the call impossible.
+priv fn on_word(mut e: Endpoint, slot: u64, t: u64, b: [u8], now_ns: u64) -> bool needs { Native } {
+    let .Ok(f) = (try frame_read(b)) else { return false }
+    let body = b[f.from..f.to]
+    // Some encoders leave a zero out, which is an offer.
+    match f.flag ?? WORD_OFFER {
+        WORD_CANDIDATE => {
+            if candidate_read(body) is .Some(c) { take_candidate(mut e, slot, t, c, now_ns) } else { e.links[slot].call[0].talks[t].words += 1 }
+            true
+        }
+        WORD_OFFER => !e.links[slot].call[0].talks[t].offered && on_description(mut e, slot, t, body, now_ns)
+        WORD_ANSWER => e.links[slot].call[0].talks[t].offered && on_description(mut e, slot, t, body, now_ns)
+        _ => true
+    }
+}
+
+priv fn take_candidate(mut e: Endpoint, slot: u64, t: u64, c: p2p.ice.Candidate, now_ns: u64) {
+    if e.links[slot].call[0].talks[t].words >= WORDS_MAX { return }
+    e.links[slot].call[0].talks[t].words += 1
+    let _ = e.links[slot].call[0].talks[t].ice.add_remote(c, now_ns)
+}
+
+priv fn on_description(mut e: Endpoint, slot: u64, t: u64, b: [u8], now_ns: u64) -> bool needs { Native } {
+    if e.links[slot].call[0].talks[t].heard { return false }
+    let .Some(d) = sdp_read(std.text.from_utf8_lossy(b)) else { return false }
+    let offered = e.links[slot].call[0].talks[t].offered
+    if offered && d.setup == Setup.Either { return false }
+    if t > 0 && !is_same_call(e, slot, t, d) { return false }
+    if !e.links[slot].call[0].talks[t].ice.set_remote(std.bytes.of_str(d.ufrag), std.bytes.of_str(d.pwd), d.lite, now_ns) { return false }
+    e.links[slot].call[0].talks[t].heard = true
+    if t == 0 {
+        // The one who answers chooses, and we would rather begin (RFC 8842 §5.3).
+        let client = d.setup != Setup.Client
+        e.links[slot].certs = d.certs
+        session_credit(mut e.links[slot].session, d.credit)
+        e.links[slot].call[0].client = client
+        Native.conn_role(e.links[slot].ptr, if client { 1 } else { 0 })
+    }
+    if !offered {
+        e.links[slot].call[0].mid = d.mid
+        e.links[slot].call[0].bundled = d.bundled
+        describe(mut e, slot, t, if e.links[slot].call[0].client { .Client } else { .Server })
+    }
+    for line in d.candidates {
+        if p2p.ice.Candidate.parse(line) is .Some(c) { take_candidate(mut e, slot, t, c, now_ns) } else { e.links[slot].call[0].talks[t].words += 1 }
+    }
+    true
+}
+
+// ---- the path ----
+
+/// After anything that touched a call: sends checks and passes on what the agents have to tell. The connection
+/// may be gone after it.
+priv fn call_news(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
+    let conn = e.links[slot].id
+    let t: u64 = 0
+    while t < e.links[slot].call[0].talks.len() {
+        talk_checks(mut e, slot, t, now_ns)
+        while e.links[slot].call[0].talks[t].ice.poll() is .Some(event) {
+            match event {
+                .Candidate(c) => {
+                    let talk = e.links[slot].call[0].talks[t]
+                    if !talk.told { e.links[slot].call[0].talks[t].held.push(c) } else if talking(e, slot) == .Some(t) { say_candidate(mut e, slot, t, c) }
+                }
+                .Heard(remote) => claim(mut e, slot, remote)
+                .Selected(r) => {
+                    if lease_at(e, r.socket) is .Some(i) { e.leases[i].relay.bind(r.remote, now_ns) }
+                    let path = Path { local: r.socket, remote: r.remote }
+                    // The old session goes, and the new one is the first from now on.
+                    if t > 0 { return if take_over(mut e, slot, path, now_ns) { call_news(mut e, slot, now_ns) } }
+                    // The agent leaves a path only once it is dead.
+                    settle_on(mut e, slot, path, e.links[slot].stage == Stage.Open, now_ns)
+                    if e.slots.lookup(conn) != .Some(slot) { return }
+                }
+                .Quiet => if t == 0 { quiet(mut e, slot) }
+                .Lost => {
+                    if t > 0 {
+                        restart_failed(mut e, slot)
+                        return
+                    }
+                    if !e.cfg.restarts || e.links[slot].stage != Stage.Open { return fell(mut e, slot, .Timeout) }
+                    e.links[slot].call[0].cut = true
+                    quiet(mut e, slot)
+                }
+            }
+        }
+        t += 1
+    }
+}
+
+/// Sends the checks of one ICE session.
+priv fn talk_checks(mut e: Endpoint, slot: u64, t: u64, now_ns: u64) {
+    let conn = e.links[slot].id
+    while e.links[slot].call[0].talks[t].ice.transmit() is .Some(p) {
+        let path = Path { local: p.route.socket, remote: p.route.remote }
+        match p.purpose {
+            .Answer => {
+                reply(mut e, path, p.bytes)
+                continue
+            }
+            // The peer has answered there lately, so there is no bystander to spare. And many calls whose paths have died
+            // must not use up what those of the others need.
+            .Keep(id) => remember(mut e, id, conn, false, now_ns)
+            // One that isn't sent counts as lost. Questions count too, as a peer that starts call after call could
+            // otherwise make us flood a STUN server.
+            .Check(id) | .Question(id) => {
+                if !afford(mut e, path.remote, now_ns) { continue }
+                remember(mut e, id, conn, true, now_ns)
+            }
+        }
+        e.out.push_back(Datagram { path, bytes: p.bytes })
+    }
+}
+
+/// The peer has checked us from here, so its DTLS may follow, which must not be taken for a stranger's. But the
+/// check may be forged: if the owner of the address is about to come in itself, that goes first, and `on_stun`
+/// takes the claim back when it comes later.
+priv fn claim(mut e: Endpoint, slot: u64, remote: std.sys.SocketAddr) {
+    if is_coming(e, remote) { return }
+    if e.routes.contains(address_key(remote)) { return }
+    if e.links[slot].others.len() >= CLAIMS_MAX {
+        // A peer that moves about for long names one after the other.
+        let here = e.links[slot].path.remote
+        let .Some(oldest) = e.links[slot].others.find({ a => a != here }) else { return }
+        if e.links[slot].stage != Stage.Open { return }
+        release_claim(mut e, slot, oldest)
+    }
+    e.links[slot].others.push(remote)
+    e.routes.insert(address_key(remote), e.links[slot].id)
+}
+
+/// Both sides use this path from now on. DTLS begins, if it hasn't. `dead`: nothing gets through on the last one.
+priv fn settle_on(mut e: Endpoint, slot: u64, path: Path, dead: bool, now_ns: u64) needs { Native } {
+    let conn = e.links[slot].id
+    let at = slot
+    if holder(e, path.remote) is .Some(old) {
+        if old != slot {
+            // The old connection may be dead without knowing it, if it hasn't answered our last question.
+            let stale = now_ns >= e.links[old].spoke + e.cfg.idle_timeout_ns / 4 + ANSWER_TIME
+            if !stale { return fell(mut e, slot, .Busy) }
+            fell(mut e, old, .Timeout)
+            let .Some(moved) = e.slots.lookup(conn) else { return }
+            at = moved
+        }
+    }
+    e.routes.insert(address_key(path.remote), conn)
+    if !e.links[at].others.contains(path.remote) { e.links[at].others.push(path.remote) }
+    e.links[at].path = path
+    e.links[at].call[0].cut = false
+    if e.links[at].stage == Stage.Open {
+        e.links[at].session.sctp.moved(dead, now_ns)
+        advance(mut e, at, now_ns)
+    }
+    if e.links[at].stage != Stage.Checking { return }
+    e.links[at].stage = .Shaking
+    e.links[at].heard = now_ns
+    let early = std.mem.take(mut e.links[at].call[0].early)
+    let _ = feed(mut e, at, b"", now_ns)
+    for b in early {
+        let .Some(still) = e.slots.lookup(conn) else { return }
+        let _ = feed(mut e, still, b, now_ns)
+    }
+}
+
+/// Whether a call with `peer` is under way, and if so its slot.
+priv fn calling(e: Endpoint, peer: p2p.peer.PeerId) -> Option<u64> {
+    for i in 0..e.links.len_linear() {
+        if !e.links[i].call.is_empty() && e.links[i].stage != Stage.Open && e.links[i].call[0].peer == peer { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes STUN that belongs to a call. False if none knows it.
+priv fn on_call_stun(mut e: Endpoint, b: [u8], m: p2p.ice.Stun, path: Path, now_ns: u64) -> bool needs { Native } {
+    let asked = m.kind == p2p.ice.STUN_SUCCESS || m.kind == p2p.ice.STUN_FAILURE
+    let conn: Option<u64> = if asked { recall(mut e, p2p.ice.stun_id(b), path.remote) } else {
+        let user = b[m.user_from..m.user_to]
+        let colon: u64 = 0
+        while colon < user.len() && user[colon] != ':' { colon += 1 }
+        e.calls.names.get_cloned(user[..colon].to_vec())
+    }
+    let .Some(id) = conn else { return false }
+    let .Some(slot) = e.slots.lookup(id) else { return true }
+    // Each takes only what is signed with its own passwords.
+    for t in mut e.links[slot].call[0].talks { t.ice.receive(b, path.local, path.remote, now_ns) }
+    call_news(mut e, slot, now_ns)
+    true
+}
+
+// ---- checks on their way, and their price ----
+
+priv fn remember(mut e: Endpoint, id: [u8; 12], conn: u64, paid: bool, now_ns: u64) {
+    if now_ns >= e.calls.asked_at + ASK_LIFE {
+        e.calls.asked_at = now_ns
+        std.mem.swap(mut e.calls.asked, mut e.calls.asked_before)
+        e.calls.asked.clear()
+    }
+    e.calls.asked.insert(id.to_vec(), Ask { conn, paid })
+}
+
+/// Whose check this answers. It is paid back, as this host is no bystander.
+priv fn recall(mut e: Endpoint, id: [u8; 12], from: std.sys.SocketAddr) -> Option<u64> {
+    let key = id.to_vec()
+    let ask = e.calls.asked.remove(key) ?? e.calls.asked_before.remove(key)?
+    if !ask.paid { return .Some(ask.conn) }
+    e.calls.paid = std.u64.saturating_sub(e.calls.paid, ALL_COST)
+    let host = host_key(from)
+    if e.calls.paid_by.get_cloned(host) is .Some(until) { e.calls.paid_by.insert(host, std.u64.saturating_sub(until, HOST_COST)) }
+    .Some(ask.conn)
+}
+
+priv fn host_key(a: std.sys.SocketAddr) -> Vec<u8> {
+    let host = host_of(a)
+    let out: Vec<u8> = [if host.v6 { 6 } else { 4 }]
+    out.push_u64_be(host.net)
+    out
+}
+
+/// Whether one more check may go to this address.
+priv fn afford(mut e: Endpoint, to: std.sys.SocketAddr, now_ns: u64) -> bool {
+    let host = host_key(to)
+    if e.calls.paid_by.len() >= HOSTS_MAX && !e.calls.paid_by.contains(host) {
+        e.calls.paid_by.retain { _, until => until > now_ns }
+        if e.calls.paid_by.len() >= HOSTS_MAX { return false }
+    }
+    let all = std.num.max(e.calls.paid, now_ns)
+    let one = std.num.max(e.calls.paid_by.get_cloned(host) ?? 0, now_ns)
+    if all >= now_ns + ALL_BURST || one >= now_ns + HOST_BURST { return false }
+    e.calls.paid = all + ALL_COST
+    e.calls.paid_by.insert(host, one + HOST_COST)
+    true
+}

@@ -1,0 +1,11 @@
+/// `p2p.sctp`: SCTP over DTLS (RFC 8261) with WebRTC data channels (RFC 8831, RFC 8832), as a sans-I/O
+/// state machine. Only what libp2p's WebRTC Direct needs: reliable, ordered channels.
+///
+/// A port, with changes, of the `sctp` package of https://github.com/CapacityLove/blood-rtc, which is
+/// under the MIT licence in `LICENSE-THIRD-PARTY`. README.md lists what differs.
+Package {
+    name: "p2p.sctp"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Clock]
+}

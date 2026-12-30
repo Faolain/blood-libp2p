@@ -1,0 +1,1110 @@
+/// The WebRTC engine behind one UDP socket, or several. It listens and dials on the same port, and owns no
+/// socket. The one clock it reads is OpenSSL's, for repeating DTLS flights.
+///
+/// The loop, after anything that touched the endpoint: [[Endpoint.poll]] until `.None`, then
+/// [[Endpoint.transmit]] until `.None`, then sleep until [[Endpoint.deadline]] or the next datagram.
+///
+/// Strangers get two answers without anything being kept about them: to a signed STUN request, whose
+/// names say how to sign the answer, and to a first DTLS hello, a cookie. A connection begins when the
+/// cookie comes back, which proves the address. For DTLS 1.3 a check of our own does that, which goes out
+/// with the first answer: see `hello.blood`.
+///
+/// `call.blood` has the connections that begin over a relay, without `/webrtc-direct`.
+namespace p2p.webrtc
+
+/// Answers to strangers waiting to be sent.
+priv const MAX_REPLIES: u64 = 256
+/// Strangers' addresses to remember with the names they used.
+priv const MAX_RECENT: u64 = 256
+/// Other addresses a peer's checks came from.
+priv const MAX_OTHERS: u64 = 4
+/// The second check follows the first after this long, the usual time between checks (RFC 8445 §14.2).
+/// go-libp2p takes the first for a part of the connection that this socket has just closed.
+priv const CHECK_SECOND: u64 = 50_000_000
+/// The third comes this long after the second, and each later one after half as long again.
+priv const CHECK_THIRD: u64 = 100_000_000
+/// Checks whose answer still counts.
+priv const MAX_CHECKS: u64 = 8
+/// How long cookies are made with one secret. They are good for as long again.
+priv const SECRET_LIFE: u64 = 60_000_000_000
+/// How long a stranger that has checked us may take to begin.
+priv const CALLER_LIFE: u64 = 5_000_000_000
+/// Strangers' addresses that are proven and have yet to say hello in DTLS 1.3, and how long that counts.
+priv const MAX_PROVEN: u64 = 256
+priv const PROVEN_LIFE: u64 = 15_000_000_000
+/// How often to ask whether a client is where its data seems to come from.
+priv const TRIAL_PAUSE: u64 = 500_000_000
+/// How long a connection that has ended can be read, once that has been told.
+priv const PARTED_LIFE: u64 = 1_000_000_000
+/// How many of these there are at most, since each may hold a window of data.
+priv const MAX_PARTED: u64 = 64
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// Looking for a path with STUN.
+    Checking
+    /// DTLS shakes hands.
+    Shaking
+    /// SCTP and Noise do.
+    Proving
+    Open
+}
+
+/// One live connection. Its native handle is freed exactly once, by [[link_free]].
+priv linear struct Link {
+    id: u64
+    ptr: std.ffi.MutPtr<u8>
+    path: Path
+    dialed: bool
+    stage: Stage
+    session: Session
+    /// Whom, and which certificates, a dial expects.
+    expect: Option<p2p.peer.PeerId>
+    certs: Vec<[u8; 32]>
+    /// A dial's names and passwords.
+    names: Option<Credentials>
+    /// The USERNAME of an inbound client's checks, once seen.
+    user: Vec<u8>
+    /// The random number of an inbound client's hello, to tell a late copy from a new client.
+    hello: Vec<u8>
+    /// The number of the message that brought it.
+    hello_no: u16
+    /// Checks under way: their IDs, how many, and when the next goes.
+    checks: Vec<[u8; 12]>
+    checked: u64
+    check_at: u64
+    /// Addresses besides `path.remote` that lead here. They are only claims, since the source of a datagram
+    /// is easily forged, and give way to whoever proves to be there.
+    others: Vec<std.sys.SocketAddr>
+    /// Where a client may have moved to, until it proves that.
+    trial: Option<Trial>
+    started: u64
+    /// The last sign of any kind, and the last over DTLS. Checks may be answered by a socket that has
+    /// forgotten the connection, so only the second keeps an open one alive.
+    heard: u64
+    spoke: u64
+    /// When SCTP was last asked for a sign of life.
+    probed: u64
+    dtls_at: u64
+    /// The deadline of `session`, since finding it takes a look at every stream
+    session_at: u64
+    /// What a connection that began over a relay needs besides: empty or one
+    call: Vec<Call>
+}
+
+/// Data came from another address than before, so we asked there for a number.
+@derive(Copy)
+priv struct Trial { path: Path, number: u64, at: u64 }
+
+/// A connection that has ended, for what it had received and nobody has read. `until` begins once the
+/// application knows.
+priv struct Parted { id: u64, path: Path, reason: Reason, session: Session, until: u64 }
+
+priv struct Datagram { path: Path, bytes: Vec<u8> }
+
+/// A stranger's address, the USERNAME it used, and when.
+priv struct Caller { addr: Vec<u8>, user: Vec<u8>, at: u64 }
+
+/// A stranger's address from which a check of ours was answered.
+priv struct Proven { addr: Vec<u8>, host: Host, at: u64 }
+
+pub linear struct Endpoint {
+    priv ctx: std.ffi.MutPtr<u8>
+    /// Whether the OpenSSL at hand has DTLS 1.3.
+    priv dtls13: bool
+    priv cfg: Config
+    priv key: p2p.peer.Keypair
+    /// The hash of our certificate.
+    priv hash: [u8; 32]
+    priv rng: p2p.multi.Prng
+    /// The latest time heard: it never runs backwards in here.
+    priv clock_ns: u64
+    priv next_id: u64
+    /// Inbound handshakes under way, and all inbound connections.
+    priv half_open: u64
+    priv inbound: u64
+    priv links: Vec<Link>
+    priv slots: Map<u64, u64>
+    /// Remote address to connection.
+    priv routes: std.SecureMap<Vec<u8>, u64>
+    /// USERNAME of an inbound client to connection.
+    priv users: std.SecureMap<Vec<u8>, u64>
+    priv recent: Vec<Caller>
+    /// Hellos in fragments, from clients that have returned a cookie. Each counts as an unfinished
+    /// handshake.
+    priv partials: Vec<Partial>
+    priv proven: Vec<Proven>
+    /// What cookies are made with, since when, and what they were made with before.
+    priv secret: [u8; 32]
+    priv secret_at: u64
+    priv old_secret: [u8; 32]
+    priv out: std.VecDeque<Datagram>
+    priv events: std.VecDeque<Event>
+    /// Oldest first
+    priv parted: Vec<Parted>
+    /// Where records are decrypted to.
+    priv plain: std.bytes.Bytes
+    priv calls: Calls
+    /// Addresses at TURN servers, or on their way
+    priv leases: Vec<Lease>
+    /// Streams to TURN servers to be opened and closed, and the number of the last one
+    priv line_asks: std.VecDeque<LineAsk>
+    priv last_line: u64
+}
+
+// ---- opening and closing ----
+
+/// An endpoint for the peer `key` belongs to. `seed` is 32 fresh random bytes. OpenSSL draws its own
+/// randomness from the system besides.
+pub fn Endpoint.new(key: p2p.peer.Keypair, certificate: Certificate, config: Config, seed: [u8; 32], now: u64) -> Endpoint needs { Native } fails { Error } {
+    endpoint_new(key, certificate, config, seed, now, true)?
+}
+
+/// Without `dtls13` it is as if OpenSSL had only DTLS 1.2.
+priv fn endpoint_new(key: p2p.peer.Keypair, certificate: Certificate, config: Config, seed: [u8; 32], now: u64, dtls13: bool) -> Endpoint needs { Native } fails { Error } {
+    if !config_ok(config) { fail .BadConfig }
+    let rng = p2p.multi.Prng.new(seed)
+    // Finds a window SCTP can't do before there are connections.
+    let _ = session_new(config, true, rng.next_seed())?
+    let hash_key: [u8; 16] = [0; 16]
+    rng.fill(mut hash_key)
+    let sip = std.crypto.SipKey.from_bytes(hash_key)
+    let secret = rng.next_seed()
+    defer std.mem.volatile_zero(mut secret)
+    let old_secret = rng.next_seed()
+    let .Some(ctx) = Native.ctx_new(certificate.der, certificate.key, config.max_datagram.to_u32(), (config.dtls_resend_ns / 1000).to_u32(), if dtls13 { 1 } else { 0 }) else {
+        fail .Native
+    }
+    Endpoint {
+        ctx, dtls13: Native.ctx_dtls13(ctx) == 1, cfg: config.clone(), key: key.clone(), hash: std.crypto.sha256(certificate.der), rng
+        clock_ns: std.num.min(now, CLOCK_MAX), next_id: 1, half_open: 0, inbound: 0
+        links: Vec.new_linear(), slots: Map.new(), routes: std.SecureMap.with_key(sip), users: std.SecureMap.with_key(sip)
+        recent: [], partials: [], proven: [], secret, secret_at: std.num.min(now, CLOCK_MAX), old_secret, out: std.VecDeque.new()
+        events: std.VecDeque.new(), parted: [], plain: std.bytes.Bytes.zeroed(PLAIN_MAX)
+        calls: calls_new(sip), leases: [], line_asks: std.VecDeque.new(), last_line: 0
+    }
+}
+
+/// Frees everything without a word to any peer. To part politely, [[Endpoint.close]] each connection
+/// and [[Endpoint.transmit]] first.
+pub fn Endpoint.destroy(move e: Endpoint) needs { Native } {
+    std.mem.volatile_zero(mut e.secret)
+    std.mem.volatile_zero(mut e.old_secret)
+    let Endpoint { ctx, links, .. } = move e
+    for link in move links { link_free(move link) }
+    Native.ctx_free(ctx)
+}
+
+priv fn link_free(move link: Link) needs { Native } {
+    let Link { ptr, .. } = move link
+    Native.conn_free(ptr)
+}
+
+/// Starts a connection to `path.remote` and answers its ID. A `Connected` or a `Closed` follows.
+/// `certhashes` are those of the address, as [[dial_target]] gives them. With `expect`, only that peer
+/// will do.
+pub fn Endpoint.dial(mut e: Endpoint, path: Path, certhashes: [Vec<u8>], expect: Option<p2p.peer.PeerId>, now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let certs = sha256_hashes(certhashes)
+    if certs.is_empty() { fail .NoCerthash }
+    if holder(e, path.remote) is .Some(_) { fail .AddressInUse }
+    let session = session_new(e.cfg, true, e.rng.next_seed())?
+    let .Some(ptr) = Native.conn_new(e.ctx) else { fail .Native }
+    Native.conn_role(ptr, 1)
+    let names = credentials(e.cfg.version, mut e.rng)
+    let slot = link_add(mut e, ptr, path, true, move session, now_ns)
+    e.routes.insert(address_key(path.remote), e.links[slot].id)
+    e.links[slot].expect = expect.clone()
+    e.links[slot].certs = certs
+    e.links[slot].names = .Some(names)
+    e.links[slot].check_at = now_ns
+    send_check(mut e, slot, now_ns)
+    e.links[slot].id
+}
+
+/// Ends a connection. Data still queued is lost: finish the streams first. Send what
+/// [[Endpoint.transmit]] then has.
+pub fn Endpoint.close(mut e: Endpoint, conn: u64, now: u64) needs { Native } fails { Error } {
+    let _ = clock(mut e, now)
+    if parted_at(e, conn) is .Some(i) {
+        let _ = try e.parted.remove(i)
+        return
+    }
+    let slot = slot_of(e, conn)?
+    let _ = hang_up(mut e, slot)
+}
+
+// ---- links ----
+
+priv fn clock(mut e: Endpoint, now: u64) -> u64 {
+    e.clock_ns = std.num.max(e.clock_ns, std.num.min(now, CLOCK_MAX))
+    e.clock_ns
+}
+
+priv fn slot_of(e: Endpoint, conn: u64) -> u64 fails { Error } { e.slots.lookup(conn) ?? fail Error.NoConnection }
+
+/// An address as a key for maps, and as what a cookie proves.
+priv fn address_key(a: std.sys.SocketAddr) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match a {
+        .V4 { ip, port } => {
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        }
+        .V6 { ip, port, scope_id } => {
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+            out.push_u32_be(scope_id)
+        }
+    }
+    out
+}
+
+/// Who has an address, if it really uses it and hasn't only claimed it.
+priv fn holder(e: Endpoint, remote: std.sys.SocketAddr) -> Option<u64> {
+    let slot = e.slots.lookup(e.routes.get_cloned(address_key(remote))?)?
+    if e.links[slot].path.remote == remote { .Some(slot) } else { .None }
+}
+
+/// Takes a claimed address from a connection.
+priv fn release_claim(mut e: Endpoint, slot: u64, remote: std.sys.SocketAddr) {
+    let id = e.links[slot].id
+    e.links[slot].others.retain { a => a != remote }
+    route_drop(mut e, remote, id)
+}
+
+priv fn parted_at(e: Endpoint, conn: u64) -> Option<u64> {
+    for i in 0..e.parted.len() { if e.parted[i].id == conn { return .Some(i) } }
+    .None
+}
+
+priv fn link_add(mut e: Endpoint, ptr: std.ffi.MutPtr<u8>, path: Path, dialed: bool, move session: Session, now_ns: u64) -> u64 {
+    let id = e.next_id
+    e.next_id += 1
+    let slot = e.links.len_linear()
+    if !dialed {
+        e.inbound += 1
+        e.half_open += 1
+    }
+    e.links.push_linear(Link {
+        id, ptr, path, dialed, stage: .Checking, session, expect: .None, certs: [], names: .None, user: [], hello: [], hello_no: 0
+        checks: [], checked: 0, check_at: NEVER, others: [], trial: .None, started: now_ns, heard: now_ns, spoke: now_ns, probed: 0, dtls_at: NEVER, session_at: NEVER, call: []
+    })
+    e.slots.insert(id, slot)
+    slot
+}
+
+/// Forgets a connection and frees it, but for its session.
+priv fn link_drop(mut e: Endpoint, slot: u64) -> Option<Session> needs { Native } {
+    if !e.links[slot].call.is_empty() { lease_soon(mut e, if e.links[slot].stage == Stage.Open { 0 } else { LEASE_REST }) }
+    let popped = try e.links.pop_linear()
+    let .Ok(tail) = move popped else { return .None }
+    let gone = if slot == e.links.len_linear() { tail } else {
+        let old = std.mem.replace(mut e.links[slot], move tail)
+        let moved = e.links[slot].id
+        e.slots.insert(moved, slot)
+        old
+    }
+    let Link { id, ptr, dialed, stage, path, others, user, call, session, .. } = move gone
+    let _ = e.slots.remove(id)
+    route_drop(mut e, path.remote, id)
+    for a in others { route_drop(mut e, a, id) }
+    for c in call { for t in c.talks { let _ = e.calls.names.remove(t.ice.ufrag()) } }
+    if e.users.get_cloned(user) == .Some(id) { let _ = e.users.remove(user) }
+    if !dialed {
+        e.inbound -= 1
+        if stage != Stage.Open { e.half_open -= 1 }
+    }
+    Native.conn_free(ptr)
+    .Some(session)
+}
+
+priv fn route_drop(mut e: Endpoint, remote: std.sys.SocketAddr, id: u64) {
+    if e.routes.get_cloned(address_key(remote)) == .Some(id) { let _ = e.routes.remove(address_key(remote)) }
+}
+
+/// Says goodbye in SCTP and DTLS, as far as they got, and forgets the connection. What is left is its session.
+priv fn hang_up(mut e: Endpoint, slot: u64) -> Option<Session> needs { Native } {
+    let ptr = e.links[slot].ptr
+    session_abort(mut e.links[slot].session)
+    while e.links[slot].session.sctp.poll_transmit() is .Some(record) { let _ = Native.conn_write(ptr, record) }
+    Native.conn_close(ptr)
+    collect(mut e, slot)
+    link_drop(mut e, slot)
+}
+
+/// Ends a connection for `reason` and reports it.
+priv fn fell(mut e: Endpoint, slot: u64, move reason: Reason) needs { Native } {
+    let conn = e.links[slot].id
+    let path = e.links[slot].path
+    let open = e.links[slot].stage == Stage.Open
+    let known = e.links[slot].dialed || open || !e.links[slot].call.is_empty()
+    let left = hang_up(mut e, slot)
+    if open && move left is .Some(session) {
+        // Its last data may have come in the same turn as the goodbye.
+        e.parted.push(Parted { id: conn, path, reason, session, until: NEVER })
+        return
+    }
+    e.events.push_back(if known { .Closed { conn, reason } } else { .InboundFailed { path, reason } })
+}
+
+/// Moves what DTLS wants to send to the queue.
+priv fn collect(mut e: Endpoint, slot: u64) needs { Native } {
+    let path = e.links[slot].path
+    collect_to(mut e, slot, path)
+}
+
+priv fn collect_to(mut e: Endpoint, slot: u64, path: Path) needs { Native } {
+    let ptr = e.links[slot].ptr
+    let buf = std.bytes.Bytes.zeroed(e.cfg.max_datagram)
+    let n = std.ffi.CSize.from_u64(0)
+    // With no way to the peer, what is lost here is sent again once there is one.
+    let cut = !e.links[slot].call.is_empty() && e.links[slot].call[0].cut
+    while Native.conn_out(ptr, mut buf.slice_mut(0, e.cfg.max_datagram), mut n) == 1 {
+        if cut { continue }
+        e.out.push_back(Datagram { path, bytes: buf.view_range(0, n.to_u64()).to_vec() })
+    }
+}
+
+// ---- STUN ----
+
+priv fn send_check(mut e: Endpoint, slot: u64, now_ns: u64) {
+    let .Some(names) = e.links[slot].names else { return }
+    let id: [u8; 12] = [0; 12]
+    e.rng.fill(mut id)
+    let tie = e.links[slot].id
+    let path = e.links[slot].path
+    if e.links[slot].checks.len() == MAX_CHECKS { e.links[slot].checks.drop_front(1) }
+    e.links[slot].checks.push(id)
+    e.out.push_back(Datagram { path, bytes: dial_check(id, names.user, names.server, tie) })
+    let n = e.links[slot].checked
+    e.links[slot].checked = n + 1
+    let wait = if e.links[slot].stage != Stage.Checking {
+        e.cfg.keepalive_ns
+    } else if n == 0 {
+        CHECK_SECOND
+    } else {
+        loop (w: u64 = CHECK_THIRD, i: u64 = 1) {
+            if i >= n || w > 1_000_000_000 { break w }
+            continue(w * 3 / 2, i + 1)
+        }
+    }
+    e.links[slot].check_at = now_ns + wait
+}
+
+priv fn on_stun(mut e: Endpoint, b: [u8], path: Path, now_ns: u64) needs { Native } {
+    let .Some(m) = p2p.ice.stun_read(b) else { return }
+    if on_call_stun(mut e, b, m, path, now_ns) { return }
+    let user = b[m.user_from..m.user_to]
+    let known: Option<u64> = if e.routes.get_cloned(address_key(path.remote)) is .Some(id) { e.slots.lookup(id) } else { .None }
+    if known is .Some(slot) {
+        if e.links[slot].names.is_some() { return on_server_stun(mut e, slot, b, m, path, now_ns) }
+    }
+    if m.kind == p2p.ice.STUN_SUCCESS {
+        if is_from_client(e, b, m, path.remote) { on_proof(mut e, p2p.ice.stun_id(b), path.remote, now_ns) }
+        return
+    }
+    if m.kind != p2p.ice.STUN_REQUEST || e.cfg.max_inbound == 0 { return }
+    // A client is in control. This is another server, to which somebody has sent a check in our name.
+    if m.controlled is .Some(_) { return }
+    let .Some(server) = server_ufrag(user) else { return }
+    if !p2p.ice.stun_signed(b, m, server) { return }
+    let answer = p2p.ice.stun_answer(p2p.ice.stun_id(b), path.remote, server)
+    let at_home = if known is .Some(slot) { std.bytes.eq(e.links[slot].user, user) } else { false }
+    // First, so that it is answered before the hello leaves. With the answer it is at most three times what came
+    // (RFC 9147 §5.1).
+    if !at_home { ask_proof(mut e, path, user, server, (3 * b.len()).saturating_sub(answer.len()), now_ns) }
+    reply(mut e, path, answer)
+    match known {
+        .Some(slot) => {
+            let here = e.links[slot].path.remote == path.remote
+            if here { name_link(mut e, slot, user) }
+            // Under another name it is another client.
+            if std.bytes.eq(e.links[slot].user, user) {
+                e.links[slot].heard = now_ns
+            } else if !here && is_mere_claim(e, slot, path.remote) {
+                release_claim(mut e, slot, path.remote)
+                on_stranger(mut e, path, user, now_ns)
+            } else if here && !e.users.contains(user.to_vec()) {
+                // It may have restarted on its port, and `begin` needs its new name.
+                on_stranger(mut e, path, user, now_ns)
+            }
+        }
+        .None => on_stranger(mut e, path, user, now_ns)
+    }
+}
+
+/// STUN from a server that we have dialed.
+priv fn on_server_stun(mut e: Endpoint, slot: u64, b: [u8], m: p2p.ice.Stun, path: Path, now_ns: u64) needs { Native } {
+    let .Some(names) = e.links[slot].names else { return }
+    if m.kind == p2p.ice.STUN_SUCCESS { return on_answer(mut e, slot, b, m, now_ns) }
+    // A server that isn't ICE Lite checks us in turn (js-libp2p's does). One that takes our version
+    // 2 for version 1 signs with our name, which is the server's too. Neither key is a secret:
+    // both cross the network in the open, and DTLS is what proves the server.
+    if m.kind != p2p.ice.STUN_REQUEST || !std.bytes.eq(b[m.user_from..m.user_to], names.user) { return }
+    let key = if p2p.ice.stun_signed(b, m, names.client) { names.client.clone() } else { names.server.clone() }
+    if !p2p.ice.stun_signed(b, m, key) { return }
+    e.links[slot].heard = now_ns
+    reply(mut e, path, p2p.ice.stun_answer(p2p.ice.stun_id(b), path.remote, key))
+}
+
+/// Whether nothing speaks for a connection's claim to an address but datagrams that seem to come from there.
+/// During a call an answer to our own check does.
+priv fn is_mere_claim(e: Endpoint, slot: u64, remote: std.sys.SocketAddr) -> bool {
+    e.links[slot].call.is_empty() || !is_looking(e, slot) || !e.links[slot].call[0].talks[seeker(e, slot)].ice.has_reached(remote)
+}
+
+/// Remembers the name a client goes by, so that its checks from elsewhere are known as its own.
+priv fn name_link(mut e: Endpoint, slot: u64, user: [u8]) {
+    if !e.links[slot].user.is_empty() || e.users.contains(user.to_vec()) { return }
+    let id = e.links[slot].id
+    e.links[slot].user = user.to_vec()
+    e.users.insert(user.to_vec(), id)
+}
+
+/// A good request from an address without a connection: one that is about to begin, or another address
+/// of a client we have.
+priv fn on_stranger(mut e: Endpoint, path: Path, user: [u8], now_ns: u64) {
+    let addr = address_key(path.remote)
+    if e.users.get_cloned(user.to_vec()) is .Some(id) {
+        let .Some(slot) = e.slots.lookup(id) else { return }
+        if e.links[slot].others.len() >= MAX_OTHERS {
+            let oldest = e.links[slot].others[0]
+            release_claim(mut e, slot, oldest)
+        }
+        e.links[slot].others.push(path.remote)
+        e.routes.insert(addr, id)
+        return
+    }
+    if caller_at(e, addr) is .Some(i) { let _ = try e.recent.remove(i) }
+    if e.recent.len() >= MAX_RECENT { e.recent.drop_front(1) }
+    e.recent.push(Caller { addr, user: user.to_vec(), at: now_ns })
+}
+
+/// Has a stranger's address proven by a check, unless it is already or the check takes more than `room` bytes.
+/// Nothing is kept.
+priv fn ask_proof(mut e: Endpoint, path: Path, user: [u8], server: [u8], room: u64, now_ns: u64) {
+    if !e.dtls13 || e.inbound >= e.cfg.max_inbound { return }
+    let addr = address_key(path.remote)
+    if proven_at(e, addr) is .Some(i) { if now_ns < e.proven[i].at + PROVEN_LIFE / 2 { return } }
+    renew_secret(mut e)
+    let check = server_check(proof_for(e.secret, addr), user, server)
+    if check.len() <= room { reply(mut e, path, check) }
+}
+
+/// Whether an answer is signed with the password of the client that we have checked. A plain STUN server repeats
+/// the number of any request, whoever forged its address, but signs nothing. If the client is forgotten by now, any
+/// signature will do.
+priv fn is_from_client(e: Endpoint, b: [u8], m: p2p.ice.Stun, remote: std.sys.SocketAddr) -> bool {
+    if m.integrity == 0 { return false }
+    let .Some(i) = caller_at(e, address_key(remote)) else { return true }
+    let .Some(server) = server_ufrag(e.recent[i].user) else { return false }
+    p2p.ice.stun_signed(b, m, client_key(server))
+}
+
+/// An answer to that check, by whoever is at the address and wants to connect.
+priv fn on_proof(mut e: Endpoint, id: [u8; 12], remote: std.sys.SocketAddr, now_ns: u64) {
+    if !e.dtls13 { return }
+    let addr = address_key(remote)
+    renew_secret(mut e)
+    if !std.crypto.ct_eq(id, proof_for(e.secret, addr)) && !std.crypto.ct_eq(id, proof_for(e.old_secret, addr)) { return }
+    e.proven.retain { p => now_ns < p.at + PROVEN_LIFE && !std.bytes.eq(p.addr, addr) }
+    // One host with many ports takes only its own places.
+    let host = host_of(remote)
+    let same: Vec<u64> = []
+    for i in 0..e.proven.len() { if e.proven[i].host == host { same.push(i) } }
+    let few = host.loopback && !e.cfg.limit_loopback
+    if !few && same.len() >= e.cfg.pending_per_host && !same.is_empty() {
+        let _ = try e.proven.remove(same[0])
+    } else if e.proven.len() >= MAX_PROVEN {
+        e.proven.drop_front(1)
+    }
+    e.proven.push(Proven { addr, host, at: now_ns })
+}
+
+priv fn proven_at(e: Endpoint, addr: [u8]) -> Option<u64> {
+    for i in 0..e.proven.len() { if std.bytes.eq(e.proven[i].addr, addr) { return .Some(i) } }
+    .None
+}
+
+priv fn is_proven(e: Endpoint, addr: [u8]) -> bool {
+    let .Some(i) = proven_at(e, addr) else { return false }
+    e.clock_ns < e.proven[i].at + PROVEN_LIFE
+}
+
+priv fn caller_at(e: Endpoint, addr: [u8]) -> Option<u64> {
+    for i in 0..e.recent.len() { if std.bytes.eq(e.recent[i].addr, addr) { return .Some(i) } }
+    .None
+}
+
+/// Whether somebody at this address is about to connect to us directly.
+priv fn is_coming(e: Endpoint, remote: std.sys.SocketAddr) -> bool {
+    let .Some(i) = caller_at(e, address_key(remote)) else { return false }
+    e.clock_ns < e.recent[i].at + CALLER_LIFE
+}
+
+/// The server answered one of our checks: the path works.
+priv fn on_answer(mut e: Endpoint, slot: u64, b: [u8], m: p2p.ice.Stun, now_ns: u64) needs { Native } {
+    let .Some(names) = e.links[slot].names else { return }
+    if !e.links[slot].checks.contains(p2p.ice.stun_id(b)) || !p2p.ice.stun_signed(b, m, names.server) { return }
+    e.links[slot].heard = now_ns
+    if e.links[slot].stage != Stage.Checking { return }
+    e.links[slot].stage = .Shaking
+    e.links[slot].check_at = now_ns + e.cfg.keepalive_ns
+    let _ = feed(mut e, slot, b[..0], now_ns)
+}
+
+priv fn reply(mut e: Endpoint, path: Path, move bytes: Vec<u8>) {
+    if e.out.len() < MAX_REPLIES { e.out.push_back(Datagram { path, bytes }) }
+}
+
+// ---- DTLS ----
+
+/// Takes one datagram as it came from the socket. What belongs to no connection and opens none is
+/// ignored, as any host can send it.
+pub fn Endpoint.receive(mut e: Endpoint, datagram: [u8], path: Path, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    if from_server(mut e, datagram, path, now_ns) || !is_ours(datagram) { return }
+    if is_stun(datagram[0]) { return on_stun(mut e, datagram, path, now_ns) }
+    // Later fragments of a hello that is replacing a connection don't look like one.
+    let coming = !e.partials.is_empty() && partial_of(e, address_key(path.remote)).is_some() && !hello_parts(datagram).is_empty()
+    if !coming && e.routes.get_cloned(address_key(path.remote)) is .Some(id) {
+        let .Some(slot) = e.slots.lookup(id) else { return }
+        // A peer may have claimed the address of somebody else, who wants to come in now. While a call looks
+        // for its path, the hello may be that of its own peer.
+        let settled = e.links[slot].call.is_empty() || e.links[slot].stage == Stage.Open
+        if settled && e.links[slot].path.remote != path.remote && is_hello(datagram) { return accept(mut e, datagram, path, now_ns) }
+        if !e.links[slot].call.is_empty() { return call_data(mut e, slot, datagram, path.remote, now_ns) }
+        if e.links[slot].stage == Stage.Checking { return }
+        // Late fragments of the hello that began this. OpenSSL never saw it in pieces and would get stuck
+        // over them; it repeats its answer by its own timer.
+        if !e.links[slot].dialed && e.links[slot].stage == Stage.Shaking && has_fragment(hello_parts(datagram), e.links[slot].hello_no) { return }
+        if !is_new_hello(e, slot, datagram, now_ns) { return feed_from(mut e, slot, datagram, path, now_ns) }
+    }
+    accept(mut e, datagram, path, now_ns)
+}
+
+/// Where the client's random number lies in a ClientHello: after 13 bytes of record header, 12
+/// of handshake header and 2 of version.
+priv const HELLO_FROM: u64 = 27
+priv const HELLO_TO: u64 = 59
+
+/// How long a client must have been silent before another may take over its address. Live ones send
+/// checks every few seconds. The cookie alone isn't enough: whoever sees one could replay it.
+priv const STALE_AFTER: u64 = 8_000_000_000
+
+/// Whether an established inbound connection's address sends the hello of another client, as after a
+/// restart on the same port. [[accept]] still wants its cookie.
+priv fn is_new_hello(e: Endpoint, slot: u64, b: [u8], now_ns: u64) -> bool {
+    if now_ns < e.links[slot].heard + STALE_AFTER { return false }
+    if e.links[slot].dialed || e.links[slot].stage == Stage.Shaking || !is_hello(b) { return false }
+    !std.bytes.eq(b[HELLO_FROM..HELLO_TO], e.links[slot].hello)
+}
+
+/// A handshake record of epoch 0 that starts with a ClientHello.
+priv fn is_hello(b: [u8]) -> bool { b.len() >= HELLO_TO && b[0] == 22 && b[3] == 0 && b[4] == 0 && b[13] == 1 }
+
+/// Changes the secret when it is time to.
+priv fn renew_secret(mut e: Endpoint) {
+    if e.clock_ns < e.secret_at + SECRET_LIFE { return }
+    // After a long time without a stranger, the last secret is too old as well.
+    e.old_secret = if e.clock_ns < e.secret_at + 2 * SECRET_LIFE { e.secret } else { e.rng.next_seed() }
+    e.secret = e.rng.next_seed()
+    e.secret_at = e.clock_ns
+}
+
+/// Whether a cookie for `addr` is one of ours, and not too old.
+priv fn is_our_cookie(mut e: Endpoint, brought: [u8], addr: [u8]) -> bool {
+    renew_secret(mut e)
+    std.crypto.ct_eq(brought, cookie_for(e.secret, addr)) || std.crypto.ct_eq(brought, cookie_for(e.old_secret, addr))
+}
+
+/// DTLS from an address without a connection: answers a hello with a cookie, collects one in fragments,
+/// and begins a connection once one with our cookie is whole. One that offers DTLS 1.3 needs a proven address
+/// instead.
+priv fn accept(mut e: Endpoint, b: [u8], path: Path, now_ns: u64) needs { Native } {
+    if e.inbound >= e.cfg.max_inbound { return }
+    let addr = address_key(path.remote)
+    for part in hello_parts(b) {
+        let body = b[part.at..part.at + part.len]
+        if part.from == 0 {
+            let .Some(brought) = hello_cookie(body) else { return }
+            if e.dtls13 && offers_13(body) {
+                // Nobody here gave it a cookie. With one it would have to go on with DTLS 1.2 (RFC 9147 §5.3).
+                if !brought.is_empty() { return }
+                if !is_proven(e, addr) { return ask_again(mut e, path, b.len(), now_ns) }
+            } else if !is_our_cookie(mut e, brought, addr) {
+                return reply(mut e, path, verify_request(part.record, cookie_for(e.secret, addr)))
+            }
+            if part.len == part.total { return begin(mut e, part, body, addr, path, now_ns) }
+            // Again from the front: another hello replaces the one that was coming.
+            let at = partial_of(e, addr)
+            if at is .Some(i) && is_front_of(e.partials[i], part, body) {
+                e.partials[i].first = part
+            } else {
+                partial_drop(mut e, addr)
+                if pending_full(e, path.remote) { return }
+                e.partials.push(partial_new(addr, path.remote, part, now_ns))
+            }
+        } else if partial_of(e, addr) is .None && is_proven(e, addr) {
+            // It has overtaken the front.
+            if pending_full(e, path.remote) { return }
+            e.partials.push(partial_new(addr, path.remote, part, now_ns))
+        }
+        let .Some(i) = partial_of(e, addr) else { return }
+        partial_add(mut e.partials[i], part, b)
+        if e.partials[i].missing == 0 {
+            let (first, whole) = (e.partials[i].first, e.partials[i].body.clone())
+            return begin(mut e, first, whole, addr, path, now_ns)
+        }
+    }
+}
+
+/// The check to a client whose hello has overtaken its answer, or one of the two was lost. The client repeats the
+/// hello.
+priv fn ask_again(mut e: Endpoint, path: Path, room: u64, now_ns: u64) {
+    let .Some(i) = caller_at(e, address_key(path.remote)) else { return }
+    let user = e.recent[i].user.clone()
+    if server_ufrag(user) is .Some(server) { ask_proof(mut e, path, user, server, room, now_ns) }
+}
+
+/// Whether a first fragment belongs to the hello that is coming, whose front may not be there yet.
+priv fn is_front_of(p: Partial, part: Part, body: [u8]) -> bool {
+    p.first.message == part.message && p.first.total == part.total && (p.first.from != 0 || std.bytes.eq(p.body[..body.len()], body))
+}
+
+priv fn partial_of(e: Endpoint, addr: [u8]) -> Option<u64> {
+    for i in 0..e.partials.len() { if std.bytes.eq(e.partials[i].addr, addr) { return .Some(i) } }
+    .None
+}
+
+priv fn partial_drop(mut e: Endpoint, addr: [u8]) { e.partials.retain { p => !std.bytes.eq(p.addr, addr) } }
+
+/// Makes the DTLS server for a whole hello from a proven address. `.None` for one that it can't read.
+priv fn server_for(e: Endpoint, b: [u8], body: [u8]) -> Option<std.ffi.MutPtr<u8>> needs { Native } {
+    // `accept` has found it right.
+    let cookie = hello_cookie(body)?
+    if e.dtls13 && offers_13(body) {
+        // Its first fragment was too short to show it, and it got a cookie.
+        if !cookie.is_empty() { return .None }
+        let ptr = Native.conn_new(e.ctx)?
+        Native.conn_role(ptr, 0)
+        return .Some(ptr)
+    }
+    let out = std.bytes.Bytes.zeroed(e.cfg.max_datagram)
+    let n = std.ffi.CSize.from_u64(0)
+    Native.listen(e.ctx, b, cookie, mut out.slice_mut(0, e.cfg.max_datagram), mut n)
+}
+
+/// Begins the connection of a client at a proven address. `body` is its hello.
+priv fn begin(mut e: Endpoint, first: Part, body: [u8], addr: [u8], path: Path, now_ns: u64) needs { Native } {
+    partial_drop(mut e, addr)
+    if body.len() > HELLO_MAX || pending_full(e, path.remote) { return }
+    let b = whole_hello(first, body)
+    let .Some(ptr) = server_for(e, b, body) else { return }
+    e.proven.retain { p => !std.bytes.eq(p.addr, addr) }
+    // Only the host itself can have proven the address, so it has given up the old connection.
+    if holder(e, path.remote) is .Some(old) { fell(mut e, old, .Remote) }
+    let fresh = try session_new(e.cfg, false, e.rng.next_seed())
+    let .Ok(session) = move fresh else {
+        Native.conn_free(ptr)
+        return
+    }
+    let slot = link_add(mut e, ptr, path, false, move session, now_ns)
+    e.links[slot].stage = .Shaking
+    e.routes.insert(addr.to_vec(), e.links[slot].id)
+    e.links[slot].hello = b[HELLO_FROM..HELLO_TO].to_vec()
+    e.links[slot].hello_no = first.message
+    if caller_at(e, addr) is .Some(i) {
+        let user = e.recent[i].user.clone()
+        name_link(mut e, slot, user)
+    }
+    // The hello itself, at which DTLSv1_listen only looked.
+    let _ = feed(mut e, slot, b, now_ns)
+}
+
+/// Whether there are too many unfinished handshakes, in all or with the host at `from`. The cookie has
+/// proved every one of their addresses.
+priv fn pending_full(e: Endpoint, from: std.sys.SocketAddr) -> bool {
+    let open = e.half_open + e.partials.len()
+    if open >= e.cfg.max_pending { return true }
+    if open < e.cfg.pending_per_host { return false }
+    let host = host_of(from)
+    if host.loopback && !e.cfg.limit_loopback { return false }
+    let count: u64 = 0
+    for i in 0..e.links.len_linear() {
+        if e.links[i].dialed || e.links[i].stage == Stage.Open { continue }
+        if host_of(e.links[i].path.remote) == host { count += 1 }
+    }
+    for p in e.partials { if host_of(p.remote) == host { count += 1 } }
+    count >= e.cfg.pending_per_host
+}
+
+/// An IPv4 address, or the /64 that one IPv6 host usually has to itself.
+@derive(Copy, Eq)
+priv struct Host { v6: bool, net: u64, loopback: bool }
+
+priv fn host_of(a: std.sys.SocketAddr) -> Host {
+    match a {
+        .V4 { ip, .. } => Host { v6: false, net: std.bytes.load_u32_be(ip.octets(), 0).to_u64(), loopback: ip.octets()[0] == 127 }
+        .V6 { ip, .. } => {
+            let raw: [u8; 16] = ip.octets()
+            let (high, low): (u64, u64) = (std.bytes.load_u64_be(raw, 0), std.bytes.load_u64_be(raw, 8))
+            // An IPv4 client of a socket that takes both
+            if high == 0 && low >> 32 == 0xffff { return Host { v6: false, net: low & 0xffff_ffff, loopback: raw[12] == 127 } }
+            Host { v6: true, net: high, loopback: high == 0 && low == 1 }
+        }
+    }
+}
+
+/// [[feed]], and moves the connection to the address if its client proves to be there. DTLS vouches for what
+/// came, but not for where it came from: a client could have us send to somebody else. So a number goes there
+/// that has to come back.
+priv fn feed_from(mut e: Endpoint, slot: u64, b: [u8], path: Path, now_ns: u64) needs { Native } {
+    let old = e.links[slot].path
+    let conn = e.links[slot].id
+    let heard = feed(mut e, slot, b, now_ns)
+    if !heard || path == old { return }
+    let .Some(at) = e.slots.lookup(conn) else { return }
+    if path.remote == old.remote {
+        e.links[at].path = path
+        return
+    }
+    if e.links[at].trial is .Some(t) {
+        if t.path == path && e.links[at].session.sctp.echoed() == .Some(t.number) {
+            e.links[at].trial = .None
+            e.links[at].path = path
+            e.links[at].others.retain { a => a != path.remote }
+            e.links[at].others.push(old.remote)
+            return
+        }
+        // Whichever address it was, or a client could name many.
+        if now_ns < t.at + TRIAL_PAUSE { return }
+    }
+    let number = e.rng.next_u64()
+    let .Some(question) = e.links[at].session.sctp.question(number) else { return }
+    e.links[at].trial = .Some(Trial { path, number, at: now_ns })
+    let _ = Native.conn_write(e.links[at].ptr, question)
+    collect_to(mut e, at, path)
+}
+
+/// Gives a datagram to DTLS, or nothing, to start. Whether it carried anything authentic.
+priv fn feed(mut e: Endpoint, slot: u64, b: [u8], now_ns: u64) -> bool needs { Native } {
+    let ptr = e.links[slot].ptr
+    let heard = false
+    let first = true
+    loop {
+        let n = std.ffi.CSize.from_u64(0)
+        let rc = Native.conn_read(ptr, if first { b } else { b[..0] }, mut e.plain.slice_mut(0, PLAIN_MAX), mut n)
+        first = false
+        if e.links[slot].stage == Stage.Shaking && Native.conn_ready(ptr) == 1 {
+            if !secured(mut e, slot, now_ns) {
+                fell(mut e, slot, .Certificate)
+                return false
+            }
+        }
+        if rc == RC_DATA {
+            heard = true
+            e.links[slot].heard = now_ns
+            e.links[slot].spoke = now_ns
+            session_receive(mut e.links[slot].session, e.plain.view_range(0, n.to_u64()), now_ns)
+            continue
+        }
+        if rc != RC_OK {
+            // What came just before may still be news.
+            let conn = e.links[slot].id
+            session_news(mut e, slot)
+            if e.slots.lookup(conn) is .Some(at) { fell(mut e, at, if rc == RC_CLOSED { .Remote } else { .Dtls }) }
+            return heard
+        }
+        break
+    }
+    advance(mut e, slot, now_ns)
+    heard
+}
+
+/// DTLS is up: checks the certificate and starts what runs inside. False for a wrong certificate.
+priv fn secured(mut e: Endpoint, slot: u64, now_ns: u64) -> bool needs { Native } {
+    let der = std.bytes.Bytes.zeroed(CERT_MAX)
+    let n = Native.conn_cert(e.links[slot].ptr, mut der.slice_mut(0, CERT_MAX)).to_u64()
+    if n == 0 { return false }
+    let theirs = std.crypto.sha256(der.view_range(0, n))
+    let dialed = e.links[slot].dialed
+    if (dialed || !e.links[slot].call.is_empty()) && !e.links[slot].certs.contains(theirs) { return false }
+    if !e.links[slot].call.is_empty() {
+        // A restart has to come from the holder of this one, whatever else the description allowed.
+        e.links[slot].certs = [theirs]
+        e.links[slot].stage = .Proving
+        let peer = e.links[slot].call[0].peer.clone()
+        let client = e.links[slot].call[0].client
+        session_trust(mut e.links[slot].session, client, dialed, peer, now_ns)
+        return true
+    }
+    let prologue = if dialed { noise_prologue(e.hash, theirs) } else { noise_prologue(theirs, e.hash) }
+    e.links[slot].stage = .Proving
+    let expect = e.links[slot].expect.clone()
+    session_start(mut e.links[slot].session, e.key, expect, move prologue, e.rng.next_seed(), now_ns)
+    true
+}
+
+/// After anything that touched a connection: reports, sends, and sets DTLS's timer.
+priv fn advance(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
+    let conn = e.links[slot].id
+    session_news(mut e, slot)
+    if e.slots.lookup(conn) != .Some(slot) { return }
+    let ptr = e.links[slot].ptr
+    while e.links[slot].session.sctp.poll_transmit() is .Some(record) {
+        // One that can't be sent counts as lost.
+        let _ = Native.conn_write(ptr, record)
+        collect(mut e, slot)
+    }
+    collect(mut e, slot)
+    let wait = Native.conn_wait(ptr)
+    // The two clocks may disagree a little: never spin.
+    e.links[slot].dtls_at = if wait == NEVER { NEVER } else { now_ns + std.num.max(std.num.min(wait, CLOCK_MAX), 1_000_000) }
+    e.links[slot].session_at = session_deadline(e.links[slot].session)
+}
+
+/// Passes on what the session has to tell. The connection may be gone after it.
+priv fn session_news(mut e: Endpoint, slot: u64) needs { Native } {
+    let conn = e.links[slot].id
+    while e.links[slot].session.events.pop_front() is .Some(news) {
+        match news {
+            .Proven(peer) => {
+                let inbound = !e.links[slot].dialed
+                e.links[slot].stage = .Open
+                if !e.links[slot].call.is_empty() { lease_soon(mut e, LEASE_CHOICE) }
+                if inbound { e.half_open -= 1 }
+                e.events.push_back(.Connected { conn, peer, inbound })
+            }
+            .Stream(event) => e.events.push_back(.Stream { conn, event })
+            .Over(reason) => return fell(mut e, slot, reason)
+        }
+    }
+}
+
+// ---- out, time and events ----
+
+/// Puts the next datagram to send in `out`, which it clears, and answers where to. Call it until
+/// `.None`. A datagram the socket cannot take may be dropped: it is sent again.
+pub fn Endpoint.transmit(mut e: Endpoint, mut out: std.bytes.Bytes) -> Option<Path> {
+    out.clear()
+    while e.out.pop_front() is .Some(d) {
+        // What leaves from an address at a TURN server goes to that server.
+        if lease_at(e, d.path.local) is .Some(i) {
+            e.leases[i].relay.send(d.path.remote, d.bytes, e.clock_ns)
+            continue
+        }
+        out.push_bytes(d.bytes)
+        return .Some(d.path)
+    }
+    lease_transmit(mut e, mut out)
+}
+
+/// When silence ends the connection.
+priv fn silent_at(e: Endpoint, slot: u64) -> u64 {
+    if e.links[slot].stage == Stage.Checking && !e.links[slot].call.is_empty() { return NEVER }
+    (if e.links[slot].stage == Stage.Open { e.links[slot].spoke } else { e.links[slot].heard }) + e.cfg.idle_timeout_ns
+}
+
+/// When to ask the peer for a sign of life: three times before it is given up.
+priv fn probe_at(e: Endpoint, slot: u64) -> u64 {
+    if e.links[slot].stage != Stage.Open { return NEVER }
+    std.num.max(e.links[slot].spoke, e.links[slot].probed) + e.cfg.idle_timeout_ns / 4
+}
+
+/// When a connection that isn't open yet has taken too long.
+priv fn late_at(e: Endpoint, slot: u64) -> u64 {
+    e.links[slot].started + (if e.links[slot].call.is_empty() { e.cfg.handshake_timeout_ns } else { e.cfg.call_timeout_ns })
+}
+
+priv fn link_deadline(e: Endpoint, slot: u64) -> u64 {
+    let at = std.num.min(std.num.min(e.links[slot].check_at, probe_at(e, slot)), silent_at(e, slot))
+    if e.links[slot].stage != Stage.Open { at = std.num.min(at, late_at(e, slot)) }
+    if !e.links[slot].call.is_empty() {
+        at = std.num.min(at, e.links[slot].call[0].streams_at)
+        for t in e.links[slot].call[0].talks { at = std.num.min(at, std.num.min(t.ice.deadline(), t.until)) }
+    }
+    std.num.min(std.num.min(at, e.links[slot].dtls_at), e.links[slot].session_at)
+}
+
+/// When [[Endpoint.tick]] next has something to do. 0 while [[Endpoint.transmit]] has. What waits for a stream of
+/// [[Endpoint.poll_line]] doesn't count.
+pub fn Endpoint.deadline(e: Endpoint) -> Option<u64> {
+    if !e.out.is_empty() { return .Some(0) }
+    let at = NEVER
+    for x in e.leases {
+        if !is_stream(x) && x.relay.has_output() { return .Some(0) }
+        at = std.num.min(at, std.num.min(x.relay.deadline(), x.look_at))
+    }
+    for p in e.partials { at = std.num.min(at, p.since + HELLO_WAIT) }
+    for p in e.parted { at = std.num.min(at, p.until) }
+    for i in 0..e.links.len_linear() { at = std.num.min(at, link_deadline(e, i)) }
+    if at == NEVER { .None } else { .Some(at) }
+}
+
+/// Does what is due: retransmissions, checks, timeouts.
+pub fn Endpoint.tick(mut e: Endpoint, now: u64) needs { Native } {
+    let now_ns = clock(mut e, now)
+    e.partials.retain { p => now_ns < p.since + HELLO_WAIT }
+    e.proven.retain { p => now_ns < p.at + PROVEN_LIFE }
+    e.parted.retain { p => now_ns < p.until }
+    lease_tick(mut e, now_ns)
+    // From the end: a connection that ends is replaced by the last one, which has had its turn.
+    let slot = e.links.len_linear()
+    while slot > 0 {
+        slot -= 1
+        if link_deadline(e, slot) <= now_ns { link_tick(mut e, slot, now_ns) }
+    }
+}
+
+priv fn link_tick(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
+    let late = e.links[slot].stage != Stage.Open && now_ns >= late_at(e, slot)
+    if late || now_ns >= silent_at(e, slot) { return fell(mut e, slot, .Timeout) }
+    if !e.links[slot].call.is_empty() {
+        let conn = e.links[slot].id
+        if is_restarting(e, slot) && now_ns >= e.links[slot].call[0].talks[1].until { restart_failed(mut e, slot) }
+        for t in mut e.links[slot].call[0].talks { t.ice.tick(now_ns) }
+        // What waits to be confirmed should have been by now, so we get here, for SCTP wants to send it again.
+        if now_ns >= e.links[slot].spoke + DOUBT_AFTER && e.links[slot].session.sctp.unconfirmed() > 0 {
+            e.links[slot].call[0].talks[0].ice.doubt(now_ns)
+            if now_ns >= e.links[slot].spoke + MUTE_AFTER { quiet(mut e, slot) }
+        }
+        call_news(mut e, slot, now_ns)
+        if e.slots.lookup(conn) != .Some(slot) { return }
+    }
+    if now_ns >= e.links[slot].check_at { send_check(mut e, slot, now_ns) }
+    if now_ns >= e.links[slot].dtls_at && Native.conn_timeout(e.links[slot].ptr) != RC_OK { return fell(mut e, slot, .Timeout) }
+    if now_ns >= probe_at(e, slot) {
+        e.links[slot].probed = now_ns
+        e.links[slot].session.sctp.probe(now_ns)
+    }
+    session_tick(mut e.links[slot].session, now_ns)
+    advance(mut e, slot, now_ns)
+}
+
+/// What has happened. When a connection ends, everything else comes before its `Closed`, and what it had
+/// received can still be read for a second.
+pub fn Endpoint.poll(mut e: Endpoint) -> Option<Event> {
+    if e.events.pop_front() is .Some(event) { return .Some(event) }
+    for i in 0..e.parted.len() {
+        if e.parted[i].until != NEVER { continue }
+        e.parted[i].until = e.clock_ns + PARTED_LIFE
+        let (conn, reason) = (e.parted[i].id, e.parted[i].reason)
+        // The application knows of all before this one.
+        if i >= MAX_PARTED { e.parted.drop_front(1) }
+        return .Some(.Closed { conn, reason })
+    }
+    .None
+}
+
+// ---- streams ----
+
+/// The slot of a connection whose peer is known.
+priv fn open_slot(e: Endpoint, conn: u64) -> u64 fails { Error } {
+    let slot = slot_of(e, conn)?
+    if e.links[slot].stage != Stage.Open { fail .NotReady }
+    slot
+}
+
+/// Opens a stream.
+pub fn Endpoint.open(mut e: Endpoint, conn: u64, now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = open_slot(e, conn)?
+    let id = stream_open(mut e.links[slot].session, now_ns)?
+    advance(mut e, slot, now_ns)
+    id
+}
+
+/// Queues bytes and answers how many were taken. Fewer than given: wait for `Writable`.
+pub fn Endpoint.write(mut e: Endpoint, conn: u64, id: u64, data: [u8], now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = open_slot(e, conn)?
+    let n = stream_write(mut e.links[slot].session, id, data, now_ns)?
+    advance(mut e, slot, now_ns)
+    n
+}
+
+/// Ends our direction once everything queued is sent.
+pub fn Endpoint.close_write(mut e: Endpoint, conn: u64, id: u64, now: u64) needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = open_slot(e, conn)?
+    stream_close_write(mut e.links[slot].session, id, now_ns)?
+    advance(mut e, slot, now_ns)
+}
+
+/// Appends up to `max` waiting bytes to `into` and answers how many. The peer may send as much again.
+pub fn Endpoint.read(mut e: Endpoint, conn: u64, id: u64, mut into: std.bytes.Bytes, max: u64, now: u64) -> u64 needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    if parted_at(e, conn) is .Some(i) { return read_parted(mut e, i, id, mut into, max, now_ns)? }
+    let slot = open_slot(e, conn)?
+    let n = stream_read(mut e.links[slot].session, id, mut into, max, now_ns)?
+    advance(mut e, slot, now_ns)
+    n
+}
+
+/// The same from a connection that has ended.
+priv fn read_parted(mut e: Endpoint, i: u64, id: u64, mut into: std.bytes.Bytes, max: u64, now_ns: u64) -> u64 fails { Error } {
+    let n = stream_read(mut e.parted[i].session, id, mut into, max, now_ns)?
+    let conn = e.parted[i].id
+    while e.parted[i].session.events.pop_front() is .Some(news) { if news is .Stream(event) { e.events.push_back(.Stream { conn, event }) } }
+    n
+}
+
+/// Gives the stream up in both directions.
+pub fn Endpoint.reset(mut e: Endpoint, conn: u64, id: u64, now: u64) needs { Native } fails { Error } {
+    let now_ns = clock(mut e, now)
+    let slot = open_slot(e, conn)?
+    stream_reset(mut e.links[slot].session, id, now_ns)?
+    advance(mut e, slot, now_ns)
+}
+
+// ---- questions ----
+
+/// The path in use. A client behind a NAT may move to another remote address, and a call has none at first.
+pub fn Endpoint.path(e: Endpoint, conn: u64) -> Option<Path> {
+    if parted_at(e, conn) is .Some(i) { return .Some(e.parted[i].path) }
+    let slot = e.slots.lookup(conn)?
+    if e.links[slot].stage == Stage.Checking && !e.links[slot].call.is_empty() { return .None }
+    .Some(e.links[slot].path)
+}
+
+/// How a connection is secured, once DTLS is up. For logs and statistics.
+pub fn Endpoint.dtls(e: Endpoint, conn: u64) -> Option<Dtls> needs { Native } {
+    let slot = e.slots.lookup(conn)?
+    let name = std.bytes.Bytes.zeroed(64)
+    let n = std.ffi.CSize.from_u64(0)
+    let version = Native.conn_dtls(e.links[slot].ptr, mut name.slice_mut(0, 64), mut n)
+    if version == 0 { return .None }
+    .Some(Dtls { v13: version == 0xfefc, group: std.text.from_utf8_slice(name.view_range(0, n.to_u64())) ?? "" })
+}
+
+/// Bytes buffered for all streams of a connection, in both directions. 0 for one that has gone.
+pub fn Endpoint.held(e: Endpoint, conn: u64) -> u64 {
+    let .Some(slot) = e.slots.lookup(conn) else { return 0 }
+    session_held(e.links[slot].session)
+}
+
+/// Bytes written to a connection's streams that the peer hasn't confirmed, but for the streams in `but` and
+/// the handshake's.
+pub fn Endpoint.owed(e: Endpoint, conn: u64, but: [u64]) -> u64 {
+    let .Some(slot) = e.slots.lookup(conn) else { return 0 }
+    session_owed(e.links[slot].session, but)
+}
+
+/// Bytes buffered for one stream. What waits behind a message that was not read yet is left out.
+pub fn Endpoint.stream_held(e: Endpoint, conn: u64, id: u64) -> u64 {
+    let .Some(slot) = e.slots.lookup(conn) else { return 0 }
+    session_stream_held(e.links[slot].session, id)
+}
+
+/// Live connections, handshakes included.
+pub fn Endpoint.connection_count(e: Endpoint) -> u64 { e.links.len_linear() }
+
+/// How many entries each of its lists has, by name. For whoever watches memory.
+pub fn Endpoint.counts(e: Endpoint) -> Vec<(str, u64)> {
+    [
+        ("webrtc.conns", e.links.len_linear()), ("webrtc.routes", e.routes.len()), ("webrtc.users", e.users.len()), ("webrtc.recent", e.recent.len())
+        ("webrtc.partials", e.partials.len()), ("webrtc.proven", e.proven.len()), ("webrtc.parted", e.parted.len()), ("webrtc.queued", e.out.len() + e.events.len()), ("webrtc.leases", e.leases.len())
+    ]
+}

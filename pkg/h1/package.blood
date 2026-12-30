@@ -1,0 +1,5 @@
+/// `p2p.h1`: reading the answer to an HTTP/1.1 request, with limits. No sockets of its own.
+Package {
+    name: "p2p.h1"
+    version: "0.1.0"
+}

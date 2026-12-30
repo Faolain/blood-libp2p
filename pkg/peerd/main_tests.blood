@@ -1,0 +1,69 @@
+/// What a listener does with events that aren't for it, or that nobody answers any more
+namespace p2p.peerd
+
+priv fn listener(a: Args) -> p2p.swarm.Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Stop } {
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([1; 32]) }, [2; 32])?
+    start_gossip(mut n, a)?
+    n
+}
+
+test "the gossip bench goes on when nobody is left to take an acknowledgement" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, p2p.swarm.HostSockets, p2p.swarm.NoQuic } {
+        let a: Args = Args.parse(["--mode", "listen", "--do", "perf"])?
+        let n = listener(a)?
+        let peer = p2p.peer.Keypair.ed25519([3; 32]).peer_id()
+        let got: u64 = 0
+        for _ in 0..7 { count_messages(mut n, a, .GossipMessage { peer: peer.clone(), id: [1], message: p2p.gossipsub.Message { topic: a.topic.clone() } }, mut got) }
+        assert got == 7
+        for _ in 0..3 {
+            count_messages(mut n, a, .GossipMessage { peer: peer.clone(), id: [1], message: p2p.gossipsub.Message { topic: a.topic.clone() } }, mut got)
+            assert got == 7
+        }
+        n.kill()
+    }
+}
+
+test "only the failure of the dial to its relay stops a listener" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, p2p.swarm.HostSockets, p2p.swarm.NoQuic } {
+        let n = listener(Args.parse(["--mode", "listen", "--do", "gossipsub"])?)?
+        let (relay, other) = (p2p.peer.Keypair.ed25519([3; 32]).peer_id(), p2p.peer.Keypair.ed25519([4; 32]).peer_id())
+        let id = n.dial(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?)?
+        hold_slot(mut n, .Some(relay.clone()), .DialFailed { dial: id, peer: .Some(other), failures: [] })?
+        assert (try hold_slot(mut n, .Some(relay.clone()), .DialFailed { dial: id, peer: .Some(relay.clone()), failures: [] })) is .Err(_)
+        n.kill()
+    }
+}
+
+test "TURN servers are named with the way there" {
+    let all = turn_servers("ann:se:cret@192.0.2.1:3478,ann:x@192.0.2.1:3478/tcp,ann:x@[2001:db8::1]:443/tls/turn.example")?
+    assert all.len() == 3 && all[0].user == "ann" && all[0].password == "se:cret" && all[2].addr.port() == 443
+    assert all[0].via == p2p.swarm.TurnVia.Udp && all[1].via == p2p.swarm.TurnVia.Tcp && all[2].via == p2p.swarm.TurnVia.Tls("turn.example")
+    assert turn_servers("")?.is_empty()
+    for bad in ["ann@192.0.2.1:3478", "192.0.2.1:3478", "ann:x@192.0.2.1", "ann:x@192.0.2.1:3478/udp", "ann:x@turn.example:3478", "ann:x@192.0.2.1:3478,", "ann:x@192.0.2.1:3478/tls"] {
+        assert (try turn_servers(bad)) is .Err(_)
+    }
+}
+
+test "the options of gossipsub 1.3, and parts between two peers" {
+    let a: Args = Args.parse(["--do", "gossipsub", "--gossip-versions", "1.1,1.3", "--parts", "requests", "--have", "15", "--test-extension", "1", "--settle", "7"])?
+    assert a.versions == [p2p.gossipsub.Protocol.V11, .V13] && a.parts == .Requests && a.have == 15 && a.test_extension && a.settle == 7
+    for bad in [["--gossip-versions", "2.0"], ["--parts", "all"], ["--have", "x"]] { assert (try Args.parse(bad.to_vec())) is .Err(_) }
+    assert pack_parts(0) == [0] && pack_parts(5).len() == 1 + 2 * PART && pack_parts(5)[1] == 1 && pack_parts(5)[1 + PART] == 3
+    provide { std.sys.SystemStdio } {
+        let peer = p2p.peer.Keypair.ed25519([3; 32]).peer_id()
+        let p = Parts { have: 1, on: true, next: std.u64.MAX }
+        p.learn(peer, p2p.gossipsub.Partial { topic: "t", group: b"group".to_vec(), parts: .Some(pack_parts(6)) })
+        assert p.have == 7 && p.next == 0
+        let wrong: Vec<Vec<u8>> = [[], [255], pack_parts(8).slice(0, 100)]
+        for bad in wrong {
+            p.learn(peer, p2p.gossipsub.Partial { topic: "t", group: b"group".to_vec(), parts: .Some(bad.clone()) })
+            assert p.have == 7
+        }
+    }
+}
+
+test "gossip controls are read" {
+    let c = Args.parse(["--gossip", "mesh=3,filter=a*,gater,batch=2"])?.controls
+    assert c.mesh == 3 && c.filter == "a*" && c.gater && c.batch == 2 && !c.relay && c.validate == 0
+    assert (try Controls.parse("mash=3")).is_err() && (try Controls.parse("mesh=x")).is_err()
+}

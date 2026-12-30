@@ -1,0 +1,12 @@
+/// `p2p.http`: HTTP/1.1 between libp2p peers (specs/http), as state machines: requests, answers, and what is served where. No
+/// sockets, clock or randomness of its own. `.Fs` is only passed on to `tls`, which declares it for its trust store.
+Package {
+    name: "p2p.http"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.h1" }
+        Dep { name: "p2p.httpauth", caps: [.Fs] }
+    ]
+}

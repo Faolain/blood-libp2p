@@ -1,0 +1,168 @@
+/// The heads of requests and answers from strangers, read as RFC 9112 has them and no other way. Two programs that read the same
+/// bytes differently are how requests get smuggled, so whatever leaves a doubt is refused.
+namespace p2p.h1
+
+/// What a request asks for, before its body
+pub struct Request {
+    pub method: str
+    /// As it was sent: a path with a query, or a whole URI
+    pub target: str
+    /// 1 for HTTP/1.1, and 0 for HTTP/1.0
+    pub minor: u8
+    /// In order, with names in lower case
+    pub headers: Vec<(str, str)>
+}
+
+pub struct Answer {
+    pub status: u16
+    pub minor: u8
+    pub headers: Vec<(str, str)>
+}
+
+/// Takes the head of a request from the beginning of `rx`, if it is whole.
+pub fn take_request(mut rx: std.bytes.Bytes, limits: Limits) -> Option<Request> fails { Error } {
+    let .Some((first, headers)) = take_lines(mut rx, limits)? else { return .None }
+    let parts: Vec<str> = first.split(" ")
+    if parts.len() != 3 || !is_name(parts[0]) || parts[1].is_empty() || !std.text.is_ascii(parts[1]) { fail .Bad }
+    let r = Request { method: parts[0].clone(), target: parts[1].clone(), minor: version(parts[2])?, headers }
+    let hosts: u64 = count(r.headers, "host")
+    if hosts > 1 || hosts == 0 && r.minor == 1 { fail .Bad }
+    .Some(r)
+}
+
+/// The same for an answer
+pub fn take_answer(mut rx: std.bytes.Bytes, limits: Limits) -> Option<Answer> fails { Error } {
+    let .Some((first, headers)) = take_lines(mut rx, limits)? else { return .None }
+    let parts: Vec<str> = first.split(" ")
+    if parts.len() < 2 || parts[1].len() != 3 { fail .Bad }
+    let minor: u8 = version(parts[0])?
+    let status: u64 = digits(parts[1]) ?? fail .Bad
+    if status < 100 { fail .Bad }
+    .Some(Answer { status: status.to_u16(), minor, headers })
+}
+
+/// How the body of a request ends
+pub fn Request.framing(r: Request) -> Framing fails { Error } {
+    let f: Framing = framing(r.headers)?
+    // HTTP/1.0 has no chunks, and who sends them anyway has been through a proxy that may have read something else.
+    if f == .Chunked && r.minor == 0 { fail .Bad }
+    f
+}
+
+/// How the body of an answer to `method` ends
+pub fn Answer.framing(a: Answer, method: str) -> Framing fails { Error } {
+    if method == "HEAD" || !has_body(a.status) { return .None }
+    let f: Framing = framing(a.headers)?
+    if f == .None { .ToEnd } else { f }
+}
+
+/// Whether an answer with this status can have a body
+pub fn has_body(status: u16) -> bool { status >= 200 && status != 204 && status != 304 }
+
+priv fn framing(headers: Vec<(str, str)>) -> Framing fails { Error } {
+    let (coded, sized): (u64, u64) = (count(headers, "transfer-encoding"), count(headers, "content-length"))
+    if coded + sized == 0 { return .None }
+    if coded + sized > 1 { fail .Bad }
+    if coded == 1 {
+        if !std.text.eq_ignore_ascii_case(header(headers, "transfer-encoding") ?? "", "chunked") { fail .Bad }
+        return .Chunked
+    }
+    .Length(digits(header(headers, "content-length") ?? "") ?? fail .Bad)
+}
+
+priv fn count(headers: Vec<(str, str)>, name: str) -> u64 {
+    let n: u64 = 0
+    for h in headers { if h.0 == name { n += 1 } }
+    n
+}
+
+/// A number of nothing but digits, below 10^18
+priv fn digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 18 { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn version(text: str) -> u8 fails { Error } {
+    if text == "HTTP/1.1" { return 1 }
+    if text == "HTTP/1.0" { return 0 }
+    if text.starts_with("HTTP/") { fail .Version }
+    fail .Bad
+}
+
+/// The first line and the headers, up to the empty line
+priv fn take_lines(mut rx: std.bytes.Bytes, limits: Limits) -> Option<(str, Vec<(str, str)>)> fails { Error } {
+    let to: u64 = std.num.min(rx.len(), limits.head.saturating_add(4))
+    let end: u64 = find(rx.view_range(0, to), b"\r\n\r\n")
+    if end == to {
+        if to >= limits.head.saturating_add(4) { fail .TooLarge }
+        return .None
+    }
+    let first: str = ""
+    let headers: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < end {
+        let line: u64 = std.num.min(at + find(rx.view_range(at, end), b"\r\n"), end)
+        if at == 0 {
+            if !is_text(rx.view_range(0, line)) { fail .Bad }
+            first = std.text.from_utf8_slice(rx.view_range(0, line)) catch { _ => fail .Bad }
+        } else {
+            if headers.len() == limits.headers { fail .TooLarge }
+            headers.push(header_line(rx.view_range(at, line))?)
+        }
+        at = line + 2
+    }
+    rx.consume(end + 4)
+    .Some((first, headers))
+}
+
+/// `Name: value`, with nothing before the colon that isn't the name. A line that goes on with the last one begins with a space,
+/// which isn't a name either.
+priv fn header_line(line: [u8]) -> (str, str) fails { Error } {
+    if !is_text(line) { fail .Bad }
+    let colon: u64 = find(line, b":")
+    if colon == line.len() { fail .Bad }
+    let name: str = std.text.from_utf8_slice(line[..colon]) catch { _ => fail .Bad }
+    if !is_name(name) { fail .Bad }
+    let value: str = std.text.from_utf8_slice(std.bytes.trim_ascii(line[colon + 1..])) catch { _ => fail .Bad }
+    (std.text.ascii_lower_str(name), value)
+}
+
+/// No control characters except the tab. Lone line breaks are the ones that matter.
+priv fn is_text(d: [u8]) -> bool {
+    for b in d { if b < 0x20 && b != '\t' || b == 0x7f { return false } }
+    true
+}
+
+/// Whether this can be the name of a header, or a method
+pub fn is_name(text: str) -> bool {
+    if text.is_empty() { return false }
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_alnum(b) { continue }
+        match b {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether this can be the value of a header. A line break in one would let whoever made it up write headers of its own.
+pub fn is_value(text: str) -> bool { is_text(std.bytes.of_str(text)) }
+
+/// Writes a head. The caller has seen to it that names are names and values are values.
+pub fn put_head(mut out: std.bytes.Bytes, first: str, headers: Vec<(str, str)>) {
+    out.push_str(first)
+    out.push_str("\r\n")
+    for h in headers {
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}

@@ -1,0 +1,55 @@
+namespace p2p.web_smoke
+
+// Fixed keys only in this isolated in-memory fixture.
+priv fn channel(role: p2p.noise.Role, n: u8) -> p2p.noise.Channel {
+    let cfg = p2p.noise.Config { key: p2p.peer.Keypair.ed25519([n; 32]), expect: .None, muxers: ["/yamux/1.0.0"] }
+    p2p.noise.Channel.new(role, move cfg, [n + 2; 32], 0)
+}
+
+priv struct Pair { a: p2p.noise.Channel, b: p2p.noise.Channel }
+
+priv fn connect() -> u64 fails { p2p.noise.Error } {
+    let a = channel(.Dialer, 1)
+    let b = channel(.Listener, 2)
+    let ab = std.bytes.Bytes.new()
+    let ba = std.bytes.Bytes.new()
+    a.start(mut ab)?
+    b.start(mut ba)?
+    if b.handshake(mut ab, mut ba)? { return 0 }
+    if !a.handshake(mut ba, mut ab)? || !b.handshake(mut ab, mut ba)? { return 0 }
+    if a.muxer() != .Some("/yamux/1.0.0") { return 0 }
+    std.hot.box_new(Pair { a, b })
+}
+
+@export("pair")
+pub fn pair() -> u64 { connect() ?? 0 }
+
+priv fn check(mut p: Pair) -> u32 fails { p2p.noise.Error, p2p.yamux.Error } {
+    let a = p2p.yamux.Session.new(.Dialer, p2p.yamux.Config.default())
+    let b = p2p.yamux.Session.new(.Listener, p2p.yamux.Config.default())
+    let tx = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let id = a.open(mut tx)?
+    if a.write(id, b"hello", mut tx)? != 5 { return 0 }
+    p.a.seal(tx, mut wire)?
+    p.b.open(mut wire, mut rx)?
+    b.receive(mut rx, mut tx)?
+    if b.read(id, mut out, 5, mut tx)? != 5 { return 0 }
+    if (out.to_str() ?? "") == "hello" { 1 } else { 0 }
+}
+
+@export("transfer")
+pub fn transfer(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_into_inner<Pair>(raw) else { return 0 }
+    let result = check(mut p) ?? 0
+    p.a.close()
+    p.b.close()
+    result
+}
+
+test "Noise and yamux across two calls" {
+    let raw = pair()
+    assert raw != 0 && transfer(raw) == 1 && transfer(raw) == 0
+}

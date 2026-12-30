@@ -1,0 +1,74 @@
+/// Refuses messages that are too old to be remembered in `seen`, by the sequence numbers of their authors. Without it a
+/// message can go round for as long as new peers join that take it for new.
+namespace p2p.gossipsub
+
+/// Every author's numbers must grow, as the spec has it and as go, rust and js do today.
+@derive(Copy)
+pub struct ReplayConfig {
+    /// Authors remembered; twice as many for a while. An author that is forgotten can be replayed until its next message.
+    pub max_authors: u64 = 50_000
+}
+
+/// The highest number that came in the time that begins at `from`.
+@derive(Copy)
+priv struct Mark {
+    from: u64
+    highest: u64
+}
+
+priv struct Author {
+    /// Whatever is not above this has been here, or is very late.
+    floor: u64 = 0
+    /// At most four, oldest first
+    marks: Vec<Mark> = []
+}
+
+/// Two maps, the older of which goes when the younger is full: whoever has written since is in the younger.
+priv struct Authors {
+    young: std.SecureMap<Vec<u8>, Author>
+    old: std.SecureMap<Vec<u8>, Author>
+    key: std.crypto.SipKey
+    most: u64
+    /// How long `seen` remembers a message
+    ttl: u64
+}
+
+priv fn authors_new(key: std.crypto.SipKey, most: u64, ttl: u64) -> Authors {
+    Authors { young: std.SecureMap.with_key(key), old: std.SecureMap.with_key(key), key, most, ttl }
+}
+
+/// Whether `n` is so far back that its message must have been forgotten; if not, it is noted. A mark counts from half the
+/// time that `seen` remembers a message, so one that is overtaken by others on its way isn't lost.
+priv fn author_is_past(mut a: Author, n: u64, ttl: u64, now: u64) -> bool {
+    let step: u64 = ttl / 4
+    while !a.marks.is_empty() && add_time(a.marks[0].from, step + ttl / 2) <= now {
+        a.floor = std.num.max(a.floor, a.marks[0].highest)
+        let _ = try a.marks.remove(0)
+    }
+    if n <= a.floor { return true }
+    let k: u64 = a.marks.len()
+    if k > 0 && now < add_time(a.marks[k - 1].from, step) {
+        a.marks[k - 1].highest = std.num.max(a.marks[k - 1].highest, n)
+    } else {
+        a.marks.push(Mark { from: now, highest: n })
+    }
+    false
+}
+
+/// Only for a message whose signature holds: anybody could silence an author otherwise.
+priv fn is_replay(mut a: Authors, m: Message, now: u64) -> bool {
+    if m.signature.is_none() { return false }
+    let .Some(who) = m.author else { return false }
+    let .Some(raw) = m.seqno else { return false }
+    if raw.len() != 8 { return false }
+    let n: u64 = std.bytes.load_u64_be(raw, 0)
+    if !a.young.contains(who) {
+        let known: Author = a.old.remove(who) ?? Author {}
+        if a.young.len() >= a.most { a.old = std.mem.replace(mut a.young, std.SecureMap.with_key(a.key)) }
+        a.young.insert(who.clone(), move known)
+    }
+    let past: bool = false
+    let ttl: u64 = a.ttl
+    if a.young.index_of_slice_opt(who) is .Some(i) { a.young.with_value_mut(i) { x => past = author_is_past(mut x, n, ttl, now) } }
+    past
+}

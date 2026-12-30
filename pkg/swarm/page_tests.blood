@@ -1,0 +1,100 @@
+/// What a program that answers some protocols by itself needs, such as the browser build.
+namespace p2p.swarm
+
+test "a protocol that isn't served is neither offered nor answered" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = plain_crowd(2)?
+        let ping: ProtocolRules = w.nodes[0].rules(.Ping)
+        ping.served = false
+        w.nodes[0].set_rules(.Ping, ping)?
+        w.join(1, 0)?
+        w.run(300)?
+        let conn: ConnId = w.nodes[1].connections(w.nodes[0].peer_id())[0]
+        assert w.nodes[1].conns[conn.raw & SLOT_MASK].info is .Some(info) && !info.protocols.contains(p2p.proto.ping.PROTOCOL)
+        w.nodes[1].ping(conn)?
+        w.run(300)?
+        assert w.count(1, "ping failed Error.Refused") == 1
+        // It can still ask.
+        w.nodes[0].ping(w.nodes[0].connections(w.nodes[1].peer_id())[0])?
+        w.run(300)?
+        assert w.count(0, "pong") == 1
+    }
+}
+
+test "what the application has read of an identify stream counts like our own reading" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let own: Node = sim_node(9, Limits {})?
+        let rules: ProtocolRules = own.rules(.Identify)
+        rules.auto = false
+        let w: Crowd = ruled(.Identify, rules)?
+        w.join(1, 0)?
+        w.run(300)?
+        let conn: ConnId = w.nodes[1].connections(w.nodes[0].peer_id())[0]
+        let c: u64 = conn.raw & SLOT_MASK
+        assert w.nodes[1].conns[c].info is .None
+        // A length and then: protocol "/a", twice
+        let bad: Vec<Vec<u8>> = [[], b"\x05\x1a\x02/a".to_vec(), b"\x02\xff\xff".to_vec()]
+        for x in bad { assert (try w.nodes[1].identified(conn, x, false)) is .Err(.BadProtocol) }
+        w.nodes[1].identified(conn, b"\x04\x1a\x02/a", false)?
+        assert w.nodes[1].conns[c].info is .Some(info) && info.protocols == ["/a"]
+        w.nodes[1].identified(conn, b"\x04\x1a\x02/b", true)?
+        assert w.nodes[1].conns[c].info is .Some(info) && info.protocols == ["/b"]
+        w.nodes[1].disconnect(conn)?
+        assert (try w.nodes[1].identified(conn, b"\x04\x1a\x02/a", false)) is .Err(.NotConnected)
+    }
+}
+
+test "a draft names only the peers that it goes to, and what was counted is told" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = Crowd.new(2, gossip_cfg())?
+        assert sim_node(9, Limits {})?.gossip_counts() is .None
+        w.nodes[0].count_gossip(10)
+        for i in 0..2 { w.nodes[i].subscribe("news")? }
+        w.join(0, 1)?
+        w.run(3000)?
+        let him: p2p.peer.PeerId = w.nodes[1].peer_id()
+        // He reads nothing from now on.
+        let data: Vec<u8> = [7u8; 60_000].to_vec()
+        let (reached, missed): (u64, u64) = (0, 0)
+        for i in 0u64..200 {
+            data[0] = i.to_u8()
+            let draft = w.nodes[0].gossip_draft("news", data)?
+            let (_, peers) = w.nodes[0].send_gossip(draft, [], true, .None)?
+            if peers.is_empty() { missed += 1 } else {
+                assert peers == [him.clone()]
+                reached += 1
+            }
+        }
+        assert reached > 0 && missed > 0
+        let .Some(c) = w.nodes[0].gossip_counts() else { fail Error.BadProtocol }
+        let news: Vec<p2p.gossipsub.TopicState> = c.topics.filter { t => t.topic == "news" }
+        assert news.len() == 1 && news[0].tally.published == 200 && news[0].peers == 1 && news[0].mesh == 1
+    }
+}
+
+test "a signed record that the application has read is checked at once, also where the browser checks the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = plain_crowd(2)?
+        w.join(1, 0)?
+        w.run(300)?
+        let conn: ConnId = w.nodes[1].connections(w.nodes[0].peer_id())[0]
+        let c: u64 = conn.raw & SLOT_MASK
+        let addr: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/ip4/1.2.3.4/tcp/443")?
+        let key: p2p.peer.Keypair = p2p.peer.Keypair.ed25519(test_seed(1))
+        assert key.peer_id() == w.nodes[0].peer_id()
+        let good: Vec<u8> = p2p.peer.PeerRecord { peer: key.peer_id(), seq: std.u64.MAX, addrs: [addr] }.seal(key)?.to_bytes()
+        let bad: Vec<u8> = good.clone()
+        bad[bad.len() - 1] ^= 1
+        w.nodes[1].cfg.outside_keys = true
+        for (record, fine) in [(bad, false), (good, true)] {
+            let out = std.bytes.Bytes.new()
+            let _ = p2p.proto.identify.write_split(p2p.proto.identify.Message { signed_peer_record: .Some(record.clone()) }, mut out)
+            w.nodes[1].identified(conn, out, true)?
+            assert w.nodes[1].conns[c].info is .Some(info) && (info.certified && info.seq == std.u64.MAX) == fine
+        }
+    }
+}

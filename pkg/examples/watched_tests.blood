@@ -1,0 +1,15 @@
+/// The program's own numbers next to those of the node
+namespace p2p.examples.watched
+
+test "what the program counts is told along with the node's own" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.swarm.NoQuic } {
+        let n = p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([1; 32]) }, [2; 32])?
+        n.serve_metrics(std.sys.SocketAddr.localhost(0), false)?
+        n.add_metrics(own_metrics(3, 1))?
+        let raw = std.bytes.Bytes.new()
+        p2p.metrics.encode(n.metrics(), .Prometheus, mut raw)
+        let text: str = raw.to_str()?
+        assert text.contains("example_events_total{kind=\"connected\"} 3\n") && text.contains("libp2p_rcmgr_connections{")
+        n.kill()
+    }
+}

@@ -1,0 +1,38 @@
+/// A range of IP addresses, as P6 leaves out.
+namespace p2p.gossipsub
+
+/// Of `address`, 4 or 16 bytes, the first `bits` count.
+@derive(Eq, Show)
+pub struct Subnet {
+    pub address: Vec<u8>
+    pub bits: u64
+}
+
+/// `10.0.0.0/8` or `fd00::/8`; without a slash, the one address.
+pub fn Subnet.parse(text: str) -> Subnet fails { ConfigError } {
+    let bad = ConfigError { field: "subnet" }
+    let parts: Vec<str> = text.split("/")
+    if parts.len() > 2 { fail bad }
+    let .Ok(ip) = try std.sys.IpAddr.parse(parts[0]) else { fail bad }
+    let address: Vec<u8> = match ip {
+        .V4(a) => a.octets().to_vec()
+        .V6(a) => a.octets().to_vec()
+    }
+    let bits: u64 = address.len() * 8
+    if parts.len() == 2 { bits = std.num.parse_u64(parts[1]) catch { _ => fail bad } }
+    let s = Subnet { address, bits }
+    if !subnet_ok(s) { fail bad }
+    s
+}
+
+priv fn subnet_ok(s: Subnet) -> bool { (s.address.len() == 4 || s.address.len() == 16) && s.bits <= s.address.len() * 8 }
+
+/// `ip` has 4 or 16 bytes, or the 8 that P6 has for a network of IPv6.
+priv fn subnet_has(s: Subnet, ip: [u8]) -> bool {
+    if ip.len() == 4 || s.address.len() == 4 { if ip.len() != s.address.len() { return false } }
+    if s.bits > ip.len() * 8 { return false }
+    let whole: u64 = s.bits / 8
+    if !std.bytes.eq(ip[0..whole], s.address.view_of()[0..whole]) { return false }
+    let rest: u8 = (s.bits % 8).to_u8()
+    rest == 0 || ip[whole] >> (8 - rest) == s.address[whole] >> (8 - rest)
+}

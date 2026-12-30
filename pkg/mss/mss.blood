@@ -1,0 +1,196 @@
+/// multistream-select 1.0 (specs/connections/README.md, "Protocol Negotiation").
+///
+/// Both sides send the header `/multistream/1.0.0`. The dialer then proposes protocols one by one;
+/// the listener echoes one it speaks or answers `na`. Every message is a varint length, the text
+/// and a newline. Once `step` returns the agreed protocol, the rest of `rx` belongs to it.
+namespace p2p.mss
+
+pub const HEADER: str = "/multistream/1.0.0"
+
+/// The longest message accepted, newline included. go-multistream and js-libp2p use the same limit.
+pub const MAX_MESSAGE: u64 = 1024
+
+/// The longest `ls` answer sent: rust-libp2p reads no message above this.
+const MAX_LS: u64 = 16_383
+/// Proposals a listener answers before giving up on the peer.
+const MAX_PROPOSALS: u64 = 1024
+/// `ls` requests a listener answers. Their answers are much larger than the question.
+const MAX_LS_REQUESTS: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The listener refused every protocol, or the dialer had none to offer.
+    NoMatch
+    /// The first message isn't the multistream header.
+    BadHeader
+    /// A message over `MAX_MESSAGE`, with a bad length, without its newline, or not UTF-8.
+    BadMessage
+    /// The listener answered with neither the proposed protocol nor `na`.
+    Unexpected
+    /// The peer kept asking without agreeing to anything.
+    TooManyMessages
+    /// One of our own names can't be sent: empty, too long, with a newline, or reserved.
+    BadName
+    /// The negotiation failed earlier.
+    Failed
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Header, Protocol, Done, Failed }
+
+priv fn put_line(mut tx: std.bytes.Bytes, text: str) {
+    p2p.multi.put_uvarint(mut tx, text.len() + 1)
+    tx.push_str(text)
+    tx.push_byte('\n')
+}
+
+/// Reads the message at `at` in `rx`, without its newline, and moves `at` past it. `.None` means more
+/// bytes are needed. `step` consumes once, because each `consume` moves the tail.
+priv fn take_line(rx: std.bytes.Bytes, mut at: u64) -> Option<str> fails { Error } {
+    let found: Option<p2p.multi.Frame> = p2p.multi.peek_frame(rx, at, MAX_MESSAGE) catch {
+        p2p.multi.FrameError.TooLarge | p2p.multi.FrameError.BadLength => { fail .BadMessage }
+    }
+    let .Some(f) = found else { return .None }
+    at = f.to
+    if f.to == f.from || rx.byte(f.to - 1) != '\n' { fail .BadMessage }
+    let line: str = std.text.from_utf8(rx.view_range(f.from, f.to - 1).to_vec()) catch { std.Malformed { .. } => { fail .BadMessage } }
+    .Some(move line)
+}
+
+/// Whether `name` can be proposed or offered without being taken for something else.
+pub fn valid_name(name: str) -> bool {
+    !name.is_empty() && name.len() < MAX_MESSAGE && !name.contains("\n")
+        && name != "na" && name != "ls" && name != HEADER
+}
+
+priv fn all_valid(names: Vec<str>) -> bool {
+    for n in names { if !valid_name(n) { return false } }
+    true
+}
+
+/// The side that proposes.
+pub struct Dialer {
+    priv protocols: Vec<str>
+    /// Index of the protocol now proposed.
+    priv at: u64
+    priv phase: Phase
+}
+
+/// A dialer that proposes `protocols` in order.
+pub fn Dialer.new(protocols: Vec<str>) -> Dialer {
+    Dialer { protocols: protocols.clone(), at: 0, phase: .Header }
+}
+
+/// Sends the header and the first proposal together.
+///
+/// With a single protocol the caller may append that protocol's own data to `tx` right away and
+/// save a round trip. If the listener refuses, `step` fails and that data was never read. With
+/// several protocols it must wait: the listener would take the data for the next proposal.
+pub fn Dialer.start(mut d: Dialer, mut tx: std.bytes.Bytes) {
+    put_line(mut tx, HEADER)
+    if d.protocols.len() > 0 && all_valid(d.protocols) { put_line(mut tx, d.protocols[0]) }
+}
+
+/// Reads the listener's answers. `.None` means more bytes are needed; `.Some` is the agreed
+/// protocol, after which `rx` starts with its first byte.
+pub fn Dialer.step(mut d: Dialer, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<str> fails { Error } {
+    if d.phase is .Failed { fail .Failed }
+    let at: u64 = 0
+    let r: Result<Option<str>, Error> = try advance_dialer(mut d, rx, mut at, mut tx)
+    rx.consume(at)
+    if r is .Err(_) { d.phase = .Failed }
+    r?
+}
+
+priv fn advance_dialer(mut d: Dialer, rx: std.bytes.Bytes, mut at: u64, mut tx: std.bytes.Bytes) -> Option<str> fails { Error } {
+    if d.phase is .Done { return .Some(d.protocols[d.at].clone()) }
+    if d.protocols.is_empty() { fail .NoMatch }
+    if d.phase is .Header {
+        if !all_valid(d.protocols) { fail .BadName }
+        let .Some(line) = take_line(rx, mut at)? else { return .None }
+        if line != HEADER { fail .BadHeader }
+        d.phase = .Protocol
+    }
+    while take_line(rx, mut at)? is .Some(line) {
+        if line == d.protocols[d.at] {
+            d.phase = .Done
+            return .Some(move line)
+        }
+        if line != "na" { fail .Unexpected }
+        if d.at + 1 == d.protocols.len() { fail .NoMatch }
+        d.at += 1
+        put_line(mut tx, d.protocols[d.at])
+    }
+    .None
+}
+
+/// The side that chooses.
+pub struct Listener {
+    priv protocols: Vec<str>
+    priv agreed: str
+    priv phase: Phase
+    priv proposals: u64
+    priv ls_requests: u64
+}
+
+/// A listener that speaks exactly the names in `protocols`.
+pub fn Listener.new(protocols: Vec<str>) -> Listener {
+    Listener { protocols: protocols.clone(), agreed: "", phase: .Header, proposals: 0, ls_requests: 0 }
+}
+
+/// Sends the header. It needn't wait for the dialer's.
+pub fn Listener.start(mut l: Listener, mut tx: std.bytes.Bytes) {
+    put_line(mut tx, HEADER)
+}
+
+/// Answers the dialer's proposals. `.None` means more bytes are needed; `.Some` is the agreed
+/// protocol, after which `rx` starts with its first byte.
+pub fn Listener.step(mut l: Listener, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<str> fails { Error } {
+    if l.phase is .Failed { fail .Failed }
+    let at: u64 = 0
+    let r: Result<Option<str>, Error> = try advance_listener(mut l, rx, mut at, mut tx)
+    rx.consume(at)
+    if r is .Err(_) { l.phase = .Failed }
+    r?
+}
+
+priv fn advance_listener(mut l: Listener, rx: std.bytes.Bytes, mut at: u64, mut tx: std.bytes.Bytes) -> Option<str> fails { Error } {
+    if l.phase is .Done { return .Some(l.agreed.clone()) }
+    if l.phase is .Header {
+        if !all_valid(l.protocols) { fail .BadName }
+        let .Some(line) = take_line(rx, mut at)? else { return .None }
+        if line != HEADER { fail .BadHeader }
+        l.phase = .Protocol
+    }
+    while take_line(rx, mut at)? is .Some(line) {
+        if l.protocols.contains(line) {
+            put_line(mut tx, line)
+            l.agreed = line.clone()
+            l.phase = .Done
+            return .Some(move line)
+        }
+        if line == "ls" {
+            l.ls_requests += 1
+            if l.ls_requests > MAX_LS_REQUESTS { fail .TooManyMessages }
+            put_list(mut tx, l.protocols)
+            continue
+        }
+        l.proposals += 1
+        if l.proposals > MAX_PROPOSALS { fail .TooManyMessages }
+        put_line(mut tx, "na")
+    }
+    .None
+}
+
+/// The answer to `ls`: each name as a message of its own, then a newline, all in one frame. Names
+/// that no longer fit are left out.
+priv fn put_list(mut tx: std.bytes.Bytes, names: Vec<str>) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for n in names {
+        // A length takes two bytes at most, and the text and the list each end in a newline.
+        if body.len() + n.len() + 4 > MAX_LS { break }
+        put_line(mut body, n)
+    }
+    body.push_byte('\n')
+    p2p.multi.put_frame(mut tx, body)
+}

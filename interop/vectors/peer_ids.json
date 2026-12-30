@@ -1,0 +1,175 @@
+{
+ "about": "Peer ID texts (the case name). bytes is null when the text is rejected.",
+ "agreed_by": {
+  "": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "12D3KooW": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH0": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "5dqx43zNtUUbPj97vJhpHyUUPyrmXG": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "Qm": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "bafyreie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe": {
+   "text": [
+    "go",
+    "js"
+   ]
+  },
+  "k51qzi5uqu5dgutdk6i1ynyzgkqngpha5xpgia3a5qqp4jsh0u4csozksxel2r": {
+   "text": [
+    "go",
+    "js"
+   ]
+  },
+  "not a peer id": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "z12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  }
+ },
+ "cases": {
+  "": {
+   "bytes": null
+  },
+  "12D3KooW": {
+   "bytes": null
+  },
+  "12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH0": {
+   "bytes": null
+  },
+  "12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": "0024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+   "text": "12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5"
+  },
+  "5dqx43zNtUUbPj97vJhpHyUUPyrmXG": {
+   "bytes": null
+  },
+  "Qm": {
+   "bytes": null
+  },
+  "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N": {
+   "bytes": "12209dff3b17d74cf4d38a50d8b6383e92d181a10395a5e73a726dcccbd21bf6f0b9",
+   "text": "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"
+  },
+  "QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE": {
+   "bytes": "1220ff6411214402e7c0b3dd3b1095b53b4eb2202f7fd3e84df88268a531b0a61a1d",
+   "text": "QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE"
+  },
+  "bafyreie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe": {
+   "bytes": null
+  },
+  "bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe": {
+   "text": "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"
+  },
+  "k51qzi5uqu5dgutdk6i1ynyzgkqngpha5xpgia3a5qqp4jsh0u4csozksxel2r": {
+   "text": "12D3KooWBdmLJjhpgJ9KZgLM3f894ff9xyBfPvPjFNn7MKJpyrC2"
+  },
+  "not a peer id": {
+   "bytes": null
+  },
+  "z12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": null
+  }
+ },
+ "disagree": {
+  "bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe": {
+   "bytes": {
+    "go": "12209dff3b17d74cf4d38a50d8b6383e92d181a10395a5e73a726dcccbd21bf6f0b9",
+    "js": "12209dff3b17d74cf4d38a50d8b6383e92d181a10395a5e73a726dcccbd21bf6f0b9",
+    "rust": null
+   }
+  },
+  "k51qzi5uqu5dgutdk6i1ynyzgkqngpha5xpgia3a5qqp4jsh0u4csozksxel2r": {
+   "bytes": {
+    "go": "0024080112201b002d73dc3db78649e1e3717f3dd66edd066afe2c1f861d4b1a638a155a1333",
+    "js": "0024080112201b002d73dc3db78649e1e3717f3dd66edd066afe2c1f861d4b1a638a155a1333",
+    "rust": null
+   }
+  }
+ },
+ "status": "disagreeing",
+ "versions": {
+  "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0",
+  "js": "libp2p 3.6.1, @libp2p/noise 17.0.15, @libp2p/tls 3.1.19, @libp2p/yamux 8.0.15, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7",
+  "rust": "libp2p 0.57.1 (crates.io)"
+ }
+}

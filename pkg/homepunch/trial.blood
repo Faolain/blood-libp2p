@@ -1,0 +1,168 @@
+/// One attempt to get from a relayed connection to a direct one, with a new node, key and port on each side.
+namespace p2p.homepunch
+
+/// What a direct connection has to carry in each direction before it counts. The relay would end the connection
+/// after an eighth of that.
+priv const LOAD: u64 = 1_048_576
+priv const TRIAL_NS: u64 = 45_000_000_000
+
+/// Why there was no direct connection. The other program gets the word.
+@derive(Copy, Eq, Show)
+pub enum Miss {
+    /// Something before the attempt went wrong: the relay, mostly.
+    Relay
+    NoWay
+    TimedOut
+    /// There was a direct connection, but it didn't last.
+    Broke
+}
+
+@derive(Copy, Eq, Show)
+pub struct Direct {
+    /// From the relayed connection to the direct one
+    pub after_ms: u64
+    pub ping_us: u64
+    /// For the load there and back
+    pub load_ms: u64
+    pub six: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Direct(Direct), Missed(Miss) }
+
+pub fn Outcome.word(o: Outcome) -> str {
+    match o {
+        .Direct(d) => "ok ${d.after_ms} ${d.ping_us} ${d.load_ms} ${if d.six { "6" } else { "4" }}"
+        .Missed(.Relay) => "no relay"
+        .Missed(.NoWay) => "no way"
+        .Missed(.TimedOut) => "no time"
+        .Missed(.Broke) => "no broke"
+    }
+}
+
+/// What the other program says about it. Anything odd is a miss.
+pub fn Outcome.read(w: Vec<str>) -> Outcome {
+    if w.len() == 5 && w[0] == "ok" {
+        let n: Vec<u64> = [std.num.parse_u64(x) ?? 0 for x in w[1..5]]
+        return .Direct(Direct { after_ms: n[0], ping_us: n[1], load_ms: n[2], six: n[3] == 6 })
+    }
+    match if w.len() == 2 { w[1].clone() } else { "" } {
+        "relay" => .Missed(.Relay)
+        "way" => .Missed(.NoWay)
+        "time" => .Missed(.TimedOut)
+        _ => .Missed(.Broke)
+    }
+}
+
+pub fn Outcome.describe(o: Outcome) -> str {
+    match o {
+        .Direct(d) => "direct after ${d.after_ms} ms over ${if d.six { "IPv6" } else { "IPv4" }} (round trip ${d.ping_us / 1000} ms, 1 MB there and back in ${d.load_ms} ms)"
+        .Missed(.Relay) => "not tried, as the relay didn't answer"
+        .Missed(.NoWay) => "no direct way"
+        .Missed(.TimedOut) => "no direct way in time"
+        .Missed(.Broke) => "a direct way that broke"
+    }
+}
+
+/// A node for one attempt, connected to the relay from the port that it listens on.
+priv fn trial_node(r: RelayAt, way: Way, port: u64, called: bool) -> p2p.swarm.Node needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let web: bool = way is .WebRtc
+    let n = plain_node(random_seed()?, p2p.swarm.Config {
+        key: p2p.peer.Keypair.ed25519(random_seed()?)
+        agent_version: AGENT.clone()
+        // Each way by itself: a call would otherwise be followed by a punch.
+        hole_punching: !web
+        punch_private: is_near(r.at)
+        webrtc: web && called
+        stun_servers: if web { [r.at.with_port(r.at.port() + 2)] } else { [] }
+        serve_perf: LOAD
+    })?
+    let _ = listen_at(mut n, way, port)?
+    // Between two networks with IPv6 there may be a shorter way.
+    if port == 0 && !web && !is_near(r.at) { n.listen(address(std.sys.SocketAddr.unspecified_v6(0), way, 0)) ?? p2p.multi.Multiaddr.empty() }
+    n
+}
+
+/// Waits at the relay for the other program to come and get through to us directly. `invite` is what to tell it,
+/// before our ID.
+priv fn host(mut t: Talk, a: Args, r: RelayAt, way: Way, port: u64, invite: str) -> Outcome needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let n = trial_node(r, way, port, true)?
+    defer n.kill()
+    if !join(mut n, r, way)? || (try reserve(mut n, r.peer)).is_err() {
+        t.send("$invite -")?
+        return .Missed(.Relay)
+    }
+    t.send("$invite ${n.peer_id().to_text()}")?
+    let end: u64 = std.sys.Clock.now() + TRIAL_NS + 20 * SECOND
+    while std.sys.Clock.now() < end {
+        while turn(mut n, TURN_NS)? is .Some(e) {
+            if e is .PunchFailed { .. } { t.send("missed")? }
+            if e is .Connected(c) && !c.relayed && c.peer != r.peer && a.addresses { say("      they came from ${c.addr.to_text()}\n") }
+        }
+        let .Some(line) = t.listen(0)? else { continue }
+        let w: Vec<str> = line.split(" ")
+        if w[0] == "over" { return Outcome.read(w.slice(1, w.len())) }
+    }
+    .Missed(.TimedOut)
+}
+
+/// Connects to the relay the same way that is on trial, so that it sees the port that matters.
+priv fn join(mut n: p2p.swarm.Node, r: RelayAt, way: Way) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    for _ in 0..3 {
+        if (try n.dial(r.addr(way, 0))).is_err() { return false }
+        loop {
+            let .Some(e) = turn(mut n, 20 * SECOND)? else { return false }
+            match e {
+                // Where it sees us comes with this, and a punch needs that.
+                .Identified { .. } => return true
+                .DialFailed { .. } => break
+                .Disconnected { .. } => return false
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Goes through the relay to `peer` and from there to a direct connection, and tries that out.
+priv fn visit(mut t: Talk, a: Args, r: RelayAt, way: Way, port: u64, peer: p2p.peer.PeerId) -> Outcome needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let n = trial_node(r, way, port, false)?
+    defer n.kill()
+    if !join(mut n, r, way)? || (try n.dial(through(r, way, peer, way is .WebRtc))).is_err() { return .Missed(.Relay) }
+    let end: u64 = std.sys.Clock.now() + TRIAL_NS
+    let (begun, met): (Option<u64>, Option<u64>) = (.None, .None)
+    let main: Option<p2p.swarm.ConnId> = .None
+    let d = Direct { after_ms: 0, ping_us: 0, load_ms: 0, six: false }
+    while std.sys.Clock.now() < end {
+        while turn(mut n, TURN_NS)? is .Some(e) {
+            let now: u64 = std.sys.Clock.now()
+            match e {
+                .Connected(c) if c.peer == peer && c.relayed => if begun is .None { begun = .Some(now) }
+                .Connected(c) if c.peer == peer && main is .None => {
+                    main = .Some(c.conn)
+                    met = .Some(now)
+                    d.after_ms = (now - (begun ?? now)) / 1_000_000
+                    d.six = c.addr.ip() is .Some(.V6(_))
+                    if a.addresses { say("      we got to ${c.addr.to_text()}\n") }
+                    if (try n.ping(c.conn)).is_err() { return .Missed(.Broke) }
+                }
+                .Pong { conn, rtt_ns } if main == .Some(conn) => {
+                    d.ping_us = rtt_ns / 1000
+                    met = .Some(now)
+                    if (try n.perf(conn, LOAD, LOAD)).is_err() { return .Missed(.Broke) }
+                }
+                .PerfDone { .. } => {
+                    d.load_ms = (now - (met ?? now)) / 1_000_000
+                    leave(mut n)?
+                    return .Direct(d)
+                }
+                .PerfFailed { .. } | .PingFailed { .. } => return .Missed(.Broke)
+                .Disconnected { conn, .. } if main == .Some(conn) => return .Missed(.Broke)
+                .DialFailed { .. } => return if begun is .None { .Missed(.Relay) } else { .Missed(.NoWay) }
+                _ => {}
+            }
+        }
+        if t.listen(0)? is .Some(line) && line == "missed" && main is .None { return .Missed(.NoWay) }
+    }
+    .Missed(.TimedOut)
+}

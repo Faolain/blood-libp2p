@@ -1,0 +1,12 @@
+/// `p2p.portmap`: asking the router at home to pass ports on to this node, over PCP, NAT-PMP and UPnP, as a state
+/// machine. No sockets, clock or randomness of its own.
+Package {
+    name: "p2p.portmap"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.h1" }
+        Dep { name: "p2p.proto", caps: [.Fs] }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

@@ -1,0 +1,364 @@
+/// `/ipfs/id/1.0.0` and `/ipfs/id/push/1.0.0`: who a peer is, where it listens and what it speaks.
+/// Spec: `identify/README.md`. Field 8, the signed peer record, comes from RFC 0003.
+namespace p2p.proto.identify
+
+pub const PROTOCOL: str = "/ipfs/id/1.0.0"
+pub const PUSH_PROTOCOL: str = "/ipfs/id/push/1.0.0"
+
+/// go-libp2p and js-libp2p use the same.
+pub const TIMEOUT_NS: u64 = 5_000_000_000
+
+/// The largest message accepted, and how many of them make up one answer. Same as go-libp2p.
+pub const MAX_RECEIVE: u64 = 8_192
+pub const MAX_MESSAGES: u64 = 10
+
+/// The largest message sent. rust-libp2p refuses longer ones, and reads only the first.
+pub const MAX_SEND: u64 = 4_096
+/// go-libp2p fails on a tenth message, so nine are the most to send.
+priv const MAX_SENT_MESSAGES: u64 = 9
+/// With a signed record, answers longer than this carry it in a message of its own, for peers that
+/// expect the short messages of old.
+priv const ONE_MESSAGE: u64 = 2_048
+
+/// What is kept of the lists a peer sends.
+pub const MAX_PROTOCOLS: u64 = 1_024
+pub const MAX_ADDRS: u64 = 500
+
+/// The protobuf message as it is on the wire. Every field may be missing.
+@derive(Eq)
+pub struct Message {
+    pub public_key: Option<Vec<u8>> = .None
+    pub listen_addrs: Vec<Vec<u8>> = []
+    pub protocols: Vec<str> = []
+    pub observed_addr: Option<Vec<u8>> = .None
+    pub protocol_version: Option<str> = .None
+    pub agent_version: Option<str> = .None
+    pub signed_peer_record: Option<Vec<u8>> = .None
+}
+
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if m.public_key is .Some(k) { w.present_bytes(1, k) }
+    for a in m.listen_addrs { w.present_bytes(2, a) }
+    for p in m.protocols { w.present_string(3, p) }
+    if m.observed_addr is .Some(a) { w.present_bytes(4, a) }
+    if m.protocol_version is .Some(v) { w.present_string(5, v) }
+    if m.agent_version is .Some(v) { w.present_string(6, v) }
+    if m.signed_peer_record is .Some(r) { w.present_bytes(8, r) }
+    w.finish()
+}
+
+/// Adds another message of the same answer: lists grow, and other fields take the newer value. The caller has bounded `data`.
+pub fn Message.merge(mut m: Message, data: [u8]) fails { p2p.proto.Error } {
+    merge_fields(mut m, data) catch { proto.Error { .. } => fail .BadMessage }
+}
+
+priv fn merge_fields(mut m: Message, data: [u8]) fails { proto.Error } {
+    let r = proto.Reader.new(data, p2p.proto.wire_options(std.num.max(MAX_RECEIVE, data.len())))?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => m.public_key = .Some(r.bytes(data, f)?)
+            2 => {
+                let a: Vec<u8> = r.bytes(data, f)?
+                if m.listen_addrs.len() < MAX_ADDRS { m.listen_addrs.push(a) }
+            }
+            3 => {
+                let p: str = r.string(data, f)?
+                if m.protocols.len() < MAX_PROTOCOLS { m.protocols.push(p) }
+            }
+            4 => m.observed_addr = .Some(r.bytes(data, f)?)
+            5 => m.protocol_version = .Some(r.string(data, f)?)
+            6 => m.agent_version = .Some(r.string(data, f)?)
+            8 => m.signed_peer_record = .Some(r.bytes(data, f)?)
+            _ => {}
+        }
+    }
+}
+
+/// What this node says about itself. `answer` turns it into a message for one connection.
+pub struct Local {
+    pub public_key: p2p.peer.PublicKey
+    pub protocol_version: str
+    pub agent_version: str
+    pub listen_addrs: Vec<p2p.multi.Multiaddr>
+    /// Only protocols this node accepts streams for.
+    pub protocols: Vec<str>
+    /// A sealed peer record for `listen_addrs`.
+    pub signed_peer_record: Option<Vec<u8>> = .None
+}
+
+/// The answer for a peer connected from `remote`. It learns our loopback addresses only when it
+/// is on this machine too.
+pub fn Local.answer(l: Local, remote: p2p.multi.Multiaddr) -> Message {
+    let near: bool = p2p.proto.addr.is_loopback(remote)
+    let addrs: Vec<Vec<u8>> = [a.to_bytes() for a in l.listen_addrs if near || !p2p.proto.addr.is_loopback(a)]
+    Message {
+        public_key: .Some(l.public_key.to_proto())
+        listen_addrs: addrs
+        protocols: l.protocols.clone()
+        observed_addr: .Some(remote.to_bytes())
+        protocol_version: .Some(l.protocol_version.clone())
+        agent_version: .Some(l.agent_version.clone())
+        signed_peer_record: l.signed_peer_record.clone()
+    }
+}
+
+/// Writes `m` as length-prefixed messages of at most `MAX_SEND` bytes. The first has the public
+/// key, versions and addresses, and as many protocols as fit. The result is how many were written.
+pub fn write_split(m: Message, mut tx: std.bytes.Bytes) -> u64 {
+    let whole: Vec<u8> = m.encode()
+    if whole.len() <= MAX_SEND && (m.signed_peer_record.is_none() || whole.len() <= ONE_MESSAGE) {
+        p2p.multi.put_frame(mut tx, whole)
+        return 1
+    }
+    let part: Message = Message {
+        public_key: m.public_key.clone()
+        observed_addr: m.observed_addr.clone()
+        protocol_version: m.protocol_version.clone()
+        agent_version: m.agent_version.clone()
+    }
+    let sent: u64 = 0
+    let size: u64 = part.encode().len()
+    for a in m.listen_addrs {
+        let more: u64 = field_len(a.len())
+        if more > MAX_SEND { continue }
+        if size + more > MAX_SEND { flush(mut part, mut size, mut sent, mut tx) }
+        part.listen_addrs.push(a.clone())
+        size += more
+    }
+    for p in m.protocols {
+        let more: u64 = field_len(p.len())
+        if more > MAX_SEND { continue }
+        if size + more > MAX_SEND { flush(mut part, mut size, mut sent, mut tx) }
+        part.protocols.push(p.clone())
+        size += more
+    }
+    if m.signed_peer_record is .Some(r) {
+        if field_len(r.len()) <= MAX_SEND {
+            flush(mut part, mut size, mut sent, mut tx)
+            part.signed_peer_record = .Some(r.clone())
+            size = field_len(r.len())
+        }
+    }
+    if size > 0 { flush(mut part, mut size, mut sent, mut tx) }
+    sent
+}
+
+/// The size of a field with a one-byte tag and `n` bytes of content.
+priv fn field_len(n: u64) -> u64 { 1 + p2p.multi.uvarint_len(n) + n }
+
+/// Sends `part` and starts the next one. What a peer could not read any more is left out.
+priv fn flush(mut part: Message, mut size: u64, mut sent: u64, mut tx: std.bytes.Bytes) {
+    if sent < MAX_SENT_MESSAGES {
+        p2p.multi.put_frame(mut tx, part.encode())
+        sent += 1
+    }
+    part = Message {}
+    size = 0
+}
+
+/// What a peer said, checked against the connection it said it on.
+pub struct Info {
+    pub peer: p2p.peer.PeerId
+    pub public_key: Option<p2p.peer.PublicKey>
+    pub protocol_version: Option<str>
+    pub agent_version: Option<str>
+    pub listen_addrs: Vec<p2p.multi.Multiaddr>
+    /// The addresses come from a record that the peer signed, sealed in `signed_peer_record`.
+    pub certified: bool
+    pub signed_peer_record: Option<Vec<u8>>
+    /// The record's sequence number; ignore records older than the last one.
+    pub seq: u64
+    /// Where the peer sees us.
+    pub observed_addr: Option<p2p.multi.Multiaddr>
+    pub protocols: Vec<str>
+}
+
+/// Reads `m` as an answer from `peer`. A public key that isn't `peer`'s fails; a signed record that
+/// doesn't verify, or is about someone else, is ignored in favour of the unsigned addresses.
+pub fn Message.check(m: Message, peer: p2p.peer.PeerId) -> Info fails { p2p.proto.Error } { judged(m, peer, false)? }
+
+/// `proven`: somebody has already checked the signature of the record.
+priv fn judged(m: Message, peer: p2p.peer.PeerId, proven: bool) -> Info fails { p2p.proto.Error } {
+    let key: Option<p2p.peer.PublicKey> = match m.public_key {
+        .Some(raw) => .Some(p2p.peer.PublicKey.from_proto(raw) catch { _ => fail .BadMessage })
+        .None => .None
+    }
+    if key is .Some(k) {
+        if k.peer_id() != peer { fail .BadMessage }
+    }
+    let info: Info = Info {
+        peer: peer.clone()
+        public_key: move key
+        protocol_version: m.protocol_version.clone()
+        agent_version: m.agent_version.clone()
+        listen_addrs: ours(p2p.proto.read_addrs(m.listen_addrs, MAX_ADDRS), peer)
+        certified: false
+        signed_peer_record: .None
+        seq: 0
+        observed_addr: match m.observed_addr {
+            .Some(a) => p2p.proto.read_addr(a)
+            .None => .None
+        }
+        protocols: m.protocols.clone()
+    }
+    if m.signed_peer_record is .Some(raw) {
+        let read = if proven { try { p2p.peer.PeerRecord.unproven(raw)?.record } } else { try p2p.peer.PeerRecord.open(raw) }
+        if read.ok() is .Some(rec) {
+            if rec.peer == peer {
+                info.listen_addrs = ours(rec.addrs, peer)
+                info.certified = true
+                info.signed_peer_record = .Some(raw.clone())
+                info.seq = rec.seq
+            }
+        }
+    }
+    info
+}
+
+/// Without the addresses that end in another peer's ID.
+priv fn ours(addrs: Vec<p2p.multi.Multiaddr>, peer: p2p.peer.PeerId) -> Vec<p2p.multi.Multiaddr> {
+    [a.clone() for a in addrs if p2p.proto.addr.leads_to(a, peer)]
+}
+
+/// Updates what was known with a push, which may hold only the fields that changed.
+pub fn Info.update(mut old: Info, move push: Info) {
+    if push.public_key.is_some() { old.public_key = push.public_key }
+    if push.protocol_version.is_some() { old.protocol_version = push.protocol_version }
+    if push.agent_version.is_some() { old.agent_version = push.agent_version }
+    if push.observed_addr.is_some() { old.observed_addr = push.observed_addr }
+    if !push.protocols.is_empty() { old.protocols = push.protocols }
+    let stale: bool = push.certified && old.certified && push.seq < old.seq
+    if !push.listen_addrs.is_empty() && !stale {
+        old.listen_addrs = push.listen_addrs
+        old.certified = push.certified
+        old.signed_peer_record = push.signed_peer_record
+        old.seq = push.seq
+    }
+}
+
+pub enum Event {
+    /// The peer's whole answer, or its push.
+    Received(Info)
+    Failed(p2p.proto.Error)
+}
+
+/// Sends our message: the listener of `PROTOCOL`, and the dialer of `PUSH_PROTOCOL`.
+pub struct Sender {
+    priv link: p2p.proto.Link
+}
+
+/// Writes all of `m`. The stream is `Done` once `tx` is sent; `expired` limits how long that takes.
+pub fn Sender.start(m: Message, mut tx: std.bytes.Bytes, now_ns: u64, timeout_ns: u64) -> Sender {
+    write_split(m, mut tx)
+    let link = p2p.proto.Link.within(now_ns, timeout_ns)
+    link.next = .Done
+    Sender { link }
+}
+
+/// The remote has nothing to say on this stream; anything it sends is dropped.
+pub fn Sender.receive(mut _s: Sender, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, _now_ns: u64) { rx.clear() }
+
+pub fn Sender.remote_closed(mut _s: Sender) {}
+
+/// Ask only while `tx` still holds bytes: true when the peer took too long to read them.
+pub fn Sender.expired(mut s: Sender, now_ns: u64) -> bool {
+    if s.link.next is .Reset || now_ns < s.link.deadline { return false }
+    s.link.next = .Reset
+    true
+}
+
+pub fn Sender.deadline(s: Sender) -> u64 { s.link.deadline }
+
+pub fn Sender.next(s: Sender) -> p2p.proto.Next { s.link.next }
+
+/// An Ed25519 signature that somebody else is to check
+@derive(Eq)
+pub struct Proof {
+    pub key: Vec<u8>
+    pub text: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// Reads a peer's message: the dialer of `PROTOCOL`, and the listener of `PUSH_PROTOCOL`.
+pub struct Receiver {
+    priv peer: p2p.peer.PeerId
+    priv whole: Message = Message {}
+    priv count: u64 = 0
+    priv partial: bool = false
+    /// The largest message taken, and how many of the peer's addresses
+    pub max_message: u64 = MAX_RECEIVE
+    pub max_addrs: u64 = MAX_ADDRS
+    /// The owner checks Ed25519 signatures, as [[Receiver.question]] asks.
+    pub outside: bool = false
+    priv question: Option<Proof> = .None
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+/// `peer` is who the connection's handshake proved to be at the other end.
+pub fn Receiver.new(peer: p2p.peer.PeerId, now_ns: u64, timeout_ns: u64) -> Receiver {
+    Receiver { peer: peer.clone(), link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+pub fn Receiver.receive(mut r: Receiver, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, _now_ns: u64) {
+    if !r.link.live() { return }
+    read_parts(mut r, mut rx) catch { e => fail_with(mut r, e) }
+}
+
+priv fn read_parts(mut r: Receiver, mut rx: std.bytes.Bytes) fails { p2p.proto.Error } {
+    while p2p.proto.take_message(mut rx, r.max_message)? is .Some(body) {
+        if r.count == MAX_MESSAGES { fail .TooLarge }
+        r.whole.merge(body)?
+        r.count += 1
+    }
+    r.partial = !rx.is_empty()
+}
+
+/// The answer ends where the peer closes the stream, so this is what reports it.
+pub fn Receiver.remote_closed(mut r: Receiver) {
+    if !r.link.live() { return }
+    if r.count == 0 || r.partial { return fail_with(mut r, .Closed) }
+    if r.outside && r.whole.signed_peer_record is .Some(raw) {
+        // Any other is ignored whatever its signature is.
+        if (try p2p.peer.PeerRecord.unproven(raw)).ok() is .Some(u) && u.record.peer == r.peer && u.key.key_type() is .Ed25519 && u.signature.len() == 64 {
+            r.question = .Some(Proof { key: u.key.data().to_vec(), text: u.text.clone(), signature: u.signature.clone() })
+            return
+        }
+    }
+    finish(mut r, false)
+}
+
+priv fn finish(mut r: Receiver, proven: bool) {
+    let info: Info = judged(r.whole, r.peer, proven) catch { e => return fail_with(mut r, e) }
+    info.listen_addrs.truncate(r.max_addrs)
+    r.link.next = .Done
+    r.events.push_back(.Received(info))
+}
+
+/// What the answer waits for. Only with `outside`.
+pub fn Receiver.question(r: Receiver) -> Option<Proof> { if r.link.live() { r.question.clone() } else { .None } }
+
+/// A record with a bad signature is ignored, as [[Message.check]] has it.
+pub fn Receiver.answer(mut r: Receiver, good: bool) {
+    r.question = .None
+    if !good { r.whole.signed_peer_record = .None }
+    finish(mut r, good)
+}
+
+pub fn Receiver.expired(mut r: Receiver, now_ns: u64) -> bool {
+    if !r.link.overdue(now_ns) { return false }
+    fail_with(mut r, .TimedOut)
+    true
+}
+
+pub fn Receiver.deadline(r: Receiver) -> u64 { r.link.deadline }
+
+pub fn Receiver.next(r: Receiver) -> p2p.proto.Next { r.link.next }
+
+pub fn Receiver.poll(mut r: Receiver) -> Option<Event> { r.events.pop_front() }
+
+priv fn fail_with(mut r: Receiver, e: p2p.proto.Error) {
+    r.link.next = .Reset
+    r.events.push_back(.Failed(e))
+}

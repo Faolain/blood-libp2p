@@ -1,0 +1,180 @@
+namespace p2p.noise
+
+/// Which side of the handshake this is. The dialer is the Noise initiator.
+@derive(Copy, Eq, Show)
+pub enum Role { Dialer, Listener }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A call out of order: before `start`, after a failure, or sealing before the handshake is done.
+    BadState
+    /// A message that would not fit in 65535 bytes.
+    MessageTooLarge
+    /// A message too short to hold its keys or authentication tags.
+    Truncated
+    /// Authentication failed: wrong key, wrong prologue, or altered bytes.
+    Decrypt
+    /// The Diffie-Hellman output was all zero, so the remote sent a low-order key.
+    WeakKey
+    /// 2^64 - 1 messages were sent under one key.
+    NonceExhausted
+    /// The handshake payload isn't a valid `NoiseHandshakePayload`.
+    BadPayload
+    /// The identity key can't be decoded or isn't supported.
+    BadIdentity
+    /// The identity key didn't sign the Noise static key.
+    BadSignature
+    /// The remote proved an identity other than the expected one.
+    PeerMismatch
+    /// Both sides sent stream muxers and have none in common.
+    NoCommonMuxer
+    /// The listener didn't report every WebTransport certificate hash we expect.
+    MissingCerthash
+    /// Our identity key couldn't sign.
+    SignFailed
+}
+
+/// The longest Noise message, tags included.
+pub const MAX_MESSAGE: u64 = 65535
+/// ChaCha20-Poly1305 tag length.
+pub const TAG_LEN: u64 = 16
+/// The longest plaintext one transport message carries.
+pub const MAX_PLAINTEXT: u64 = 65519
+
+/// `CipherState` from the Noise specification, section 5.1. The key stays put and is wiped in place.
+pub struct CipherState {
+    priv key: [u8; 32]
+    priv keyed: bool
+    priv nonce: u64
+}
+
+/// A cipher with no key: it passes text through unchanged, as message 1 needs.
+pub fn CipherState.empty() -> CipherState { CipherState { key: [0; 32], keyed: false, nonce: 0 } }
+
+pub fn CipherState.new(key: [u8; 32]) -> CipherState { CipherState { key, keyed: true, nonce: 0 } }
+
+
+/// Overwrites the key. The cipher then has no key.
+pub fn CipherState.wipe(mut c: CipherState) {
+    std.mem.volatile_zero(mut c.key)
+    c.keyed = false
+    c.nonce = 0
+}
+
+/// ChaChaPoly's nonce: 32 zero bits, then the counter in little-endian.
+priv fn nonce_bytes(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut out, 4, n)
+    out
+}
+
+/// Appends the ciphertext and tag for `plain`. The last nonce, 2^64 - 1, is reserved and never used.
+pub fn CipherState.encrypt(mut c: CipherState, ad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if !c.keyed {
+        out.push_bytes(plain)
+        return
+    }
+    if c.nonce == std.u64.MAX { fail .NonceExhausted }
+    std.crypto.chacha20_poly1305_seal(c.key, nonce_bytes(c.nonce), ad, plain, mut out) catch {
+        std.crypto.AeadSealError.InputTooLong => fail Error.MessageTooLarge
+    }
+    c.nonce += 1
+}
+
+/// Appends the plaintext of `sealed`. On a failure nothing is appended and the nonce doesn't move.
+pub fn CipherState.decrypt(mut c: CipherState, ad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if !c.keyed {
+        out.push_bytes(sealed)
+        return
+    }
+    if c.nonce == std.u64.MAX { fail .NonceExhausted }
+    if sealed.len() < TAG_LEN { fail .Truncated }
+    std.crypto.chacha20_poly1305_open(c.key, nonce_bytes(c.nonce), ad, sealed, mut out) catch {
+        std.crypto.AeadOpenError.InputTooLong => fail Error.MessageTooLarge
+        std.crypto.AeadOpenError.BadTag => fail Error.Decrypt
+    }
+    c.nonce += 1
+}
+
+/// `SymmetricState` from the Noise specification, section 5.2.
+pub struct SymmetricState {
+    priv chain: [u8; 32]
+    priv hash: [u8; 32]
+    priv cipher: CipherState
+}
+
+pub fn SymmetricState.new(protocol: [u8]) -> SymmetricState {
+    let h: [u8; 32] = [0; 32]
+    if protocol.len() <= 32 {
+        for i in 0..protocol.len() { h[i] = protocol[i] }
+    } else {
+        h = std.crypto.sha256(protocol)
+    }
+    SymmetricState { chain: h, hash: h, cipher: CipherState.empty() }
+}
+
+pub fn SymmetricState.mix_hash(mut s: SymmetricState, data: [u8]) {
+    let h = std.crypto.Sha256.new()
+    h.update(s.hash)
+    h.update(data)
+    s.hash = h.finish()
+}
+
+/// Noise's two-output HKDF: RFC 5869 with the chaining key as salt, no info and 64 bytes out.
+/// Written with HMAC because std's expand can fail, and there is no safe way to go on without a key.
+priv fn hkdf2(chain: [u8; 32], input: [u8], mut okm: [u8; 64]) {
+    let prk: [u8; 32] = [0; 32]
+    let block: [u8; 33] = [0; 33]
+    defer std.mem.volatile_zero(mut prk)
+    defer std.mem.volatile_zero(mut block)
+    std.crypto.hmac_sha256_into(chain, input, mut prk)
+    std.crypto.hmac_sha256_into(prk, b"\x01", mut okm[0..32])
+    for i in 0..32 { block[i] = okm[i] }
+    block[32] = 2
+    std.crypto.hmac_sha256_into(prk, block, mut okm[32..64])
+}
+
+pub fn SymmetricState.mix_key(mut s: SymmetricState, input: [u8]) {
+    let okm: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut okm)
+    hkdf2(s.chain, input, mut okm)
+    for i in 0..32 {
+        s.chain[i] = okm[i]
+        s.cipher.key[i] = okm[32 + i]
+    }
+    s.cipher.keyed = true
+    s.cipher.nonce = 0
+}
+
+pub fn SymmetricState.encrypt_and_hash(mut s: SymmetricState, plain: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let at = out.len()
+    let ad = s.hash
+    s.cipher.encrypt(ad, plain, mut out)?
+    s.mix_hash(out.view_range(at, out.len()))
+}
+
+pub fn SymmetricState.decrypt_and_hash(mut s: SymmetricState, sealed: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let ad = s.hash
+    s.cipher.decrypt(ad, sealed, mut out)?
+    s.mix_hash(sealed)
+}
+
+/// Derives the initiator's sending cipher, then the responder's, into `first` and `second`.
+pub fn SymmetricState.split(s: SymmetricState, mut first: CipherState, mut second: CipherState) {
+    let okm: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut okm)
+    hkdf2(s.chain, b"", mut okm)
+    for i in 0..32 {
+        first.key[i] = okm[i]
+        second.key[i] = okm[32 + i]
+    }
+    first.keyed = true
+    first.nonce = 0
+    second.keyed = true
+    second.nonce = 0
+}
+
+pub fn SymmetricState.wipe(mut s: SymmetricState) {
+    std.mem.volatile_zero(mut s.chain)
+    s.cipher.wipe()
+}

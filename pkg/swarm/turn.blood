@@ -1,0 +1,194 @@
+/// Streams to TURN servers over TCP and TLS. An engine asks for them when a call finds no way over UDP, and does all the
+/// TURN itself: here are only the sockets, and the TLS of `/wss`.
+///
+/// What a stream holds is bounded. Reading takes [[READ_CHUNK]] at a time, of which the engine leaves less than one
+/// message. Writing takes from the engine only once the last batch has gone, and what waits there is bounded too.
+namespace p2p.swarm
+
+/// What an engine wants done with a stream to a TURN server
+@derive(Eq, Show)
+pub enum TurnAsk {
+    /// Connect to `addr`, with TLS if the server has a `name`, or say [[Quic.turn_lost]].
+    Open { line: u64, addr: std.sys.SocketAddr, name: Option<str> }
+    /// Close it, if it is still there.
+    Close { line: u64 }
+}
+
+/// Bytes to take from the engine at a time
+priv const LINE_BATCH: u64 = 65_536
+/// Unsent bytes that the system may hold for a stream. More would only make datagrams old: a slow path should lose some
+/// instead, so that the ends notice.
+priv const LINE_UNSENT: i32 = 131_072
+/// What may wait besides those batches, such as answers in TLS. A server that makes us say more and takes nothing is broken.
+priv const LINE_STUCK: u64 = 262_144
+
+@derive(Copy, Eq)
+priv enum LineState { Connecting, Shaking, Open }
+
+priv struct TurnLine {
+    /// Ours, for the poller, and those that the engine knows
+    id: u64
+    engine: u64
+    line: u64
+    name: Option<str>
+    fd: i32
+    state: LineState
+    /// Its TLS at [[SockCalls]], or 0
+    tls: u64
+    rx: std.bytes.Bytes
+    wire_rx: std.bytes.Bytes
+    plain: std.bytes.Bytes
+    wire_tx: Outbox
+    /// The socket has taken no more, and the poller hasn't said otherwise yet.
+    full: bool
+    /// The poller watches for room.
+    watched: bool
+}
+
+/// Opens and closes what the engines ask for, and sends what they have.
+priv fn run_lines(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    if !has_sockets() { return }
+    for u in 0..n.udp.len() {
+        let engine: u64 = n.udp[u].engine
+        while Quic.turn_ask(engine) is .Some(ask) {
+            match ask {
+                .Open { line, addr, name } => if n.down || !open_line(mut n, engine, line, addr, name) {
+                    Quic.turn_lost(engine, line, n.now)
+                    n.udp_busy = true
+                }
+                .Close { line } => if n.lines.find_index({ l => l.engine == engine && l.line == line }) is .Some(k) { shut_line(mut n, k) }
+            }
+        }
+    }
+    let ids: Vec<u64> = [l.id for l in n.lines]
+    for id in ids { if line_of(n, id) is .Some(k) { feed_line(mut n, k) } }
+}
+
+priv fn line_of(n: Node, id: u64) -> Option<u64> { n.lines.find_index({ l => l.id == id }) }
+
+/// False if that fails at once.
+priv fn open_line(mut n: Node, engine: u64, line: u64, addr: std.sys.SocketAddr, name: Option<str>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let start = std.sys.Net.connect_start(addr) catch { std.sys.IoError { .. } => return false }
+    // A socket that is connected can be written to as well, so the poller tells of either.
+    let fd: i32 = match move start {
+        .Connected { fd } => std.os.into_raw(move fd)
+        .InProgress { fd } => std.os.into_raw(move fd)
+    }
+    let id: u64 = next_id(mut n)
+    if (try std.sys.Poll.register(mut n.poller, fd, token(TOKEN_TURN, id), std.sys.Interest.of(.Writable))).is_err() {
+        sock_close(fd)
+        return false
+    }
+    n.lines.push(TurnLine { id, engine, line, name: name.clone(), fd, state: .Connecting, tls: 0, rx: std.bytes.Bytes.new(), wire_rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), wire_tx: Outbox {}, full: false, watched: true })
+    true
+}
+
+/// Ends a stream, with what can still go out at once.
+priv fn shut_line(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if n.lines[k].tls != 0 { SockCalls.wss_close(n.lines[k].tls, mut n.lines[k].wire_tx.data) }
+    let _ = flush_line(mut n, k)
+    std.sys.Poll.deregister(mut n.poller, n.lines[k].fd) ?? ()
+    sock_close(n.lines[k].fd)
+    let _ = try n.lines.swap_remove(k)
+}
+
+/// The stream is of no use any more, and the engine has to know.
+priv fn lose_line(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    let (engine, line): (u64, u64) = (n.lines[k].engine, n.lines[k].line)
+    shut_line(mut n, k)
+    Quic.turn_lost(engine, line, n.now)
+    n.udp_busy = true
+}
+
+/// Closes every stream.
+priv fn end_lines(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls } { while !n.lines.is_empty() { shut_line(mut n, n.lines.len() - 1) } }
+
+priv fn on_line(mut n: Node, id: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    if !has_sockets() { return }
+    let .Some(k) = line_of(n, id) else { return }
+    if n.lines[k].state is .Connecting { return if sock_connected(n.lines[k].fd) { start_line(mut n, k) } else { lose_line(mut n, k) } }
+    if e.writable { n.lines[k].full = false }
+    if !(e.readable || e.hangup || e.error) { return }
+    let secure: bool = n.lines[k].tls != 0
+    let flow: Flow = if secure { sock_recv(n.lines[k].fd, mut n.lines[k].wire_rx, READ_CHUNK) } else { sock_recv(n.lines[k].fd, mut n.lines[k].rx, READ_CHUNK) }
+    match flow {
+        .Moved(_) => {}
+        .Blocked => return
+        .Ended | .Failed => return lose_line(mut n, k)
+    }
+    let good: bool = !secure || open_records(mut n, k)
+    Quic.turn_receive(n.lines[k].engine, n.lines[k].line, mut n.lines[k].rx, n.now)
+    // What it had to say before it closed counts.
+    if !good || n.lines[k].wire_tx.pending() > LINE_STUCK { lose_line(mut n, k) }
+}
+
+/// The socket is connected.
+priv fn start_line(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    SockCalls.prompt(n.lines[k].fd, LINE_UNSENT)
+    n.lines[k].state = .Open
+    if n.lines[k].name.clone() is .Some(name) {
+        // No ALPN. A server that offers HTTP beside TURN needs none to tell them apart.
+        let .Ok(tls) = try wss_client(mut n, name, []) else { return lose_line(mut n, k) }
+        n.lines[k].tls = tls
+        n.lines[k].state = .Shaking
+        if !open_records(mut n, k) { return lose_line(mut n, k) }
+    }
+    watch_line(mut n, k)
+}
+
+/// Decrypts what has come. False if that was the end.
+priv fn open_records(mut n: Node, k: u64) -> bool needs { SockCalls } {
+    let .Ok(state) = try SockCalls.wss_run(n.lines[k].tls, mut n.lines[k].wire_rx, mut n.lines[k].rx, mut n.lines[k].wire_tx.data) else { return false }
+    if state is .Open { n.lines[k].state = .Open }
+    !(state is .Closed)
+}
+
+/// Sends what waits, and then a batch of what the engine has.
+priv fn feed_line(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    if n.lines[k].state is .Connecting || n.lines[k].full { return }
+    if !flush_line(mut n, k) { return lose_line(mut n, k) }
+    if n.lines[k].state is .Open && n.lines[k].wire_tx.pending() == 0 {
+        let .Ok(count) = try load_line(mut n, k) else { return lose_line(mut n, k) }
+        if count > 0 && !flush_line(mut n, k) { return lose_line(mut n, k) }
+        // There may be more, but others get their turn first.
+        if count >= LINE_BATCH && !n.lines[k].full { n.udp_busy = true }
+    }
+    watch_line(mut n, k)
+}
+
+/// Takes a batch from the engine and answers its size.
+priv fn load_line(mut n: Node, k: u64) -> u64 needs { SockCalls, Quic } fails { WssFault } {
+    if n.lines[k].tls == 0 {
+        Quic.turn_transmit(n.lines[k].engine, n.lines[k].line, mut n.lines[k].wire_tx.data, LINE_BATCH)
+        return n.lines[k].wire_tx.pending()
+    }
+    n.lines[k].plain.clear()
+    Quic.turn_transmit(n.lines[k].engine, n.lines[k].line, mut n.lines[k].plain, LINE_BATCH)
+    let count: u64 = n.lines[k].plain.len()
+    if count > 0 { SockCalls.wss_seal(n.lines[k].tls, n.lines[k].plain, mut n.lines[k].wire_tx.data)? }
+    count
+}
+
+/// Writes as much as the socket takes. False if it is broken.
+priv fn flush_line(mut n: Node, k: u64) -> bool needs { std.sys.Net } {
+    while n.lines[k].wire_tx.pending() > 0 {
+        match sock_send(n.lines[k].fd, n.lines[k].wire_tx.data, n.lines[k].wire_tx.from) {
+            .Moved(count) => n.lines[k].wire_tx.sent(count)
+            .Blocked | .Ended => {
+                n.lines[k].full = true
+                return true
+            }
+            .Failed => return false
+        }
+    }
+    true
+}
+
+/// Has the poller watch for room if something waits for it.
+priv fn watch_line(mut n: Node, k: u64) needs { std.sys.Poll } {
+    if n.lines[k].watched == n.lines[k].full { return }
+    n.lines[k].watched = n.lines[k].full
+    let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+    if n.lines[k].full { want = want.with(.Writable) }
+    std.sys.Poll.modify(mut n.poller, n.lines[k].fd, token(TOKEN_TURN, n.lines[k].id), want) ?? ()
+}

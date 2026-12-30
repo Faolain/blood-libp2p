@@ -1,0 +1,36 @@
+/// Requests counted by kind, for whoever draws graphs of them. They only grow.
+namespace p2p.kad
+
+/// By the order of [[kind_names]]
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    /// What others asked, as far as it could be read
+    pub received: [u64; 6] = [0; 6]
+    /// What we asked
+    pub sent: [u64; 6] = [0; 6]
+    /// Answers to that, requests that failed, and those whose time ran out
+    pub answered: u64 = 0
+    pub failed: u64 = 0
+    pub late: u64 = 0
+}
+
+/// As go-libp2p-kad-dht calls them
+pub fn kind_names() -> [str; 6] { ["PUT_VALUE", "GET_VALUE", "ADD_PROVIDER", "GET_PROVIDERS", "FIND_NODE", "PING"] }
+
+pub fn Dht.tally(d: Dht) -> Tally { d.tally }
+
+priv fn kind_place(k: Kind) -> u64 {
+    match k { .PutValue => 0, .GetValue => 1, .AddProvider => 2, .GetProviders => 3, .FindNode => 4, .Ping => 5 }
+}
+
+/// What query `i` is asking now
+priv fn asks(d: Dht, i: u64) -> Kind {
+    let writing: bool = d.queries[i].fan.is_some()
+    match d.queries[i].goal {
+        .Put | .Correct if writing => .PutValue
+        .Provide { .. } | .Tell(_) if writing => .AddProvider
+        .Get => .GetValue
+        .Providers => .GetProviders
+        _ => .FindNode
+    }
+}

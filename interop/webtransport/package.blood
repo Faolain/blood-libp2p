@@ -1,0 +1,17 @@
+/// `p2p.webpeer`: a WebTransport peer on the command line, to try `p2p.webtransport` over `p2p.quic`
+/// against other implementations. See the note at the head of `run.sh`.
+Package {
+    name: "p2p.webpeer"
+    version: "0.1.0"
+    entry: "p2p.webpeer.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.mss" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.noise", caps: [.Fs] }
+        Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.webtransport", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,53 @@
+/// `p2p.webrtc`: libp2p's two WebRTC transports as a sans-I/O engine, over OpenSSL's DTLS.
+///
+/// Trust boundary: `p2p_webrtc_shim.c`, `ssl` and `crypto` run as native code with the process's
+/// rights. Dependents opt in with `Dep { name: "p2p.webrtc", allow_ffi: true, caps: [.Fs] }` and wire
+/// `provide { p2p.webrtc.Native }`. `.Fs` is only passed on to `p2p.peer` and `p2p.ice`; nothing here opens a file.
+Package {
+    name: "p2p.webrtc"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "p2p.ice", caps: [.Fs] }
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.noise", caps: [.Fs] }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.sctp" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "p2p_webrtc_cert_new",
+            "p2p_webrtc_ctx_new",
+            "p2p_webrtc_ctx_dtls13",
+            "p2p_webrtc_ctx_free",
+            "p2p_webrtc_listen",
+            "p2p_webrtc_conn_new",
+            "p2p_webrtc_conn_role",
+            "p2p_webrtc_conn_free",
+            "p2p_webrtc_conn_read",
+            "p2p_webrtc_conn_write",
+            "p2p_webrtc_conn_out",
+            "p2p_webrtc_conn_ready",
+            "p2p_webrtc_conn_dtls",
+            "p2p_webrtc_conn_close",
+            "p2p_webrtc_conn_wait",
+            "p2p_webrtc_conn_timeout",
+            "p2p_webrtc_conn_cert",
+        ]
+        // Homebrew links openssl@4 into its prefix.
+        macos: Link {
+            c_sources: ["p2p_webrtc_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include"]
+            libs: ["ssl", "crypto"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+        // The same OpenSSL as p2p.quic links.
+        linux: Link {
+            c_sources: ["p2p_webrtc_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/local/include", "-D_DEFAULT_SOURCE"]
+            libs: ["ssl", "crypto"]
+            ld_flags: ["-L/usr/local/lib"]
+        }
+    }
+}

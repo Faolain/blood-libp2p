@@ -1,0 +1,70 @@
+/// `--gossip`: the finer controls of pubsub, for trials against other implementations.
+namespace p2p.peerd
+
+/// Several with commas between them, such as `mesh=3,filter=interop*,gater`.
+pub struct Controls {
+    /// D of the topic; the rest follows from it.
+    pub mesh: u64 = 0
+    pub filter: str = ""
+    pub gater: bool = false
+    pub replay: bool = false
+    /// Pass the topic's messages on, and take none.
+    pub relay: bool = false
+    /// Accept each message only after so many milliseconds.
+    pub validate: u64 = 0
+    /// Publish so many messages at once: `--message`, and the same with -1, -2 and so on behind it.
+    pub batch: u64 = 1
+    /// Write a trace to this file.
+    pub trace: str = ""
+}
+
+pub fn Controls.parse(text: str) -> Controls fails { Usage } {
+    let c = Controls {}
+    for part in text.split(",") {
+        let at: u64 = part.find("=") ?? part.len()
+        let (name, v): (str, str) = (part[0..at].clone(), if at < part.len() { part[at + 1..part.len()].clone() } else { "" })
+        match name {
+            "mesh" => c.mesh = number(name, v)?
+            "filter" => c.filter = v
+            "gater" => c.gater = true
+            "replay" => c.replay = true
+            "relay" => c.relay = true
+            "validate" => c.validate = number(name, v)?
+            "batch" => c.batch = number(name, v)?
+            "trace" => c.trace = v
+            _ => fail Usage { message: "unknown control $name" }
+        }
+    }
+    c
+}
+
+pub fn Controls.apply(c: Controls, mut g: p2p.gossipsub.Config, topic: str) {
+    if c.mesh > 0 {
+        let mesh = p2p.gossipsub.MeshSize { d: c.mesh, d_low: std.num.max(c.mesh * 2 / 3, 1), d_high: c.mesh * 2, d_score: c.mesh / 2, d_out: 0, d_lazy: c.mesh }
+        g.topics.insert(topic.clone(), p2p.gossipsub.TopicConfig { mesh: .Some(mesh) })
+    }
+    if !c.filter.is_empty() { g.filter = .Some(p2p.gossipsub.TopicFilter { patterns: [c.filter.clone()] }) }
+    if c.gater { g.gater = .Some(p2p.gossipsub.GaterConfig {}) }
+    if c.replay { g.replay = .Some(p2p.gossipsub.ReplayConfig {}) }
+    g.validate = c.validate > 0
+    if !c.trace.is_empty() { g.trace_bytes = 4 << 20 }
+}
+
+/// Messages that wait for `validate`, and the trace so far
+pub struct Judge { delay: u64, waiting: Vec<(Vec<u8>, u64)>, trace: Vec<u8> }
+
+pub fn Judge.new(c: Controls) -> Judge { Judge { delay: c.validate * 1_000_000, waiting: [], trace: [] } }
+
+pub fn Judge.hear(mut j: Judge, e: p2p.swarm.Event) needs { std.sys.Clock } {
+    if e is .GossipValidate { id, .. } { j.waiting.push((id.clone(), std.sys.Clock.now() + j.delay)) }
+}
+
+pub fn Judge.tick(mut j: Judge, mut n: p2p.swarm.Node, c: Controls) needs { std.sys.Clock, std.sys.Fs } fails { Stop } {
+    let now: u64 = std.sys.Clock.now()
+    for w in j.waiting { if w.1 <= now { let _ = n.validated(w.0, .Accept) catch { e => fail halt("gossipsub", "$e") } } }
+    j.waiting.retain { w => w.1 > now }
+    let more: Vec<u8> = n.take_gossip_trace()
+    if more.is_empty() { return }
+    j.trace.append_move(move more)
+    std.sys.Fs.write(c.trace, j.trace) catch { e => fail halt("trace", "$e") }
+}

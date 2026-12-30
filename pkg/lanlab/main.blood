@@ -1,0 +1,149 @@
+/// One node with a DHT for the internet and one for the local network, in the closed network of interop/lan. It carries out the
+/// lines of a file, one after another, and prints a JSON line for each.
+///
+///     lanlab NAME PREFIX open|house PORT COMMANDS [STATE]
+///
+/// NAME stands for its key. The DHTs are `/PREFIX/kad/1.0.0`, of which only an `open` node is a server, and
+/// `/PREFIX/lan/kad/1.0.0`. With STATE it keeps in that file what it has, and starts from it. The commands are `dial ADDRESS`, `boot`,
+/// `tables`, `provide TEXT`, `bulk TEXT` (the way of many keys, until the local DHT has it), `find TEXT`, `peer ID`, `put KEY VALUE`, `get KEY`, `raw` and `end`, and the file may grow. `raw` has the
+/// addresses that arrived as those of providers, before any were left out.
+///
+/// It keeps any record from anybody. Never let it into another network.
+namespace p2p.lanlab
+
+priv const MS: u64 = 1_000_000
+
+pub struct Stop { message: str }
+
+priv fn stop(message: str) -> Stop { Stop { message: message.clone() } }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}
+
+priv fn anything(_key: [u8], _value: [u8], _unix_s: u64) -> bool { true }
+priv fn is_longer(_key: [u8], old: [u8], new: [u8]) -> bool { new.len() > old.len() }
+
+priv fn run(argv: Vec<str>) needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Fs } fails { Stop } {
+    if argv.len() < 5 { fail stop("usage: lanlab NAME PREFIX open|house PORT COMMANDS [STATE]") }
+    let seed = p2p.swarm.random_seed() catch { _ => fail stop("no randomness") }
+    let key = p2p.peer.Keypair.ed25519(std.crypto.sha256(std.bytes.of_str("lan-${argv[0]}")))
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key, agent_version: "lab-blood" }, seed) catch { e => fail stop("$e") }
+    start(mut n, argv) catch { _ => fail stop("can't start") }
+    // Without a file there is nothing to keep.
+    let keepers: Vec<p2p.keep.Keeper> = []
+    if argv.len() > 5 {
+        keepers.push(p2p.keep.Keeper.open(mut n, p2p.keep.Config { path: argv[5].clone(), every_ns: 500 * MS }) catch { _ => fail stop("can't open ${argv[5]}") })
+        say("{\"event\":\"loaded\",\"entries\":${keepers[0].loaded().entries},\"taken\":${keepers[0].loaded().taken}}")
+    }
+    let _ = n.poll(.Some(50 * MS)) catch { e => fail stop("$e") }
+    say("{\"event\":\"ready\",\"id\":\"${n.peer_id().to_text()}\",\"addrs\":${texts(n.addresses())}}")
+    let (read, raw): (u64, Vec<p2p.multi.Multiaddr>) = (0, [])
+    loop {
+        let whole = (std.sys.Fs.read_text(argv[4]) ?? "").lines()
+        if read < whole.len() {
+            if whole[read] == "end" { break }
+            obey(mut n, whole[read], mut raw)?
+            read += 1
+        }
+        let _ = step(mut n, mut raw)?
+        for k in mut keepers { k.turn(mut n) catch { e => fail stop("$e") } }
+    }
+    if keepers.try_pop() is .Some(k) { k.close(mut n) catch { e => fail stop("$e") } }
+}
+
+priv fn start(mut n: p2p.swarm.Node, argv: Vec<str>) needs { p2p.swarm.NodeIo } fails { p2p.swarm.Error, std.sys.IoError, p2p.multi.AddrError } {
+    let cfg = p2p.kad.Config { server: argv[2] == "open", keep_changes: true }
+    if argv[1] != "ipfs" { cfg.validators = [p2p.kad.Validator { name: "v", check: anything, better: is_longer }] }
+    n.start_kad("/${argv[1]}/kad/1.0.0", cfg.clone(), false)?
+    cfg.server = true
+    n.start_lan_kad("/${argv[1]}/lan/kad/1.0.0", move cfg)?
+    n.start_known(p2p.swarm.KnownLimits {}, true)
+    n.watch_kad()
+    let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/${argv[3]}")?)?
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+priv fn texts(all: [p2p.multi.Multiaddr]) -> str { "[${std.text.join(["\"${a.to_text()}\"" for a in all], ",")}]" }
+
+priv fn names(all: [p2p.kad.Contact]) -> str { "[${std.text.join(["\"${c.peer.to_text()}\"" for c in all], ",")}]" }
+
+priv fn contacts(all: [p2p.kad.Contact]) -> str { "{${std.text.join(["\"${c.peer.to_text()}\":${texts(c.addrs)}" for c in all], ",")}}" }
+
+priv fn step(mut n: p2p.swarm.Node, mut raw: Vec<p2p.multi.Multiaddr>) -> Option<p2p.swarm.Event> needs { p2p.swarm.NodeIo } fails { Stop } {
+    let e = n.poll(.Some(10 * MS)) catch { why => fail stop("$why") }
+    while n.kad_update() is .Some(u) {
+        if u.progress is .Response(m) {
+            for p in m.providers { for a in p.addrs { if (try p2p.multi.Multiaddr.from_bytes(a)) is .Ok(x) && !raw.contains(x) { raw.push(x) } } }
+        }
+    }
+    e
+}
+
+priv fn obey(mut n: p2p.swarm.Node, line: str, mut raw: Vec<p2p.multi.Multiaddr>) needs { p2p.swarm.NodeIo, std.sys.Stdio } fails { Stop } {
+    let p = line.split(" ")
+    let (head, what) = ("{\"cmd\":\"${p[0]}\",\"ok\":", if p.len() > 1 { p[1].clone() } else { "" })
+    if p[0] == "raw" { return say("${head}true,\"addrs\":${texts(raw)}}") }
+    if p[0] == "tables" { return say("${head}true,\"wide\":${names(n.kad_nearest(b"x", 1000))},\"lan\":${names(n.lan_kad_nearest(b"x", 1000))}}") }
+    if p[0] == "dial" { return say("$head${dial(mut n, what, mut raw)?}}") }
+    let hash = p2p.multi.Multihash.sha256(std.bytes.of_str(what)).to_bytes()
+    if p[0] == "bulk" {
+        let before = n.lan_announcing().told
+        let _ = n.announce_kad([hash]) catch { _ => { return say("${head}false,\"why\":\"can't start\"}") } }
+        while n.lan_announcing().told == before { let _ = step(mut n, mut raw)? }
+        return say("${head}true}")
+    }
+    let q: p2p.swarm.KadQuery = match p[0] {
+        "boot" => .Bootstrap
+        "provide" => .Provide { key: hash }
+        "find" => .FindProviders { key: hash, want: 0 }
+        "peer" => .FindPeer(p2p.peer.PeerId.parse(what) catch { _ => fail stop("bad peer") })
+        "put" => .Put { key: std.bytes.of_str("/v/$what"), value: std.bytes.of_str(p[2]) }
+        "get" => .Get { key: std.bytes.of_str("/v/$what"), quorum: 0 }
+        _ => fail stop("unknown command $line")
+    }
+    let asked: Option<u64> = try n.ask_kad(q)
+    let .Some(id) = asked else { return say("${head}false,\"why\":\"can't start\"}") }
+    loop {
+        let .Some(.Kad(e)) = step(mut n, mut raw)? else { continue }
+        if e.query() != id || e is .ProvidersFound { .. } { continue }
+        return say("$head${ending(e)}}")
+    }
+}
+
+priv fn ending(e: p2p.kad.Event) -> str {
+    match e {
+        .Bootstrapped { peers, .. } => "true,\"count\":$peers"
+        .Provided { peers, .. } | .Stored { peers, .. } => "${!peers.is_empty()},\"count\":${peers.len()}"
+        .Providers { providers, .. } => "true,\"peers\":${contacts(providers)}"
+        .PeerFound { peer, addrs, .. } => "${!addrs.is_empty()},\"peers\":${contacts([p2p.kad.Contact { peer: peer.clone(), addrs: addrs.clone() }])}"
+        .Value { value: .Some(v), .. } => "true,\"value\":\"${std.text.from_utf8_lossy(v)}\""
+        _ => "false"
+    }
+}
+
+/// Waits until the peer has said who it is.
+priv fn dial(mut n: p2p.swarm.Node, to: str, mut raw: Vec<p2p.multi.Multiaddr>) -> str needs { p2p.swarm.NodeIo } fails { Stop } {
+    let whole = p2p.multi.Multiaddr.parse(to) catch { _ => fail stop("bad address $to") }
+    let .Some(peer) = p2p.peer.PeerId.of_addr(whole) else { fail stop("the address needs a peer ID") }
+    if !n.connections(peer).is_empty() { return "true" }
+    n.dial(whole) catch { why => { return "false,\"why\":\"$why\"" } }
+    loop {
+        match step(mut n, mut raw)? {
+            .Some(.Identified { info, .. }) => if info.peer == peer { return "true" }
+            .Some(.DialFailed { peer: .Some(who), .. }) => if who == peer { return "false" }
+            _ => {}
+        }
+    }
+}

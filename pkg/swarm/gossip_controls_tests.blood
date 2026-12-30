@@ -1,0 +1,169 @@
+/// The finer controls of pubsub between whole nodes, and against peers that misbehave.
+namespace p2p.swarm
+
+priv fn add_node(mut w: Crowd, move g: p2p.gossipsub.Config) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError } {
+    let n: Node = sim_node((w.nodes.len() + 1).to_u8(), Limits {})?
+    n.start_gossip(move g)?
+    w.at.push(n.listen(loopback()?)?)
+    w.nodes.push(move n)
+    w.seen.push(new_watch())
+}
+
+test "a relay stands between two subscribers, a filter refuses, and a batch arrives whole" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(21)
+        let w: Crowd = Crowd.new(1, gossip_cfg())?
+        let g = gossip_cfg()
+        g.filter = .Some(p2p.gossipsub.TopicFilter { patterns: ["n*"] })
+        add_node(mut w, move g)?
+        add_node(mut w, gossip_cfg())?
+        assert (try w.nodes[1].subscribe("other")).err() == .Some(.TopicRefused)
+        assert (try w.nodes[1].relay_topic("other")).err() == .Some(.TopicRefused)
+        assert w.nodes[1].relay_topic("news")? && !w.nodes[1].relay_topic("news")?
+        for i in [0u64, 2] { for t in ["news", "other"] { assert w.nodes[i].subscribe(t)? } }
+        w.join(0, 1)?
+        w.join(1, 2)?
+        w.run(3000)?
+        assert w.count(1, "subscribed news") == 2 && w.count(1, "subscribed other") == 0
+        assert w.nodes[1].topics_of(w.nodes[0].peer_id()) == ["news"] && w.nodes[0].topics_of(w.nodes[1].peer_id()) == ["news"]
+        let few: Option<p2p.gossipsub.Published> = try w.nodes[0].publish_with("news", b"x", p2p.gossipsub.PublishOptions { min_peers: 2 })
+        assert few.is_none()
+        let items: Vec<(str, Vec<u8>)> = [("news", b"a".to_vec()), ("news", b"b".to_vec())]
+        assert w.nodes[0].publish_batch(items, p2p.gossipsub.PublishOptions {})?.len() == 2
+        w.run(1000)?
+        assert w.count(1, "message news a") == 0
+        for m in ["a", "b"] { assert w.count(2, "message news $m") == 1 }
+        assert w.nodes[1].stop_relay("news")?
+        w.run(200)?
+        assert w.count(2, "unsubscribed news") == 1
+    }
+}
+
+test "direct peers are dialed again, with growing pauses while they are away" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(22)
+        let w: Crowd = Crowd.new(2, gossip_cfg())?
+        for i in 0..2 { w.nodes[i].subscribe("t")? }
+        let (me, him) = (w.nodes[0].peer_id(), w.nodes[1].peer_id())
+        assert (try w.nodes[0].keep_gossip_peer(me, [w.at[0].clone()])).err() == .Some(.BadAddress)
+        w.nodes[0].keep_gossip_peer(him, [w.at[1].clone()])?
+        w.nodes[1].keep_gossip_peer(me, [])?
+        w.run(3000)?
+        assert !w.nodes[0].connections(him).is_empty() && w.nodes[0].gossip_mesh("t").is_empty()
+        assert w.nodes[0].publish("t", b"one")?.peers == 1
+        w.run(200)?
+        for c in w.nodes[0].connections(him) { w.nodes[0].disconnect(c)? }
+        w.run(5000)?
+        assert !w.nodes[0].connections(him).is_empty()
+        assert w.nodes[0].publish("t", b"two")?.peers == 1
+        w.run(200)?
+        assert w.count(1, "message t one") == 1 && w.count(1, "message t two") == 1
+        // Whoever isn't there is dialed less and less.
+        let ghost = p2p.peer.Keypair.ed25519(test_seed(77)).peer_id()
+        w.nodes[0].keep_gossip_peer(ghost, [p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?])?
+        w.run(40_000)?
+        let tries: u64 = w.seen[0].log.count { l => l.starts_with("dial failed") }
+        assert tries >= 4 && tries <= 7
+        w.nodes[0].drop_gossip_peer(ghost)?
+        w.nodes[0].drop_gossip_peer(him)?
+        for c in w.nodes[0].connections(him) { w.nodes[0].disconnect(c)? }
+        w.run(20_000)?
+        assert w.nodes[0].connections(him).is_empty()
+    }
+}
+
+test "protocol IDs of one's own, which others don't share" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(23)
+        let w: Crowd = Crowd.new(1, gossip_cfg())?
+        for _ in 0..2 {
+            let g = gossip_cfg()
+            g.protocol_ids = [("/net/2.0", .V12), ("/net/1.0", .V11)]
+            add_node(mut w, move g)?
+        }
+        for i in 0..3 { w.nodes[i].subscribe("t")? }
+        w.join(1, 2)?
+        w.join(0, 1)?
+        w.run(3000)?
+        assert w.nodes[1].publish("t", b"x")?.peers == 1 && w.nodes[1].gossip_protocol(w.nodes[2].peer_id()) == .Some(.V12)
+        w.run(500)?
+        assert w.count(2, "message t x") == 1 && w.count(0, "message t x") == 0
+        w.nodes[2].block_gossip_peer(w.nodes[1].peer_id(), .Some(2_000 * MS))?
+        w.nodes[1].publish("t", b"y")?
+        w.run(2500)?
+        w.nodes[1].publish("t", b"z")?
+        w.run(500)?
+        assert w.count(2, "message t y") == 0 && w.count(2, "message t z") == 1
+    }
+}
+
+test "a trace comes out of a node" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(24)
+        let w: Crowd = Crowd.new(1, gossip_cfg())?
+        let g = gossip_cfg()
+        g.trace_bytes = 100_000
+        add_node(mut w, move g)?
+        for i in 0..2 { w.nodes[i].subscribe("t")? }
+        w.join(0, 1)?
+        w.run(3000)?
+        assert w.nodes[0].take_gossip_trace().is_empty() && w.nodes[1].take_gossip_trace().len() > 100
+        assert w.nodes[1].take_gossip_trace().is_empty()
+    }
+}
+
+/// How many of twenty messages of an honest peer reach a node whose application judges five messages every 10 ms, while
+/// another peer sends it junk as fast as it can, each signed and new.
+priv fn under_junk(gated: bool) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError, p2p.gossipsub.ConfigError, p2p.gossipsub.PublishError } {
+    let w: Crowd = Crowd.new(2, gossip_cfg())?
+    let g = gossip_cfg()
+    g.validate = true
+    g.max_validating = 10
+    if gated { g.gater = .Some(p2p.gossipsub.GaterConfig {}) }
+    add_node(mut w, move g)?
+    for i in 0..3 { w.nodes[i].subscribe("t")? }
+    w.join(1, 2)?
+    w.run(200)?
+    w.join(0, 2)?
+    w.run(3000)?
+    let queue: Vec<(Vec<u8>, bool)> = []
+    for step in 0u64..1000 {
+        for k in 0..20 { w.nodes[1].publish("t", std.bytes.of_str("junk $step $k"))? }
+        if step >= 400 && step % 30 == 0 { w.nodes[0].publish("t", std.bytes.of_str("good $step"))? }
+        for i in [1u64, 0] { spin(mut w.nodes[i], mut w.seen[i])? }
+        while w.nodes[2].poll(.Some(0))? is .Some(e) {
+            if e is .GossipValidate { id, message, .. } { queue.push((id.clone(), message.payload()[0] == 'g')) }
+            note(mut w.seen[2].log, e)
+        }
+        for q in queue.slice(0, std.num.min(5, queue.len())) { let _ = w.nodes[2].validated(q.0, if q.1 { .Accept } else { .Reject })? }
+        queue = queue.slice(std.num.min(5, queue.len()), queue.len())
+        std.sim.Env.advance_ns(10 * MS)
+    }
+    w.seen[2].log.count { l => l.starts_with("message t good") }
+}
+
+test "a peer that floods a node with junk doesn't keep others out, with the gater" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(25)
+        assert under_junk(false)? == 0
+        assert under_junk(true)? >= 12
+    }
+}
+
+test "a peer that subscribes to everything fills nothing behind a filter" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(26)
+        let w: Crowd = Crowd.new(1, gossip_cfg())?
+        let g = gossip_cfg()
+        g.filter = .Some(p2p.gossipsub.TopicFilter { patterns: ["t", "a*b*c"] })
+        add_node(mut w, move g)?
+        for i in 0..2 { w.nodes[i].subscribe("t")? }
+        for k in 0..3000 { w.nodes[0].subscribe("many $k")? }
+        w.join(0, 1)?
+        w.run(3000)?
+        assert w.nodes[1].topics_of(w.nodes[0].peer_id()) == ["t"]
+        assert w.nodes[0].publish("t", b"still here")?.peers == 1
+        w.run(500)?
+        assert w.count(1, "message t still here") == 1
+    }
+}

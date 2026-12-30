@@ -1,0 +1,84 @@
+/// Which header fields make a valid request or response (RFC 9114 §4.2 and §4.3).
+namespace p2p.h3
+
+/// The fields break the rules: a stream error of type `MESSAGE_ERROR`.
+@derive(Copy, Eq, Show)
+priv struct Malformed {}
+
+@derive(Eq, Show)
+priv struct Request { method: str, protocol: str, authority: str, path: str }
+
+/// The value of the pseudo-header `name`, or an empty string.
+priv fn value_of(fields: [Field], name: str) -> str {
+    for f in fields { if f.name == name { return f.value.clone() } }
+    ""
+}
+
+priv fn check_fields(fields: [Field], pseudo: Vec<str>) fails { Malformed } {
+    let seen: Vec<str> = []
+    let regular: bool = false
+    for f in fields {
+        if !valid_value(f.value) { fail Malformed {} }
+        if f.name.starts_with(":") {
+            // Pseudo-headers come first, each once, and only the known ones.
+            if regular || !pseudo.contains(f.name) || seen.contains(f.name) { fail Malformed {} }
+            seen.push(f.name.clone())
+            continue
+        }
+        regular = true
+        if !valid_name(f.name) { fail Malformed {} }
+        match f.name {
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => fail Malformed {}
+            "te" => if f.value != "trailers" { fail Malformed {} }
+            _ => ()
+        }
+    }
+}
+
+/// Names are in lower case, without spaces, control characters or colons (RFC 9114 §4.2, RFC 9113 §8.2.1).
+priv fn valid_name(name: str) -> bool {
+    let bytes: [u8] = name
+    for b in bytes { if b <= ' ' || b >= 0x7f || b == ':' || b >= 'A' && b <= 'Z' { return false } }
+    bytes.len > 0
+}
+
+priv fn valid_value(value: str) -> bool {
+    let bytes: [u8] = value
+    for b in bytes { if b == 0 || b == '\n' || b == '\r' { return false } }
+    if bytes.len == 0 { return true }
+    let first = bytes[0]
+    let last = bytes[bytes.len - 1]
+    first != ' ' && first != '\t' && last != ' ' && last != '\t'
+}
+
+priv fn read_request(fields: [Field]) -> Request fails { Malformed } {
+    check_fields(fields, [":method", ":scheme", ":authority", ":path", ":protocol"])?
+    let r = Request {
+        method: value_of(fields, ":method")
+        protocol: value_of(fields, ":protocol")
+        authority: value_of(fields, ":authority")
+        path: value_of(fields, ":path")
+    }
+    let scheme = value_of(fields, ":scheme")
+    let connect = r.method == "CONNECT"
+    let plain = connect && r.protocol.is_empty()
+    // Only Extended CONNECT (RFC 9220) has a protocol, and only a plain CONNECT lacks scheme and path.
+    if r.method.is_empty() || !connect && !r.protocol.is_empty() { fail Malformed {} }
+    if plain != scheme.is_empty() || plain != r.path.is_empty() { fail Malformed {} }
+    if connect && r.authority.is_empty() { fail Malformed {} }
+    r
+}
+
+/// The status of a response.
+priv fn read_response(fields: [Field]) -> u16 fails { Malformed } {
+    check_fields(fields, [":status"])?
+    let text = value_of(fields, ":status")
+    let digits: [u8] = text
+    if digits.len != 3 || digits[0] < '1' || digits[0] > '9' { fail Malformed {} }
+    let status: u16 = 0
+    for d in digits {
+        if d < '0' || d > '9' { fail Malformed {} }
+        status = status * 10 + (d - '0').to_u16()
+    }
+    status
+}

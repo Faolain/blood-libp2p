@@ -1,0 +1,74 @@
+/// What lies behind a message, and random lines.
+namespace p2p.mss
+
+/// The time a listener takes over 1000 proposals with `behind` bytes after them, in ns.
+priv fn refusing(behind: u64) -> u64 needs { std.sys.Clock } {
+    let l = Listener.new([NOISE])
+    let rx = wire([HEADER])
+    for _ in 0u64..1000 { rx.push_bytes(b"\x02x\n") }
+    // A name without its newline, which ends it.
+    rx.push_bytes(b"\x01x")
+    rx.push_bytes(Vec.zeroed_u8(behind))
+    let tx = std.bytes.Bytes.new()
+    let t = std.sys.Clock.now()
+    let r = try l.step(mut rx, mut tx)
+    let spent = std.sys.Clock.now() - t
+    assert r is .Err(.BadMessage)
+    assert rx.len() == behind
+    spent
+}
+
+test "what lies behind a proposal doesn't make it dearer" {
+    // Moving it once is fine. Once for each proposal took 300 times as long as nothing behind.
+    provide { std.sys.Clock.Live } {
+        let (alone, followed) = (std.u64.MAX, std.u64.MAX)
+        for _ in 0u64..5 {
+            alone = std.num.min(alone, refusing(0))
+            followed = std.num.min(followed, refusing(1_048_576))
+        }
+        assert followed < 20 * alone
+    }
+}
+
+test "random lines never trap either side, which agree on a name of both or on none" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let names: Vec<str> = [NOISE, TLS, "/a", "/b/1.0.0", "x"]
+    let ours: Vec<str> = []
+    let theirs: Vec<str> = []
+    for n in names {
+        if rng.below(2) == 0 { ours.push(n.clone()) }
+        if rng.below(2) == 0 { theirs.push(n.clone()) }
+    }
+    let (d, l) = (Dialer.new(ours), Listener.new(theirs))
+    let (to_l, to_d, rx_l, rx_d) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    d.start(mut to_l)
+    l.start(mut to_d)
+    let noisy = rng.below(2) == 0
+    let (at_d, at_l): (Option<str>, Option<str>) = (.None, .None)
+    let failed = false
+    for _ in 0u64..300 {
+        if noisy && rng.below(30) == 0 && !to_l.is_empty() {
+            let i = rng.below(to_l.len())
+            to_l.set(i, rng.below(256).to_u8())
+        }
+        if noisy && rng.below(30) == 0 && !to_d.is_empty() {
+            let i = rng.below(to_d.len())
+            to_d.set(i, rng.below(256).to_u8())
+        }
+        let k = std.num.min(to_l.len(), rng.below(12))
+        rx_l.push_bytes(to_l.view_range(0, k))
+        to_l.consume(k)
+        if !failed { at_l = l.step(mut rx_l, mut to_d) catch { _ => { failed = true; .None } } }
+        k = std.num.min(to_d.len(), rng.below(12))
+        rx_d.push_bytes(to_d.view_range(0, k))
+        to_d.consume(k)
+        if !failed { at_d = d.step(mut rx_d, mut to_l) catch { _ => { failed = true; .None } } }
+    }
+    if at_d is .Some(n) { assert ours.contains(n) }
+    if at_l is .Some(n) { assert theirs.contains(n) }
+    if !noisy {
+        let first: Option<str> = .None
+        for n in ours { if first is .None && theirs.contains(n) { first = .Some(n.clone()) } }
+        assert at_d == first && (first is .None || at_l == first)
+    }
+}

@@ -1,0 +1,257 @@
+namespace p2p.web
+
+priv shareable extern service Sessions {
+    fn descriptor() -> i32 = "web_descriptor";
+    fn dial(engine: u64, url: [u8], hashes: [u8]) -> u64 = "web_session";
+    fn rtc() -> u32 = "web_has_rtc";
+    fn direct(engine: u64, addr: [u8]) -> u64 = "web_direct";
+    fn call(engine: u64, answering: u32) -> u64 = "web_call";
+    fn signal(conn: u64, kind: u32, data: [u8]) = "web_signal";
+    fn control(conn: u64, mut data: [u8]) -> i32 = "web_control";
+    fn next(engine: u64) -> u64 = "web_next";
+    // Keeps back what else the peer does, but not its end.
+    fn hold(conn: u64, on: u32) = "web_hold";
+    // How much the peer lets us send on each stream at first. Only for WebRTC with a peer of our own kind.
+    fn credit(conn: u64, bytes: u64) = "web_credit";
+    // Who the peer is, once that is proven
+    fn proven(conn: u64, peer: [u8]) = "web_session_proven";
+    fn open(conn: u64) -> u64 = "web_stream";
+    fn send(conn: u64, stream: u64, data: [u8]) -> i32 = "web_put";
+    fn read(conn: u64, stream: u64, mut data: [u8]) -> i32 = "web_take";
+    fn finish(conn: u64, stream: u64, reset: u32) = "web_finish";
+    fn close(conn: u64) = "web_hangup";
+}
+
+priv struct Engine {
+    key: p2p.peer.Keypair
+    offers: Map<u64, Option<p2p.peer.PeerId>> = Map.new()
+    calls: Map<u64, (p2p.peer.PeerId, bool)> = Map.new()
+    pending: Map<u64, Secure> = Map.new()
+    /// Those of them whose peers have a key that the page has yet to load the code for
+    asking: Vec<u64> = []
+}
+
+priv fn begin(engine: u64, mut e: Engine, t: p2p.webtransport.Target, expect: Option<p2p.peer.PeerId>) -> Option<u64> needs { Sessions, Host } {
+    let seed: [u8; 32] = [0; 32]
+    if Host.random(mut seed) != 1 || !t.name.is_empty() { return .None }
+    let options = p2p.noise.Options { expect_certhashes: t.certhashes.clone() }
+    let cfg = p2p.noise.Config { key: e.key.clone(), expect: expect.clone(), muxers: [] }
+    let channel = p2p.noise.Channel.with_options(.Dialer, move cfg, move options, seed)
+    let tx = std.bytes.Bytes.new()
+    if (try channel.start(mut tx)).is_err() { return .None }
+    let hashes = std.bytes.Bytes.new()
+    for hash in t.hashes { hashes.push_bytes(hash) }
+    let url = "https://${t.authority}${p2p.webtransport.PATH}?type=noise"
+    let id = Sessions.dial(engine, std.bytes.of_str(url), hashes)
+    if id == 0 || Sessions.send(id, 0, tx) < 0 {
+        if id != 0 { Sessions.close(id) }
+        channel.close()
+        return .None
+    }
+    e.pending.insert(id, Secure { channel })
+    .Some(id)
+}
+
+priv fn refuse(conn: u64, move s: Secure) -> Option<p2p.swarm.QuicEvent> needs { Sessions } {
+    s.channel.close()
+    Sessions.close(conn)
+    .Some(.Closed { conn, fault: .Session(.Noise) })
+}
+
+priv fn drop_pending(mut e: Engine, conn: u64) {
+    e.asking.retain { x => x != conn }
+    if e.pending.remove(conn) is .Some(s) { s.channel.close() }
+}
+
+/// Goes on with a handshake as far as it gets.
+priv fn shake(mut e: Engine, conn: u64, move s: Secure) -> Option<p2p.swarm.QuicEvent> needs { Sessions } {
+    let tx = std.bytes.Bytes.new()
+    let .Ok(done) = try s.channel.handshake(mut s.rx, mut tx) else { return refuse(conn, move s) }
+    if !tx.is_empty() && Sessions.send(conn, 0, tx) != tx.len().to_i32() { return refuse(conn, move s) }
+    if !done {
+        if s.channel.question().is_some() {
+            e.asking.push(conn)
+            Sessions.hold(conn, 1)
+        }
+        e.pending.insert(conn, s)
+        return .None
+    }
+    let .Some(peer) = s.channel.remote_peer() else { return refuse(conn, move s) }
+    Sessions.proven(conn, peer.view_bytes())
+    if s.channel.remote_credit() is .Some(n) { Sessions.credit(conn, n) }
+    Sessions.finish(conn, 0, 0)
+    s.channel.close()
+    .Some(.Connected { conn, peer: peer.clone(), inbound: false })
+}
+
+/// The next session that has waited long enough for the code that checks its peer's key
+priv fn resume(mut e: Engine) -> Option<p2p.swarm.QuicEvent> needs { Sessions, Host } {
+    while !e.asking.is_empty() {
+        let there = Host.bring_rare_keys()
+        if there == 0 { return .None }
+        let .Ok(conn) = try e.asking.pop() else { return .None }
+        let .Some(s) = e.pending.remove(conn) else { continue }
+        if there < 0 || (try s.channel.answer([])).is_err() { return refuse(conn, move s) }
+        Sessions.hold(conn, 0)
+        if shake(mut e, conn, move s) is .Some(event) { return .Some(event) }
+    }
+    .None
+}
+
+priv fn session_event(mut e: Engine, bits: u64) -> Option<p2p.swarm.QuicEvent> needs { Sessions, Host } {
+    let conn = bits >> 32
+    let id = (bits & 0xffff_ffff) >> 4
+    let kind = bits & 15
+    if kind == 8 { return .Some(.Signal { conn }) }
+    if kind == 9 && e.calls.remove(conn) is .Some((peer, inbound)) {
+        // The relayed connection that brought the certificate's hash has proven it.
+        Sessions.proven(conn, peer.view_bytes())
+        return .Some(.Connected { conn, peer, inbound })
+    }
+    if kind == 7 && e.offers.remove(conn) is .Some(expect) {
+        let seed: [u8; 32] = [0; 32]
+        let buf: [u8; 128] = [0; 128]
+        let n = Sessions.control(conn, mut buf)
+        if n > 0 && Host.random(mut seed) == 1 {
+            let options = p2p.noise.Options { prologue: buf[0..n.to_u64()].to_vec(), credit: .Some(p2p.webrtc.BROWSER_CREDIT) }
+            let cfg = p2p.noise.Config { key: e.key.clone(), expect, muxers: [] }
+            let channel = p2p.noise.Channel.with_options(.Listener, move cfg, move options, seed)
+            let tx = std.bytes.Bytes.new()
+            if (try channel.start(mut tx)).is_ok() {
+                e.pending.insert(conn, Secure { channel })
+                return .None
+            }
+            channel.close()
+        }
+        Sessions.close(conn)
+        return .Some(.Closed { conn, fault: .Session(.Noise) })
+    }
+    if kind == 1 {
+        let _ = e.offers.remove(conn)
+        let _ = e.calls.remove(conn)
+        drop_pending(mut e, conn)
+        return .Some(.Closed { conn, fault: .Closed { app: true, code: 0 } })
+    }
+    if e.pending.remove(conn) is .Some(s) {
+        if kind == 3 && id == 0 {
+            let buf: [u8; 16384] = [0; 16384]
+            let count = Sessions.read(conn, id, mut buf)
+            if count > 0 && s.rx.len() + count.to_u64() <= 65537 {
+                s.rx.push_bytes(buf[0..count.to_u64()])
+                return shake(mut e, conn, move s)
+            }
+        }
+        return refuse(conn, move s)
+    }
+    if id == 0 { return .None }
+    let event: p2p.swarm.QuicStreamEvent = match kind {
+        2 => .Opened(id)
+        3 => .Readable(id)
+        4 => .Writable(id)
+        5 => .RemoteClosed(id)
+        10 => .Stopped(id)
+        _ => .Reset(id)
+    }
+    .Some(.Stream { conn, event })
+}
+
+priv layer Transport: p2p.swarm.Quic needs { p2p.swarm.Quic, Sessions, Host } {
+    fn start(key: p2p.peer.Keypair, _limits: p2p.swarm.QuicLimits, _seed: [u8; 32], _now: u64, _unix_s: u64) -> Option<u64> {
+        .Some(std.hot.box_new(Engine { key: key.clone() }))
+    }
+    fn stop(engine: u64) {
+        let e = std.hot.box_into_inner<Engine>(engine)
+        e.key.zeroize()
+    }
+    fn kind(_engine: u64, _conn: u64) -> p2p.swarm.QuicKind { .WebTransport }
+    fn session_dial(engine: u64, _local: std.sys.SocketAddr, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> {
+        let .Some(t) = p2p.webtransport.dial_target(addr) else { return .None }
+        let e = std.hot.box_take<Engine>(engine)
+        let id = begin(engine, mut e, t, expect)
+        std.hot.box_put(engine, move e)
+        id
+    }
+    fn managed_ice() -> bool { true }
+    // The actual certificate lives in the browser. No DER or private key crosses this boundary.
+    fn web_certificate(_unix_s: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        if Sessions.rtc() == 1 { .Some(([], [])) } else { .None }
+    }
+    fn web(_engine: u64, _key: p2p.peer.Keypair, _limits: p2p.swarm.QuicLimits, _setup: p2p.swarm.WebSetup, _seed: [u8; 32], _now: u64) -> Option<Vec<u8>> { .Some([]) }
+    fn web_dial(engine: u64, _local: std.sys.SocketAddr, remote: std.sys.SocketAddr, hashes: Vec<Vec<u8>>, expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> {
+        if hashes.is_empty() { return .None }
+        let .Ok(addr) = try p2p.webrtc.listen_address(remote, hashes[0]) else { return .None }
+        let id = Sessions.direct(engine, addr.view_bytes())
+        if id == 0 { return .None }
+        let e = std.hot.box_take<Engine>(engine)
+        e.offers.insert(id, expect.clone())
+        std.hot.box_put(engine, move e)
+        .Some(id)
+    }
+    fn web_call(engine: u64, _local: std.sys.SocketAddr, peer: p2p.peer.PeerId, _here: Vec<p2p.swarm.WebPlace>, answering: bool, _now: u64) -> Option<u64> {
+        let id = Sessions.call(engine, if answering { 1 } else { 0 })
+        if id == 0 { return .None }
+        let e = std.hot.box_take<Engine>(engine)
+        e.calls.insert(id, (peer.clone(), answering))
+        std.hot.box_put(engine, move e)
+        .Some(id)
+    }
+    fn signal(_engine: u64, conn: u64, mut rx: std.bytes.Bytes, _now: u64) {
+        while !rx.is_empty() {
+            let .Ok(message) = try p2p.webrtc.browser_read(mut rx) else {
+                Sessions.signal(conn, 99, [])
+                return
+            }
+            let .Some((kind, data, _)) = message else { return }
+            Sessions.signal(conn, kind, data)
+        }
+    }
+    fn signals(_engine: u64, conn: u64, mut tx: std.bytes.Bytes) {
+        let buf: [u8; 16384] = [0; 16384]
+        loop {
+            let n = Sessions.control(conn, mut buf)
+            if n <= 0 { break }
+            tx.push_bytes(buf[0..n.to_u64()])
+        }
+    }
+    fn poll(engine: u64, _now: u64, _unix_s: u64) -> Option<p2p.swarm.QuicEvent> {
+        // The swarm goes on asking the place of an engine that it has stopped.
+        if engine == 0 { return .None }
+        let e = std.hot.box_take<Engine>(engine)
+        let event = resume(mut e)
+        if event is .None {
+            let bits = Sessions.next(engine)
+            if bits != 0 { event = session_event(mut e, bits) }
+        }
+        std.hot.box_put(engine, move e)
+        event
+    }
+    fn hang_up(engine: u64, conn: u64, _now: u64) {
+        let e = std.hot.box_take<Engine>(engine)
+        let _ = e.offers.remove(conn)
+        let _ = e.calls.remove(conn)
+        drop_pending(mut e, conn)
+        std.hot.box_put(engine, move e)
+        Sessions.close(conn)
+    }
+    fn room(_engine: u64, _conn: u64) -> u64 { 1 }
+    fn open(_engine: u64, conn: u64, _now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        let id = Sessions.open(conn)
+        if id == 0 { fail .Full }
+        id
+    }
+    fn write(_engine: u64, conn: u64, id: u64, data: [u8], _now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        let n = Sessions.send(conn, id, data)
+        if n < 0 { fail .Gone }
+        n.to_u64()
+    }
+    fn close_write(_engine: u64, conn: u64, id: u64, _now: u64) { Sessions.finish(conn, id, 0) }
+    fn read(_engine: u64, conn: u64, id: u64, mut into: std.bytes.Bytes, max: u64, _now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        let buf: [u8; 16384] = [0; 16384]
+        let n = Sessions.read(conn, id, mut buf[0..std.num.min(max, 16384)])
+        if n < 0 { fail .Gone }
+        into.push_bytes(buf[0..n.to_u64()])
+        n.to_u64()
+    }
+    fn reset(_engine: u64, conn: u64, id: u64, _now: u64) { Sessions.finish(conn, id, 1) }
+    ..
+}

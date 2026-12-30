@@ -1,0 +1,76 @@
+/// What the two programs say to each other and to the people in front of them. The trials themselves run over real
+/// networks: see interop/homepunch/README.md.
+namespace p2p.homepunch
+
+priv const RELAY: str = "192.0.2.7:4001/12D3KooWLvm2XATZG5jeaWz4Ddr9u6qtVKDA2MtATUcNEYdNQCHk"
+priv const FRIEND: str = "12D3KooWRm3X5hMsMDuq5tVBxKbTAqjV6GMVS6mbnfXcrGdHGUSg"
+
+test "the three commands are read, and the code leads to the relay and the friend" {
+    let a = Args.parse(["relay", "192.0.2.7:4001"])?
+    assert a.task is .Relay(at) && at == std.sys.SocketAddr.parse("192.0.2.7:4001")?
+    assert a.count == 3 && a.ways == [Way.Quic, Way.Tcp, Way.WebRtc] && !a.addresses
+    let b = Args.parse(["wait", RELAY, "--count", "7", "--only", "tcp,quic", "--ports", "4000-4003"])?
+    assert b.task is .Wait(_) && b.count == 7 && b.ways == [Way.Tcp, Way.Quic]
+    assert options(b) == " --count 7 --only tcp,quic" && options(a) == ""
+    let c = Args.parse(["call", "$RELAY/$FRIEND"])?
+    let .Call { relay: r, peer } = c.task else { fail Stop { message: "not a call" } }
+    assert peer.to_text() == FRIEND
+    assert through(r, .Quic, peer, true).to_text() == "/ip4/192.0.2.7/udp/4001/quic-v1/p2p/${r.peer.to_text()}/p2p-circuit/webrtc/p2p/$FRIEND"
+    assert through(r, .Tcp, peer, false).to_text() == "/ip4/192.0.2.7/tcp/4001/p2p/${r.peer.to_text()}/p2p-circuit/p2p/$FRIEND"
+}
+
+test "a command that makes no sense is refused with words" {
+    let nothing: Vec<str> = []
+    for bad in [nothing, ["wait"], ["relay", "example.org:4001"], ["relay", "192.0.2.7:0"], ["wait", "192.0.2.7:4001"], ["wait", "192.0.2.7:65535/$FRIEND"], ["call", RELAY], ["call", "$RELAY/x"], ["dance", RELAY], ["wait", RELAY, "--only", "udp"], ["wait", RELAY, "--ports", "5"], ["wait", RELAY, "--ports", "5-6"], ["wait", RELAY, "--what", "5"], ["wait", RELAY, "--count"]] {
+        let got = try Args.parse(bad)
+        assert got is .Err(e) && !e.message.is_empty()
+    }
+}
+
+test "ports given are used in turn, and none twice in a row" {
+    let a = Args.parse(["wait", RELAY, "--ports", "4000-4005"])?
+    // 4000 is for the conversation and 4001 for the look at the network.
+    assert [next_port(a, i) for i in 0..5] == [4002, 4003, 4004, 4005, 4002]
+    assert next_port(Args.parse(["wait", RELAY])?, 9) == 0
+}
+
+test "where two others see a port tells the kind of router" {
+    let (a, b, c) = (std.sys.SocketAddr.parse("198.51.100.1:4000")?, std.sys.SocketAddr.parse("198.51.100.1:4001")?, std.sys.SocketAddr.parse("192.168.1.5:4000")?)
+    let here: Vec<std.sys.IpAddr> = [c.ip()]
+    assert judge(4000, a, a, here) == .Kept && judge(5000, a, a, here) == .Same
+    assert judge(4000, a, b, here) == .Changing && judge(4000, c, c, here) == .Own
+}
+
+test "what one program says about a network or an attempt, the other reads" {
+    for ports in [Ports.Own, .Kept, .Same, .Changing, .Unknown] {
+        for open in [Option.Some(true), .Some(false), .None] {
+            let n = Nat { ports, open }
+            assert Nat.read(n.word()) == n && !n.describe().is_empty()
+        }
+    }
+    for o in [Outcome.Direct(Direct { after_ms: 412, ping_us: 31_000, load_ms: 950, six: true }), .Missed(.Relay), .Missed(.NoWay), .Missed(.TimedOut), .Missed(.Broke)] {
+        assert Outcome.read(o.word().split(" ")) == o
+    }
+    assert Nat.read("") == Nat {} && Nat.read("\x1b[2J/open/x") == Nat {}
+    assert Outcome.read([]) == .Missed(.Broke) && Outcome.read(["ok", "1"]) == .Missed(.Broke)
+    assert (try greeting("hello 2 own/open own/open")).is_err() && (try greeting("")).is_err()
+}
+
+test "the relay not answering counts as no attempt" {
+    let all: Vec<Score> = []
+    note(mut all, .Tcp, .Missed(.Relay))
+    note(mut all, .Tcp, .Missed(.NoWay))
+    note(mut all, .Quic, .Direct(Direct { after_ms: 5, ping_us: 1, load_ms: 1, six: false }))
+    assert all.len() == 2 && all[0].tried == 1 && all[0].direct == 0 && all[1].tried == 1 && all[1].direct == 1 && all[1].ms == [5]
+}
+
+test "the STUN server tells an asker its address and nobody else anything" {
+    let from = std.sys.SocketAddr.parse("198.51.100.9:50000")?
+    // A binding request of RFC 8489 without attributes
+    let ask: Vec<u8> = [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let .Some(out) = stun_reply(ask, from) else { fail Stop { message: "no answer" } }
+    assert out.len() == 32 && p2p.ice.stun_read(out) is .Some(m) && m.kind == p2p.ice.STUN_SUCCESS && m.mapped == .Some(from)
+    assert out[8..20] == ask[8..20]
+    // Not an answer to an answer, or to anything else
+    assert stun_reply(out, from) is .None && stun_reply([], from) is .None && stun_reply(b"hello", from) is .None
+}

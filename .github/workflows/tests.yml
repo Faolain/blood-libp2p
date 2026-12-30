@@ -1,0 +1,68 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+    # Nothing in these can break a test, and every run costs minutes.
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ISO_ROOT: /home/runner/blood-mirror
+  BLOOD_TOOLCHAIN_AUTO: '0'
+  # By itself Blood ties what it has checked to one directory on one machine, and would start afresh after every checkout.
+  BLOOD_DB: /home/runner/blood-store
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: check, run: check }
+          - { name: core, run: test core }
+          - { name: node, run: test node }
+          - { name: native, run: test native }
+          - { name: examples, run: examples }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # What Blood has compiled so far. Tests are run again all the same.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/blood-mirror
+            ~/blood-store
+            ~/.cache/blood
+          key: blood-${{ matrix.name }}-${{ hashFiles('interop/setup/blood') }}-${{ github.sha }}
+          restore-keys: blood-${{ matrix.name }}-${{ hashFiles('interop/setup/blood') }}-
+      - run: interop/setup/blood
+      - if: matrix.name == 'native' || matrix.name == 'examples'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/native
+          key: native-ubuntu-24.04-${{ hashFiles('interop/setup/native') }}
+      - if: matrix.name == 'native' || matrix.name == 'examples'
+        run: NATIVE_STAGE="$HOME/native" interop/setup/native
+      - run: tools/ci ${{ matrix.run }}
+      - if: ${{ !cancelled() && matrix.name == 'native' }}
+        run: tools/ci shim
+      - if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/blood-mirror
+            ~/blood-store
+            ~/.cache/blood
+          key: blood-${{ matrix.name }}-${{ hashFiles('interop/setup/blood') }}-${{ github.sha }}

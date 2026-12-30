@@ -1,0 +1,89 @@
+/// Two peers behind routers that let nobody in: they meet at a relay, and then connect directly through a hole punch.
+///
+///     blood run p2p.examples.nat.main -- relay /ip4/0.0.0.0/udp/4001/quic-v1   on a machine that others can reach
+///     blood run p2p.examples.nat.main -- wait ADDRESS_OF_THE_RELAY             behind one router
+///     blood run p2p.examples.nat.main -- call ADDRESS_THAT_WAIT_PRINTED        behind another
+///
+/// To try all three on one machine, write `local` in front: `-- local relay /ip4/127.0.0.1/udp/4001/quic-v1`.
+namespace p2p.examples.nat
+
+@derive(Show)
+pub struct Stop { why: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// Serves as a relay. It passes on what others send, within limits, and can't read it.
+priv fn relay(mut n: p2p.swarm.Node, address: str, local: bool) needs { p2p.swarm.NodeIo, std.sys.Stdio } fails { std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    n.serve_relay(p2p.proto.relay.Config { allow_private: local })?
+    n.listen(p2p.multi.Multiaddr.parse(address)?)?
+    for a in n.addresses() { say("${a.to_text()}/p2p/${n.peer_id().to_text()}")? }
+    while true { let _ = n.poll(.None)? }
+}
+
+/// Takes a slot at the relay and waits there for calls.
+priv fn wait(mut n: p2p.swarm.Node, relay: p2p.multi.Multiaddr) needs { p2p.swarm.NodeIo, std.sys.Stdio } fails { Stop, std.sys.IoError, p2p.swarm.Error } {
+    let dial = n.dial(relay)?
+    let at: Option<p2p.peer.PeerId> = .None
+    while true {
+        match n.poll(.None)? {
+            .Some(.Connected(c)) => if at is .None {
+                at = .Some(c.peer.clone())
+                n.reserve(c.peer)?
+            } else { say("${c.peer.to_text()} came ${if c.relayed { "through the relay" } else { "directly" }}")? }
+            .Some(.RelayReserved { addrs, .. }) => for a in addrs { say(a.to_text())? }
+            .Some(.Punched { peer, .. }) => say("direct connection to ${peer.to_text()}")?
+            .Some(.PunchFailed { peer }) => say("${peer.to_text()} can only be reached through the relay")?
+            .Some(.RelayLost { why, .. }) => fail Stop { why: "no slot at the relay: $why" }
+            .Some(.DialFailed { dial: which, failures, .. }) => if which == dial { fail Stop { why: "can't connect: ${[f.why for f in failures]}" } }
+            _ => {}
+        }
+    }
+}
+
+/// Connects through the relay, waits for the direct connection, and pings over that.
+priv fn call(mut n: p2p.swarm.Node, address: p2p.multi.Multiaddr) needs { p2p.swarm.NodeIo, std.sys.Stdio } fails { Stop, std.sys.IoError, p2p.swarm.Error } {
+    let dial = n.dial(address)?
+    let wanted: Option<p2p.peer.PeerId> = p2p.peer.PeerId.of_addr(address)
+    while true {
+        match n.poll(.Some(30_000_000_000))? {
+            // The first connection is the one to the relay itself.
+            .Some(.Connected(c)) => if wanted == .Some(c.peer.clone()) {
+                say(if c.relayed { "connected through the relay" } else { "connected directly" })?
+                if !c.relayed { n.ping(c.conn)? }
+            }
+            .Some(.Pong { rtt_ns, .. }) => return say("${rtt_ns / 1000} us")?
+            .Some(.DialFailed { dial: which, failures, .. }) => if which == dial { fail Stop { why: "can't connect: ${[f.why for f in failures]}" } }
+            .None => fail Stop { why: "no direct connection" }
+            _ => {}
+        }
+    }
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env } fails { Stop, std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    let args = std.os.args()
+    let local: bool = !args.is_empty() && args[0] == "local"
+    if local { args = args.slice(1, args.len()) }
+    if args.len() != 2 { fail Stop { why: "usage: nat [local] relay|wait|call ADDRESS" } }
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    // Private addresses are for trying this on one machine. Elsewhere, a peer could have us dial inside our own network.
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key, hole_punching: true, punch_private: local }, p2p.swarm.random_seed()?)?
+    if args[0] == "relay" { return relay(mut n, args[1], local)? }
+    // The hole is punched from the port that we listen on, so there has to be one, of the same kind as the other side's.
+    let here: str = if local { "127.0.0.1" } else { "0.0.0.0" }
+    n.listen(p2p.multi.Multiaddr.parse("/ip4/$here/udp/0/quic-v1")?)?
+    n.listen(p2p.multi.Multiaddr.parse("/ip4/$here/tcp/0")?)?
+    let address = p2p.multi.Multiaddr.parse(args[1])?
+    if args[0] == "wait" { return wait(mut n, address)? }
+    call(mut n, address)?
+    n.stop(1_000_000_000)?
+}

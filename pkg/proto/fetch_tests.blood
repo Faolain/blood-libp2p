@@ -1,0 +1,64 @@
+namespace p2p.proto.fetch
+
+priv fn buf() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+// Field numbers from fetch/README.md, written out by hand.
+test "the messages on the wire" {
+    let key: Vec<u8> = [0x0a, 2, 0x2f, 0x6b]
+    assert encode_request("/k") == key && std.bytes.eq(decode_request(key)?, "/k")
+    let pairs: Vec<(Answer, Vec<u8>)> = [(Answer.Found([7]), [0x12, 1, 7]), (Answer.NotFound, [0x08, 1]), (Answer.Error([0x78]), [0x08, 2, 0x12, 1, 0x78])]
+    for p in pairs {
+        assert p.0.encode() == p.1
+        assert Answer.decode(p.1)? == p.0
+    }
+    let odd: Vec<u8> = [0x08, 9]
+    assert (try Answer.decode(odd)) is .Err(_)
+}
+
+test "a key is looked up and answered, whatever the split" {
+    let answers: Vec<Answer> = [Answer.Found([1, 2, 3]), Answer.Found([]), Answer.NotFound, Answer.Error([])]
+    for answer in answers {
+        for cut in 0..9 {
+            let up = buf()
+            let down = buf()
+            let c = Client.start("/key", MAX_RESPONSE, mut up, 0, TIMEOUT_NS)
+            let s = Server.new(0, TIMEOUT_NS)
+            let part = buf()
+            let n: u64 = std.num.min(cut, up.len())
+            part.push_bytes(up.view_range(0, n))
+            s.receive(mut part, mut down, 1)
+            part.push_bytes(up.view_range(n, up.len()))
+            s.receive(mut part, mut down, 1)
+            s.remote_closed()
+            assert s.poll() == .Some(.Lookup([0x2f, 0x6b, 0x65, 0x79])) && s.poll() == .None
+            s.respond(answer, mut down)
+            assert s.next() is .Done
+            let back = buf()
+            let m: u64 = std.num.min(cut, down.len())
+            back.push_bytes(down.view_range(0, m))
+            c.receive(mut back, mut up, 2)
+            back.push_bytes(down.view_range(m, down.len()))
+            c.receive(mut back, mut up, 2)
+            assert c.poll() == .Some(.Answered(answer.clone())) && c.next() is .Done
+        }
+    }
+}
+
+test "oversized, broken, early and silent ends fail" {
+    let up = buf()
+    let down = buf()
+    let c = Client.start("k", 10, mut up, 0, 9)
+    p2p.multi.put_frame(mut down, Answer.Found(b"far too long for it").encode())
+    c.receive(mut down, mut up, 1)
+    assert c.poll() == .Some(.Failed(.TooLarge))
+    let s = Server.new(0, 9)
+    up.clear()
+    p2p.multi.put_frame(mut up, [0xff])
+    s.receive(mut up, mut down, 1)
+    assert s.poll() == .Some(.Failed(.BadMessage))
+    let d = Client.start("k", 10, mut up, 0, 9)
+    d.remote_closed()
+    assert d.poll() == .Some(.Failed(.Closed))
+    let t = Server.new(0, 9)
+    assert !t.expired(8) && t.expired(9) && t.poll() == .Some(.Failed(.TimedOut))
+}

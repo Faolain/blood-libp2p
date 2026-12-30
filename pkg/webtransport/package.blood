@@ -1,0 +1,14 @@
+/// `p2p.webtransport`: libp2p's WebTransport over HTTP/3, for listeners and dialers. Sans-I/O.
+/// `.Fs` is only passed on to Anomaly's `tls`; nothing here opens a file.
+Package {
+    name: "p2p.webtransport"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.noise", caps: [.Fs] }
+        Dep { name: "p2p.h3" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

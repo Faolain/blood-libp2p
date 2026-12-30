@@ -1,0 +1,540 @@
+/// A second DHT, among the peers of the local network, as go-libp2p's dual DHT has it: what is provided without the internet, or only next
+/// door, is found there, and private addresses stay where they mean something.
+///
+/// Both run by the code of `dht.blood`, which works on the one in `n.kad`. For the other one the two change places for a moment. A
+/// search in both is one to the application: a [[Twin]] puts the two answers together.
+namespace p2p.swarm
+
+/// Which DHTs to ask
+@derive(Copy, Eq, Show)
+pub enum KadNet {
+    /// The one of [[Node.start_kad]]
+    Wide
+    /// The one of [[Node.start_lan_kad]]
+    Lan
+    /// The latter only if it's on
+    Both
+}
+
+/// Numbers from which each kind of query counts. All fit into a JavaScript number.
+priv const LAN_QUERIES: u64 = 1 << 51
+priv const TWINS: u64 = 1 << 52
+
+/// How long a peer of the local network has for an answer. Those there answer within milliseconds. But peers also name others whose private
+/// addresses belong to some other house, and dialing those takes much longer to fail.
+priv const NEAR_NS: u64 = 2_000_000_000
+/// How long the wide DHT may stay silent if the other one has found something. Without the internet it would be silent until all its peers
+/// have been given up.
+priv const SILENCE_NS: u64 = 2_000_000_000
+
+priv struct Lan {
+    /// Empty or one
+    kad: Vec<Kad> = []
+    twins: Vec<Twin> = []
+    next: u64 = TWINS
+}
+
+/// One question asked in both DHTs
+priv struct Twin {
+    id: u64
+    /// The queries in each, or 0 for what is over
+    wide: u64
+    near: u64
+    /// Providers that are enough, or 0 for all
+    want: u64
+    /// The wide DHT had a value, which nobody next door can better by much.
+    settled: bool = false
+    had: Option<p2p.kad.Event> = .None
+    began: u64
+    /// When the wide DHT's silence has lasted long enough
+    silent_at: u64 = std.u64.MAX
+    /// The application has its answer, and what still runs in the wide DHT goes on unseen.
+    reported: bool = false
+}
+
+/// Turns on the DHT of the local network, after [[Node.start_kad]]. go-libp2p and js-libp2p use [[p2p.kad.LAN_PROTOCOL]]. Give it
+/// the same validators as the other. From here on:
+///
+/// - Peers at private addresses, or in the networks of this machine's own interfaces, come into the table of this one. Into that of the other
+///   come only those that name a public address of their own.
+/// - Private addresses are taken from and given to peers in this one only, and public ones in the other only.
+/// - [[Node.ask_kad]] asks both, and answers once.
+///
+/// A peer there has two seconds to answer, or less if `config.request_timeout_ns` says so. Whether this node serves, `config.server`, is independent of the other. go-libp2p serves the local network unless told not to
+/// serve at all.
+pub fn Node.start_lan_kad(mut n: Node, protocol: str, move config: p2p.kad.Config) fails { Error } {
+    if !has_sockets() || n.kad.is_empty() || n.kad[0].lan || !n.lan.kad.is_empty() { fail .NoKad }
+    if !p2p.mss.valid_name(protocol) || protocol == n.kad[0].protocol { fail .BadProtocol }
+    config.lan_only = true
+    config.public_only = false
+    config.request_timeout_ns = std.num.min(config.request_timeout_ns, NEAR_NS)
+    let limits = n.kad[0].limits.clone()
+    let dht = p2p.kad.Dht.new(n.me, move config, n.rng.next_seed(), n.now, n.unix_s)
+    dht.count_from(LAN_QUERIES)
+    n.lan.kad.push(Kad { lan: true, limits, ..new_kad(move dht, protocol, false, n.now) })
+    n.look_at = std.num.min(n.look_at, n.now)
+    changed(mut n)
+    if turn_to(mut n, true) {
+        kad_here(mut n)
+        readmit(mut n)
+        flip(mut n)
+    }
+}
+
+priv fn flip(mut n: Node) {
+    let kad = move n.kad
+    n.kad = move n.lan.kad
+    n.lan.kad = move kad
+}
+
+/// Puts the DHT of the local network in place, or the other one. If that is true, the caller has to [[flip]] back.
+priv fn turn_to(mut n: Node, lan: bool) -> bool {
+    if !has_two(n) || n.kad[0].lan == lan { return false }
+    flip(mut n)
+    true
+}
+
+/// Puts the other one in place, if there is one. If that is true, the caller has to [[flip]] back.
+priv fn turn_over(mut n: Node) -> bool {
+    if !has_two(n) { return false }
+    flip(mut n)
+    true
+}
+
+priv fn has_two(n: Node) -> bool { has_sockets() && !n.lan.kad.is_empty() }
+
+priv fn is_lan_query(query: u64) -> bool { query >= LAN_QUERIES && query < TWINS }
+
+/// Tells the DHT in place what it needs to know of this machine: with two of them, each announces only addresses of its own kind.
+priv fn kad_here(mut n: Node) {
+    let addrs = n.addresses()
+    if has_sockets() {
+        if n.kad[0].lan { set_nets(mut n) } else if has_two(n) && n.kad[0].public { addrs.retain { a => is_wide(a) } }
+    }
+    n.kad[0].dht.set_addrs(addrs)
+}
+
+priv fn set_nets(mut n: Node) {
+    let nets: Vec<p2p.kad.Subnet> = [p2p.kad.Subnet { ip: h.ip, prefix: h.prefix } for h in n.here]
+    n.kad[0].dht.set_nets(nets)
+}
+
+/// Names count as public, and so does whoever is behind a public relay.
+priv fn is_wide(a: p2p.multi.Multiaddr) -> bool { if a.ip() is .Some(ip) { p2p.proto.addr.is_public_ip(ip) } else { true } }
+
+/// Whether the peer at the other end of connection `c` belongs in the table of the DHT in place. For the wide one its own word counts, for
+/// whoever is next door may well be on the internet too. For the local network only what we see does.
+priv fn kad_fits(n: Node, c: u64, info: p2p.proto.identify.Info) -> bool {
+    if !has_sockets() { return true }
+    if n.kad[0].lan { return is_neighbour(n, info.peer) }
+    !has_two(n) || !n.kad[0].public || info.listen_addrs.any({ a => p2p.proto.addr.is_public(a) })
+}
+
+/// Whether any connection to `peer` stays in the local network, as the DHT in place sees it. Others may go around by the internet.
+priv fn is_neighbour(n: Node, peer: p2p.peer.PeerId) -> bool {
+    let .Some(all) = n.peers.get_view(peer.to_bytes()) else { return false }
+    all.any({ id => conn_slot(n, id) is .Some(i) && seen_ip(n, i) is .Some(ip) && n.kad[0].dht.covers(ip) })
+}
+
+/// The same as [[Node.serve_kad]] for the DHT of the local network
+pub fn Node.serve_lan_kad(mut n: Node, on: bool) fails { Error } {
+    if !has_two(n) { fail .NoKad }
+    if n.lan.kad[0].dht.is_server() == on { return }
+    n.lan.kad[0].dht.set_server(on)
+    changed(mut n)
+}
+
+pub fn Node.add_lan_kad_seed(mut n: Node, peer: p2p.peer.PeerId, addrs: [p2p.multi.Multiaddr]) fails { Error } {
+    if !turn_to(mut n, true) { fail .NoKad }
+    set_nets(mut n)
+    let done = try n.add_kad_seed(peer, addrs)
+    flip(mut n)
+    done?
+}
+
+/// How many servers of the local network's DHT this node knows
+pub fn Node.lan_kad_peers(n: Node) -> u64 { if has_two(n) { n.lan.kad[0].dht.table_len() } else { 0 } }
+
+/// The same as [[Node.kad_nearest]] for the DHT of the local network
+pub fn Node.lan_kad_nearest(n: Node, key: [u8], most: u64) -> Vec<p2p.kad.Contact> { if has_two(n) { n.lan.kad[0].dht.known_closest(key, most) } else { [] } }
+
+/// Starts a query and answers its number. The [[Event.Kad]] that ends it has the same number. If there is a DHT of the local network,
+/// both are asked:
+///
+/// - A value is the better of the two. One from the wide DHT isn't kept waiting for the other.
+/// - Peers, providers and addresses of both come together, and with `want` the search ends when both have that many between them.
+/// - Records and providers go to both, wherever there is somebody. It is enough if one takes them.
+/// - `Correct` is for the wide one alone.
+/// - What the local one has found, or whom it has told, is the answer after two seconds if nobody on the internet has said anything
+///   by then. A search ends there, but records and announcements still go out if they can.
+pub fn Node.ask_kad(mut n: Node, q: KadQuery) -> u64 fails { Error, p2p.kad.StartError } { n.ask_kad_in(.Both, q)? }
+
+/// Asks only one DHT, or both.
+pub fn Node.ask_kad_in(mut n: Node, net: KadNet, q: KadQuery) -> u64 fails { Error, p2p.kad.StartError } {
+    if n.kad.is_empty() { fail Error.NoKad }
+    if net is .Lan {
+        if !turn_to(mut n, true) { fail Error.NoKad }
+        let id = try ask_here(mut n, q)
+        flip(mut n)
+        return id?
+    }
+    if net is .Both && has_two(n) && !(q is .Correct { .. }) { return ask_both(mut n, q)? }
+    ask_here(mut n, q)?
+}
+
+priv fn ask_here(mut n: Node, q: KadQuery) -> u64 fails { p2p.kad.StartError } {
+    let id = kad_start(mut n, q)?
+    saw_query(mut n, id)
+    pump_kad(mut n)
+    id
+}
+
+priv fn ask_both(mut n: Node, q: KadQuery) -> u64 fails { p2p.kad.StartError } {
+    let wide = try kad_start(mut n, q)
+    flip(mut n)
+    let near = try kad_start(mut n, q)
+    flip(mut n)
+    let outdated = wide is .Err(.Outdated) || near is .Err(.Outdated)
+    let t = Twin { id: n.lan.next, wide: wide.ok() ?? 0, near: near.ok() ?? 0, began: n.now, want: if q is .FindProviders { want, .. } { want } else { 0 } }
+    if outdated || t.wide == 0 && t.near == 0 {
+        // Where one has something better, the other needn't take this.
+        stop_twin(mut n, t)
+        if outdated { fail .Outdated }
+        return wide?
+    }
+    n.lan.next += 1
+    let id = t.id
+    // It may be over at once, so the events have to wait until the twin is there.
+    n.lan.twins.push(t)
+    saw_query(mut n, id)
+    pump_both(mut n)
+    id
+}
+
+priv fn pump_both(mut n: Node) {
+    pump_kad(mut n)
+    if turn_over(mut n) {
+        pump_kad(mut n)
+        flip(mut n)
+    }
+}
+
+/// Ends a query without a result.
+pub fn Node.cancel_kad(mut n: Node, query: u64) {
+    if n.kad.is_empty() { return }
+    if !has_two(n) || query < LAN_QUERIES { return cancel_here(mut n, query) }
+    if is_lan_query(query) { return cancel_in(mut n, true, query) }
+    if n.lan.twins.find_index({ t => t.id == query }) is .Some(i) && !n.lan.twins[i].reported && n.lan.twins.try_remove(i) is .Some(t) { stop_twin(mut n, t) }
+}
+
+priv fn cancel_in(mut n: Node, lan: bool, query: u64) {
+    let turned = turn_to(mut n, lan)
+    cancel_here(mut n, query)
+    if turned { flip(mut n) }
+}
+
+priv fn stop_twin(mut n: Node, t: Twin) {
+    if t.wide != 0 { cancel_in(mut n, false, t.wide) }
+    if t.near != 0 { cancel_in(mut n, true, t.near) }
+}
+
+/// The number that the application knows a query by
+priv fn asked_as(n: Node, query: u64) -> u64 {
+    if !has_two(n) { return query }
+    for t in n.lan.twins { if t.wide == query || t.near == query { return t.id } }
+    query
+}
+
+/// Passes on what the DHT in place has found, or keeps it until the other one has answered.
+priv fn kad_event(mut n: Node, move e: p2p.kad.Event) {
+    let query = e.query()
+    // What has the number 0 belongs to no query, and in a twin that stands for a half that is over.
+    let mine: Vec<u64> = if has_two(n) && query != 0 { [t.id for t in n.lan.twins if t.wide == query || t.near == query] } else { [] }
+    if mine.is_empty() {
+        n.events.push_back(.Kad(move e))
+        return
+    }
+    for id in mine {
+        let .Some(i) = n.lan.twins.find_index({ t => t.id == id }) else { continue }
+        let part = e.clone()
+        rename(mut part, id)
+        if part is .ProvidersFound { key, providers, .. } {
+            let all: p2p.kad.Event = .Providers { query: id, key: key.clone(), providers: providers.clone() }
+            keep_event(mut n, i, move all)
+            n.events.push_back(.Kad(move part))
+            continue
+        }
+        if part is .Value { value: .Some(_), .. } && n.lan.twins[i].wide == query { n.lan.twins[i].settled = true }
+        keep_event(mut n, i, move part)
+        if n.lan.twins[i].wide == query {
+            n.lan.twins[i].wide = 0
+        } else {
+            n.lan.twins[i].near = 0
+            if has_found(n, n.lan.twins[i]) { n.lan.twins[i].silent_at = std.num.max(n.now, n.lan.twins[i].began.saturating_add(SILENCE_NS)) }
+        }
+    }
+}
+
+priv fn keep_event(mut n: Node, i: u64, move e: p2p.kad.Event) {
+    let old = std.mem.replace(mut n.lan.twins[i].had, .None)
+    n.lan.twins[i].had = .Some(if move old is .Some(o) { join_events(n, move o, move e) } else { e })
+}
+
+/// Whether there is anything in the answer so far. That we provide a key ourselves is no news.
+priv fn has_found(n: Node, t: Twin) -> bool {
+    match t.had {
+        .Some(.Closest { peers, .. }) => !peers.is_empty()
+        .Some(.PeerFound { addrs, .. }) => !addrs.is_empty()
+        .Some(.Value { value, .. }) => value.is_some()
+        .Some(.Stored { peers, .. }) | .Some(.Provided { peers, .. }) => !peers.is_empty()
+        .Some(.Providers { providers, .. }) => providers.any({ c => c.peer != n.me })
+        .Some(.Bootstrapped { peers, .. }) => peers > 0
+        _ => false
+    }
+}
+
+/// Whether anybody on the internet has answered this query of the wide DHT, or it is over. A server of it that is next door answers without
+/// the internet too, so that doesn't count.
+priv fn is_heard(mut n: Node, wide: u64) -> bool {
+    let .Some(all) = n.kad[0].dht.answered(wide) else { return true }
+    flip(mut n)
+    let heard: bool = all.any({ p => !is_neighbour(n, p) })
+    flip(mut n)
+    heard
+}
+
+/// Answers for the twins whose wide DHT has been silent for too long.
+priv fn hear_twins(mut n: Node) {
+    if !has_two(n) || n.now < twins_due(n) { return }
+    for i in 0..n.lan.twins.len() {
+        if n.now < n.lan.twins[i].silent_at { continue }
+        n.lan.twins[i].silent_at = std.u64.MAX
+        if is_heard(mut n, n.lan.twins[i].wide) { continue }
+        if n.lan.twins[i].had is .Some(.Stored { .. } | .Provided { .. } | .Bootstrapped { .. }) {
+            n.lan.twins[i].reported = true
+            if std.mem.replace(mut n.lan.twins[i].had, .None) is .Some(e) { n.events.push_back(.Kad(e.clone())) }
+        } else {
+            n.lan.twins[i].settled = true
+        }
+    }
+    end_twins(mut n)
+}
+
+priv fn twins_due(n: Node) -> u64 {
+    let at: u64 = std.u64.MAX
+    for t in n.lan.twins { at = std.num.min(at, t.silent_at) }
+    at
+}
+
+priv fn is_enough(t: Twin) -> bool {
+    if t.settled || t.wide == 0 && t.near == 0 { return true }
+    t.want > 0 && t.had is .Some(.Providers { providers, .. }) && providers.len() >= t.want
+}
+
+/// Reports the twins that need no more, and ends what still runs for them. Only when all events of the DHT in place are out: one that comes
+/// after its twin would seem to be about a query of its own.
+priv fn end_twins(mut n: Node) {
+    if !has_two(n) { return }
+    while n.lan.twins.find_index({ t => is_enough(t) }) is .Some(i) {
+        let .Some(t) = n.lan.twins.try_remove(i) else { return }
+        stop_twin(mut n, t)
+        if !t.reported && t.had is .Some(e) { n.events.push_back(.Kad(e.clone())) }
+    }
+}
+
+priv fn rename(mut e: p2p.kad.Event, id: u64) {
+    e = match e {
+        .Closest { key, peers, .. } => .Closest { query: id, key: key.clone(), peers: peers.clone() }
+        .PeerFound { peer, addrs, .. } => .PeerFound { query: id, peer: peer.clone(), addrs: addrs.clone() }
+        .Value { key, value, seen, .. } => .Value { query: id, key: key.clone(), value: value.clone(), seen }
+        .Stored { key, peers, .. } => .Stored { query: id, key: key.clone(), peers: peers.clone() }
+        .ProvidersFound { key, providers, .. } => .ProvidersFound { query: id, key: key.clone(), providers: providers.clone() }
+        .Providers { key, providers, .. } => .Providers { query: id, key: key.clone(), providers: providers.clone() }
+        .Provided { key, peers, .. } => .Provided { query: id, key: key.clone(), peers: peers.clone() }
+        .Bootstrapped { peers, .. } => .Bootstrapped { query: id, peers }
+        _ => e.clone()
+    }
+}
+
+/// Two answers to the same question as one
+priv fn join_events(n: Node, move a: p2p.kad.Event, move b: p2p.kad.Event) -> p2p.kad.Event {
+    if a is .Closest { query, key, peers } && b is .Closest { peers: more, .. } {
+        let to = p2p.kad.Key.of(key)
+        let all = join_contacts(peers, more)
+        all.sort_by { x, y => to.nearer(p2p.kad.Key.of(x.peer.view_bytes()), p2p.kad.Key.of(y.peer.view_bytes())) }
+        return .Closest { query, key: key.clone(), peers: all }
+    }
+    if a is .Providers { query, key, providers } && b is .Providers { providers: more, .. } {
+        return .Providers { query, key: key.clone(), providers: join_contacts(providers, more) }
+    }
+    if a is .PeerFound { query, peer, addrs } && b is .PeerFound { addrs: more, .. } {
+        let all = addrs.clone()
+        add_new(mut all, more)
+        return .PeerFound { query, peer: peer.clone(), addrs: all }
+    }
+    if a is .Value { query, key, value, seen } && b is .Value { value: other, seen: also, .. } {
+        let best = if value is .Some(x) && other is .Some(y) { if n.kad[0].dht.is_better(key, x, y) { other.clone() } else { value.clone() } } else if value is .Some(_) { value.clone() } else { other.clone() }
+        return .Value { query, key: key.clone(), value: best, seen: seen + also }
+    }
+    if a is .Stored { query, key, peers } && b is .Stored { peers: more, .. } { return .Stored { query, key: key.clone(), peers: join_peers(peers, more) } }
+    if a is .Provided { query, key, peers } && b is .Provided { peers: more, .. } { return .Provided { query, key: key.clone(), peers: join_peers(peers, more) } }
+    if a is .Bootstrapped { query, peers } && b is .Bootstrapped { peers: more, .. } { return .Bootstrapped { query, peers: peers + more } }
+    a
+}
+
+priv fn join_peers(a: Vec<p2p.peer.PeerId>, b: Vec<p2p.peer.PeerId>) -> Vec<p2p.peer.PeerId> {
+    let out = a.clone()
+    for p in b { if !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+priv fn join_contacts(a: Vec<p2p.kad.Contact>, b: Vec<p2p.kad.Contact>) -> Vec<p2p.kad.Contact> {
+    let out = a.clone()
+    for c in b {
+        if out.find_index({ x => x.peer == c.peer }) is .Some(i) { add_new(mut out[i].addrs, c.addrs) } else { out.push(c.clone()) }
+    }
+    out
+}
+
+/// The record this node has for `key`. In one of the `outside_names` it may no longer be good.
+pub fn Node.kad_held(n: Node, key: [u8]) -> Option<Vec<u8>> {
+    if n.kad.is_empty() { return .None }
+    let held = n.kad[0].dht.held(key)
+    if held is .None && has_two(n) { n.lan.kad[0].dht.held(key) } else { held }
+}
+
+/// Answers an [[Event.KadJudge]]: a good record that is no worse than the one held is stored and confirmed, and for any
+/// other the stream is reset. `NoStream` means that the peer waits no longer.
+pub fn Node.judge_kad(mut n: Node, ask: StreamId, good: bool) fails { Error } {
+    let .Some((c, s)) = stream_at(n, ask) else { fail .NoStream }
+    let turned = turn_to(mut n, is_lan_stream(n, c, s))
+    let done = try judge_here(mut n, ask, good)
+    if turned { flip(mut n) }
+    done?
+}
+
+/// Answers an [[Event.KadMet]]: the peer may come into the table with these addresses, or for none it may not.
+pub fn Node.admit_kad(mut n: Node, peer: p2p.peer.PeerId, addrs: [p2p.multi.Multiaddr]) fails { Error } {
+    admit_here(mut n, peer, addrs)?
+    if turn_to(mut n, true) {
+        let done = try admit_here(mut n, peer, addrs)
+        flip(mut n)
+        done?
+    }
+}
+
+pub fn Node.stop_providing(mut n: Node, key: [u8]) fails { Error } {
+    if n.kad.is_empty() { fail .NoKad }
+    n.kad[0].dht.stop_providing(key)
+    if has_two(n) { n.lan.kad[0].dht.stop_providing(key) }
+}
+
+/// After start_kad, opt in to `KadPeers` and to per-request notifications. Drain these between
+/// polls. If the reader falls behind, completed queries still use Event.Kad.
+pub fn Node.watch_kad(mut n: Node) {
+    if n.kad.is_empty() { return }
+    n.kad[0].watch = true
+    if has_two(n) { n.lan.kad[0].watch = true }
+    pump_kad(mut n)
+}
+
+pub fn Node.kad_update(mut n: Node) -> Option<KadUpdate> {
+    if n.kad.is_empty() { return .None }
+    let one = n.kad[0].updates.pop_front()
+    if one is .None && has_two(n) { n.lan.kad[0].updates.pop_front() } else { one }
+}
+
+priv fn serves(all: Vec<Kad>, name: str) -> bool { !all.is_empty() && has_kad() && all[0].dht.is_server() && all[0].protocol == name }
+
+priv fn is_kad(n: Node, name: str) -> bool { serves(n.kad, name) || has_sockets() && serves(n.lan.kad, name) }
+
+priv fn is_lan_stream(n: Node, c: u64, s: u64) -> bool {
+    if !has_two(n) { return false }
+    let name = (if n.kad[0].lan { n.kad[0].protocol } else { n.lan.kad[0].protocol }).clone()
+    n.conns[c].streams[s].protocol == name
+}
+
+priv fn kad_due(n: Node) -> u64 {
+    let at = due_of(n.kad)
+    if has_two(n) { std.num.min(std.num.min(at, due_of(n.lan.kad)), twins_due(n)) } else { at }
+}
+
+priv fn kad_tick(mut n: Node) {
+    tick_here(mut n)
+    if turn_over(mut n) {
+        tick_here(mut n)
+        flip(mut n)
+        hear_twins(mut n)
+    }
+}
+
+priv fn kad_resume(mut n: Node) {
+    resume_here(mut n)
+    if turn_over(mut n) {
+        resume_here(mut n)
+        flip(mut n)
+    }
+}
+
+/// Whether a question of the other DHT waits for a dial to this peer.
+priv fn other_waits(n: Node, peer: p2p.peer.PeerId) -> bool { has_two(n) && n.lan.kad[0].jobs.any({ j => j.stream is .None && j.peer == peer }) }
+
+/// A connection to `peer` is up, so what waited for it can go.
+priv fn kad_connected(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    connected_here(mut n, c, peer)
+    if turn_over(mut n) {
+        connected_here(mut n, c, peer)
+        flip(mut n)
+    }
+}
+
+/// A dial to `peer` is over without a connection.
+priv fn kad_unreached(mut n: Node, peer: Option<p2p.peer.PeerId>) {
+    unreached_here(mut n, peer)
+    if turn_over(mut n) {
+        unreached_here(mut n, peer)
+        flip(mut n)
+    }
+}
+
+priv fn kad_identified(mut n: Node, c: u64, info: p2p.proto.identify.Info) {
+    identified_here(mut n, c, info)
+    if turn_over(mut n) {
+        identified_here(mut n, c, info)
+        flip(mut n)
+    }
+}
+
+priv fn kad_disconnected(mut n: Node, peer: p2p.peer.PeerId) {
+    disconnected_here(mut n, peer)
+    if turn_over(mut n) {
+        disconnected_here(mut n, peer)
+        flip(mut n)
+    }
+}
+
+/// The stream of a question is gone before the answer.
+priv fn kad_lost(mut n: Node, c: u64, query: u64) {
+    let turned = turn_to(mut n, is_lan_query(query))
+    lost_here(mut n, c, query)
+    if turned { flip(mut n) }
+}
+
+/// Goes on with a question on its stream.
+priv fn kad_ask(mut n: Node, c: u64, s: u64, query: u64, reply: bool) {
+    let turned = turn_to(mut n, is_lan_query(query))
+    ask_on(mut n, c, s, query, reply)
+    if turned { flip(mut n) }
+}
+
+/// Goes on with a stream on which a peer asks. What the local network's DHT holds is for the neighbours alone, and others have to notice
+/// that nothing of theirs is taken.
+priv fn kad_serve(mut n: Node, c: u64, s: u64) {
+    let turned = turn_to(mut n, is_lan_stream(n, c, s))
+    if has_sockets() && !n.kad.is_empty() && n.kad[0].lan && !(n.conns[c].peer is .Some(peer) && is_neighbour(n, peer)) {
+        saw_kad_refused(mut n)
+        reset_stream(mut n, c, s)
+        wake(mut n, c)
+    } else { serve_on(mut n, c, s) }
+    if turned { flip(mut n) }
+}

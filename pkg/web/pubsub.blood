@@ -1,0 +1,335 @@
+namespace p2p.web
+
+priv fn fields(m: p2p.gossipsub.Message) needs { Host } {
+    Host.result(m.author.clone() ?? [])
+    Host.result(m.data.clone() ?? [])
+    Host.result(m.seqno.clone() ?? [])
+    Host.result(m.signature.clone() ?? [])
+    Host.result(m.key.clone() ?? [])
+}
+
+/// Takes the numbers of a row in turn. A missing one or one that isn't a number spoils the whole row.
+priv struct Numbers { row: Vec<f64>, at: u64 = 0 }
+
+priv fn numbers(row: [str]) -> Option<Numbers> {
+    let out = Numbers { row: [] }
+    for field in row {
+        let .Some(v) = number(field) else { return .None }
+        out.row.push(v)
+    }
+    .Some(out)
+}
+
+priv fn Numbers.next(mut n: Numbers) -> f64 {
+    n.at += 1
+    n.row.get_cloned(n.at - 1) ?? 0.0
+}
+
+priv fn Numbers.count(mut n: Numbers) -> u64 { n.next().to_u64() }
+priv fn Numbers.ms(mut n: Numbers) -> u64 { n.count().saturating_mul(1_000_000) }
+
+/// The order of these is that of `mesh`, `thresholds`, `scoring`, `tuning` and `decoding` in web/pubsub.js.
+priv const SETTINGS: u64 = 48
+
+priv fn set_mesh(mut n: Numbers, mut c: p2p.gossipsub.Config) {
+    c.d = n.count()
+    c.d_low = n.count()
+    c.d_high = n.count()
+    c.d_score = n.count()
+    c.d_out = n.count()
+    c.d_lazy = n.count()
+    c.heartbeat_interval = n.ms()
+}
+
+priv fn read_score(mut n: Numbers) -> p2p.gossipsub.ScoreConfig {
+    let s = p2p.gossipsub.ScoreConfig {}
+    s.thresholds = p2p.gossipsub.Thresholds { gossip: n.next(), publish: n.next(), graylist: n.next(), accept_px: n.next(), opportunistic_graft: n.next() }
+    s.topic_score_cap = n.next()
+    s.app_specific_weight = n.next()
+    s.ip_colocation_factor_weight = n.next()
+    s.ip_colocation_factor_threshold = n.next()
+    s.behaviour_penalty_weight = n.next()
+    s.behaviour_penalty_threshold = n.next()
+    s.behaviour_penalty_decay = n.next()
+    s.decay_interval = n.ms()
+    s.decay_to_zero = n.next()
+    s.retain_score = n.ms()
+    s
+}
+
+priv fn set_tuning(mut n: Numbers, mut c: p2p.gossipsub.Config, mut l: p2p.swarm.GossipLinks) {
+    c.fanout_ttl = n.ms()
+    c.seen_ttl = n.ms()
+    c.history_length = n.count()
+    c.history_gossip = n.count()
+    c.gossip_factor = n.next()
+    c.prune_peers = n.count()
+    c.prune_backoff = n.ms()
+    c.unsubscribe_backoff = n.ms()
+    c.graft_flood_threshold = n.ms()
+    c.opportunistic_graft_peers = n.count()
+    c.opportunistic_graft_ticks = n.count()
+    c.explicit_peer_ticks = n.count()
+    c.iwant_followup = n.ms()
+    c.idontwant_threshold = n.count()
+    c.max_idontwant_ids = n.count()
+    // Each topic counts for this much more, as in js-libp2p.
+    c.topic_overhead = 1024
+    c.max_topic_bytes_per_peer = n.count()
+    c.idontwant_ttl = c.heartbeat_interval.saturating_mul(c.history_length)
+    c.limits.rpc_bytes = n.count()
+    l.queue = n.count()
+    l.inbound = n.count()
+    c.limits.subscriptions = n.count()
+    c.limits.messages = n.count()
+    c.limits.ids = n.count()
+    c.limits.iwant_ids = n.count()
+    c.limits.idontwant_ids = n.count()
+    c.limits.control = n.count()
+    c.limits.px_peers = n.count()
+    c.limits.whole = true
+}
+
+priv fn read_topic(mut n: Numbers) -> p2p.gossipsub.TopicScore {
+    let t = p2p.gossipsub.TopicScore {}
+    t.topic_weight = n.next()
+    t.time_in_mesh_weight = n.next()
+    t.time_in_mesh_quantum = n.ms()
+    t.time_in_mesh_cap = n.next()
+    t.first_message_deliveries_weight = n.next()
+    t.first_message_deliveries_decay = n.next()
+    t.first_message_deliveries_cap = n.next()
+    t.mesh_message_deliveries_weight = n.next()
+    t.mesh_message_deliveries_decay = n.next()
+    t.mesh_message_deliveries_cap = n.next()
+    t.mesh_message_deliveries_threshold = n.next()
+    t.mesh_message_deliveries_window = n.ms()
+    t.mesh_message_deliveries_activation = n.ms()
+    t.mesh_failure_penalty_weight = n.next()
+    t.mesh_failure_penalty_decay = n.next()
+    t.invalid_message_deliveries_weight = n.next()
+    t.invalid_message_deliveries_decay = n.next()
+    t
+}
+
+priv fn ip_bytes(text: str) -> Option<Vec<u8>> {
+    let .Ok(ip) = try std.sys.IpAddr.parse(text) else { return .None }
+    match ip {
+        .V4(a) => .Some(a.octets().to_vec())
+        .V6(a) => .Some(a.octets().to_vec())
+    }
+}
+
+/// Reads the settings of a page: the numbers, the protocols, addresses that P6 leaves out, allowed topics, and the
+/// scores of topics. The error names what is wrong.
+priv fn gossip_config(move key: p2p.peer.Keypair, flags: u32, data: [u8]) -> (p2p.gossipsub.Config, p2p.swarm.GossipLinks) fails { p2p.gossipsub.ConfigError } {
+    let bad = p2p.gossipsub.ConfigError { field: "settings" }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail bad }
+    let rows: Vec<Vec<str>> = std.json.decode(text) catch { _ => { fail bad } }
+    if rows.len() < 4 || rows[0].len() != SETTINGS { fail bad }
+    let .Some(n) = numbers(rows[0]) else { fail bad }
+    let c = p2p.gossipsub.Config {
+        key: move key, policy: if flags & 1 != 0 { .StrictNoSign } else { .StrictSign }
+        ids: .OriginJs, validate: true, max_validating: 128, max_validating_bytes: 8_388_608
+        flood_publish: flags & 2 != 0, do_px: flags & 4 != 0, report_mesh: true
+        versions: [p for p in [p2p.gossipsub.Protocol.V13, .V12, .V11, .V10, .Floodsub] if rows[1].contains(p.name())]
+    }
+    if flags & 64 != 0 { c.max_validating = 4096 }
+    if c.versions.len() != rows[1].len() { fail p2p.gossipsub.ConfigError { field: "protocols" } }
+    let links = p2p.swarm.GossipLinks { limited: flags & 16 != 0, own: flags & 128 == 0 }
+    set_mesh(mut n, mut c)
+    let score = read_score(mut n)
+    set_tuning(mut n, mut c, mut links)
+    for text in rows[2] {
+        let .Some(ip) = ip_bytes(text) else { fail p2p.gossipsub.ConfigError { field: "ip_colocation_whitelist" } }
+        score.ip_colocation_whitelist.push(ip)
+    }
+    if flags & 32 != 0 {
+        let some: Set<str> = Set.new()
+        for t in rows[3] { let _ = some.insert(t.clone()) }
+        c.allowed_topics = .Some(some)
+    }
+    for row in rows[4..] {
+        let .Some(t) = numbers(row[1..]) else { fail bad }
+        if t.row.len() != 17 { fail bad }
+        score.topics.insert(row[0].clone(), read_topic(mut t))
+    }
+    c.score = .Some(move score)
+    c.check()?
+    (c, links)
+}
+
+// Numbers come and go as the bits of an f64. Its decimal form takes 22 KB of tables.
+priv fn number(field: str) -> Option<f64> {
+    let bits: Option<u64> = try std.num.parse_u64(field)
+    .Some(std.f64.from_bits(bits?))
+}
+
+priv fn configure(mut s: State, flags: u32, data: [u8]) -> i32 {
+    let .Some(key) = std.mem.replace(mut s.signing, .None) else { return -1 }
+    let made = try gossip_config(move key, flags, data)
+    let .Ok((cfg, links)) = made else { return -1 }
+    let started: Option<()> = try s.node.start_gossip(move cfg)
+    if started.is_none() { return -1 }
+    s.node.set_gossip_links(links) ?? ()
+    if flags & 8 != 0 { s.node.defer_gossip_ids() }
+    0
+}
+
+/// Says what is wrong with settings before there is a node.
+priv fn check_gossip(data: [u8]) -> i32 needs { Host } {
+    let .Some(nobody) = p2p.peer.Keypair.vouched([0u8; 64]) else { return -1 }
+    match try gossip_config(move nobody, 0, data) {
+        .Ok(_) => 0
+        .Err(e) => { emit(e.field); -1 }
+    }
+}
+
+priv fn bits(x: f64) -> str { "${std.f64.to_bits(x)}" }
+
+priv fn stats_json(s: p2p.gossipsub.PeerScoreStats) -> str {
+    let topics: Vec<Vec<str>> = []
+    for t in s.topics {
+        let x: p2p.gossipsub.TopicStats = t.1
+        let age: u64 = if x.in_mesh { s.at_ns.saturating_sub(x.graft_time) / 1_000_000 } else { 0 }
+        topics.push([t.0.clone(), "${x.in_mesh}", "$age", "${x.mesh_time / 1_000_000}", bits(x.first_deliveries), bits(x.mesh_deliveries), "${x.mesh_active}", bits(x.mesh_failure), bits(x.invalid)])
+    }
+    let ips: Vec<str> = []
+    for ip in s.ips { if ip_text(ip) is .Some(text) { ips.push(text) } }
+    let head: Vec<str> = [s.peer.to_text(), "${s.connected}", "${s.expires_in / 1_000_000}", bits(s.penalty)]
+    "[${std.json.encode(head)},${std.json.encode(ips)},${std.json.encode(topics)}]"
+}
+
+priv fn ip_text(ip: [u8]) -> Option<str> {
+    let raw: Vec<u8> = if ip.len() == 4 { [4] } else { [41] }
+    raw.push_bytes(ip)
+    let .Ok(addr) = try p2p.multi.Multiaddr.from_bytes(raw) else { return .None }
+    if addr.ip() is .Some(x) { .Some(x.text()) } else { .None }
+}
+
+priv fn counts_json(c: p2p.swarm.GossipCounts) -> str {
+    let (got, sent) = (c.all.control_received, c.all.control_sent)
+    let all: Vec<u64> = [c.all.rpcs_received, c.all.rpcs_sent, c.all.sent, got[2], got[3], got[4], sent[2], sent[3], sent[4]]
+    let scores: Vec<str> = [bits(s) for s in c.scores]
+    let topics: Vec<str> = []
+    for t in c.topics {
+        let x = t.tally
+        let counts: Vec<u64> = [x.received, x.duplicates, x.invalid, t.mesh, t.peers]
+        topics.push("[${std.json.encode(t.topic)}, ${std.json.encode(counts)}]")
+    }
+    "[${std.json.encode(all)}, [${std.text.join(topics, ",")}], ${std.json.encode(scores)}]"
+}
+
+priv fn pubsub(mut s: State, op: u32, id: u32, data: [u8]) -> i32 needs { Host } {
+    if op == 37 { return configure(mut s, id, data) }
+    if op == 38 {
+        let n = id.to_u64()
+        if n > data.len() || n > 4096 || s.drafts.len() >= 32 { return -1 }
+        let .Ok(topic) = try std.text.from_utf8_slice(data[0..n]) else { return -1 }
+        let draft: Option<p2p.gossipsub.Draft> = try s.node.gossip_draft(topic, data[n..])
+        let .Some(d) = draft else { return -1 }
+        fields(d.view())
+        emit("draft")
+        let k = s.next
+        s.next += 1
+        s.drafts.insert(k, move d)
+        return k.to_i32()
+    }
+    if op == 39 || op == 41 {
+        let .Some(d) = s.drafts.remove(id) else { return -1 }
+        if op == 41 { return 0 }
+        // The choices for this message, and then its ID if the page makes them.
+        if data.is_empty() { return -1 }
+        let flood: Option<bool> = if data[0] & 2 != 0 { .Some(data[0] & 4 != 0) } else { .None }
+        let answer: Option<(p2p.gossipsub.Published, Vec<p2p.peer.PeerId>)> = try s.node.send_gossip(d, data[1..], data[0] & 1 != 0, flood)
+        let .Some((done, peers)) = answer else { return -2 }
+        Host.result(done.id)
+        emit(std.json.encode([p.to_text() for p in peers]))
+        return 0
+    }
+    if op == 42 {
+        if data.len() < 129 { return -1 }
+        s.node.gossip_id(data[0..129], if id == 1 { .Bad } else if data.len() == 129 { .Nothing } else { .Id(data[129..].to_vec()) })
+        return 0
+    }
+    if op == 43 {
+        let verdict: p2p.gossipsub.Verdict = if id == 1 { .Accept } else if id == 2 { .Reject } else { .Ignore }
+        if (try s.node.validated(data, verdict)).is_ok() { return 0 }
+    }
+    if op == 44 || op == 45 {
+        let .Some(peer) = parse_peer(data, false) else { return -1 }
+        if op == 44 { s.node.add_gossip_peer(peer) } else {
+            let bits = std.bytes.Bytes.new()
+            bits.push_u64_le(std.f64.to_bits(s.node.gossip_score(peer)))
+            Host.result(bits)
+        }
+        return 0
+    }
+    if op == 50 {
+        let .Ok(text) = try std.text.from_utf8_slice(data) else { return -1 }
+        let rows: Vec<Vec<str>> = std.json.decode(text) catch { _ => { return -1 } }
+        for row in rows {
+            if row.len() != 2 { return -1 }
+            let .Some(peer) = parse_peer(std.bytes.of_str(row[0]), false) else { continue }
+            if number(row[1]) is .Some(value) { let _ = s.node.set_gossip_score(peer, value) }
+        }
+        return 0
+    }
+    if op == 51 {
+        emit("[${std.text.join([stats_json(p) for p in s.node.gossip_stats()], ",")}]")
+        return 0
+    }
+    if op == 56 {
+        if id == 1 { s.node.count_gossip(1000) }
+        let .Some(c) = s.node.gossip_counts() else { return -1 }
+        emit(counts_json(c))
+        return 0
+    }
+    if op >= 57 && op <= 59 { return guest(mut s, op, id, data) }
+    if op >= 46 && op <= 48 {
+        let .Ok(topic) = try std.text.from_utf8_slice(data) else { return -1 }
+        let peers = if op == 46 { s.node.gossip_peers() } else if op == 47 { s.node.gossip_mesh(topic) } else { s.node.topic_peers(topic) }
+        emit(std.json.encode([p.to_text() for p in peers]))
+        return 0
+    }
+    -1
+}
+
+/// A peer whose streams the page opens and reads. 57 says how things stand with it: its ID, the protocol and its address, with `id`
+/// 1 if we can write to it and 2 if it called us. 58 is for `id` bytes that have gone out to it, or for its end if that is 0.
+/// 59 has the length of its ID, that, the length of the protocol, that, and then an RPC of its stream `id`: 0 as long as the code for a
+/// key in there isn't here, -1 if the RPC is broken and -2 if that code can't be had.
+priv fn guest(mut s: State, op: u32, id: u32, data: [u8]) -> i32 needs { Host } {
+    if op == 59 {
+        let .Some((who, rest)) = cut(data) else { return -1 }
+        let .Some((name, rpc)) = cut(rest) else { return -1 }
+        let .Some(peer) = parse_peer(who, true) else { return -1 }
+        let .Ok(protocol) = try std.text.from_utf8_slice(name) else { return -1 }
+        if !p2p.peer.has_rare_keys() && p2p.gossipsub.names_rare_key(rpc) {
+            let there = Host.bring_rare_keys()
+            if there <= 0 { return if there == 0 { 0 } else { -2 } }
+        }
+        return if s.node.hear_gossip(peer, id.to_u64(), protocol, rpc) { 1 } else { -1 }
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { return -1 }
+    let part = text.split(" ")
+    let .Some(peer) = parse_peer(std.bytes.of_str(part[0]), false) else { return -1 }
+    if op == 58 {
+        if id == 0 { s.node.unhost_gossip(peer) } else { s.node.gossip_hosted(peer, id.to_u64()) }
+        return 0
+    }
+    if part.len() != 3 { return -1 }
+    // The page may have addresses of its own making.
+    let named = try p2p.multi.Multiaddr.parse(part[2])
+    let .Ok(addr) = if named.is_ok() { named } else { try p2p.multi.Multiaddr.parse("/ip4/0.0.0.0/tcp/1") } else { return -1 }
+    let side: p2p.swarm.Side = if id & 2 != 0 { .Listener } else { .Dialer }
+    let .Ok(taken) = try s.node.host_gossip(peer, part[1], side, addr, id & 1 != 0) else { return -1 }
+    if taken { 0 } else { -1 }
+}
+
+/// What comes behind its length, and the rest
+priv fn cut(data: [u8]) -> Option<([u8], [u8])> {
+    if data.is_empty() || data.len() < 1 + data[0].to_u64() { return .None }
+    let end = 1 + data[0].to_u64()
+    .Some((data[1..end], data[end..]))
+}

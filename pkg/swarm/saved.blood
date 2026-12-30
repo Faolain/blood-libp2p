@@ -1,0 +1,122 @@
+/// What of a node outlasts it: the entries of both DHTs and of the peers it knows, as one stream for one storage. `p2p.keep` has a file
+/// for them. The parts are in [[p2p.kad.Dht.changes]] and in [[Node.start_known]].
+///
+/// The key of an entry begins with the letter of its part.
+namespace p2p.swarm
+
+priv const PART_KAD: u8 = 'w'
+priv const PART_LAN: u8 = 'l'
+priv const PART_KNOWN: u8 = 'n'
+
+/// Where a pass over all entries is
+pub struct StatePass {
+    priv part: u64 = 0
+    priv kad: p2p.kad.Pass = p2p.kad.Pass.new()
+    priv lan: p2p.kad.Pass = p2p.kad.Pass.new()
+    /// Of the peers it knows, those still to come
+    priv left: Vec<Vec<u8>> = []
+}
+
+pub fn StatePass.new() -> StatePass { StatePass {} }
+
+pub fn StatePass.over(p: StatePass) -> bool { p.part > 2 }
+
+priv fn of_part(part: u8, all: Vec<p2p.kad.Change>, mut out: Vec<p2p.kad.Change>) -> u64 {
+    let size: u64 = 0
+    for c in all {
+        let key: Vec<u8> = [part]
+        key.push_bytes(c.key)
+        size += c.len() + 1
+        out.push(p2p.kad.Change { key, value: c.value.clone() })
+    }
+    size
+}
+
+/// The entries that have changed since the last call, about `most` bytes of them. For the DHTs `p2p.kad.Config.keep_changes` has to be set. Call
+/// it every few seconds: what has changed often in between comes once.
+pub fn Node.state_changes(mut n: Node, most: u64) -> p2p.kad.Changes {
+    let out = p2p.kad.Changes {}
+    let size: u64 = 0
+    if !n.kad.is_empty() {
+        let c = n.kad[0].dht.changes(most, n.unix_s)
+        size += of_part(PART_KAD, c.list, mut out.list)
+        out.more = c.more
+        out.lost = c.lost
+    }
+    if has_two(n) {
+        let c = n.lan.kad[0].dht.changes(most.saturating_sub(size), n.unix_s)
+        size += of_part(PART_LAN, c.list, mut out.list)
+        out.more = out.more || c.more
+        out.lost = out.lost || c.lost
+    }
+    if !n.known.is_empty() { known_changes(mut n, most, size, mut out) }
+    out
+}
+
+priv fn known_changes(mut n: Node, most: u64, had: u64, mut out: p2p.kad.Changes) {
+    sweep_known(mut n)
+    let size = had
+    let part: Vec<p2p.kad.Change> = []
+    while size < most && n.known[0].marks.len() > 0 {
+        let id = n.known[0].marks.keys_view()[n.known[0].marks.len() - 1].clone()
+        let _ = n.known[0].marks.remove(id)
+        let one = known_entry(id, n.known[0].peers.get_cloned(id))
+        size += one.len()
+        part.push(one)
+    }
+    let _ = of_part(PART_KNOWN, part, mut out.list)
+    out.more = out.more || n.known[0].marks.len() > 0
+    out.lost = out.lost || n.known[0].lost
+    n.known[0].lost = false
+}
+
+/// The next entries of a pass over all, about `most` bytes of them, until [[StatePass.over]]. What changes meanwhile is among the
+/// [[Node.state_changes]].
+pub fn Node.state_entries(n: Node, mut p: StatePass, most: u64) -> Vec<p2p.kad.Change> {
+    let out: Vec<p2p.kad.Change> = []
+    let size: u64 = 0
+    while size < most && !p.over() {
+        let part: Vec<p2p.kad.Change> = []
+        let name = PART_KAD
+        let over = true
+        if p.part == 0 && !n.kad.is_empty() {
+            part = n.kad[0].dht.entries(mut p.kad, most - size, n.unix_s)
+            over = p.kad.over()
+        }
+        if p.part == 1 && has_two(n) {
+            name = PART_LAN
+            part = n.lan.kad[0].dht.entries(mut p.lan, most - size, n.unix_s)
+            over = p.lan.over()
+        }
+        if p.part == 2 && !n.known.is_empty() {
+            name = PART_KNOWN
+            if p.left.try_pop() is .Some(id) {
+                if n.known[0].peers.get_cloned(id) is .Some(k) { part.push(known_entry(id, .Some(k))) }
+            }
+            over = p.left.is_empty()
+        }
+        size += of_part(name, part, mut out)
+        if over {
+            p.part += 1
+            if p.part == 2 && !n.known.is_empty() { p.left = [id.clone() for id in n.known[0].peers.keys_view()] }
+        }
+    }
+    out
+}
+
+/// Takes back an entry of an earlier run, after `start_kad`, `start_lan_kad` and `start_known` and before the first [[Node.poll]]. False if
+/// it isn't wanted, for whatever reason: then drop it from the storage. An entry of a part that isn't on counts as unwanted too.
+pub fn Node.restore_state(mut n: Node, key: [u8], value: [u8]) -> bool {
+    if key.is_empty() { return false }
+    match key[0] {
+        PART_KAD => !n.kad.is_empty() && n.kad[0].dht.restore(key[1..], value, n.unix_s)
+        PART_LAN => has_two(n) && n.lan.kad[0].dht.restore(key[1..], value, n.unix_s)
+        PART_KNOWN => restore_known(mut n, key[1..], value)
+        _ => false
+    }
+}
+
+/// Call this before the last [[Node.state_changes]] of a run: it has the peers of the table as they are now.
+pub fn Node.settle_state(mut n: Node) {
+    if !n.kad.is_empty() { n.kad[0].dht.settle_table() }
+}

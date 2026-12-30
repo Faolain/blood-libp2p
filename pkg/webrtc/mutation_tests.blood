@@ -1,0 +1,151 @@
+/// Valid traffic inside DTLS, changed on the way by a peer that knows how to mend the checksum: SCTP,
+/// data channels, the Noise handshake and libp2p's frames, before and after the peer is proven.
+namespace p2p.webrtc
+
+priv fn mend(mut b: Vec<u8>) {
+    for i in 8..12 { b[i] = 0 }
+    let crc = std.hash.crc32c(b)
+    for i in 0..4 { b[8 + i] = ((crc >> (8 * i.to_u32())) & 255).to_u8() }
+}
+
+/// The chunks of a packet, header excluded, as they stand.
+priv fn chunks_of(b: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 12
+    while at + 4 <= b.len() {
+        let len = std.bytes.load_u16_be(b, at + 2).to_u64()
+        if len < 4 || at + len > b.len() { break }
+        let end = std.num.min(b.len(), at + (len + 3) / 4 * 4)
+        out.push(b[at..end].to_vec())
+        at = end
+    }
+    out
+}
+
+/// A changed copy of `b`. `log` has chunks seen earlier.
+priv fn bend(mut rng: std.rand.Rng, b: [u8], log: [Vec<u8>]) -> Vec<u8> {
+    let odd: [u16; 10] = [0, 1, 2, 3, 0x7fff, 0x8000, 0xfffe, 0xffff, 0x00ff, 0xff00]
+    let out = b.to_vec()
+    for _ in 0u64..1 + rng.below(3) {
+        match rng.below(8) {
+            0 => {
+                let at = 12 + rng.below(out.len() - 12)
+                out[at] = rng.below(256).to_u8()
+            }
+            1 | 2 => {
+                // An odd number in place of two bytes, near the front more often than not.
+                let room = std.num.min(out.len() - 13, if rng.below(3) == 0 { 2000 } else { 32 })
+                let at = 12 + rng.below(room)
+                let v = odd[rng.below(10)]
+                out[at] = (v >> 8).to_u8()
+                out[at + 1] = (v & 255).to_u8()
+            }
+            3 => {
+                // A number a little off.
+                let at = 12 + rng.below(std.num.min(out.len() - 12, 32))
+                out[at] = ((out[at].to_u64() + 255 + rng.below(3)) & 255).to_u8()
+            }
+            4 => { out.truncate(std.num.max(16, 12 + rng.below(out.len() - 12))) }
+            5 => if !log.is_empty() { out.push_bytes(log[rng.below(log.len())]) }
+            6 => {
+                let head = out[..12].to_vec()
+                let parts = chunks_of(out)
+                if !parts.is_empty() {
+                    parts.push(parts[rng.below(parts.len())].clone())
+                    parts.swap(0, rng.below(parts.len()))
+                    for c in parts { head.push_bytes(c) }
+                    if head.len() >= 16 { out = head }
+                }
+            }
+            _ => if !log.is_empty() {
+                let head = out[..12].to_vec()
+                for _ in 0u64..1 + rng.below(4) { head.push_bytes(log[rng.below(log.len())]) }
+                out = head
+            }
+        }
+        if out.len() > 16_384 { out.truncate(16_384) }
+    }
+    mend(mut out)
+    out
+}
+
+/// An application that does this and that with its streams.
+priv fn fiddle(mut rng: std.rand.Rng, mut s: Session, mut ids: Vec<u64>, now: u64) {
+    while s.events.pop_front() is .Some(e) { if e is .Stream(.Opened(id)) { ids.push(id) } }
+    if !s.proven || s.over { return }
+    if rng.below(4) == 0 && ids.len() < 20 { if (try stream_open(mut s, now)) is .Ok(id) { ids.push(id) } }
+    if ids.is_empty() { return }
+    let id = ids[rng.below(ids.len())]
+    match rng.below(6) {
+        0 | 1 => { let _ = try stream_write(mut s, id, std.rand.stream_bytes(rng.next(), rng.below(6000)), now) }
+        2 => { let _ = read_all(mut s, id, now) }
+        3 => {
+            let some = std.bytes.Bytes.new()
+            let _ = try stream_read(mut s, id, mut some, 1 + rng.below(50), now)
+        }
+        4 => if rng.below(3) == 0 { let _ = try stream_close_write(mut s, id, now) }
+        _ => if rng.below(4) == 0 { let _ = try stream_reset(mut s, id, now) }
+    }
+}
+
+/// What has to hold whatever came.
+priv fn check_bounds(s: Session, own: u64) {
+    assert session_held(s) <= 3 * (s.window + s.connection_buffer) + 3 * 65_536
+    assert s.streams.len() <= s.max_streams + own + 1 && s.places.len() == s.streams.len()
+    assert s.early.len() <= 3 * (2 * (s.max_streams + SPARE_CHANNELS) + 1)
+    let owed: u64 = 0
+    for x in s.streams {
+        for i in 0..x.owed.len() { if x.owed.get(i) is .Some(n) { owed += n } }
+        owed -= x.owed_sum
+        assert s.places.lookup(x.id).is_some()
+    }
+    assert owed == 0
+}
+
+test "changed packets never trap, never spin and stay bounded" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bent: u64 = 0
+    let lived: u64 = 0
+    for round in 0u64..40 {
+        let cfg = Config { max_streams: 8, window: 100_000, connection_buffer: 100_000, stream_buffer: 50_000 }
+        let p = if rng.below(4) == 0 { pair_with(cfg, 2, true)? } else { joined(cfg)? }
+        let at_client = round % 2 == 0
+        let log: Vec<Vec<u8>> = []
+        let mine: Vec<u64> = []
+        let theirs: Vec<u64> = []
+        for _ in 0u64..150 {
+            fiddle(mut rng, mut p.c, mut mine, p.now)
+            fiddle(mut rng, mut p.s, mut theirs, p.now)
+            for _ in 0u64..1 + rng.below(8) {
+                let for_c: Vec<Vec<u8>> = []
+                let for_s: Vec<Vec<u8>> = []
+                while p.c.sctp.poll_transmit() is .Some(b) { for_s.push(move b) }
+                while p.s.sctp.poll_transmit() is .Some(b) { for_c.push(move b) }
+                let hit = if at_client { for_c.clone() } else { for_s.clone() }
+                for b in hit {
+                    for c in chunks_of(b) { if log.len() < 200 { log.push(c.clone()) } else { log[rng.below(200)] = c.clone() } }
+                    // Before or after the original, or in its place.
+                    let changed = if rng.below(3) == 0 { bend(mut rng, b, log) } else { [] }
+                    let keep = changed.is_empty() || rng.below(8) > 0
+                    if keep && rng.below(2) == 0 { if at_client { session_receive(mut p.c, b, p.now) } else { session_receive(mut p.s, b, p.now) } }
+                    if !changed.is_empty() {
+                        bent += 1
+                        if at_client { session_receive(mut p.c, changed, p.now) } else { session_receive(mut p.s, changed, p.now) }
+                    }
+                    if keep { if at_client { session_receive(mut p.c, b, p.now) } else { session_receive(mut p.s, b, p.now) } }
+                }
+                for b in (if at_client { for_s.clone() } else { for_c.clone() }) { if at_client { session_receive(mut p.s, b, p.now) } else { session_receive(mut p.c, b, p.now) } }
+                p.now += MS * (1 + (if rng.below(20) == 0 { rng.below(12_000) } else { 0 }))
+                if session_deadline(p.c) <= p.now { session_tick(mut p.c, p.now) }
+                if session_deadline(p.s) <= p.now { session_tick(mut p.s, p.now) }
+                assert session_deadline(p.c) > p.now && session_deadline(p.s) > p.now
+            }
+            check_bounds(p.c, 40)
+            check_bounds(p.s, 40)
+            if p.c.over || p.s.over { break }
+        }
+        if !p.c.over && !p.s.over { lived += 1 }
+    }
+    // Or this test has gone blind.
+    assert bent > 200
+}

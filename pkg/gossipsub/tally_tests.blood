@@ -1,0 +1,54 @@
+namespace p2p.gossipsub
+
+priv fn state_of(r: Router, topic: str) -> Option<TopicState> {
+    for s in r.topic_states() { if s.topic == topic { return .Some(TopicState { topic: s.topic.clone(), tally: s.tally, mesh: s.mesh, peers: s.peers }) } }
+    .None
+}
+
+test "each message counts once, for what became of it" {
+    let b = bench(Config { validate: true, policy: .StrictNoSign, ..test_config() })?
+    b.r.count_topics([], 1)
+    add_peers(mut b, 3, ["t"])
+    let _ = b.r.subscribe("t", b.now)
+    forget_sent(mut b)
+    let ids: Vec<Vec<u8>> = []
+    for k in 0u8..3 { give(mut b, 0, Rpc { publish: [note("t", [k, 1, 2])] }) }
+    give(mut b, 1, Rpc { publish: [note("t", [0, 1, 2]), Message { author: .Some([1, 2, 3]), ..note("t", [9]) }, note("elsewhere", [1])] })
+    for e in b.events { if e is .Validate { id, .. } { ids.push(id.clone()) } }
+    assert ids.len() == 3
+    let _ = b.r.validated(ids[0], .Accept, b.now)
+    let _ = b.r.validated(ids[1], .Reject, b.now)
+    let _ = b.r.validated(ids[2], .Ignore, b.now)
+    let _ = b.r.publish("t", [7], b.now)?
+    let .Some(s) = state_of(b.r, "t") else { assert false }
+    let t = s.tally
+    assert (t.received, t.received_bytes, t.duplicates, t.invalid) == (5, 13, 1, 1)
+    assert (t.delivered, t.rejected, t.ignored, t.published) == (1, 1, 1, 1)
+    assert s.peers == 3 && s.mesh == t.grafted - t.pruned
+    let all = b.r.tally()
+    assert all.rpcs_received >= 4 && all.sent >= 2 && all.sent_bytes > 0 && all.control_sent[2] == t.grafted
+}
+
+test "only topics of ours get a place, and only so many" {
+    let b = bench(test_config())?
+    add_peers(mut b, 2, ["a"])
+    let _ = b.r.subscribe("a", b.now)
+    give(mut b, 0, Rpc { publish: [note("a", [1])] })
+    assert b.r.topic_states().len() == 1 && b.r.topic_states()[0].tally.received == 1
+    b.r.count_topics(["named"], 3)
+    for t in ["b", "c", "d"] { let _ = b.r.subscribe(t, b.now) }
+    for k in 0..100 { give(mut b, 1, Rpc { subscriptions: [Subscription { subscribe: true, topic: "theirs $k" }], publish: [note("theirs $k", [1])] }) }
+    for (t, k) in [("a", 5u8), ("named", 6), ("b", 7), ("d", 8)] { let _ = b.r.publish(t, [k], b.now)? }
+    let names: Vec<str> = [s.topic.clone() for s in b.r.topic_states()]
+    assert names == ["", "named", "a", "b"]
+    let counts: Vec<u64> = [s.tally.published for s in b.r.topic_states()]
+    assert counts == [1, 1, 1, 1]
+    // What was counted before stays with the others, so no number ever falls.
+    assert b.r.topic_states()[0].tally.received == 1
+    let _ = b.r.unsubscribe("b", b.now)
+    b.now += 1_000 * SECOND
+    for _ in 0..3 { beat(mut b) }
+    let _ = b.r.subscribe("b", b.now)
+    let .Some(again) = state_of(b.r, "b") else { assert false }
+    assert again.tally.published == 1 && b.r.topic_states().len() == 4
+}

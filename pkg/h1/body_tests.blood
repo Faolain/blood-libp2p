@@ -1,0 +1,77 @@
+namespace p2p.h1
+
+/// Reads a whole body from pieces of `step` bytes, `most` of them at a time.
+priv fn all_of(framing: Framing, limit: u64, text: str, step: u64, most: u64) -> (str, bool, u64) fails { Error } {
+    let b: Body = Body.new(framing, limit)?
+    let (rx, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let d: Vec<u8> = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < d.len() {
+        let to: u64 = std.num.min(at + step, d.len())
+        rx.push_bytes(d[at..to])
+        at = to
+        let _ = b.read(mut rx, mut out, 0)?
+        while b.is_ready(rx) {
+            let before: u64 = out.len()
+            let took: u64 = b.read(mut rx, mut out, most)?
+            assert took > 0 && took <= most && out.len() == before + took
+        }
+    }
+    (std.text.from_utf8_lossy(out), b.is_done(), rx.len())
+}
+
+test "a body is the same however it comes and however much of it is read at once" {
+    let chunked: str = "3\r\nhel\r\n00b;x=\"y\";z\r\nlo, world. \r\n1\r\n!\r\n0\r\nTrailer: x\r\nB: c\r\n\r\nrest"
+    for step in 1u64..=chunked.len() {
+        for most in [1u64, 4, 100] {
+            assert all_of(.Chunked, 15, chunked, step, most)? == ("hello, world. !", true, 4)
+            assert all_of(.Length(5), 5, "hellorest", step, most)? == ("hello", true, 4)
+            assert all_of(.ToEnd, 9, "hellorest", step, most)? == ("hellorest", false, 0)
+        }
+    }
+    assert all_of(.None, 0, "rest", 4, 4)? == ("", true, 4)
+    assert all_of(.Length(0), 0, "rest", 4, 4)? == ("", true, 4)
+    // Every cut leaves it open.
+    for n in 0..chunked.len() - 4 { assert !all_of(.Chunked, 15, chunked[..n], 7, 100)?.1 }
+}
+
+test "chunks that aren't quite chunks are refused, and so is a body that gets too long" {
+    let bad: Vec<str> = [
+        "\r\n", "g\r\n", "-1\r\n", "+1\r\n", "0x1\r\n", " 1\r\n", "1 \r\nab", "1\na\n0\n\n\r\n", "1;a\nb\r\n", "1;\u{0}\r\n", "1\r\nab\r\n", "1\r\na\n\r\n", "1\r\na\r1", "0\r\nA\r\n", "0\r\n A: b\r\n", "0\r\nA: b\nC: d\r\n"
+    ]
+    for b in bad { assert (try all_of(.Chunked, 100, b, 1, 100)) is .Err(.Bad) }
+    let long: str = "0\r\nA: "
+    while long.len() < 5000 { long.push("a") }
+    for t in ["65\r\n", "64\r\n${long[6..106]}\r\n1\r\n", "fffffffffffffff\r\n", "ffffffffffffffff\r\n", "00000000000000001\r\n", "1;${long[6..300]}", long.clone()] { assert (try all_of(.Chunked, 100, t, 1, 100)) is .Err(.TooLarge) }
+    assert (try all_of(.Length(101), 100, "", 1, 1)) is .Err(.TooLarge)
+    assert (try all_of(.ToEnd, 100, long[6..107], 1, 100)) is .Err(.TooLarge)
+    assert all_of(.ToEnd, 100, long[6..106], 1, 100)?.0.len() == 100
+}
+
+test "only a body that goes on to the end may stop there" {
+    let (rx, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for f in [Framing.Length(3), Framing.Chunked] {
+        let b: Body = Body.new(f, 10)?
+        let _ = b.read(mut rx, mut out, 9)?
+        assert (try b.end()) is .Err(.Bad)
+    }
+    let open: Body = Body.new(.ToEnd, 10)?
+    open.end()?
+    assert open.is_done()
+}
+
+test "chunks are written the way they are read" {
+    let out = std.bytes.Bytes.new()
+    put_chunk(mut out, b"")
+    put_chunk(mut out, b"hello, world, hello")
+    put_last_chunk(mut out)
+    assert out.to_str()? == "13\r\nhello, world, hello\r\n0\r\n\r\n"
+}
+
+test "many tiny chunks cost no more than one large one" {
+    let text: str = ""
+    for _ in 0..20_000 { text.push("1\r\na\r\n") }
+    let b: Body = Body.new(.Chunked, 30_000)?
+    let (rx, out) = (std.bytes.Bytes.from_vec(std.bytes.of_str(text)), std.bytes.Bytes.new())
+    assert b.read(mut rx, mut out, std.u64.MAX)? == 20_000 && rx.is_empty()
+}

@@ -1,0 +1,93 @@
+/// A node that takes orders from a file about whom to deal with, and follows them again whenever the file changes.
+///
+///     blood run p2p.examples.guard.main -- node.key rules.txt /ip4/0.0.0.0/tcp/4001
+///
+/// Each line of the file is one rule:
+///
+///     block 203.0.113.0/24        no connection from or to there
+///     block 12D3KooW...           nor with this peer, wherever it is
+///     only                        nobody but those of the next kind
+///     allow 10.0.0.0/8
+///     protect 12D3KooW...         never closed to make room
+///     keep /ip4/10.0.0.7/tcp/4001/p2p/12D3KooW...      dialed again whenever it is gone
+namespace p2p.examples.guard
+
+@derive(Show)
+pub struct Stop { why: str }
+
+/// How often to look at the file
+priv const LOOK_NS: u64 = 1_000_000_000
+
+/// Follows one rule, or takes it back.
+priv fn follow(mut n: p2p.swarm.Node, rule: str, on: bool) fails { Stop } {
+    if rule == "only" { return n.allow_only(on) }
+    let at: u64 = rule.find(" ") catch { _ => fail Stop { why: "not a rule: $rule" } }
+    let (verb, rest): (str, str) = (rule[..at].clone(), rule[at + 1..].trim())
+    if verb == "keep" { return keep(mut n, rest, on)? }
+    let who = p2p.swarm.Who.parse(rest) catch { _ => fail Stop { why: "neither a peer nor an address: $rest" } }
+    match verb {
+        "block" => { let _ = if on { n.block(who) } else { n.unblock(who) } }
+        "allow" => { let _ = if on { n.allow(who) } else { n.disallow(who) } }
+        "protect" => if on { n.protect(who, "file") } else { let _ = n.unprotect(who, "file") }
+        _ => fail Stop { why: "not a rule: $rule" }
+    }
+}
+
+priv fn keep(mut n: p2p.swarm.Node, text: str, on: bool) fails { Stop } {
+    try {
+        let addr = p2p.multi.Multiaddr.parse(text)?
+        let .Some(raw) = addr.peer_id_bytes() else { fail Stop { why: "no peer ID in $text" } }
+        let peer = p2p.peer.PeerId.from_bytes(raw)?
+        if on { n.keep(peer, [addr])? } else { let _ = n.unkeep(peer) }
+    } catch {
+        Stop { why } => fail Stop { why }
+        _ => fail Stop { why: "can't be kept: $text" }
+    }
+}
+
+/// Goes from the old rules to the new ones. What stays the same isn't touched.
+priv fn change(mut n: p2p.swarm.Node, old: Vec<str>, new: Vec<str>) fails { Stop } {
+    // New ones first, so that there is no moment in between without either.
+    for rule in new { if !old.contains(rule) { follow(mut n, rule, true)? } }
+    for rule in old { if !new.contains(rule) { follow(mut n, rule, false)? } }
+}
+
+priv fn rules_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [l.trim() for l in std.sys.Fs.read_text(path)?.lines() if !l.trim().is_empty() && !l.starts_with("#")]
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, std.Malformed, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Stop, std.sys.IoError, std.os.Errno, std.Malformed, p2p.peer.KeyError, p2p.multi.AddrError, p2p.swarm.Error } {
+    let args = std.os.args()
+    if args.len() < 3 { fail Stop { why: "usage: guard KEYFILE RULES ADDRESS..." } }
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.examples.node.identity(args[0])? }, p2p.swarm.random_seed()?)?
+    let rules: Vec<str> = rules_in(args[1])?
+    change(mut n, [], rules)?
+    for text in args.slice(2, args.len()) { n.listen(p2p.multi.Multiaddr.parse(text)?)? }
+    for a in n.addresses() { std.sys.Stdio.write_out("${a.to_text()}/p2p/${n.peer_id().to_text()}\n")? }
+    let look: u64 = std.sys.Clock.now() + LOOK_NS
+    while true {
+        match n.poll(.Some(look.saturating_sub(std.sys.Clock.now())))? {
+            .Some(.Connected(c)) => std.sys.Stdio.write_out("connected to ${c.peer.to_text()} at ${c.addr.to_text()}\n")?
+            .Some(.Disconnected { peer, why, .. }) => std.sys.Stdio.write_out("disconnected ${peer.to_text()}: $why\n")?
+            .Some(.DialFailed { peer: .Some(peer), failures, .. }) => std.sys.Stdio.write_out("no way to ${peer.to_text()}: ${if failures.is_empty() { "no answer" } else { "${failures[0].why}" }}\n")?
+            _ => {}
+        }
+        if std.sys.Clock.now() < look { continue }
+        look = std.sys.Clock.now() + LOOK_NS
+        let now: Vec<str> = rules_in(args[1])?
+        if now == rules { continue }
+        change(mut n, rules, now)?
+        rules = now
+        std.sys.Stdio.write_out("${rules.len()} rules\n")?
+    }
+}

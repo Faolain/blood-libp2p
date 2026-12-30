@@ -1,0 +1,248 @@
+/// Peers on the local network (mDNS): a [[p2p.mdns.Discovery]] for each network interface, on sockets of
+/// its own.
+///
+/// Anybody on the network can claim anything here, so what is found is only told to the application, or
+/// dialed if that was asked for. Only the handshake proves who a peer is.
+namespace p2p.swarm
+
+@derive(Copy)
+pub struct MdnsConfig {
+    /// Also dial peers as they are found, at those of their addresses that are on the same network. Peers
+    /// that go and come back are dialed again only once their addresses have run out.
+    pub dial: bool = false
+    /// Stay within this machine and use only loopback. For tests.
+    pub loopback: bool = false
+}
+
+/// The most interfaces used at once. A machine that runs containers can have hundreds.
+priv const MAX_NETS: u64 = 16
+/// Packets taken from one socket before others get their turn, and the longest that is read.
+priv const MDNS_BATCH: u64 = 64
+priv const MDNS_GROUP: [u8; 4] = [224, 0, 0, 251]
+/// `ff02::fb`
+priv const MDNS_GROUP6: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb]
+
+priv struct Mdns {
+    cfg: MdnsConfig
+    nets: Vec<MdnsNet>
+    /// Our addresses may have changed since the discoveries were told.
+    stale: bool
+}
+
+/// One interface
+priv struct MdnsNet {
+    interface: u32
+    /// Our addresses there, link-local ones included
+    own: Vec<HostAddr>
+    found: p2p.mdns.Discovery
+    /// For IPv4 and for IPv6, or -1
+    socks: [i32; 2]
+}
+
+/// Announces this node on the local networks and looks for others there: `PeerFound` tells of them. Answers
+/// on how many interfaces that works now. More may come and go, and the node follows. A node of a
+/// private network finds only others with the same key.
+pub fn Node.start_mdns(mut n: Node, move config: MdnsConfig) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SockCalls } fails { Error } {
+    if n.down { fail .Shutdown }
+    if !n.mdns.is_empty() { fail .Limit }
+    read_clock(mut n)
+    n.mdns.push(Mdns { cfg: config, nets: [], stale: true })
+    n.look_at = 0
+    look_around(mut n)
+    n.mdns[0].nets.len()
+}
+
+/// Brings the interfaces up to date with `all` addresses of this machine.
+priv fn mdns_look(mut n: Node, all: Vec<HostAddr>) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if !has_sockets() || n.mdns.is_empty() { return }
+    let looped: bool = n.mdns[0].cfg.loopback
+    let own: Vec<HostAddr> = [h for h in all if h.interface != 0 && is_loopback(h.ip) == looped]
+    let i: u64 = 0
+    while i < n.mdns[0].nets.len() {
+        let id: u32 = n.mdns[0].nets[i].interface
+        if own.any({ h => h.interface == id }) { i += 1 } else { mdns_leave(mut n, i) }
+    }
+    for h in own {
+        if !n.mdns[0].nets.any({ x => x.interface == h.interface }) { mdns_join(mut n, h.interface) }
+    }
+    for i in 0..n.mdns[0].nets.len() {
+        let id: u32 = n.mdns[0].nets[i].interface
+        let now: Vec<HostAddr> = [h for h in own if h.interface == id]
+        let before: Vec<HostAddr> = n.mdns[0].nets[i].own.clone()
+        if now.len() == before.len() && now.all({ h => before.contains(h) }) { continue }
+        n.mdns[0].nets[i].own = now
+        n.mdns[0].nets[i].found.refresh()
+        n.mdns[0].stale = true
+        for six in 0..2 { mdns_open(mut n, i, six) }
+    }
+    n.mdns[0].nets.retain { x => x.socks[0] >= 0 || x.socks[1] >= 0 }
+}
+
+priv fn mdns_join(mut n: Node, interface: u32) {
+    if n.mdns[0].nets.len() >= MAX_NETS { return }
+    let service: str = if n.cfg.psk is .Some(psk) { p2p.mdns.private_service(psk.fingerprint()) } else { p2p.mdns.SERVICE.clone() }
+    let cfg = p2p.mdns.Config { service, loopback: n.mdns[0].cfg.loopback }
+    let .Ok(found) = try p2p.mdns.Discovery.new(n.me, move cfg, n.rng.next_seed(), n.now) else { return }
+    n.mdns[0].nets.push(MdnsNet { interface, own: [], found, socks: [-1, -1] })
+}
+
+/// Opens the socket for one address family, if there is none and the interface has such an address.
+priv fn mdns_open(mut n: Node, i: u64, six: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    let id: u32 = n.mdns[0].nets[i].interface
+    if n.mdns[0].nets[i].socks[six] >= 0 { return }
+    let own: Vec<std.sys.IpAddr> = [h.ip for h in n.mdns[0].nets[i].own if (h.ip is .V6(_)) == (six == 1)]
+    if own.is_empty() { return }
+    let any = if six == 1 { std.sys.SocketAddr.unspecified_v6(p2p.mdns.MDNS_PORT) } else { std.sys.SocketAddr.unspecified(p2p.mdns.MDNS_PORT) }
+    let .Ok(fd) = try sock_group(any, own[0], id) else { return }
+    let tag: std.sys.Token = token(TOKEN_MDNS, id.to_u64() * 2 + six)
+    if (try std.sys.Poll.register(mut n.poller, fd, tag, std.sys.Interest.of(.Readable))).is_err() {
+        sock_close(fd)
+        return
+    }
+    n.mdns[0].nets[i].socks[six] = fd
+}
+
+/// Forgets an interface that has gone, and whoever was found there.
+priv fn mdns_leave(mut n: Node, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let gone: Vec<(p2p.peer.PeerId, Vec<p2p.multi.Multiaddr>)> = n.mdns[0].nets[i].found.peers()
+    for p in gone { n.events.push_back(.PeerExpired { peer: p.0.clone(), addrs: p.1.clone() }) }
+    mdns_close(mut n, i)
+    if (try n.mdns[0].nets.remove(i)).is_err() { return }
+}
+
+priv fn mdns_close(mut n: Node, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    for six in 0..2 {
+        let fd: i32 = n.mdns[0].nets[i].socks[six]
+        if fd < 0 { continue }
+        std.sys.Poll.deregister(mut n.poller, fd) ?? ()
+        sock_close(fd)
+        n.mdns[0].nets[i].socks[six] = -1
+    }
+}
+
+/// Tells the others that we are leaving.
+priv fn mdns_stop(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
+    if !has_sockets() || n.mdns.is_empty() { return }
+    for i in 0..n.mdns[0].nets.len() {
+        n.mdns[0].nets[i].found.stop()
+        mdns_drain(mut n, i)
+        mdns_close(mut n, i)
+    }
+    n.mdns = []
+}
+
+priv fn mdns_due(n: Node) -> u64 {
+    if !has_sockets() { return std.u64.MAX }
+    let due: u64 = std.u64.MAX
+    if n.mdns.is_empty() { return due }
+    for x in n.mdns[0].nets { due = std.num.min(due, x.found.deadline()) }
+    due
+}
+
+priv fn mdns_tick(mut n: Node) needs { std.sys.Net } {
+    if !has_sockets() || n.mdns.is_empty() { return }
+    if n.mdns[0].stale {
+        n.mdns[0].stale = false
+        for i in 0..n.mdns[0].nets.len() {
+            let at: Vec<p2p.multi.Multiaddr> = places_near(n, n.mdns[0].nets[i].own)
+            n.mdns[0].nets[i].found.set_addrs(at)
+        }
+    }
+    for i in 0..n.mdns[0].nets.len() {
+        if n.now < n.mdns[0].nets[i].found.deadline() { continue }
+        n.mdns[0].nets[i].found.tick(n.now)
+        mdns_drain(mut n, i)
+    }
+}
+
+/// Where a neighbour on the network of `own` reaches our listeners. Link-local IPv6 addresses need the
+/// name of an interface on the other machine, so they are of no use to it.
+priv fn places_near(n: Node, own: Vec<HostAddr>) -> Vec<p2p.multi.Multiaddr> {
+    let bound: Vec<p2p.multi.Multiaddr> = peer_listeners(n)
+    for s in n.udp { for a in bound_at(s) { bound.push(a.clone()) } }
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for a in bound {
+        let .Some(at) = a.ip() else { continue }
+        for h in own {
+            if is_link_local(h.ip) || (h.ip is .V6(_)) != (at is .V6(_)) { continue }
+            if is_anywhere(a) || at == h.ip { add_new(mut out, [at_ip(a, h.ip)]) }
+        }
+    }
+    out
+}
+
+/// A socket of an interface has something to read.
+priv fn on_mdns(mut n: Node, raw: u64) needs { std.sys.Net } {
+    if !has_sockets() || n.mdns.is_empty() { return }
+    let i: u64 = 0
+    while i < n.mdns[0].nets.len() && n.mdns[0].nets[i].interface.to_u64() != raw / 2 { i += 1 }
+    if i >= n.mdns[0].nets.len() { return }
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..MDNS_BATCH {
+        let fd: i32 = n.mdns[0].nets[i].socks[raw % 2]
+        if fd < 0 { break }
+        into.clear()
+        let .Some(info) = sock_recv_from(fd, mut into, p2p.mdns.MAX_DNS) else { break }
+        // RFC 6762, section 11: the socket also gets what is sent to it alone, from anywhere.
+        // Linux sends from another of our addresses if the interface has none that is good enough.
+        let from: std.sys.IpAddr = info.addr.ip()
+        if !is_near(n.mdns[0].nets[i].own, from) && !n.here.any({ h => h.ip == from }) { continue }
+        n.mdns[0].nets[i].found.receive(into.view_of()[0..info.len], n.now)
+        mdns_drain(mut n, i)
+    }
+}
+
+/// Whether `ip` is on the network of one of `own`.
+priv fn is_near(own: Vec<HostAddr>, ip: std.sys.IpAddr) -> bool {
+    let to: Vec<u8> = ip_bytes(ip)
+    own.any { h => same_bits(ip_bytes(h.ip), to, h.prefix.to_u64()) }
+}
+
+priv fn ip_bytes(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(a) => a.octets().to_vec()
+        .V6(a) => a.octets().to_vec()
+    }
+}
+
+/// Without a prefix nothing is known to be near.
+priv fn same_bits(a: Vec<u8>, b: Vec<u8>, bits: u64) -> bool {
+    if a.len() != b.len() || bits == 0 || bits > 8 * a.len() { return false }
+    for i in 0..a.len() {
+        if 8 * i >= bits { break }
+        let left: u64 = std.num.min(bits - 8 * i, 8)
+        if (a[i] ^ b[i]) >> (8 - left).to_u8() != 0 { return false }
+    }
+    true
+}
+
+/// Sends what a discovery wants sent, and passes on what it has found.
+priv fn mdns_drain(mut n: Node, i: u64) needs { std.sys.Net } {
+    let interface: u32 = n.mdns[0].nets[i].interface
+    while n.mdns[0].nets[i].found.poll() is .Some(e) {
+        match e {
+            .Send { bytes } => {
+                let port: u16 = p2p.mdns.MDNS_PORT
+                let to: [std.sys.SocketAddr; 2] = [
+                    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(MDNS_GROUP), port),
+                    std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(MDNS_GROUP6), port, interface),
+                ]
+                // One that can't be sent is lost like any other. The question comes again.
+                for six in 0..2 { if n.mdns[0].nets[i].socks[six] >= 0 { let _ = sock_send_to(n.mdns[0].nets[i].socks[six], to[six], bytes) } }
+            }
+            .Found { peer, addrs } => mdns_found(mut n, i, peer, addrs)
+            .Expired { peer, addrs } => n.events.push_back(.PeerExpired { peer, addrs })
+        }
+    }
+}
+
+priv fn mdns_found(mut n: Node, i: u64, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>) {
+    n.events.push_back(.PeerFound { peer: peer.clone(), addrs: addrs.clone() })
+    if !n.mdns[0].cfg.dial || direct(n, peer) is .Some(_) { return }
+    // Whoever is on the network can make up as many peers as he likes, and point anywhere.
+    if n.dials.len() >= quarter(n.cfg.limits.dials) { return }
+    let near: Vec<p2p.multi.Multiaddr> = [a.clone() for a in addrs if a.ip() is .Some(ip) && is_near(n.mdns[0].nets[i].own, ip)]
+    if near.is_empty() { return }
+    // It may fail, for example with too many dials. The peer is announced again before long.
+    match (try n.dial_peer(peer, near)) { .Ok(_) | .Err(_) => {} }
+}

@@ -1,0 +1,102 @@
+/// A router among scripted peers, for the other tests.
+namespace p2p.gossipsub
+
+priv struct Sent {
+    to: u64
+    rpc: Rpc
+}
+
+priv struct Bench {
+    r: Router
+    ids: Vec<p2p.peer.PeerId>
+    now: u64
+    sent: Vec<Sent> = []
+    events: Vec<Event> = []
+}
+
+/// A peer ID that holds no key.
+priv fn fake_id(n: u64) -> p2p.peer.PeerId {
+    let raw: [u8; 6] = [0, 4, 90, (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()]
+    (try p2p.peer.PeerId.from_bytes(raw)).ok() ?? p2p.peer.Keypair.ed25519([1; 32]).peer_id()
+}
+
+priv fn test_config() -> Config {
+    Config { key: p2p.peer.Keypair.ed25519([42; 32]), policy: .StrictNoSign }
+}
+
+priv fn bench(move cfg: Config) -> Bench fails { ConfigError } {
+    Bench { r: Router.new(move cfg, [3; 32], SECOND, 1_700_000_000)?, ids: [], now: SECOND }
+}
+
+/// Drains the router's events into `sent` and `events`.
+priv fn pump(mut b: Bench) {
+    while b.r.poll() is .Some(e) {
+        match e {
+            .Send { peer, rpc } => {
+                let to: u64 = NONE
+                for i in 0..b.ids.len() { if b.ids[i] == peer { to = i } }
+                assert rpc.len() <= b.r.cfg.limits.rpc_bytes
+                b.sent.push(Sent { to, rpc: Rpc.decode(rpc, Limits {}) ?? Rpc {} })
+            }
+            _ => b.events.push(e.clone()),
+        }
+    }
+}
+
+priv fn forget_sent(mut b: Bench) {
+    pump(mut b)
+    b.sent.clear()
+    b.events.clear()
+}
+
+priv fn join_as(mut b: Bench, protocol: Protocol, direction: Direction, ip: [u8]) -> u64 {
+    let n: u64 = b.ids.len()
+    b.ids.push(fake_id(n))
+    b.r.peer_connected(b.ids[n], protocol, direction, ip, b.now)
+    n
+}
+
+priv fn give(mut b: Bench, from: u64, rpc: Rpc) {
+    let ok = (try b.r.receive(b.ids[from], rpc.encode(), b.now)).is_ok()
+    assert ok
+    pump(mut b)
+}
+
+priv fn topic_rpc(topics: [str]) -> Rpc {
+    let m = Rpc {}
+    for t in topics { m.subscriptions.push(Subscription { subscribe: true, topic: t.clone() }) }
+    m
+}
+
+/// Adds `n` inbound 1.1 peers that have the topics.
+priv fn add_peers(mut b: Bench, n: u64, topics: [str]) {
+    for _ in 0..n {
+        let i: u64 = join_as(mut b, .V11, .Inbound, [])
+        give(mut b, i, topic_rpc(topics))
+    }
+}
+
+priv fn beat(mut b: Bench) {
+    b.now += SECOND
+    b.r.heartbeat(b.now)
+    pump(mut b)
+}
+
+priv fn note(topic: str, data: [u8]) -> Message { Message { topic: topic.clone(), data: .Some(data.to_vec()) } }
+
+priv fn mesh_has(b: Bench, topic: str, i: u64) -> bool { b.r.mesh_peers(topic).contains(b.ids[i]) }
+
+/// How many RPCs' worth of something was sent, by peer.
+priv fn grafts(b: Bench) -> Vec<u64> { [s.to for s in b.sent if !s.rpc.graft.is_empty()] }
+
+priv fn prunes(b: Bench) -> Vec<u64> { [s.to for s in b.sent if !s.rpc.prune.is_empty()] }
+
+priv fn receivers(b: Bench) -> Vec<u64> { [s.to for s in b.sent if !s.rpc.publish.is_empty()] }
+
+priv fn gossiped(b: Bench) -> Vec<u64> { [s.to for s in b.sent if !s.rpc.ihave.is_empty()] }
+
+priv fn iwants(b: Bench) -> u64 {
+    let n: u64 = 0
+    for s in b.sent { n += s.rpc.iwant.len() }
+    n
+}

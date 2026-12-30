@@ -1,0 +1,53 @@
+namespace p2p.proto.addr
+
+priv fn at(text: str) -> p2p.multi.Multiaddr fails { p2p.multi.AddrError } { p2p.multi.Multiaddr.parse(text)? }
+
+priv fn peer(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519([n; 32]).peer_id() }
+
+test "only global addresses are public" {
+    let wrong: Vec<str> = []
+    for text in ["/ip4/1.2.3.4/tcp/1", "/ip4/172.32.0.1/tcp/1", "/ip4/100.128.0.1/tcp/1", "/ip4/223.255.255.1/tcp/1",
+        "/ip6/2607:f8b0::1/tcp/1", "/ip6/::ffff:8.8.8.8/tcp/1", "/ip6/64:ff9b::808:808/tcp/1", "/ip6/2002:808:808::1/tcp/1"] {
+        if !is_public(at(text)?) { wrong.push(text.clone()) }
+    }
+    assert wrong == []
+    let wrong2: Vec<str> = []
+    for text in ["/ip4/0.0.0.0/tcp/1", "/ip4/10.1.2.3/tcp/1", "/ip4/127.0.0.1/tcp/1", "/ip4/100.64.0.1/tcp/1",
+        "/ip4/169.254.169.254/tcp/80", "/ip4/172.16.0.1/tcp/1", "/ip4/172.31.255.1/tcp/1", "/ip4/192.168.1.1/tcp/1",
+        "/ip4/192.0.2.1/tcp/1", "/ip4/198.18.0.1/tcp/1", "/ip4/198.51.100.1/tcp/1", "/ip4/203.0.113.1/tcp/1",
+        "/ip4/224.0.0.1/tcp/1", "/ip4/255.255.255.255/tcp/1", "/ip6/::/tcp/1", "/ip6/::1/tcp/1", "/ip6/fe80::1/tcp/1",
+        "/ip6/fd00::1/tcp/1", "/ip6/ff02::1/tcp/1", "/ip6/2001:db8::1/tcp/1", "/ip6/::ffff:127.0.0.1/tcp/1",
+        "/ip6/::ffff:10.0.0.1/tcp/1", "/ip6/64:ff9b::a00:1/tcp/1", "/ip6/2002:7f00:1::1/tcp/1", "/ip6/2001::1/tcp/1",
+        "/dns4/example.com/tcp/1"] {
+        if is_public(at(text)?) { wrong2.push(text.clone()) }
+    }
+    assert wrong2 == []
+}
+
+test "the default policy dials public TCP and nothing else" {
+    let p = DialPolicy {}
+    let me = peer(1)
+    assert p.allows(at("/ip4/1.2.3.4/tcp/4001")?, me)
+    assert p.allows(at("/ip4/1.2.3.4/tcp/4001/p2p/${me.to_text()}")?, me)
+    let other: str = peer(2).to_text()
+    let wrong2: Vec<str> = []
+    for text in ["/ip4/127.0.0.1/tcp/4001", "/ip4/10.0.0.1/tcp/4001", "/ip4/1.2.3.4/tcp/0", "/ip4/1.2.3.4/udp/4001/quic-v1",
+        "/dns4/localhost/tcp/4001", "/dnsaddr/example.com", "/ip4/1.2.3.4", "/ip4/1.2.3.4/ip4/10.0.0.1/tcp/1",
+        "/ip4/1.2.3.4/tcp/4001/p2p/${other}", "/ip4/1.2.3.4/tcp/4001/p2p/${other}/p2p-circuit"] {
+        if p.allows(at(text)?, me) { wrong2.push(text.clone()) }
+    }
+    assert wrong2 == []
+    assert DialPolicy { allow_private: true }.allows(at("/ip4/127.0.0.1/tcp/4001")?, me)
+    assert !DialPolicy { ip4: false }.allows(at("/ip4/1.2.3.4/tcp/4001")?, me)
+    let a = at("/ip4/1.2.3.4/tcp/1")?
+    let b = at("/ip4/1.2.3.4/tcp/2")?
+    assert p.pick([a.clone(), a.clone(), at("/ip4/10.0.0.1/tcp/1")?, b.clone()], me, 9) == [a.clone(), b.clone()]
+    assert p.pick([a.clone(), b], me, 1) == [a]
+}
+
+test "an IPv4 address mapped into IPv6 is the same observed address" {
+    assert observed_ip(at("/ip4/1.2.3.4/tcp/1")?) == .Some([1, 2, 3, 4])
+    assert observed_ip(at("/ip6/::ffff:1.2.3.4/tcp/1")?) == .Some([1, 2, 3, 4])
+    assert observed_ip(at("/ip4/1.2.3.4/tcp/1/p2p/${peer(1).to_text()}/p2p-circuit")?) == .None
+    assert is_loopback(at("/ip4/127.9.9.9/tcp/1")?) && is_loopback(at("/ip6/::1/tcp/1")?) && !is_loopback(at("/ip4/10.0.0.1/tcp/1")?)
+}

@@ -1,0 +1,834 @@
+/// A libp2p node: configuration, state, events, and the calls an application makes.
+///
+/// Only [[Node.listen]], [[Node.poll]] and [[Node.shutdown]] touch the outside world. The other
+/// calls queue work that the next `poll` carries out.
+namespace p2p.swarm
+
+/// Limits on what peers can make this node hold.
+pub struct Limits {
+    pub connections: u64 = 1024
+    /// Of `connections`, how many the other side may have opened.
+    pub inbound: u64 = 768
+    pub per_peer: u64 = 8
+    /// Inbound connections still being upgraded. Whoever stalls there costs others no place.
+    pub upgrading: u64 = 256
+    /// Inbound connections from one IPv4 address or IPv6 /64, and how many of them may be unfinished.
+    pub per_ip: u64 = 64
+    pub upgrading_per_ip: u64 = 16
+    /// Whether that goes for this machine's own loopback addresses too.
+    pub limit_loopback: bool = false
+    /// Dials waiting or under way, and socket attempts among them. What the node dials for the sake of
+    /// others (hole punching, AutoNAT) gets a quarter of each.
+    pub dials: u64 = 256
+    pub attempts: u64 = 64
+    /// Streams on one connection, in each direction.
+    pub streams: u64 = 512
+    /// Inbound streams of one peer, over all its connections, for each protocol of the application.
+    /// The node's own protocols allow fewer.
+    pub per_protocol: u64 = 128
+    /// Bytes buffered for one stream in each direction, besides the muxer's own window.
+    pub stream_buffer: u64 = 65_536
+    /// Unsent bytes on one connection beyond which its streams wait. Reading goes on for another two
+    /// `stream_buffer`, which are for answers.
+    pub backlog: u64 = 262_144
+    /// Bytes held for one connection, unread or unsent, and for all of them. Beyond that, the stream
+    /// that holds the most is reset. The first leaves room for four yamux windows of full size, which
+    /// a stream only gets while its data is being read.
+    pub conn_memory: u64 = 67_108_864
+    pub memory: u64 = 268_435_456
+}
+
+pub struct Config {
+    pub key: p2p.peer.Keypair
+    pub agent_version: str = AGENT
+    pub protocol_version: str = "ipfs/0.1.0"
+    /// [[SockCalls.sign]] and [[SockCalls.check]] do what handshakes and Identify need with Ed25519. See [[p2p.peer.has_ed25519]].
+    /// While it has yet to answer, each [[Node.poll]] asks again at once, so poll without waiting then.
+    pub outside_keys: bool = false
+    /// Security protocols, best first.
+    pub security: Vec<str> = [p2p.noise.PROTOCOL_ID, p2p.tls.PROTOCOL]
+    /// What yamux does, unless it follows `limits`. More streams than those allow it can't have.
+    pub yamux: Option<p2p.yamux.Config> = .None
+    /// What to offer over TCP and WebSocket: yamux, and also or instead `p2p.mplex.PROTOCOL`, for old peers that have nothing else. That has
+    /// no flow control: a stream that nobody reads holds up its connection and is then reset. Yamux comes first wherever it is in the list.
+    pub muxers: Vec<str> = [p2p.yamux.PROTOCOL]
+    /// What mplex does, unless it follows `limits`
+    pub mplex: p2p.mplex.Config = p2p.mplex.Config {}
+    /// For tests only: no encryption and no proof of who a peer is, on every connection over TCP and WebSocket and instead of `security`, so
+    /// that only nodes with the same setting can connect that way. To have the value, a program must depend on `p2p.plaintext` and call its
+    /// `no_encryption_no_identity()`. Relayed connections fail with it, and so does everything in a private network.
+    pub insecure: Option<p2p.plaintext.Insecure> = .None
+    /// Goes with the Noise handshakes over TCP, over WebSocket and through relays.
+    pub noise: p2p.noise.Options = p2p.noise.Options {}
+    /// Connections that one relay may bring us at once
+    pub per_relay: u64 = 128
+    /// The key of a private network. Only nodes with the same key can connect, and not over QUIC.
+    pub psk: Option<p2p.pnet.Psk> = .None
+    /// Turn relayed connections into direct ones where possible (DCUtR). Dials then come from the ports
+    /// we listen on, which other processes of the same user can listen on as well.
+    pub hole_punching: bool = false
+    /// Do that with private addresses too. Only for tests and closed networks: a peer that comes through
+    /// a relay could otherwise make us dial into our own network.
+    pub punch_private: bool = false
+    /// What else to dial a peer over that came through a relay, before any hole punch. Holes are punched for
+    /// TCP and QUIC only.
+    pub direct_over: Vec<p2p.multi.Transport> = []
+    /// The most bytes a peer may ask for with `/perf/1.0.0`. 0 doesn't offer that protocol, which
+    /// lets any peer keep this node busy.
+    pub serve_perf: u64 = 0
+    pub limits: Limits = Limits {}
+    /// Time limits: a TCP connection, each stage of an upgrade, agreeing on a stream's protocol, and
+    /// a whole dial over all its addresses.
+    pub connect_timeout_ns: u64 = 5_000_000_000
+    /// Optional deadline across all stages, including host policy decisions.
+    pub inbound_upgrade_timeout_ns: u64 = 0
+    pub stage_timeout_ns: u64 = 10_000_000_000
+    pub stream_timeout_ns: u64 = 10_000_000_000
+    pub dial_timeout_ns: u64 = 60_000_000_000
+    /// Pause between starting on one address of a peer and the next.
+    pub dial_stagger_ns: u64 = 250_000_000
+    /// Who may vouch for the servers of `/wss` addresses and TURN servers over TLS. Without them these can't be dialed.
+    /// [[WebRoots.system]] has those of this machine.
+    pub web_roots: Option<WebRoots> = .None
+    /// DNS servers for names in addresses, of which the first three are asked. None leaves names
+    /// unresolved. [[dns_servers_of]] reads them from the system's `/etc/resolv.conf`.
+    pub dns_servers: Vec<std.sys.SocketAddr> = []
+    /// The certificate for `/webrtc-direct`, if there is one from an earlier run: see [[Node.web_certificate]].
+    pub web_certificate: Option<WebCertificate> = .None
+    /// Whether peers can call us over a relay that we have a slot at, for a direct connection over WebRTC. Calling
+    /// others needs no setting. `punch_private` goes for calls too.
+    pub webrtc: bool = false
+    /// Whether to give a call a new path when its own has died, because this machine or the peer has moved, a router has
+    /// forgotten it or a TURN server is gone. Streams go on where they were. Both sides need it, and only this implementation has
+    /// it: no other has a way to restart a call, and they refuse the protocol. The one who called connects to
+    /// the peer through the relay again for this, which shows as a relayed connection.
+    pub webrtc_restart: bool = false
+    /// STUN servers that calls ask for our address outside a NAT, at most four. Nobody is asked by default.
+    pub stun_servers: Vec<std.sys.SocketAddr> = []
+    /// TURN servers that pass on what a call sends if it finds no direct way, at most four. Nobody is asked by
+    /// default. Such a server sees which peers talk to each other, but not what they say. Those over TCP and TLS are for
+    /// networks that let no UDP out: a call asks them if none over UDP has answered within half a second.
+    pub turn_servers: Vec<TurnServer> = []
+    /// Whether to send and take datagrams over QUIC and WebTransport: see [[Node.send_datagram]]. Nothing in libp2p uses
+    /// them, so they are for programs that know each other.
+    pub datagrams: bool = false
+    /// Have the home router pass our ports on to us, so that others reach this node without a relay, over IPv4. Off by
+    /// default, because it opens the router to the whole internet at these ports. It asks only the router that
+    /// the system sends through, by PCP, NAT-PMP or UPnP, for every listener that isn't on loopback, and takes everything back
+    /// in [[Node.shutdown]]. [[Node.addresses]] has the new addresses. Whether anybody gets through
+    /// is for [[Node.check_reach]] to find out.
+    pub port_mapping: Option<p2p.portmap.Config> = .None
+    /// A connection without streams for this long is closed, or sooner if the node is full and wants to dial. 0 keeps it.
+    pub idle_timeout_ns: u64 = 300_000_000_000
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ConnId { priv raw: u64 }
+
+/// The number that [[SockCalls]] gets with its questions about a connection
+pub fn ConnId.number(id: ConnId) -> u64 { id.raw }
+
+@derive(Copy, Eq, Show)
+pub struct StreamId {
+    pub conn: ConnId
+    priv slot: u32
+    priv gen: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DialId { priv raw: u64 }
+
+/// Why a connection ended, or an address couldn't be used.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    /// We closed it.
+    Local
+    /// The other side closed it, or the network broke it.
+    Remote
+    /// The other side closed it because something went wrong.
+    Aborted
+    Idle
+    Link(LinkError)
+    Quic(QuicFault)
+    WebRtc(WebFault)
+    WebTransport(SessionFault)
+    /// TLS below a WebSocket
+    Wss(WssFault)
+    ConnectFailed
+    ConnectTimedOut
+    /// The connection would lead back to this node.
+    Oneself
+    /// Too many connections, in total or with this peer.
+    Limit
+    /// There were too many: see [[Node.trim_at]].
+    Trimmed
+    /// It held more memory than any other when the node ran out.
+    Memory
+    /// Another address got there first.
+    Superseded
+    /// No transport here for this address.
+    Unsupported
+    /// DNS knows nothing usable for the name, no server answered, or there is none to ask.
+    Unresolved
+    /// Others named this address, and it isn't on the public internet.
+    NotPublic
+    /// The application forbids it: see [[Node.block]] and [[Node.allow_only]].
+    Blocked
+    /// The relay wouldn't connect us.
+    Relay(p2p.proto.relay.Status)
+}
+
+pub struct AddrFailure { pub addr: p2p.multi.Multiaddr, pub why: Reason }
+
+pub enum Event {
+    Connected(Connection)
+    /// May this connection be made? Only after [[Node.judge_first]]. Answer with [[Node.judge]].
+    Judge(Candidate)
+    Disconnected { conn: ConnId, peer: p2p.peer.PeerId, why: Reason }
+    /// No address of a dial worked. `failures` has those that were tried and has none if the time ran out
+    /// before any gave a result. The relays on the way are dials too, with a number of their own.
+    DialFailed { dial: DialId, peer: Option<p2p.peer.PeerId>, failures: Vec<AddrFailure> }
+    /// A stream is ready: one the peer opened for a protocol of [[Node.handle]], or one of ours.
+    StreamOpened { stream: StreamId, peer: p2p.peer.PeerId, protocol: str, side: Side }
+    /// The peer speaks none of the protocols, or took too long to say.
+    StreamFailed(StreamId)
+    /// There is data for [[Node.read]]. Comes again when a read empties the buffer and more arrives.
+    Readable(StreamId)
+    /// A short [[Node.write]] can go on.
+    Writable(StreamId)
+    /// The peer has finished writing and all of it has been read.
+    RemoteClosed(StreamId)
+    /// The stream is gone, reset by the peer or with its connection.
+    StreamReset(StreamId)
+    /// A datagram has come. With `Config.datagrams` only. Those that come while this isn't polled are dropped once a
+    /// quarter of a megabyte waits.
+    Datagram { conn: ConnId, peer: p2p.peer.PeerId, bytes: Vec<u8> }
+    /// One of ours, by the number that [[Node.send_datagram]] gave, was probably lost. There is no word of those that
+    /// arrive. Where packets overtake each other, some that were told lost arrive after all.
+    DatagramLost { conn: ConnId, id: u64 }
+    /// What the peer says about itself; `push` when it said so unasked.
+    Identified { conn: ConnId, info: p2p.proto.identify.Info, push: bool }
+    IdentifyFailed { conn: ConnId, why: p2p.proto.Error }
+    Pong { conn: ConnId, rtt_ns: u64 }
+    PingFailed { conn: ConnId, why: p2p.proto.Error }
+    /// A transfer of [[Node.perf]] is over.
+    PerfDone { stream: StreamId, report: p2p.proto.perf.Report }
+    PerfFailed { stream: StreamId, why: p2p.proto.Error }
+    /// A new message in a topic of [[Node.subscribe]]. `peer` passed it on; `message.author` wrote it.
+    GossipMessage { peer: p2p.peer.PeerId, id: Vec<u8>, message: p2p.gossipsub.Message }
+    /// Judge a message with [[Node.validated]]. Only if the settings ask for it.
+    GossipValidate { peer: p2p.peer.PeerId, id: Vec<u8>, message: p2p.gossipsub.Message }
+    GossipSubscribed { peer: p2p.peer.PeerId, topic: str }
+    /// These four only with the router's `report_mesh`: a peer whose score begins, a mesh link that `ours` says we made,
+    /// a PRUNE that `ours` says we sent, and the end of a heartbeat.
+    GossipMet(p2p.peer.PeerId)
+    GossipGrafted { peer: p2p.peer.PeerId, topic: str, ours: bool }
+    GossipPruned { peer: p2p.peer.PeerId, topic: str, ours: bool }
+    GossipHeartbeat
+    GossipUnsubscribed { peer: p2p.peer.PeerId, topic: str }
+    /// Parts of a message, or word of them, in a topic of [[Node.set_partial]]. Nothing in it is checked.
+    GossipPartial { peer: p2p.peer.PeerId, partial: p2p.gossipsub.Partial }
+    /// Both sides have the test extension of gossipsub 1.3, and the peer has shown it.
+    GossipTest { peer: p2p.peer.PeerId }
+    /// The mesh could use this peer, which others told us of. The addresses are its own, but nothing
+    /// says that they are safe to dial: see [[Node.dial_public]]. The node doesn't dial by itself.
+    GossipPeer { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
+    /// An RPC, without its length, for the stream that the application has to a guest: [[Node.host_gossip]].
+    GossipHosted { peer: p2p.peer.PeerId, rpc: Vec<u8> }
+    /// What a query of [[Node.ask_kad]] found, by its number. The node's own upkeep makes `Bootstrapped`.
+    Kad(p2p.kad.Event)
+    /// A peer wants a record stored whose namespace is among the DHT's `outside_names`. Answer with [[Node.judge_kad]]; the peer
+    /// asks nothing more on that stream until then.
+    KadJudge { ask: StreamId, peer: p2p.peer.PeerId, key: Vec<u8>, value: Vec<u8> }
+    /// With [[KadLimits.ask_first]]: a peer has said who it is. It is unknown to the DHT until [[Node.admit_kad]].
+    KadMet { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
+    /// After [[Node.watch_kad]]: the number of servers that a search can begin with has changed to this.
+    KadPeers(u64)
+    /// This node has a slot at a relay, and others reach it at `addrs` until `expire_s` in Unix seconds.
+    /// The node renews it, and says so only when the addresses change.
+    RelayReserved { relay: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, expire_s: u64, limit: Option<p2p.proto.relay.Limit> }
+    /// No slot at that relay, or not any more.
+    RelayLost { relay: p2p.peer.PeerId, why: RelayFault }
+    /// There is a direct connection to a peer that had come through a relay, and new streams use it.
+    Punched { peer: p2p.peer.PeerId, conn: ConnId }
+    /// A call whose path had died has another now: see `Config.webrtc_restart`.
+    CallRestarted { peer: p2p.peer.PeerId, conn: ConnId }
+    /// That peer can only be reached through the relay.
+    PunchFailed { peer: p2p.peer.PeerId }
+    /// `peer` tried to reach us at `addr`, or for `.None` at any of our ports, which is all that version 1
+    /// of AutoNAT can say. The verdict sums up what all peers found.
+    Reach { addr: Option<p2p.multi.Multiaddr>, peer: p2p.peer.PeerId, reachable: bool, verdict: p2p.proto.reach.Verdict }
+    /// `peer` was asked the same and gave no verdict: it refused, failed or never answered. That says nothing
+    /// about the address, and others will be asked.
+    ReachUnknown { addr: Option<p2p.multi.Multiaddr>, peer: p2p.peer.PeerId }
+    /// This machine has other addresses than before, and so has a listener on `0.0.0.0` or `::`:
+    /// [[Node.addresses]] has them, and the peers have been told.
+    AddressesChanged
+    /// A peer on the local network, or new addresses of one, after [[Node.start_mdns]]. Nothing here is
+    /// proven: anybody on the network can claim it.
+    PeerFound { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
+    /// These addresses of a peer on the local network have run out, or it has withdrawn them.
+    PeerExpired { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
+    /// The router says that it passes a port on to us: see `Config.port_mapping`. The peers have been told.
+    PortMapped(p2p.portmap.Mapping)
+    PortUnmapped(p2p.portmap.Mapping)
+    /// The router won't, for now. It will be asked again later. This comes again only for another reason.
+    NoPortMapping(p2p.portmap.Fault)
+    /// There is a certificate for [[Node.start_autotls]], good until then in Unix seconds, or a new one in place of the
+    /// old. New connections get it, open ones go on. The peers have been told of the addresses.
+    CertificateObtained { until_s: u64 }
+    CertificateRenewed { until_s: u64 }
+    /// That didn't work and will be tried again after this time. A certificate that we have is used until it runs out.
+    CertificateFailed { why: p2p.autotls.Fault, retry_ns: u64 }
+    /// It ran out before there was a new one. Listeners for `/tls/ws` take nobody now, and aren't among our addresses.
+    CertificateExpired
+    /// Keep this where only this node can read it, and give it to `p2p.autotls.Config.saved` next time: the account and the
+    /// certificate, with their keys.
+    SaveCertificate(p2p.autotls.Saved)
+    /// See [[Node.start_http]].
+    Http(HttpEvent)
+    /// Look this key up and call [[Node.answer_fetch]]. `prefix` is the one of `FetchConfig.prefixes` that it begins with.
+    FetchAsked { ask: StreamId, peer: p2p.peer.PeerId, prefix: str, key: Vec<u8> }
+    /// The answer to a [[Node.fetch]]. Nothing proves that the value is right.
+    Fetched { fetch: StreamId, answer: p2p.proto.fetch.Answer }
+    /// `Closed` also if the peer doesn't speak the protocol
+    FetchFailed { fetch: StreamId, why: p2p.proto.Error }
+    /// This node can be found at that rendezvous point, which keeps the registration for `ttl_s` seconds. The node renews it, and says so
+    /// again only after a failure.
+    RendezvousRegistered { point: p2p.peer.PeerId, ns: str, ttl_s: u64 }
+    /// Registering or renewing failed. The next try is after `retry_ns`; without it there is none until our addresses change, for `NoAddress`,
+    /// and none at all for other reasons.
+    RendezvousFailed { point: p2p.peer.PeerId, ns: str, why: RendezvousFault, retry_ns: Option<u64> }
+    /// Peers found by a [[Node.search_at]]. Each has signed its own addresses, but nothing says that they are safe to dial:
+    /// see [[Node.dial_public]]. A search that goes on only tells of new ones.
+    RendezvousFound { search: u64, point: p2p.peer.PeerId, peers: Vec<p2p.proto.rendezvous.Found>, cookie: Vec<u8> }
+    /// The search tries again after `retry_ns`, or without it is over.
+    SearchFailed { search: u64, point: p2p.peer.PeerId, why: RendezvousFault, retry_ns: Option<u64> }
+}
+
+/// An open connection.
+pub struct Connection {
+    pub conn: ConnId
+    pub peer: p2p.peer.PeerId
+    pub side: Side
+    /// The other end, without `/p2p`
+    pub addr: p2p.multi.Multiaddr
+    /// It goes through a relay, which may end it after `limit`.
+    pub relayed: bool
+    pub limit: Option<p2p.proto.relay.Limit>
+    pub security: str
+    pub muxer: str
+    pub early_muxer: bool
+    /// The dial that ends with this connection
+    pub dial: Option<DialId>
+}
+
+/// Why a call on a node failed. Nothing changed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No open connection with this ID or to this peer.
+    NotConnected
+    /// The connection has no datagrams: they aren't turned on here or at the peer, or it isn't QUIC or WebTransport.
+    NoDatagrams
+    /// The datagram is longer than [[Node.datagram_room]].
+    TooLarge
+    /// The stream is gone.
+    NoStream
+    /// Writing after `close`.
+    Closed
+    /// Writing to a stream that proposed several protocols, before `StreamOpened`.
+    NotReady
+    Limit
+    /// There is an open connection to this peer already.
+    AlreadyConnected
+    /// The address isn't one this node can listen on or dial.
+    BadAddress
+    /// [[Node.block]] or [[Node.allow_only]] forbids this peer.
+    Blocked
+    /// A protocol name that can't be sent.
+    BadProtocol
+    /// [[Node.start_gossip]] comes first, and only once.
+    NoGossip
+    /// The pubsub settings have a filter that this topic doesn't pass.
+    TopicRefused
+    /// [[Node.start_kad]] comes first, and only once.
+    NoKad
+    /// [[Node.start_http]] comes first.
+    NoHttp
+    /// [[Node.start_metrics]] comes first.
+    NoMetrics
+    /// A request, an answer or a mount that HTTP doesn't allow
+    Http(p2p.http.Error)
+    /// [[Node.serve_wss]] can't use this certificate chain or key, or they don't belong together.
+    BadCertificate
+    /// A rendezvous namespace has 1 to 255 bytes.
+    BadNamespace
+    /// No listening on a private network with [[Config]]`.insecure`.
+    Insecure
+    Shutdown
+}
+
+pub struct Node {
+    priv cfg: Config
+    priv me: p2p.peer.PeerId
+    /// Our TLS certificate, one for all connections
+    priv identity: Option<p2p.tls.Identity>
+    priv rng: p2p.multi.Prng
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv timers: std.sys.TimerHeap
+    /// The clock as of the last `poll`, monotonic and wall.
+    priv now: u64
+    priv unix_s: u64
+    priv listeners: Vec<Listening>
+    /// What [[SockCalls]] calls our web certificate and the roots for others, or 0
+    priv wss_own: u64
+    priv wss_roots: u64
+    priv udp: Vec<UdpSocket>
+    /// An engine had more to send than fits in one round.
+    priv udp_busy: bool
+    /// Streams to TURN servers
+    priv lines: Vec<TurnLine>
+    priv conns: Vec<Conn>
+    priv free: Vec<u64>
+    /// Connections that need a turn even if their sockets stay quiet.
+    priv due: Vec<u64>
+    priv crew: Crew
+    /// Every open connection of a peer.
+    priv peers: std.SecureMap<Vec<u8>, Vec<ConnId>>
+    priv upgrading: u64
+    /// The sum of what the connections hold
+    priv used: u64
+    priv inbound: u64
+    /// When to count what QUIC connections hold, or 0 if nothing has happened since the last time
+    priv count_at: u64
+    /// When to look for empty buffers again
+    priv tidy_at: u64
+    priv dials: Vec<Dial>
+    priv attempts: Vec<Attempt>
+    priv lookups: Vec<Lookup>
+    priv next_id: u64
+    priv events: std.VecDeque<Event>
+    /// The application's protocols.
+    priv handled: Vec<str>
+    priv external: Vec<p2p.multi.Multiaddr>
+    /// What to say instead of all that this node knows about its addresses
+    priv announced: Option<Vec<p2p.multi.Multiaddr>>
+    /// This machine's addresses, while somebody asks, and when to look again
+    priv here: Vec<HostAddr>
+    priv look_at: u64
+    /// Empty or one
+    priv gossip: Vec<Gossip>
+    priv kad: Vec<Kad>
+    priv lan: Lan
+    /// Empty or one
+    priv known: Vec<KnownBook>
+    /// Peers on the local network: empty or one
+    priv mdns: Vec<Mdns>
+    /// The home router, if we want something of it: empty or one
+    priv router: Vec<Router>
+    /// Getting a web certificate: empty or one
+    priv autotls: Vec<AutoTls>
+    /// Requests over HTTP, in both directions: empty or one
+    priv http: Vec<Http>
+    /// Web servers that we talk to, and clients of ours
+    priv webs: Vec<WebLink>
+    /// This node as a relay: empty or one, and the connections it joins
+    priv relay: Vec<p2p.proto.relay.Relay>
+    priv joints: Vec<Joint>
+    /// Slots at relays, streams about to carry a connection, and dials that wait for a relay
+    priv held: Vec<Held>
+    priv joining: Vec<Joining>
+    /// Calls that wait for their signaling streams, and whether we know that there is WebRTC here
+    priv calls: Vec<Calling>
+    priv asked_web: bool
+    /// Calls that get another path
+    priv restarts: Vec<Restart>
+    priv relay_waits: Vec<RelayWait>
+    /// Relayed connections on their way to direct ones, dials planned with a peer, and where peers see us
+    priv climbs: Vec<Climb>
+    priv punches: Vec<PlannedPunch>
+    /// Dials that peers had us make, and until when each counts. At most [[NODE_PUNCHES]].
+    priv punched: Vec<(p2p.peer.PeerId, u64)>
+    priv seen: Vec<Seen>
+    /// Testing our own addresses, and those of others: empty or one
+    priv reach: Vec<Reach>
+    priv reach_server: Vec<p2p.proto.autonat2.Server>
+    priv reach_server1: Vec<p2p.proto.autonat1.Server>
+    /// What we look up for others: empty or one
+    priv fetch: Vec<Lookups>
+    /// This node as a rendezvous point: empty or one, and what it wants of others
+    priv meeting: Vec<p2p.proto.rendezvous.Server>
+    priv errands: Vec<Errand>
+    /// Our addresses may have changed since the errands last looked.
+    priv moved: bool
+    /// Our sealed peer record, until our addresses change.
+    priv record: Option<Vec<u8>>
+    /// Peers don't know yet how we have changed, and when they may next be told
+    priv changed: bool
+    priv push_at: u64
+    /// Some connection has yet to hear of a change.
+    priv owing: bool
+    priv rules: Rules
+    /// Who is blocked or allowed: empty until the application says so
+    priv access: Vec<Access>
+    /// What the application wants to decide itself: empty or one
+    priv judging: Vec<Judging>
+    /// Which connections matter: empty or one
+    priv rank: Vec<Rank>
+    priv down: bool
+    /// Counting for Prometheus, and whom it is served to: empty or one
+    priv stats: Vec<Stats>
+    priv scrapes: Vec<Scrapes>
+}
+
+/// `seed` must be fresh random bytes: map keys and ping payloads come from it. Each connection's keys
+/// come from `std.sys.Random` directly.
+pub fn Node.new(move config: Config, seed: [u8; 32]) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let rng = p2p.multi.Prng.new(seed)
+    let me: p2p.peer.PeerId = config.key.peer_id()
+    let peers: std.SecureMap<Vec<u8>, Vec<ConnId>> = std.SecureMap.with_key(sip_key(mut rng))
+    let n: Node = Node {
+        me
+        identity: .None
+        rules: first_rules(config.stream_timeout_ns)
+        cfg: config
+        rng
+        poller: std.sys.Poll.open()?
+        ready: []
+        timers: std.sys.TimerHeap.new()
+        now: 0
+        unix_s: 0
+        listeners: []
+        wss_own: 0
+        wss_roots: 0
+        udp: []
+        udp_busy: false
+        lines: []
+        conns: []
+        free: []
+        due: []
+        crew: Crew {}
+        peers
+        upgrading: 0
+        used: 0
+        inbound: 0
+        count_at: 0
+        tidy_at: 0
+        dials: []
+        attempts: []
+        lookups: []
+        next_id: 1
+        events: std.VecDeque.new()
+        handled: []
+        external: []
+        announced: .None
+        here: []
+        look_at: std.u64.MAX
+        gossip: []
+        kad: []
+        lan: Lan {}
+        known: []
+        mdns: []
+        router: []
+        autotls: []
+        http: []
+        webs: []
+        relay: []
+        joints: []
+        held: []
+        joining: []
+        calls: []
+        asked_web: false
+        restarts: []
+        relay_waits: []
+        climbs: []
+        punches: []
+        punched: []
+        seen: []
+        reach: []
+        reach_server: []
+        reach_server1: []
+        fetch: []
+        meeting: []
+        errands: []
+        moved: false
+        record: .None
+        changed: false
+        push_at: 0
+        owing: false
+        access: []
+        judging: []
+        rank: []
+        down: false
+        stats: []
+        scrapes: []
+    }
+    read_clock(mut n)
+    if has_sockets() && n.cfg.security.contains(p2p.tls.PROTOCOL) {
+        // It fails only for a key that can't sign, and then TLS connections fail with `Tls`.
+        n.identity = (try p2p.tls.Identity.generate(n.cfg.key, n.rng.next_seed(), n.unix_s)).ok()
+    }
+    n
+}
+
+priv fn sip_key(mut rng: p2p.multi.Prng) -> std.crypto.SipKey {
+    let raw: [u8; 16] = [0; 16]
+    rng.fill(mut raw)
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+priv fn read_clock(mut n: Node) needs { std.sys.Clock } {
+    n.now = std.sys.Clock.now()
+    n.unix_s = std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64()
+}
+
+priv fn next_id(mut n: Node) -> u64 {
+    n.next_id += 1
+    n.next_id
+}
+
+pub fn Node.peer_id(n: Node) -> p2p.peer.PeerId { n.me.clone() }
+
+/// Listens on a `/ip4` or `/ip6` address, with `/tcp`, `/tcp/PORT/ws`, `/udp/PORT/quic-v1`,
+/// `/udp/PORT/quic-v1/webtransport` or `/udp/PORT/webrtc-direct`, where the last three can share a port, and after [[Node.serve_wss]] or [[Node.start_autotls]] also with `/tcp/PORT/wss` or `/tcp/PORT/tls/ws`. After
+/// [[Node.start_http]] and with a certificate, `/tcp/PORT/tls/http` is a web server for what [[Node.http_serve]] has, which peers aren't told about. Answers the address
+/// with its real port. On `0.0.0.0` or `::` others learn this machine's own addresses instead, which
+/// [[Node.addresses]] has; `::` takes only IPv6, so listen on both to have both.
+pub fn Node.listen(mut n: Node, addr: p2p.multi.Multiaddr) -> p2p.multi.Multiaddr needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { Error, std.sys.IoError } {
+    if n.down { fail Error.Shutdown }
+    let .Some(at) = addr.socket_addr() else { fail Error.BadAddress }
+    if kind_of(addr) is .Some(kind) {
+        // The engine counts time from here.
+        read_clock(mut n)
+        let .Some(bound) = listen_udp(mut n, at, kind) else { fail Error.BadAddress }
+        now_listening(mut n)
+        return bound
+    }
+    let web: bool = addr.transport() is .Ws | .Wss
+    let http: bool = is_https(addr)
+    let secure: bool = http || addr.transport() is .Wss
+    if http && n.http.is_empty() { fail Error.NoHttp }
+    if !http && n.cfg.insecure is .Some(_) && n.cfg.psk is .Some(_) { fail Error.Insecure }
+    if !web && !http && !(addr.transport() is .Tcp) || secure && n.wss_own == 0 && n.autotls.is_empty() { fail Error.BadAddress }
+    let fd: i32 = sock_listen(at, n.cfg.hole_punching)?
+    errdefer sock_close(fd)
+    let bound: p2p.multi.Multiaddr = at_port(addr.split_peer().0, sock_port(fd)?)
+    std.sys.Poll.register(mut n.poller, fd, token(TOKEN_LISTENER, n.listeners.len()), std.sys.Interest.of(.Readable))?
+    n.listeners.push(Listening { fd, addr: bound.clone(), web, secure, http })
+    now_listening(mut n)
+    bound
+}
+
+/// The listeners where a libp2p connection can begin
+priv fn peer_listeners(n: Node) -> Vec<p2p.multi.Multiaddr> { [l.addr.clone() for l in n.listeners if !l.http] }
+
+priv fn now_listening(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    changed(mut n)
+    n.look_at = 0
+    look_around(mut n)
+}
+
+/// Adds an address to tell peers about, for a node behind a port mapping or a relay.
+pub fn Node.add_external(mut n: Node, addr: p2p.multi.Multiaddr) {
+    if n.external.contains(addr) || is_anywhere(addr) { return }
+    n.external.push(addr.clone())
+    changed(mut n)
+}
+
+/// Peers hear these addresses and no others, or with `.None` those the node knows itself.
+pub fn Node.announce(mut n: Node, addrs: Option<Vec<p2p.multi.Multiaddr>>) {
+    if n.announced == addrs { return }
+    n.announced = addrs.clone()
+    changed(mut n)
+}
+
+/// Where others can reach this node. Never `0.0.0.0` or `::`, but the addresses these stand for.
+pub fn Node.addresses(n: Node) -> Vec<p2p.multi.Multiaddr> {
+    if n.announced is .Some(all) { return all.clone() }
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for a in peer_listeners(n) { add_new(mut out, places_of(n, a)) }
+    for s in n.udp { for a in bound_at(s) { add_new(mut out, places_of(n, a)) } }
+    add_new(mut out, n.external)
+    add_new(mut out, mapped_places(n))
+    if has_transports() { for h in n.held { for a in slot_addrs(n, h.addrs) { out.push(a.clone()) } } }
+    if !has_sockets() || n.autotls.is_empty() { out } else { named_places(n, out) }
+}
+
+priv fn add_new(mut out: Vec<p2p.multi.Multiaddr>, more: Vec<p2p.multi.Multiaddr>) {
+    for a in more { if !out.contains(a) { out.push(a.clone()) } }
+}
+
+/// Accepts inbound streams of `protocol` and hands them to the application.
+pub fn Node.handle(mut n: Node, protocol: str) fails { Error } {
+    if !p2p.mss.valid_name(protocol) { fail .BadProtocol }
+    if n.handled.contains(protocol) { return }
+    n.handled.push(protocol.clone())
+    changed(mut n)
+}
+
+/// Refuses new streams of `protocol`. Open ones stay.
+pub fn Node.unhandle(mut n: Node, protocol: str) {
+    if !n.handled.contains(protocol) { return }
+    n.handled.retain { p => p != protocol }
+    changed(mut n)
+}
+
+/// Every open connection to `peer`: direct ones first, then those through relays, each oldest first.
+pub fn Node.connections(n: Node, peer: p2p.peer.PeerId) -> Vec<ConnId> {
+    n.peers.get_cloned(peer.to_bytes()) ?? []
+}
+
+/// Connections of every kind, those still being set up included.
+pub fn Node.connection_count(n: Node) -> u64 { n.conns.len() - n.free.len() }
+
+/// Who is at the other end of an open connection.
+pub fn Node.peer_of(n: Node, conn: ConnId) -> Option<p2p.peer.PeerId> {
+    let c: u64 = conn_slot(n, conn)?
+    n.conns[c].peer.clone()
+}
+
+/// Opens a stream to a connected peer and proposes `protocols` in order. `StreamOpened` tells which
+/// one it took, or `StreamFailed` that it took none. Reading waits for that. With one protocol
+/// proposed, writing can start at once.
+pub fn Node.open_stream(mut n: Node, peer: p2p.peer.PeerId, protocols: Vec<str>) -> StreamId fails { Error } {
+    let ids: Vec<ConnId> = n.connections(peer)
+    if ids.is_empty() { fail .NotConnected }
+    n.open_stream_on(ids[0], protocols)?
+}
+
+pub fn Node.open_stream_on(mut n: Node, conn: ConnId, protocols: Vec<str>) -> StreamId fails { Error } {
+    let .Some(c) = conn_slot(n, conn) else { fail .NotConnected }
+    if protocols.is_empty() { fail .BadProtocol }
+    for p in protocols {
+        if !p2p.mss.valid_name(p) { fail .BadProtocol }
+    }
+    let .Some(s) = start_stream(mut n, c, protocols, .App) else { fail .Limit }
+    stream_id(n, c, s)
+}
+
+/// Queues as much of `data` as there is room for and answers how much. After a short write,
+/// `Writable` says when to go on.
+pub fn Node.write(mut n: Node, stream: StreamId, data: [u8]) -> u64 fails { Error } {
+    let (c, s): (u64, u64) = app_stream(n, stream)?
+    if n.conns[c].streams[s].closing { fail .Closed }
+    if !n.conns[c].streams[s].agreed && !n.conns[c].streams[s].eager { fail .NotReady }
+    let room: u64 = n.cfg.limits.stream_buffer.saturating_sub(n.conns[c].streams[s].io.tx.len())
+    let took: u64 = std.num.min(room, data.len())
+    if took > 0 {
+        n.conns[c].streams[s].io.tx.push_bytes(data[0..took])
+        n.conns[c].grown += took
+        wake_stream(mut n, c, s)
+    }
+    if took < data.len() { n.conns[c].streams[s].blocked = true }
+    took
+}
+
+/// Moves up to `max` received bytes to the end of `into` and answers how many.
+pub fn Node.read(mut n: Node, stream: StreamId, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Error } {
+    let (c, s): (u64, u64) = app_stream(n, stream)?
+    if !n.conns[c].streams[s].agreed { return 0 }
+    let took: u64 = std.num.min(max, n.conns[c].streams[s].io.rx.len())
+    if took > 0 {
+        into.push_bytes(n.conns[c].streams[s].io.rx.view_range(0, took))
+        n.conns[c].streams[s].io.rx.consume(took)
+    }
+    if n.conns[c].streams[s].io.rx.is_empty() { n.conns[c].streams[s].told_readable = false }
+    wake_stream(mut n, c, s)
+    took
+}
+
+/// Finishes our side once everything written has gone out. The peer can still send.
+pub fn Node.close_write(mut n: Node, stream: StreamId) fails { Error } {
+    let (c, s): (u64, u64) = app_stream(n, stream)?
+    n.conns[c].streams[s].closing = true
+    wake_stream(mut n, c, s)
+}
+
+/// Finishes our side as `close_write` does, and drops whatever the peer still sends.
+pub fn Node.close(mut n: Node, stream: StreamId) fails { Error } {
+    let (c, s): (u64, u64) = app_stream(n, stream)?
+    abandon(mut n, c, s)
+    wake_stream(mut n, c, s)
+}
+
+/// Drops the stream in both directions at once.
+pub fn Node.reset(mut n: Node, stream: StreamId) fails { Error } {
+    let (c, s): (u64, u64) = app_stream(n, stream)?
+    reset_stream(mut n, c, s)
+    wake(mut n, c)
+}
+
+/// The engine's numbers for a stream and its connection, for a host that is itself the engine. `.None` over a byte stream.
+pub fn Node.engine_stream(n: Node, stream: StreamId) -> Option<(u64, u64)> {
+    let (c, s) = stream_at(n, stream)?
+    let q = n.conns[c].quic?
+    if n.conns[c].streams[s].id == 0 { return .None }
+    .Some((q.conn, n.conns[c].streams[s].id - 1))
+}
+
+/// Sends a datagram, at the next [[Node.poll]], and answers its number on this connection. It is encrypted and bound to
+/// the peer like a stream, but it isn't sent again if it gets lost, and may overtake others. There are no protocols: all
+/// datagrams of a connection come to whoever polls the node. `Limit` means that 64 KiB wait already, because the network
+/// is slower than the program.
+pub fn Node.send_datagram(mut n: Node, conn: ConnId, data: [u8]) -> u64 needs { Quic } fails { Error } {
+    let .Some(c) = conn_slot(n, conn) else { fail .NotConnected }
+    let .Some(q) = n.conns[c].quic else { fail .NoDatagrams }
+    let id: u64 = Quic.send_datagram(q.engine, q.conn, data) catch {
+        QuicError.NoDatagrams => fail Error.NoDatagrams
+        QuicError.TooLarge => fail Error.TooLarge
+        QuicError.Full => fail Error.Limit
+        QuicError.Gone | QuicError.WriteClosed => fail Error.NotConnected
+    }
+    n.conns[c].idle_since = n.now
+    id
+}
+
+/// The longest datagram that this connection can send now, about 1150 bytes at first and usually more after some round
+/// trips. 0 if there can be none.
+pub fn Node.datagram_room(n: Node, conn: ConnId) -> u64 needs { Quic } {
+    let .Some(c) = conn_slot(n, conn) else { return 0 }
+    if n.conns[c].quic is .Some(q) { Quic.datagram_room(q.engine, q.conn) } else { 0 }
+}
+
+/// Measures the round trip to a peer: `Pong` or `PingFailed` follows.
+pub fn Node.ping(mut n: Node, conn: ConnId) fails { Error } {
+    let .Some(c) = conn_slot(n, conn) else { fail .NotConnected }
+    if !start_ping(mut n, c) { fail .Limit }
+}
+
+/// Sends `upload` bytes, asks for `download` back and times both: `PerfDone` or `PerfFailed` follows.
+pub fn Node.perf(mut n: Node, conn: ConnId, upload: u64, download: u64) -> StreamId fails { Error } {
+    let .Some(c) = conn_slot(n, conn) else { fail .NotConnected }
+    let .Some(s) = start_perf(mut n, c, upload, download) else { fail .Limit }
+    stream_id(n, c, s)
+}
+
+/// Closes a connection, after sending what is queued. Identify and ping aren't waited for.
+pub fn Node.disconnect(mut n: Node, conn: ConnId) fails { Error } {
+    let .Some(c) = conn_slot(n, conn) else { fail .NotConnected }
+    start_drain(mut n, c, .Local)
+}
+
+/// The socket of an open connection, for a host that keeps something of its own with it.
+pub fn Node.descriptor(n: Node, conn: ConnId) -> Option<i32> {
+    let .Some(c) = conn_slot(n, conn) else { return .None }
+    if n.conns[c].fd >= 0 { .Some(n.conns[c].fd) } else { .None }
+}
+
+/// The slot of an open connection.
+priv fn conn_slot(n: Node, id: ConnId) -> Option<u64> {
+    let c: u64 = id.raw & SLOT_MASK
+    if c >= n.conns.len() || conn_id(n, c) != id || !(n.conns[c].state is .Open) { return .None }
+    .Some(c)
+}
+
+/// The slots of a stream that belongs to the application.
+priv fn app_stream(n: Node, id: StreamId) -> (u64, u64) fails { Error } {
+    let .Some(c) = conn_slot(n, id.conn) else { fail .NoStream }
+    let s: u64 = id.slot.to_u64()
+    if s >= n.conns[c].streams.len() || !n.conns[c].streams[s].live { fail .NoStream }
+    if n.conns[c].streams[s].gen != id.gen { fail .NoStream }
+    if !(n.conns[c].streams[s].handler is .App) { fail .NoStream }
+    (c, s)
+}

@@ -1,0 +1,336 @@
+/// What the node needs from the engine behind a UDP socket: QUIC, and WebTransport and WebRTC if there are any.
+/// Engines are native code, so they live outside this package: a program that wants them provides a layer,
+/// and any other [[NoQuic]].
+namespace p2p.swarm
+
+/// Why a QUIC connection ended, or was never made.
+@derive(Copy, Eq, Show)
+pub enum QuicFault {
+    /// The peer closed it with this code; `app` if its application did, and not QUIC itself.
+    Closed { app: bool, code: u64 }
+    /// The peer broke QUIC or TLS.
+    Broken { code: u64 }
+    Timeout
+    Version
+    /// The peer's certificate isn't a libp2p one.
+    Certificate
+    /// Somebody else than expected answered.
+    PeerMismatch
+    /// Not QUIC, but the WebRTC beside it
+    Web(WebFault)
+    /// WebTransport over QUIC
+    Session(SessionFault)
+}
+
+/// What a connection of an engine is.
+@derive(Copy, Eq, Show)
+pub enum QuicKind { Quic, WebRtc, WebTransport }
+
+/// Why a WebTransport connection ended, or was never made, unless the peer closed it.
+@derive(Copy, Eq, Show)
+pub enum SessionFault {
+    Timeout
+    /// The certificate isn't one that the address allows, or browsers wouldn't take it.
+    Certificate
+    /// The server offers no WebTransport, or not to us, with this HTTP status or 0.
+    Refused(u16)
+    /// The peer broke the rules of HTTP/3, or left too little room for the handshake.
+    Protocol
+    /// The Noise handshake failed.
+    Noise
+    PeerMismatch
+}
+
+/// Why a WebRTC connection ended, or was never made, unless the peer closed it.
+@derive(Copy, Eq, Show)
+pub enum WebFault {
+    Timeout
+    /// DTLS failed.
+    Dtls
+    /// The peer broke the rules of SCTP or of data channels.
+    Protocol
+    /// The certificate isn't the one that the address or the peer has promised.
+    Certificate
+    /// The peer couldn't be called: what it said over the relay was no use, or ended too soon.
+    Signaling
+    /// The peer has called us at the same time, and that call goes on.
+    Busy
+    /// The Noise handshake failed.
+    Noise
+    PeerMismatch
+}
+
+/// How to talk to a TURN server. What it passes on goes over UDP in any case.
+@derive(Eq, Show)
+pub enum TurnVia {
+    Udp
+    Tcp
+    /// TLS 1.3 over TCP. The certificate has to be for this name, or IP address, and from one of `Config.web_roots`.
+    Tls(str)
+}
+
+/// A TURN server and our account there
+@derive(Eq, Show)
+pub struct TurnServer {
+    pub addr: std.sys.SocketAddr
+    pub via: TurnVia = .Udp
+    pub user: str
+    /// Never shown
+    @std.Show(show: show_nothing)
+    pub password: str
+}
+
+priv fn show_nothing(_x: str, mut s: str) { s.push("(hidden)") }
+
+/// What WebRTC needs to know besides [[QuicLimits]].
+pub struct WebSetup {
+    /// The DTLS certificate and its PKCS #8 key, both in DER
+    pub certificate: Vec<u8>
+    pub key: Vec<u8>
+    /// Whom calls ask for our address outside a NAT
+    pub stun_servers: Vec<std.sys.SocketAddr>
+    /// Who lends calls an address when there is no direct way
+    pub turn_servers: Vec<TurnServer>
+    /// Whether calls may look for the peer at private addresses
+    pub private_addrs: bool
+    /// All unfinished handshakes together
+    pub pending: u64
+    /// When a stream that nobody reads is reset if it stands in the way of the others
+    pub stall_timeout_ns: u64
+    /// Whether the node restarts calls whose path has died. The engine says so then, and keeps them a little longer.
+    pub restarts: bool = false
+}
+
+/// An address of ours at which the peer of a call may look for the engine's socket
+@derive(Eq, Show)
+pub struct WebPlace {
+    pub addr: std.sys.SocketAddr
+    /// Where others see it, if known
+    pub outside: Option<std.sys.SocketAddr>
+}
+
+/// Why a call on a stream failed.
+@derive(Copy, Eq, Show)
+pub enum QuicError {
+    /// The stream, or its connection, is gone.
+    Gone
+    /// The peer reads no more of it, or we have closed it.
+    WriteClosed
+    /// The peer allows no more streams for now, or too many datagrams wait to be sent.
+    Full
+    /// There are no datagrams here, or the peer takes none.
+    NoDatagrams
+    /// The datagram doesn't fit into a packet.
+    TooLarge
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuicStreamEvent {
+    Opened(u64)
+    Readable(u64)
+    Writable(u64)
+    RemoteClosed(u64)
+    Reset(u64)
+    /// The peer reads no more, but may still be sending.
+    Stopped(u64)
+}
+
+pub enum QuicEvent {
+    /// The peer has proved who it is.
+    Connected { conn: u64, peer: p2p.peer.PeerId, inbound: bool }
+    Stream { conn: u64, event: QuicStreamEvent }
+    Datagram { conn: u64, bytes: Vec<u8> }
+    /// One of ours was probably lost: the number is that of [[Quic.send_datagram]].
+    DatagramLost { conn: u64, id: u64 }
+    Closed { conn: u64, fault: QuicFault }
+    /// A call has something for its signaling stream: see [[Quic.signals]].
+    Signal { conn: u64 }
+    /// The path of a call has died, and the engine knows no other: see [[Quic.web_restart]].
+    Quiet { conn: u64 }
+    /// A restart is over. If it isn't `ok`, the call is where it was before.
+    Restarted { conn: u64, ok: bool }
+    /// WebTransport has a new certificate. These hashes belong in our address from now on.
+    Renewed { hashes: Vec<Vec<u8>> }
+}
+
+/// Datagrams for one receiver, one behind the other: `len` bytes, cut at every `size`. Only the last can be shorter.
+@derive(Copy)
+pub struct QuicTrain {
+    pub to: std.sys.SocketAddr
+    pub len: u64
+    pub size: u64
+}
+
+@derive(Copy)
+pub struct QuicLimits {
+    /// Inbound connections, unfinished ones included.
+    pub inbound: u64
+    /// How many of them one IPv4 address or IPv6 /64 may have unfinished
+    pub per_host: u64
+    /// Whether that goes for loopback addresses too
+    pub limit_loopback: bool
+    /// Streams a peer may have open at once.
+    pub streams: u64
+    /// Unread and unsent bytes of a connection beyond which the node resets a stream. The connection's
+    /// receive window has to leave room for this much and more, or streams that nobody reads would
+    /// hold up all others.
+    pub conn_memory: u64
+    /// Unacknowledged bytes of all connections together
+    pub send_memory: u64 = 134_217_728
+    pub handshake_timeout_ns: u64
+    /// Bytes of datagrams that may wait for the node on each connection, and a quarter of it to be sent. With 0 there are none.
+    pub datagrams: u64 = 0
+}
+
+/// What an engine has done over QUIC and WebTransport, connections that have ended included
+@derive(Eq, Show)
+pub struct QuicStats {
+    pub packets_sent: u64 = 0
+    pub bytes_sent: u64 = 0
+    pub packets_received: u64 = 0
+    pub bytes_received: u64 = 0
+    pub packets_lost: u64 = 0
+    pub bytes_lost: u64 = 0
+    /// Clients turned away for a limit, and handshakes with clients that failed
+    pub refused: u64 = 0
+    pub failed: u64 = 0
+    /// The round trip of each connection that stands now, in nanoseconds
+    pub rtts: Vec<u64> = []
+}
+
+/// Engines without sockets of their own, one for each UDP socket, named by number. Times are those
+/// of `std.sys.Clock`. A connection number is only good for the engine it came from.
+pub service Quic {
+    /// How many entries each list of an engine has, by name. For [[Node.counts]].
+    fn counts(engine: u64) -> Vec<(str, u64)>;
+    /// For [[Node.metrics]]
+    fn stats(_engine: u64) -> QuicStats { QuicStats {} }
+    /// `.None` if there is no QUIC here, or the engine won't start.
+    fn start(key: p2p.peer.Keypair, limits: QuicLimits, seed: [u8; 32], now: u64, unix_s: u64) -> Option<u64>;
+    /// Frees an engine without a word to any peer.
+    fn stop(engine: u64);
+    /// Datagrams that came together from one sender, each of `size` bytes but for a shorter last one
+    fn receive(engine: u64, data: [u8], size: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64);
+    /// The next datagram to send, and to whom.
+    fn transmit(engine: u64, mut out: std.bytes.Bytes, now: u64) -> Option<std.sys.SocketAddr>;
+    /// The next datagrams, up to `most` in up to `room` bytes, at the start of `out`, which may be longer. An engine
+    /// that has only `transmit` answers `.None`.
+    fn transmit_train(_engine: u64, mut _out: std.bytes.Bytes, _most: u64, _room: u64, _now: u64) -> Option<QuicTrain> { .None }
+    /// When to call `tick` next. The largest number for never.
+    fn deadline(engine: u64) -> u64;
+    fn tick(engine: u64, now: u64, unix_s: u64);
+    fn poll(engine: u64, now: u64, unix_s: u64) -> Option<QuicEvent>;
+    fn dial(engine: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, expect: Option<p2p.peer.PeerId>, now: u64) -> Option<u64>;
+    /// Sends datagrams for a few seconds so that a NAT here lets those of `remote` in.
+    fn punch(engine: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64);
+    /// Closes a connection, which `poll` says nothing more about.
+    fn hang_up(engine: u64, conn: u64, now: u64);
+    fn remote(engine: u64, conn: u64) -> Option<std.sys.SocketAddr>;
+    /// The memory of a whole connection, and of one stream: at least the bytes received and not read, and those
+    /// written and not acknowledged.
+    fn held(engine: u64, conn: u64) -> u64;
+    fn stream_held(engine: u64, conn: u64, id: u64) -> u64;
+    /// Only the bytes written and not acknowledged
+    fn unsent(engine: u64, conn: u64) -> u64;
+    /// The same without the streams in `but`. A connection that closes in peace waits until this is 0.
+    fn owed(engine: u64, conn: u64, but: Vec<u64>) -> u64;
+    /// How many more streams the peer lets us open.
+    fn room(engine: u64, conn: u64) -> u64;
+    fn open(engine: u64, conn: u64, now: u64) -> u64 fails { QuicError };
+    fn write(engine: u64, conn: u64, id: u64, data: [u8], now: u64) -> u64 fails { QuicError };
+    fn close_write(engine: u64, conn: u64, id: u64, now: u64) fails { QuicError };
+    fn read(engine: u64, conn: u64, id: u64, mut into: std.bytes.Bytes, max: u64, now: u64) -> u64 fails { QuicError };
+    fn reset(engine: u64, conn: u64, id: u64, now: u64) fails { QuicError };
+    /// How many inbound QUIC connections to take from now on
+    fn admit(_engine: u64, _inbound: u64) {}
+    fn kind(_engine: u64, _conn: u64) -> QuicKind { .Quic }
+
+    // Several threads: see [[receive_all]]. The reactor asks for the first three, and only if there are any.
+    fn threads() -> u64 { 1 }
+    /// [[Quic.receive]] for many datagrams, which lie in `buffers`
+    fn receive_all(_engine: u64, _buffers: Vec<std.bytes.Bytes>, _parts: Vec<QuicPart>, _local: std.sys.SocketAddr, _now: u64) {}
+    /// What up to `count` connections have to send, each up to `most` datagrams in up to `room` bytes. It takes buffers out of `spare`,
+    /// and sends what goes through `by` as it is.
+    /// None if there is something else to send first, which [[Quic.transmit_train]] has.
+    fn transmit_all(_engine: u64, _count: u64, _most: u64, _room: u64, _by: QuicOutlet, mut _spare: Vec<std.bytes.Bytes>, _now: u64) -> Vec<QuicParcel> { [] }
+    /// Hands out the work of those two. All of it must come back before anything else is asked of the engine.
+    fn lend_reads(_engine: u64, _buffers: Vec<std.bytes.Bytes>, _parts: Vec<QuicPart>, _local: std.sys.SocketAddr, _now: u64) -> (Vec<QuicWork>, Vec<QuicPart>) { ([], []) }
+    fn take_reads(_engine: u64, move _work: Vec<QuicWork>, _rest: Vec<QuicPart>, _buffers: Vec<std.bytes.Bytes>, _local: std.sys.SocketAddr, _now: u64) {}
+    fn lend_writes(_engine: u64, _count: u64, _most: u64, _room: u64, mut _spare: Vec<std.bytes.Bytes>, _now: u64) -> Vec<QuicWork> { [] }
+    fn take_writes(_engine: u64, move _work: Vec<QuicWork>, mut _spare: Vec<std.bytes.Bytes>, _now: u64) -> Vec<QuicParcel> { [] }
+
+    /// Whether connections that were closed are still telling their peers.
+    fn is_closing(_engine: u64) -> bool { false }
+
+    /// Sends a datagram, in the session on a WebTransport connection, and answers its number.
+    fn send_datagram(_engine: u64, _conn: u64, _data: [u8]) -> u64 fails { QuicError } { fail .NoDatagrams }
+    /// The longest that can be sent now, 0 if there can be none
+    fn datagram_room(_engine: u64, _conn: u64) -> u64 { 0 }
+
+    // WebTransport. Its connections are QUIC's, and everything above goes for them too.
+    /// Takes WebTransport connections from now on. The certificates follow from `secret` and the time. Answers
+    /// the hashes for our address, none if there is no WebTransport here.
+    fn session_listen(_engine: u64, _secret: [u8; 32], _unix_s: u64) -> Vec<Vec<u8>> { [] }
+    /// `addr` has an IP address, and the hashes that the server's certificate may have.
+    fn session_dial(_engine: u64, _local: std.sys.SocketAddr, _addr: p2p.multi.Multiaddr, _expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> { .None }
+
+    // WebRTC. Its connections have numbers like those of QUIC, and everything above goes for them too.
+    /// The host gathers ICE candidates itself and can withhold both endpoint IPs.
+    fn managed_ice() -> bool { false }
+    /// Makes a certificate and its key.
+    fn web_certificate(_unix_s: u64) -> Option<(Vec<u8>, Vec<u8>)> { .None }
+    /// Has the engine do WebRTC from now on, for others and for us. Answers the multihash of the certificate
+    /// for our addresses, or `.None` if there is no WebRTC here. Only the first call sets anything.
+    fn web(_engine: u64, _key: p2p.peer.Keypair, _limits: QuicLimits, _setup: WebSetup, _seed: [u8; 32], _now: u64) -> Option<Vec<u8>> { .None }
+    /// `/webrtc-direct`: `hashes` are the certificates that the address allows.
+    fn web_dial(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _hashes: Vec<Vec<u8>>, _expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> { .None }
+    /// `/webrtc`: calls a peer over a signaling stream that is open to it, or takes its call. `peer` must be
+    /// the one whom the connection below the stream has proven.
+    fn web_call(_engine: u64, _local: std.sys.SocketAddr, _peer: p2p.peer.PeerId, _here: Vec<WebPlace>, _answering: bool, _now: u64) -> Option<u64> { .None }
+    /// Takes whole messages out of what the signaling stream has brought.
+    fn signal(_engine: u64, _conn: u64, mut _rx: std.bytes.Bytes, _now: u64) {}
+    /// Adds what the signaling stream has to carry to the peer.
+    fn signals(_engine: u64, _conn: u64, mut _tx: std.bytes.Bytes) {}
+    fn signal_ended(_engine: u64, _conn: u64, _now: u64) {}
+    /// A new way for a call that is up, over a new signaling stream, which works like the first. We ask for it, or take what
+    /// `peer` asks, who again must have been proven.
+    fn web_restart(_engine: u64, _conn: u64, _local: std.sys.SocketAddr, _peer: p2p.peer.PeerId, _here: Vec<WebPlace>, _answering: bool, _now: u64) -> bool { false }
+    /// What tells a call, as it is now, from others with the same peer: our name for it, and the peer's
+    fn web_names(_engine: u64, _conn: u64) -> Option<(Vec<u8>, Vec<u8>)> { .None }
+    // Streams to TURN servers over TCP and TLS, for calls. The engine numbers them.
+    /// The next stream to open or close
+    fn turn_ask(_engine: u64) -> Option<TurnAsk> { .None }
+    /// Takes what a stream has brought, all but the start of a message that isn't whole.
+    fn turn_receive(_engine: u64, _line: u64, mut _rx: std.bytes.Bytes, _now: u64) {}
+    /// Adds messages until there are `enough` bytes or no more messages. Without a call they wait in the engine, and
+    /// what is too much is dropped there.
+    fn turn_transmit(_engine: u64, _line: u64, mut _tx: std.bytes.Bytes, _enough: u64) {}
+    /// It couldn't be opened, or broke.
+    fn turn_lost(_engine: u64, _line: u64, _now: u64) {}
+}
+
+/// For a node without QUIC: such addresses can't be listened on or dialed.
+pub layer NoQuic: Quic {
+    fn counts(_engine: u64) -> Vec<(str, u64)> { [] }
+    fn start(_key: p2p.peer.Keypair, _limits: QuicLimits, _seed: [u8; 32], _now: u64, _unix_s: u64) -> Option<u64> { .None }
+    fn stop(_engine: u64) {}
+    fn receive(_engine: u64, _data: [u8], _size: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _now: u64) {}
+    fn transmit(_engine: u64, mut _out: std.bytes.Bytes, _now: u64) -> Option<std.sys.SocketAddr> { .None }
+    fn deadline(_engine: u64) -> u64 { std.u64.MAX }
+    fn tick(_engine: u64, _now: u64, _unix_s: u64) {}
+    fn poll(_engine: u64, _now: u64, _unix_s: u64) -> Option<QuicEvent> { .None }
+    fn dial(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> { .None }
+    fn punch(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _now: u64) {}
+    fn hang_up(_engine: u64, _conn: u64, _now: u64) {}
+    fn remote(_engine: u64, _conn: u64) -> Option<std.sys.SocketAddr> { .None }
+    fn held(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn stream_held(_engine: u64, _conn: u64, _id: u64) -> u64 { 0 }
+    fn unsent(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn owed(_engine: u64, _conn: u64, _but: Vec<u64>) -> u64 { 0 }
+    fn room(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn open(_engine: u64, _conn: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn write(_engine: u64, _conn: u64, _id: u64, _data: [u8], _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn close_write(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+    fn read(_engine: u64, _conn: u64, _id: u64, mut _into: std.bytes.Bytes, _max: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn reset(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+}

@@ -1,0 +1,177 @@
+/// The command line of interop/README.md: every option takes a value.
+namespace p2p.peerd
+
+pub struct Args {
+    pub mode: str = "listen"
+    pub do: str = "ping"
+    pub transport: str = "tcp"
+    pub security: str = "noise"
+    pub muxer: str = "yamux"
+    /// A private key in the protobuf of the peer-ids spec, in hex, instead of `seed`
+    pub identity: str = ""
+    pub seed: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    pub listen: str = ""
+    pub peer: str = ""
+    pub count: u64 = 3
+    pub timeout: u64 = 30
+    pub bench: str = "upload"
+    pub bytes: u64 = 1_048_576
+    pub streams: u64 = 1
+    pub msgid: str = "shared"
+    pub topic: str = "interop"
+    pub message: str = "hello"
+    pub key: str = "/interop/key"
+    pub value: str = "value"
+    pub ttl: u64 = 0
+    pub min_ttl: u64 = 7200
+    pub relay: str = ""
+    pub psk: str = ""
+    pub mdns: str = ""
+    pub portmap: str = ""
+    pub autotls: str = ""
+    pub autotls_file: str = ""
+    pub tls_ca: str = ""
+    pub tls_cert: str = ""
+    pub tls_key: str = ""
+    pub stun: str = ""
+    pub turn: str = ""
+    pub private: bool = false
+    pub restart: bool = false
+    pub versions: Vec<p2p.gossipsub.Protocol> = []
+    pub parts: p2p.gossipsub.PartialMode = .Off
+    pub controls: Controls = Controls {}
+    pub have: u8 = 0
+    pub test_extension: bool = false
+    pub settle: u64 = 1500
+    pub agent: str = "interop-blood"
+    pub method: str = "GET"
+    pub target: str = "/interop/http/1.0.0/hello"
+    /// The protocol below whose path `target` is, as the server's own list has it
+    pub find: str = ""
+    pub body: str = "none"
+    pub host: str = ""
+    /// `1`, or `wrong` to sign with another key than the one we claim
+    pub login: str = "0"
+    pub pause: u64 = 0
+    pub names: str = ""
+    pub token: u64 = 3600
+    pub metrics: str = ""
+}
+
+pub struct Usage { pub message: str }
+
+pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
+    let a: Args = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let name: str = argv[i].clone()
+        if i + 1 >= argv.len() { fail Usage { message: "$name needs a value" } }
+        let v: str = argv[i + 1].clone()
+        match name {
+            "--mode" => a.mode = v
+            "--do" => a.do = v
+            "--transport" => a.transport = v
+            "--security" => a.security = v
+            "--muxer" => a.muxer = v
+            "--identity" => a.identity = v
+            "--seed" => a.seed = v
+            "--listen" => a.listen = v
+            "--peer" => a.peer = v
+            "--count" => a.count = number(name, v)?
+            "--timeout" => a.timeout = number(name, v)?
+            "--bench" => a.bench = v
+            "--bytes" => a.bytes = number(name, v)?
+            "--streams" => a.streams = number(name, v)?
+            "--topic" => a.topic = v
+            "--message" => a.message = v
+            "--relay" => a.relay = v
+            "--psk" => a.psk = v
+            "--mdns" => {
+                if v != "find" && v != "dial" && v != "loopback" { fail Usage { message: "unknown mdns mode $v" } }
+                a.mdns = v
+            }
+            "--portmap" => a.portmap = v
+            "--autotls" => a.autotls = v
+            "--autotls-file" => a.autotls_file = v
+            "--tls-ca" => a.tls_ca = v
+            "--tls-cert" => a.tls_cert = v
+            "--tls-key" => a.tls_key = v
+            "--stun" => a.stun = v
+            "--turn" => a.turn = v
+            "--agent" => a.agent = v
+            "--method" => a.method = v
+            "--target" => a.target = v
+            "--find" => a.find = v
+            "--body" => a.body = v
+            "--host" => a.host = v
+            "--login" => a.login = v
+            "--pause" => a.pause = number(name, v)?
+            "--names" => a.names = v
+            "--token" => a.token = number(name, v)?
+            "--metrics" => a.metrics = v
+            "--private" => a.private = v == "1"
+            "--webrtc-restart" => a.restart = v == "1"
+            "--msgid" => {
+                if v != "shared" && v != "default" { fail Usage { message: "unknown message ID scheme $v" } }
+                a.msgid = v
+            }
+            "--gossip-versions" => {
+                for x in v.split(",") {
+                    let known = p2p.gossipsub.Protocol.parse("/meshsub/$x.0")
+                    let .Some(p) = known else { fail Usage { message: "unknown gossipsub version $x" } }
+                    a.versions.push(p)
+                }
+            }
+            "--gossip" => a.controls = Controls.parse(v)?
+            "--parts" => a.parts = match v {
+                "supports" => .Supports
+                "requests" => .Requests
+                _ => fail Usage { message: "--parts needs supports or requests" }
+            }
+            "--have" => a.have = std.num.min(number(name, v)?, 255).to_u8()
+            "--test-extension" => a.test_extension = v == "1"
+            // `main` has looked at it.
+            "--threads" => { let _ = number(name, v)? }
+            "--settle" => a.settle = number(name, v)?
+            "--key" => a.key = v
+            "--value" => a.value = v
+            "--ttl" => a.ttl = number(name, v)?
+            "--min-ttl" => a.min_ttl = number(name, v)?
+            _ => fail Usage { message: "unknown option $name" }
+        }
+        i += 2
+    }
+    a
+}
+
+priv fn number(name: str, v: str) -> u64 fails { Usage } {
+    std.num.parse_u64(v) catch { _ => fail Usage { message: "$name needs a number" } }
+}
+
+/// The 32 bytes of `--seed`.
+pub fn Args.seed_bytes(a: Args) -> [u8; 32] fails { Usage } { key_bytes("--seed", a.seed)? }
+
+/// `--portmap LEASE[/WATCH[/permanent]]` in seconds
+pub fn Args.port_mapping(a: Args) -> Option<p2p.portmap.Config> fails { Usage } {
+    if a.portmap.is_empty() { return .None }
+    let parts: Vec<str> = a.portmap.split("/")
+    let watch: u64 = if parts.len() > 1 { number("--portmap", parts[1])? } else { (p2p.portmap.Config {}).watch_s.to_u64() }
+    let permanent: bool = parts.len() == 3 && parts[2] == "permanent"
+    if parts.len() > 2 && !permanent { fail Usage { message: "--portmap needs LEASE[/WATCH[/permanent]]" } }
+    let lease: u64 = number("--portmap", parts[0])?
+    .Some(p2p.portmap.Config { lease_s: std.num.min(lease, 1_000_000).to_u32(), watch_s: std.num.min(watch, 1_000_000).to_u32(), permanent })
+}
+
+/// The key of `--psk`, if there is one.
+pub fn Args.network(a: Args) -> Option<p2p.pnet.Psk> fails { Usage } {
+    if a.psk.is_empty() { .None } else { .Some(p2p.pnet.Psk.new(key_bytes("--psk", a.psk)?)) }
+}
+
+priv fn key_bytes(name: str, text: str) -> [u8; 32] fails { Usage } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = raw.push_hex_decoded(text) ?? 0
+    if n != 32 || text.len() != 64 { fail Usage { message: "$name must be 64 hex digits" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw.byte(i) }
+    out
+}

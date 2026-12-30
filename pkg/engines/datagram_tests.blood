@@ -1,0 +1,141 @@
+/// Datagrams over hubs in memory, and between nodes over real sockets
+namespace p2p.engines
+
+fn with_datagrams() -> p2p.quic.Config { p2p.quic.Config { datagrams: 100_000 } }
+
+fn hub_mail(n: HubNode) -> Vec<Vec<u8>> { [bytes.clone() for e in n.heard if e is .Datagram { bytes, .. }] }
+
+fn refused(r: Result<u64, p2p.quic.Error>, want: p2p.quic.Error) -> bool { r == .Err(want.clone()) }
+
+test "hubs pass datagrams on, over WebTransport and plain QUIC" {
+    provide { p2p.quic.Native } {
+        for web in [true, false] {
+            let p = hub_pair_with(with_datagrams())?
+            defer hub_finish(move p)
+            let t = hub_target(p)?
+            let conn = if web { p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)? } else { p.a.dial(p2p.quic.Path { local: at_a(), remote: at_b() }, .None, p.now)? }
+            assert p.na.hub.datagram_room(p.a, conn) == 0
+            assert refused(try p.na.hub.send_datagram(mut p.a, conn, b"x"), .NotReady)
+            hub_pass(mut p, 2000)?
+            // The session's number takes a byte.
+            let room = p.na.hub.datagram_room(p.a, conn)
+            assert room == p.a.datagram_room(conn) - (if web { 1 } else { 0 }) && room > 1300
+            let theirs: u64 = if web { first(p.nb) } else { 1 }
+            p.na.heard.clear()
+            p.nb.heard.clear()
+            let long = std.bytes.Bytes.zeroed(room).into_vec()
+            assert p.na.hub.send_datagram(mut p.a, conn, b"")? == 0
+            assert p.na.hub.send_datagram(mut p.a, conn, long)? == 1
+            assert p.nb.hub.send_datagram(mut p.b, theirs, b"hi")? == 0
+            hub_pass(mut p, 50)?
+            let empty: Vec<u8> = []
+            assert hub_mail(p.nb) == [empty, long.clone()] && hub_mail(p.na) == [std.bytes.of_str("hi")]
+            long.push(0)
+            assert refused(try p.na.hub.send_datagram(mut p.a, conn, long), .TooLarge)
+            p.cut = true
+            let id = p.na.hub.send_datagram(mut p.a, conn, b"gone")?
+            hub_pass(mut p, 5)?
+            p.cut = false
+            for _ in 0..5 { let _ = p.na.hub.send_datagram(mut p.a, conn, b"later")?; hub_pass(mut p, 100)? }
+            assert p.na.heard.contains(HubEvent.DatagramLost { conn, id })
+            if web { p.na.hub.close(mut p.a, conn, p.now) } else { p.a.close(conn, 0, p.now)? }
+            assert p.na.hub.datagram_room(p.a, conn) == 0 && refused(try p.na.hub.send_datagram(mut p.a, conn, b"x"), .NoConnection)
+            p.nb.heard.clear()
+            hub_pass(mut p, 1000)?
+            assert hub_mail(p.nb).is_empty()
+        }
+    }
+}
+
+test "a client's datagrams before the session, and broken ones" {
+    provide { p2p.quic.Native } {
+        for known in [false, true] {
+            let p = hub_pair_with(with_datagrams())?
+            defer hub_finish(move p)
+            let t = hub_target(p)?
+            let conn: u64 = 0
+            if known {
+                conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+            } else {
+                p.deaf = true
+                conn = p.a.web_dial(p2p.quic.Path { local: at_a(), remote: at_b() }, "", t.hashes, p.now)?
+            }
+            hub_pass(mut p, 500)?
+            // Far more than may wait, and of sessions that there never will be
+            let big = std.bytes.Bytes.zeroed(1000).into_vec()
+            for i in 0..600u64 {
+                big[0] = (if known { 1 + i % 60 } else { i % 60 }).to_u8()
+                let _ = p.a.send_datagram(conn, big)?
+                if i % 20 == 0 { hub_pass(mut p, 10)? }
+            }
+            hub_pass(mut p, 500)?
+            assert hub_mail(p.nb).is_empty() && p.b.connection_count() == 1 && hub_why(p.nb) == ""
+            assert known || p.b.held(1) < 100_000
+            // Half a number
+            let _ = p.a.send_datagram(conn, [0x40])?
+            hub_pass(mut p, 500)?
+            assert hub_why(p.nb).contains("Http { code: 51") && p.b.connection_count() == 0
+        }
+    }
+}
+
+priv fn mail_side(n: u8, datagrams: bool) -> Side needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([n; 32]), agent_version: "test", datagrams, idle_timeout_ns: 700_000_000 }
+    Side { node: p2p.swarm.Node.new(move cfg, [n; 32])?, log: [], conns: [], streams: [] }
+}
+
+test "nodes send each other datagrams over QUIC and WebTransport, if both want them" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for (at, on_a, on_b) in [
+            ("/ip4/127.0.0.1/udp/0/quic-v1", true, true), (SESSION, true, true), ("/ip4/127.0.0.1/udp/0/quic-v1", true, false),
+            (SESSION, false, true), (SESSION, false, false), ("/ip4/127.0.0.1/tcp/0", true, true), (DIRECT, true, true),
+        ] {
+            let a: Side = mail_side(1, on_a)?
+            let b: Side = mail_side(2, on_b)?
+            let to: p2p.multi.Multiaddr = a.node.listen(p2p.multi.Multiaddr.parse(at)?)?
+            b.node.dial_peer(a.node.peer_id(), [to.clone()])?
+            let end: u64 = std.sys.Clock.now() + 60_000_000_000
+            while (a.conns.is_empty() || b.conns.is_empty()) && std.sys.Clock.now() < end { step(mut a)?; step(mut b)? }
+            let works = on_a && on_b && !at.contains("tcp") && !at.contains("webrtc")
+            let conn = b.conns[0]
+            // With WebTransport the peer announces them all the same, so nobody can tell that they are of no use to it.
+            let wasted = at == SESSION && on_b && !on_a
+            assert (b.node.datagram_room(conn) > 1000) == (works || wasted)
+            if !works {
+                let sent: Result<u64, p2p.swarm.Error> = try b.node.send_datagram(conn, b"x")
+                assert if wasted { sent == .Ok(0) } else { sent == .Err(.NoDatagrams) }
+                for _ in 0..5 { step(mut a)?; step(mut b)? }
+                assert times(a, "disconnected") == 0 && a.node.datagram_room(a.conns[0]) == 0
+            } else {
+                assert (try b.node.send_datagram(conn, std.bytes.Bytes.zeroed(1500))) == .Err(.TooLarge)
+                // Longer than an idle connection would live
+                let until: u64 = std.sys.Clock.now() + 2_000_000_000
+                let (sent, back): (u64, u64) = (0, 0)
+                while std.sys.Clock.now() < until || (back < sent && std.sys.Clock.now() < until + 5_000_000_000) {
+                    if back == sent && std.sys.Clock.now() < until {
+                        assert b.node.send_datagram(conn, std.bytes.of_str("number $sent"))? == sent
+                        sent += 1
+                    }
+                    while a.node.poll(.Some(100_000))? is .Some(e) {
+                        if e is .Datagram { conn: from, peer, bytes } {
+                            assert peer == b.node.peer_id()
+                            let _ = a.node.send_datagram(from, bytes)?
+                        }
+                        assert !(e is .Disconnected { .. })
+                    }
+                    while b.node.poll(.Some(100_000))? is .Some(e) {
+                        if e is .Datagram { bytes, .. } {
+                            assert bytes == std.bytes.of_str("number $back")
+                            back += 1
+                        }
+                    }
+                }
+                assert sent > 100 && back == sent
+                b.node.disconnect(conn)?
+                assert (try b.node.send_datagram(conn, b"x")) == .Err(.NotConnected) && b.node.datagram_room(conn) == 0
+            }
+            a.node.kill()
+            b.node.kill()
+        }
+    }
+}

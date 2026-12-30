@@ -1,0 +1,571 @@
+/// Non-blocking socket calls on descriptor numbers. A connection table holds plain numbers, since
+/// an owned `std.os.Fd` can't live in a value that gets dropped; each number is closed exactly once.
+namespace p2p.swarm
+
+/// What `std.sys.Net` can't do, and TLS with web certificates on top. What a layer leaves out, the node does
+/// without.
+pub shareable service SockCalls {
+    /// On how many CPUs [[SockCalls.work]] goes on at once. With one the node never calls it: see [[SockCalls.Threaded]].
+    fn threads() -> u64 { 1 }
+    fn work(mut _all: Vec<LinkWork>) {}
+    /// A host policy can defer a dial (zero) or refuse it (negative).
+    fn dial_gate(_id: u64, _addr: p2p.multi.Multiaddr, _peer: Option<p2p.peer.PeerId>) -> i32 { 1 }
+    /// Before protocol traffic (0 outbound, 1 inbound), then before opening
+    /// the authenticated connection (2, 3). Same decisions as dial_gate.
+    fn upgrade_gate(_id: u64, _stage: u32, _addr: p2p.multi.Multiaddr, _peer: Option<p2p.peer.PeerId>) -> i32 { 1 }
+    /// Signs `text` with our Ed25519 key into `out`, for connection `id`: 1, or 0 while it isn't done, or less if it can't be. This and
+    /// the next two are only called with `outside_keys`.
+    fn sign(_id: u64, _text: [u8], mut _out: [u8]) -> i32 { -1 }
+    /// Whether `signature` is the one that an Ed25519 `key` made over `text`: 1, or 0 while it isn't known, or less if not.
+    fn check(_id: u64, _key: [u8], _text: [u8], _signature: [u8]) -> i32 { -1 }
+    /// Has [[p2p.peer.has_rare_keys]] become true: 1 once it is, or 0 while that takes, or less if it failed.
+    fn bring_rare_keys() -> i32 { -1 }
+    /// The connection has ended, and nobody asks for its answers any more.
+    fn unask(_id: u64) {}
+    /// The handshake over this descriptor has proven who the peer is.
+    fn proven(_fd: i32, _peer: p2p.peer.PeerId) {}
+    /// A host that terminates WebSocket framing and TLS itself can return a connecting
+    /// descriptor here. None leaves the upgrade to Link, as on native sockets.
+    fn websocket(_addr: p2p.multi.Multiaddr, _public: bool) -> Option<i32> { .None }
+    /// The address of a connected socket's other end.
+    fn peer(fd: i32) -> Option<std.sys.SocketAddr>;
+    /// The address of our end
+    fn own(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    /// Asks for large buffers and takes what the system grants.
+    fn widen(fd: i32);
+    /// Lets the socket share its port with a listener of ours. False if the system won't.
+    fn share(fd: i32) -> bool;
+    /// Has the system cut what we send on a UDP socket into datagrams of `size` bytes, or with 0 leave it
+    /// whole. False where it can't: only Linux does this.
+    fn segment(fd: i32, size: u64) -> bool;
+    /// Has the system join datagrams that come to a UDP socket one behind the other. Answers a buffer for
+    /// [[SockCalls.gathered]], or 0 where it can't: only Linux does this.
+    fn gather(_fd: i32) -> u64 { 0 }
+    /// Puts what waits into the buffers from `first` on, the datagrams of one sender in each, and says what is in them, in
+    /// order. There are at most [[GATHERED]], and fewer only if no more wait. Buffers that aren't there yet are added.
+    fn gathered(_fd: i32, _buffer: u64, mut _into: Vec<std.bytes.Bytes>, _first: u64) -> Vec<Gathered> { [] }
+    /// Frees such a buffer.
+    fn gather_end(_buffer: u64) {}
+    /// Every address of every interface that is up, or `.None` if the system won't say.
+    fn addresses() -> Option<Vec<HostAddr>> { .None }
+    /// The router on the way to the internet, or `.None` if there is none or the system won't say.
+    fn gateway() -> Option<Gateway> { .None }
+    /// Keeps IPv4 off an IPv6 socket that isn't bound yet. False if the system won't.
+    fn only_v6(_fd: i32) -> bool { false }
+    /// Makes a bound socket a listener.
+    fn listen(_fd: i32) -> bool { false }
+    /// Lets a socket that isn't bound yet take a port that a closed one has just had.
+    fn reuse(_fd: i32) -> bool { false }
+    /// Has a UDP socket send to groups through the interface that has address `own`, and get what comes to
+    /// `group` there and nowhere else. It gets what it sends itself, too.
+    fn join(_fd: i32, _group: std.sys.IpAddr, _own: std.sys.IpAddr, _interface: u32) -> bool { false }
+    /// Has a TCP socket send small pieces at once, and say that it has no room while `unsent` bytes wait to be sent.
+    fn prompt(_fd: i32, _unsent: i32) {}
+    // TLS for `/wss` and TURN. Everything has a number, and 0 means that there is none.
+    /// Keeps the roots that servers are checked against.
+    fn wss_trust(_roots: tls.TrustStore) -> u64 { 0 }
+    /// Keeps a certificate to serve.
+    fn wss_serve(move own: tls.ServerIdentity) -> Option<u64> {
+        own.wipe()
+        .None
+    }
+    /// Starts a connection to the server called `name`, or `.None` if that isn't a name. `protocols` are for ALPN.
+    fn wss_dial(_roots: u64, _name: str, _protocols: Vec<str>, _seed: [u8; 32], _unix_s: u64) -> Option<u64> { .None }
+    fn wss_accept(_own: u64, _seed: [u8; 32]) -> Option<u64> { .None }
+    /// Takes what is whole in `rx`. `tx` has something to send afterwards, also on failure.
+    fn wss_run(_id: u64, mut _rx: std.bytes.Bytes, mut _plain: std.bytes.Bytes, mut _tx: std.bytes.Bytes) -> WssState fails { WssFault } { fail .Broken }
+    fn wss_seal(_id: u64, _plain: [u8], mut _tx: std.bytes.Bytes) fails { WssFault } { fail .Broken }
+    /// Gives a number back. A connection says goodbye first.
+    fn wss_close(_id: u64, mut _tx: std.bytes.Bytes) {}
+}
+
+@repr(C)
+pub struct SockName { priv words: [u32; 32] }
+
+@derive(Copy)
+@repr(C)
+pub struct SockNumber { priv value: i32 }
+
+/// What quic-go asks for too. Linux grants at most `net.core.rmem_max` and `wmem_max`.
+priv const UDP_BUFFER: i32 = 7_340_032
+
+/// `struct ip_mreqn`: a group, our own address there, and the interface, which is enough.
+@derive(Copy)
+@repr(C)
+pub struct SockGroup { priv words: [u32; 3] }
+
+/// Datagrams that came in one call: `len` bytes, cut at every `size`. Only the last can be shorter.
+@derive(Copy)
+pub struct Gathered {
+    pub from: std.sys.SocketAddr
+    pub len: u64
+    pub size: u64
+}
+
+pub fn Gathered.count(g: Gathered) -> u64 { if g.size == 0 { 0 } else { (g.len + g.size - 1) / g.size } }
+
+/// Linux's `struct mmsghdr`, [[GATHERED]] times: the addresses of the name, of the `iovec` and of the control messages, each with
+/// its length behind it, then the flags, and what has come.
+@repr(C)
+pub struct SockMessages { priv words: [u64; 64] }
+
+/// `struct iovec`, or the first words of a control message: its length, and its level and type
+@derive(Copy)
+@repr(C)
+pub struct SockWords { priv words: [u64; 3] }
+
+/// Buffers that one call fills
+priv const GATHERED: u64 = 4
+/// Where things lie in the block that `recvmmsg` fills. For each buffer it has the sender, the `iovec` and the control messages.
+priv const BLOCK_PART: u64 = 128
+priv const BLOCK_CONTROL: u64 = 192
+priv const CONTROL_LEN: u64 = 64
+priv const BLOCK_EACH: u64 = 256
+/// Behind them is the number that `recvmmsg` has on this processor.
+priv const BLOCK_NUMBER: u64 = 2048
+/// More than IP can carry
+priv const DATA_LEN: u64 = 65_536
+
+/// `struct ipv6_mreq`
+@derive(Copy)
+@repr(C)
+pub struct SockGroup6 { priv words: [u32; 5] }
+
+pub shareable extern service SockSys {
+    fn getpeername(fd: i32, mut name: SockName, mut len: std.os.SockLen) -> i32 = "getpeername";
+    fn getsockname(fd: i32, mut name: SockName, mut len: std.os.SockLen) -> i32 = "getsockname";
+    fn setsockopt(fd: i32, level: i32, option: i32, value: SockNumber, len: u32) -> i32 = "setsockopt";
+    fn join4(fd: i32, level: i32, option: i32, value: SockGroup, len: u32) -> i32 = "setsockopt";
+    fn join6(fd: i32, level: i32, option: i32, value: SockGroup6, len: u32) -> i32 = "setsockopt";
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen";
+    // The system's own list, read through copies of its parts. The addresses come from the system and
+    // are used only between these two calls.
+    fn getifaddrs(mut list: IfHead) -> i32 = "getifaddrs";
+    fn freeifaddrs(list: u64) = "freeifaddrs";
+    fn copy_entry(mut into: IfAddr, from: u64, size: u64) = "memcpy";
+    fn copy_name(mut into: SockName, from: u64, size: u64) = "memcpy";
+    fn if_nametoindex(name: u64) -> u32 = "if_nametoindex";
+    // For the routing table: see `gateway.blood`.
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 = "send";
+    fn recv(fd: i32, mut into: [u8], flags: i32) -> i64 = "recv";
+    fn close(fd: i32) -> i32 = "close";
+    // The same way: `recvmmsg` wants addresses. Those of the names and control messages are in a block of C's own memory. The
+    // buffers for the data are ours, stay where they are until the call is over, and `address` copies nothing.
+    fn block_new(size: u64) -> u64 = "malloc";
+    fn block_free(block: u64) = "free";
+    // By its number, because a program for macOS that names it wouldn't link.
+    fn recvmmsg(number: i64, fd: i64, mut messages: SockMessages, count: u64, flags: i64, timeout: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn address(@ptr mut of: [u8], from: u64, size: u64) -> u64 = "memcpy";
+    fn put_words(into: u64, from: SockWords, size: u64) = "memcpy";
+    fn copy_words(mut into: SockWords, from: u64, size: u64) = "memcpy";
+}
+
+/// What a `main` provides: [[SockCalls.Live]] and the C call behind it.
+pub layer HostSockets = { SockSys, SockCalls.Live }
+
+/// Asks the operating system.
+pub layer SockCalls.Live: SockCalls needs { SockSys } {
+    let wss: std.sync.Mutex<WssTable> = wss_table()
+    defer wss_end(move wss)
+
+    fn peer(fd: i32) -> Option<std.sys.SocketAddr> {
+        let name: SockName = SockName { words: [0; 32] }
+        let len: std.os.SockLen = std.os.SockLen { len: 128 }
+        let rc: i32 = SockSys.getpeername(fd, mut name, mut len)
+        if rc != 0 { return .None }
+        socket_name(name)
+    }
+    fn own(fd: i32) -> Option<std.sys.SocketAddr> {
+        let name: SockName = SockName { words: [0; 32] }
+        let len: std.os.SockLen = std.os.SockLen { len: 128 }
+        if SockSys.getsockname(fd, mut name, mut len) != 0 { return .None }
+        socket_name(name)
+    }
+    fn widen(fd: i32) {
+        for option in [std.os.SO_RCVBUF, std.os.SO_SNDBUF] {
+            // macOS refuses more than its limit instead of granting less.
+            let want: i32 = UDP_BUFFER
+            while want >= 262_144 && SockSys.setsockopt(fd, std.os.SOL_SOCKET, option, SockNumber { value: want }, 4) != 0 { want /= 2 }
+        }
+    }
+    fn share(fd: i32) -> bool {
+        for option in [std.os.SO_REUSEADDR, std.os.SO_REUSEPORT] {
+            if SockSys.setsockopt(fd, std.os.SOL_SOCKET, option, SockNumber { value: 1 }, 4) != 0 { return false }
+        }
+        true
+    }
+    fn segment(fd: i32, size: u64) -> bool {
+        if std.os.UDP_SEGMENT == 0 || size > 65_535 { return false }
+        SockSys.setsockopt(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, SockNumber { value: size.to_i32() }, 4) == 0
+    }
+    fn gather(fd: i32) -> u64 {
+        if std.os.UDP_GRO == 0 { return 0 }
+        let block: u64 = SockSys.block_new(BLOCK_NUMBER + 8)
+        if block != 0 && SockSys.setsockopt(fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, SockNumber { value: 1 }, 4) != 0 {
+            SockSys.block_free(block)
+            return 0
+        }
+        let number: u64 = if std.os.host_arch_raw() is .Some(.Aarch64) { 243 } else { 299 }
+        if block != 0 { SockSys.put_words(block + BLOCK_NUMBER, SockWords { words: [number, 0, 0] }, 8) }
+        block
+    }
+    fn gathered(fd: i32, buffer: u64, mut into: Vec<std.bytes.Bytes>, first: u64) -> Vec<Gathered> { if buffer == 0 { [] } else { block_receive(fd, buffer, mut into, first) } }
+    fn gather_end(buffer: u64) { SockSys.block_free(buffer) }
+    fn addresses() -> Option<Vec<HostAddr>> {
+        let list = IfHead { at: 0 }
+        if SockSys.getifaddrs(mut list) != 0 { return .None }
+        let out: Vec<HostAddr> = read_addresses(list.at)
+        if list.at != 0 { SockSys.freeifaddrs(list.at) }
+        .Some(out)
+    }
+    fn gateway() -> Option<Gateway> { find_gateway() }
+    fn only_v6(fd: i32) -> bool {
+        let option: i32 = if std.os.target() is .MacOs { 27 } else { 26 }
+        SockSys.setsockopt(fd, IPPROTO_IPV6, option, SockNumber { value: 1 }, 4) == 0
+    }
+    fn listen(fd: i32) -> bool { SockSys.listen(fd, BACKLOG) == 0 }
+    fn reuse(fd: i32) -> bool { SockSys.setsockopt(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, SockNumber { value: 1 }, 4) == 0 }
+    fn join(fd: i32, group: std.sys.IpAddr, own: std.sys.IpAddr, interface: u32) -> bool {
+        let mac: bool = std.os.target() is .MacOs
+        let raw: Vec<u8> = ip_bytes(group)
+        let words: [u32; 5] = [0; 5]
+        for i in 0..raw.len() { words[i / 4] |= raw[i].to_u32() << (8 * (i % 4)).to_u32() }
+        if group is .V4(_) {
+            // macOS takes the interface's number for sending, but goes by its address for joining.
+            let at: Vec<u8> = ip_bytes(own)
+            for i in 0..std.num.min(at.len(), 4) { words[1] |= at[i].to_u32() << (8 * i).to_u32() }
+            let g = SockGroup { words: [words[0], words[1], interface] }
+            // IP_MULTICAST_IF, IP_MULTICAST_TTL, IP_ADD_MEMBERSHIP, and IP_MULTICAST_ALL, which only Linux needs
+            let (out, ttl, enter): (i32, i32, i32) = if mac { (9, 10, 12) } else { (32, 33, 35) }
+            if !mac { let _ = SockSys.setsockopt(fd, 0, 49, SockNumber { value: 0 }, 4) }
+            let _ = SockSys.setsockopt(fd, 0, ttl, SockNumber { value: 255 }, 4)
+            return SockSys.join4(fd, 0, out, g, 12) == 0 && SockSys.join4(fd, 0, enter, g, 12) == 0
+        }
+        words[4] = interface
+        // The same for IPv6
+        let (out, hops, enter): (i32, i32, i32) = if mac { (9, 10, 12) } else { (17, 18, 20) }
+        if !mac { let _ = SockSys.setsockopt(fd, IPPROTO_IPV6, 29, SockNumber { value: 0 }, 4) }
+        let _ = SockSys.setsockopt(fd, IPPROTO_IPV6, hops, SockNumber { value: 255 }, 4)
+        SockSys.setsockopt(fd, IPPROTO_IPV6, out, SockNumber { value: interface.to_i32() }, 4) == 0 && SockSys.join6(fd, IPPROTO_IPV6, enter, SockGroup6 { words }, 20) == 0
+    }
+    fn prompt(fd: i32, unsent: i32) {
+        let _ = SockSys.setsockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, SockNumber { value: 1 }, 4)
+        let _ = SockSys.setsockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, SockNumber { value: unsent }, 4)
+    }
+    fn wss_trust(roots: tls.TrustStore) -> u64 {
+        wss.with { mut t =>
+            let id: u64 = wss_slot(mut t)
+            t.slots[id - 1].roots.push(move std.sync.Shared.new(roots.clone()))
+            id
+        }
+    }
+    fn wss_serve(move own: tls.ServerIdentity) -> Option<u64> {
+        let ids: Vec<tls.ServerIdentity> = Vec.new_linear()
+        ids.push(move own)
+        let .Ok(server) = try tls.TlsServer.from_config(move tls.ServerConfig { identities: ids, fallback: .Some(0) }) else { return .None }
+        wss.with { mut t =>
+            let id: u64 = wss_slot(mut t)
+            t.slots[id - 1].server.push(move server)
+            .Some(id)
+        }
+    }
+    fn wss_dial(roots: u64, name: str, protocols: Vec<str>, seed: [u8; 32], unix_s: u64) -> Option<u64> { wss.with { mut t => wss_dial(mut t, roots, name, protocols, seed, unix_s) } }
+    fn wss_accept(own: u64, seed: [u8; 32]) -> Option<u64> { wss.with { mut t => wss_accept(mut t, own, seed) } }
+    fn wss_run(id: u64, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> WssState fails { WssFault } {
+        wss.with { mut t => wss_run(mut t, id, mut rx, mut plain, mut tx)? }
+    }
+    fn wss_seal(id: u64, plain: [u8], mut tx: std.bytes.Bytes) fails { WssFault } { wss.with { mut t => wss_seal(mut t, id, plain, mut tx)? } }
+    fn wss_close(id: u64, mut tx: std.bytes.Bytes) { wss.with { mut t => wss_close(mut t, id, mut tx) } }
+}
+
+/// Only on Linux. The errors are treated as in [[sock_recv_from]].
+priv fn block_receive(fd: i32, block: u64, mut into: Vec<std.bytes.Bytes>, first: u64) -> Vec<Gathered> needs { SockSys } {
+    let out: Vec<Gathered> = []
+    let m = SockMessages { words: [0; 64] }
+    let number = SockWords { words: [0; 3] }
+    SockSys.copy_words(mut number, block + BLOCK_NUMBER, 8)
+    for _ in 0..8 {
+        for i in 0..GATHERED {
+            let (at, k): (u64, u64) = (block + i * BLOCK_EACH, first + i)
+            if k == into.len() { into.push(std.bytes.Bytes.new()) }
+            if into[k].len() < DATA_LEN { into[k].resize(DATA_LEN, 0) }
+            let data: u64 = SockSys.address(mut into[k].slice_mut(0, DATA_LEN), block, 0)
+            SockSys.put_words(at + BLOCK_PART, SockWords { words: [data, DATA_LEN, 0] }, 16)
+            for (j, word) in [(0u64, at), (1, 128), (2, at + BLOCK_PART), (3, 1), (4, at + BLOCK_CONTROL), (5, CONTROL_LEN), (6, 0), (7, 0)] { m.words[8 * i + j] = word }
+        }
+        let got: Result<i64, std.os.Errno> = try SockSys.recvmmsg(number.words[0].to_i64(), fd.to_i64(), mut m, GATHERED, 0, 0)
+        if got is .Err(e) && e.code == std.os.EAGAIN { return out }
+        let .Ok(count) = got else { continue }
+        for i in 0..std.num.min(count.to_u64(), GATHERED) {
+            let at: u64 = block + i * BLOCK_EACH
+            let len: u64 = std.num.min(m.words[8 * i + 7] & 0xffff_ffff, DATA_LEN)
+            // A sender that isn't named can't be answered.
+            let from: Option<std.sys.SocketAddr> = socket_name(copy_name(at))
+            let size: u64 = joined_size(at + BLOCK_CONTROL, m.words[8 * i + 5]) ?? len
+            out.push(Gathered { from: from ?? std.sys.SocketAddr.unspecified(0), len: if from is .Some(_) { len } else { 0 }, size })
+        }
+        return out
+    }
+    out
+}
+
+/// The size of the datagrams that Linux has joined. It says nothing about one that came alone.
+priv fn joined_size(control: u64, len: u64) -> Option<u64> needs { SockSys } {
+    if len < 20 { return .None }
+    let c = SockWords { words: [0; 3] }
+    SockSys.copy_words(mut c, control, 20)
+    let kind: u64 = std.os.IPPROTO_UDP.to_u64() | (std.os.UDP_GRO.to_u64() << 32)
+    let size: u64 = c.words[2] & 0xffff_ffff
+    if c.words[1] == kind && size > 0 { .Some(size) } else { .None }
+}
+
+priv const IPPROTO_IPV6: i32 = 41
+/// The same as `std.sys.ListenOptions` has.
+priv const BACKLOG: i32 = 128
+
+/// Goes through the system's list, copying out what it points to. Nothing here comes from the network.
+priv fn read_addresses(head: u64) -> Vec<HostAddr> needs { SockSys } {
+    let out: Vec<HostAddr> = []
+    let at: u64 = head
+    for _ in 0..MAX_LISTED {
+        if at == 0 { break }
+        let e = IfAddr { next: 0, name: 0, flags: 0, addr: 0, mask: 0 }
+        SockSys.copy_entry(mut e, at, std.mem.size_of<IfAddr>())
+        if e.flags & IFF_UP != 0 && socket_name(copy_name(e.addr)) is .Some(own) {
+            let index: u32 = if e.name == 0 { 0 } else { SockSys.if_nametoindex(e.name) }
+            out.push(HostAddr { ip: own.ip(), prefix: mask_bits(copy_name(e.mask), own.is_v4()), interface: index })
+        }
+        at = e.next
+    }
+    out
+}
+
+/// Copies a `struct sockaddr`, or none of it if it is neither IPv4 nor IPv6 and has no length of its own.
+priv fn copy_name(from: u64) -> SockName needs { SockSys } {
+    let out = SockName { words: [0; 32] }
+    if from == 0 { return out }
+    SockSys.copy_name(mut out, from, 4)
+    let first: u32 = out.words[0]
+    // On macOS the first byte is the length, and masks may be shorter than addresses.
+    let family: i32 = (first & 0xffff).to_i32()
+    let size: u64 = if std.os.target() is .MacOs { (first & 0xff).to_u64() } else if family == std.os.AF_INET { 16 } else if family == std.os.AF_INET6 { 28 } else { 0 }
+    SockSys.copy_name(mut out, from, std.num.min(size, 28))
+    out
+}
+
+/// The length of the prefix that a netmask stands for
+priv fn mask_bits(mask: SockName, four: bool) -> u8 {
+    let raw: [u8; 28] = bytes_of(mask)
+    let bits: u8 = 0
+    for i in if four { 4..8 } else { 8..24 } { bits += raw[i].popcount() }
+    bits
+}
+
+/// For simulated sockets, whose peers have no name.
+pub layer SockCalls.Unknown: SockCalls {
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+}
+
+/// Reads a `struct sockaddr`. The family is one byte at offset 1 on macOS and two at offset 0 on
+/// Linux; port and address are in network order at the same offsets on both.
+priv fn socket_name(name: SockName) -> Option<std.sys.SocketAddr> {
+    let raw: [u8; 28] = bytes_of(name)
+    let family: i32 = if std.os.target() is .MacOs { raw[1].to_i32() } else { raw[0].to_i32() + (raw[1].to_i32() << 8) }
+    let port: u16 = (raw[2].to_u16() << 8) | raw[3].to_u16()
+    if family == std.os.AF_INET {
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([raw[4], raw[5], raw[6], raw[7]]), port))
+    }
+    if family != std.os.AF_INET6 { return .None }
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16 { ip[i] = raw[8 + i] }
+    .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), port))
+}
+
+priv fn bytes_of(name: SockName) -> [u8; 28] {
+    let raw: [u8; 28] = [0; 28]
+    for i in 0..28 { raw[i] = (name.words[i / 4] >> (8 * (i % 4).to_u32())).to_u8() }
+    raw
+}
+
+/// What one socket call did.
+@derive(Copy, Eq)
+priv enum Flow { Moved(u64), Blocked, Ended, Failed }
+
+priv fn flow_of(r: Result<u64, std.sys.IoError>) -> Flow {
+    match r {
+        .Ok(n) => .Moved(n)
+        .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Failed }
+    }
+}
+
+priv fn sock_recv(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Flow needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let flow: Flow = flow_of(try std.sys.Net.recv_upto(fd, mut into, max))
+    if flow == Flow.Moved(0) { .Ended } else { flow }
+}
+
+priv fn sock_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> Flow needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    flow_of(try std.sys.Net.send_from(fd, tx, from))
+}
+
+@derive(Copy)
+priv enum Accepted {
+    Got(i32)
+    /// Nobody is waiting, or whoever was has left.
+    Nothing
+    /// The system can't give us the connection, for lack of descriptors as a rule.
+    Failed
+}
+
+/// The next waiting connection, non-blocking.
+priv fn sock_accept(raw: i32) -> Accepted needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Got(std.os.into_raw(move std.sys.Net.accept_nonblocking(fd)?)) } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock => .Nothing
+            .Other { code } => if code == std.os.ECONNABORTED { .Nothing } else { .Failed }
+            _ => .Failed
+        }
+    }
+}
+
+/// Whether the connection attempt on a now writable socket succeeded.
+priv fn sock_connected(raw: i32) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Net.connect_finish(fd)).is_ok()
+}
+
+priv fn sock_port(raw: i32) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+/// A non-blocking UDP socket. One for IPv6 leaves IPv4 to another.
+priv fn sock_udp(at: std.sys.SocketAddr) -> i32 needs { std.sys.Net, SockCalls } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.socket(if at.is_v4() { .V4 } else { .V6 }, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if at.is_v6() {
+        let raw: i32 = std.os.into_raw(move fd)
+        // A system that won't do it takes both, as it always has.
+        let _ = SockCalls.only_v6(raw)
+        fd = std.os.from_raw(raw)
+    }
+    std.sys.Net.bind(fd, at)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.os.into_raw(move fd)
+}
+
+/// A non-blocking UDP socket for mDNS on one interface. Others on this machine have the same port.
+priv fn sock_group(at: std.sys.SocketAddr, own: std.sys.IpAddr, interface: u32) -> i32 needs { std.sys.Net, SockCalls } fails { std.sys.IoError } {
+    let six: bool = at.is_v6()
+    let raw: i32 = std.os.into_raw(move std.sys.Net.socket(if six { .V6 } else { .V4 }, .Datagram)?)
+    errdefer sock_close(raw)
+    if six { let _ = SockCalls.only_v6(raw) }
+    if !SockCalls.share(raw) { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.bind(fd, at)?
+    let group: std.sys.IpAddr = if six { .V6(std.sys.Ipv6Addr.from_octets(MDNS_GROUP6)) } else { .V4(std.sys.Ipv4Addr.from_octets(MDNS_GROUP)) }
+    if !SockCalls.join(raw, group, own, interface) { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    raw
+}
+
+/// The next datagram, or `.None` if there is none now. What an earlier datagram of ours met on its
+/// way can come back as an error here, and then the next call goes on.
+priv fn sock_recv_from(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Option<std.sys.DatagramInfo> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    for _ in 0..8 {
+        match (try std.sys.Net.recv_from(fd, mut into, max)) {
+            .Ok(info) => return .Some(info)
+            .Err(e) => if e.kind is .WouldBlock { return .None }
+        }
+    }
+    .None
+}
+
+priv fn sock_send_to(raw: i32, to: std.sys.SocketAddr, data: [u8]) -> Flow needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    flow_of(try std.sys.Net.send_to(fd, to, data))
+}
+
+/// Whether the system knows a way to `to`: connecting a UDP socket looks for one and sends nothing. True if it
+/// can't be asked.
+priv fn sock_has_route(to: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.socket(if to.is_v4() { .V4 } else { .V6 }, .Datagram) else { return true }
+    let asked: Result<(), std.sys.IoError> = try std.sys.Net.connect_fd(fd, to)
+    std.sys.Net.close_quiet(move fd)
+    let .Err(e) = asked else { return true }
+    match e.kind {
+        // What Linux says to a link-local address without an interface
+        .Invalid => false
+        .Other { code } => code != std.os.ENETUNREACH && code != std.os.EHOSTUNREACH && code != std.os.EADDRNOTAVAIL
+        _ => true
+    }
+}
+
+priv fn sock_close(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+
+/// Accepting must never wait, even if the connection that woke us has gone, so the listener is
+/// non-blocking too.
+priv fn sock_listen(at: std.sys.SocketAddr, shared: bool) -> i32 needs { std.sys.Net, SockCalls } fails { std.sys.IoError } {
+    if at.is_v6() && sock_listen6(at, shared)? is .Some(raw) { return raw }
+    let fd: std.os.Fd = if shared { sock_listen_shared(at)? } else { std.sys.Net.listen(at, std.sys.ListenOptions {})? }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.os.into_raw(move fd)
+}
+
+/// An IPv6 listener that leaves IPv4 to another, so that both can have the same port. `std.sys.Net.listen`
+/// can't do that. `.None` if the system can't either.
+priv fn sock_listen6(at: std.sys.SocketAddr, shared: bool) -> Option<i32> needs { std.sys.Net, SockCalls } fails { std.sys.IoError } {
+    let raw: i32 = std.os.into_raw(move std.sys.Net.socket(.V6, .Stream)?)
+    errdefer sock_close(raw)
+    if !SockCalls.only_v6(raw) || !SockCalls.reuse(raw) || shared && !SockCalls.share(raw) {
+        sock_close(raw)
+        return .None
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.bind(fd, at)?
+    if !SockCalls.listen(raw) { fail std.sys.io_of(std.os.EADDRINUSE, at.text()) }
+    .Some(raw)
+}
+
+/// Not every system can share a port. The listener matters more.
+priv fn sock_listen_shared(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(at, std.sys.ListenOptions { reuse_port: true }) catch { _ => std.sys.Net.listen(at, std.sys.ListenOptions {})? }
+}
+
+/// Starts to connect from `own`, a port that a listener of ours has. True if that is done already.
+/// It fails when there is a connection with the same two ends.
+priv fn sock_dial_from(own: std.sys.SocketAddr, to: std.sys.SocketAddr) -> (i32, bool) needs { std.sys.Net, SockCalls } fails { std.sys.IoError } {
+    let family: std.sys.IpFamily = if to.is_v4() { .V4 } else { .V6 }
+    let raw: i32 = std.os.into_raw(move std.sys.Net.socket(family, .Stream)?)
+    errdefer sock_close(raw)
+    if !SockCalls.share(raw) { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.bind(fd, own)?
+    let done: Result<(), std.sys.IoError> = try std.sys.Net.connect_fd(fd, to)
+    if done is .Err(e) {
+        let waiting: bool = e.kind is .WouldBlock || e.kind is .Other { code } && code == std.os.EINPROGRESS
+        if waiting { return (raw, false) }
+        fail e
+    }
+    (raw, true)
+}

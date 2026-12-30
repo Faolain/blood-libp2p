@@ -1,0 +1,137 @@
+/// The two text formats that Prometheus reads: its own, version 0.0.4, and OpenMetrics 1.0.0.
+namespace p2p.metrics
+
+@derive(Copy, Eq, Show)
+pub enum Format { Prometheus, OpenMetrics }
+
+pub fn Format.content_type(f: Format) -> str {
+    match f {
+        .Prometheus => "text/plain; version=0.0.4; charset=utf-8"
+        .OpenMetrics => "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    }
+}
+
+/// The format for a request with this `Accept` header, or none. OpenMetrics only for those that rate it higher than plain text.
+pub fn Format.for_accept(accept: str) -> Format {
+    let (open, plain): (u64, u64) = (0, 0)
+    for part in accept.split(",") {
+        let fields: Vec<str> = [std.text.ascii_lower_str(x.trim()) for x in part.split(";")]
+        let q: u64 = 1000
+        let known: bool = true
+        for f in fields {
+            if f.starts_with("q=") { q = thousandths(f[2..]) }
+            if f.starts_with("version=") && fields[0] == "application/openmetrics-text" { known = f == "version=1.0.0" }
+        }
+        if fields[0] == "application/openmetrics-text" && known { open = std.num.max(open, q) }
+        if fields[0] == "text/plain" || fields[0] == "text/*" || fields[0] == "*/*" { plain = std.num.max(plain, q) }
+    }
+    if open > plain { .OpenMetrics } else { .Prometheus }
+}
+
+/// `0.75` as 750. What isn't written like that counts as 0.
+priv fn thousandths(text: str) -> u64 {
+    let x: f64 = std.num.parse_f64(text) catch { std.Malformed { .. } => return 0 }
+    if x >= 0.0 && x <= 1.0 { (x * 1000.0).to_u64() } else { 0 }
+}
+
+/// Writes the families. Whatever would keep Prometheus from reading the rest is left out: a family whose name it doesn't
+/// take or has had already, labels like that, and samples of another kind or with the same labels as an earlier one.
+pub fn encode(families: [Family], format: Format, mut out: std.bytes.Bytes) {
+    let had: Set<str> = Set.new()
+    for f in families {
+        if !is_metric_name(f.name, f.kind) { continue }
+        let base: str = if format == .OpenMetrics && f.kind == .Counter { f.name[..f.name.len() - 6].clone() } else { f.name.clone() }
+        // A histogram `a` also writes `a_count`, which no gauge may be called.
+        let names: Vec<str> = if f.kind == .Histogram { [base.clone(), "${base}_bucket", "${base}_count", "${base}_sum"] } else { [base.clone()] }
+        if names.any({ x => had.contains(x) }) { continue }
+        for x in names { let _ = had.insert(x.clone()) }
+        head(base, f, format, mut out)
+        let rows: Set<str> = Set.new()
+        for s in f.samples {
+            let labels: str = labels_text(s.labels)
+            if rows.contains(labels) || !fits(f.kind, s.value) { continue }
+            sample(f.name, labels, s.value, mut out)
+            let _ = rows.insert(labels)
+        }
+    }
+    if format == .OpenMetrics { out.push_str("# EOF\n") }
+}
+
+priv fn fits(kind: Kind, value: Value) -> bool {
+    match value {
+        .Count(_) => kind != .Histogram
+        .Number(x) => kind == .Gauge || kind == .Counter && x >= 0.0
+        .Spread(_) => kind == .Histogram
+    }
+}
+
+priv fn head(base: str, f: Family, format: Format, mut out: std.bytes.Bytes) {
+    let kind: str = match f.kind { .Counter => "counter", .Gauge => "gauge", .Histogram => "histogram" }
+    out.push_str("# HELP $base ")
+    escape(f.help, format == .OpenMetrics, mut out)
+    out.push_str("\n# TYPE $base $kind\n")
+    if format != .OpenMetrics { return }
+    for unit in ["seconds", "bytes"] {
+        if base.ends_with("_$unit") { out.push_str("# UNIT $base $unit\n") }
+    }
+}
+
+/// `a="1",b="2"`
+priv fn labels_text(labels: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    let had: Vec<str> = []
+    for (name, value) in labels {
+        if !is_label_name(name) || had.contains(name) { continue }
+        had.push(name.clone())
+        if !out.is_empty() { out.push_byte(',') }
+        out.push_str(name)
+        out.push_str("=\"")
+        escape(value, true, mut out)
+        out.push_byte('"')
+    }
+    out.to_str() ?? ""
+}
+
+/// A label's value must not end its line or its quotes, or whoever chose it could write samples of its own.
+priv fn escape(text: str, quotes: bool, mut out: std.bytes.Bytes) {
+    for b in std.bytes.of_str(text) {
+        match b {
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '"' if quotes => out.push_str("\\\"")
+            _ => out.push_byte(b)
+        }
+    }
+}
+
+priv fn sample(name: str, labels: str, value: Value, mut out: std.bytes.Bytes) {
+    match value {
+        .Count(n) => line(name, labels, std.text.show(n), mut out)
+        .Number(x) => line(name, labels, number(x), mut out)
+        .Spread(h) => {
+            let more: str = if labels.is_empty() { "" } else { "$labels," }
+            for (bound, n) in h.cumulative() { line("${name}_bucket", "${more}le=\"${number(bound)}\"", std.text.show(n), mut out) }
+            line("${name}_bucket", "${more}le=\"+Inf\"", std.text.show(h.total()), mut out)
+            line("${name}_sum", labels, number(h.sum()), mut out)
+            line("${name}_count", labels, std.text.show(h.total()), mut out)
+        }
+    }
+}
+
+priv fn line(name: str, labels: str, value: str, mut out: std.bytes.Bytes) {
+    out.push_str(name)
+    if !labels.is_empty() {
+        out.push_byte('{')
+        out.push_str(labels)
+        out.push_byte('}')
+    }
+    out.push_byte(' ')
+    out.push_str(value)
+    out.push_byte('\n')
+}
+
+priv fn number(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x - x != 0.0 { return if x > 0.0 { "+Inf" } else { "-Inf" } }
+    std.text.show(x)
+}

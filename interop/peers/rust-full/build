@@ -1,0 +1,21 @@
+#!/bin/sh
+# Build the rust peer with a full TLS handshake for every connection. rust-libp2p resumes the TLS session when it dials a peer
+# again, over TCP and QUIC, and has no setting against it; go and Blood don't resume. For `interop/bench` only: --impls rust,rust-full
+set -eu
+cd "$(dirname "$0")"
+[ "$(uname -s)" = Linux ] || { echo "the reference stacks run only in the VM" >&2; exit 2; }
+tls=$(cd ../rust && cargo metadata --locked --format-version 1 | python3 -Ic 'import json, os, sys
+print(*[os.path.dirname(p["manifest_path"]) for p in json.load(sys.stdin)["packages"] if p["name"] == "libp2p-tls"])')
+mkdir -p target; new=$(mktemp -d "$PWD/target/src.XXXXXX")
+cp -R "$tls" "$new/tls"
+cp -R ../rust/src ../rust/Cargo.toml ../rust/Cargo.lock "$new"
+python3 -I - "$new/tls/src/lib.rs" <<'P'
+import sys
+old, path = "    crypto.key_log = Arc::new(rustls::KeyLogFile::new());\n\n    Ok(crypto)\n}\n\n/// Create a TLS server", sys.argv[1]
+text = open(path).read()
+assert text.count(old) == 1, "libp2p-tls has changed"
+open(path, "w").write(text.replace(old, "    crypto.resumption = rustls::client::Resumption::disabled();\n" + old))
+P
+printf '\n[patch.crates-io]\nlibp2p-tls = { path = "tls" }\n' >> "$new/Cargo.toml"
+CARGO_TARGET_DIR="$PWD/target" cargo build --release --manifest-path "$new/Cargo.toml" --bin peer
+diff ../rust/Cargo.lock "$new/Cargo.lock" || true

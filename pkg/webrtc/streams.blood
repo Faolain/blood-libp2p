@@ -1,0 +1,446 @@
+/// The life of a libp2p stream on a data channel (specs/webrtc/README.md, "Closing an RTCDataChannel").
+///
+/// A data channel has no half-close, so flags in the framing say what is meant: FIN, answered by FIN_ACK,
+/// ends one direction. The channel itself is closed when both have ended.
+namespace p2p.webrtc
+
+/// How long a FIN_ACK waits for our own FIN to go first. rust-libp2p 0.57 doesn't know the flag, and
+/// fails a stream that gets it while it is still reading. js-libp2p on the other hand waits for it in
+/// `closeWrite`, so the delay is short.
+priv const ACK_DELAY: u64 = 1_000_000_000
+/// How long to wait for the peer's FIN_ACK, as go-libp2p and js-libp2p do.
+priv const LINGER: u64 = 10_000_000_000
+/// With more streams waiting for it, those whose data SCTP has seen delivered wait no longer.
+priv const LINGER_MOST: u64 = 64
+
+priv struct Stream {
+    id: u64
+    inbound: bool
+    /// The application knows it. Not so the handshake's channel.
+    known: bool
+    /// Bytes of frames that aren't whole.
+    rx: std.bytes.Bytes
+    /// Contents of frames, for the application, and how many bytes they are. In pieces, because taking from the
+    /// front of a long one would move all the rest.
+    body: std.VecDeque<std.bytes.Bytes>
+    ready: u64
+    /// The lengths of messages still in `rx` and `body`, and their sum: SCTP's window stays closed by
+    /// as much.
+    owed: std.VecDeque<u64>
+    owed_sum: u64
+    /// The peer's FIN came, and the application was told.
+    fin_in: bool
+    end_told: bool
+    /// Contents that came in all, and how much the peer may send, if it knows credit.
+    came: u64
+    granted: u64
+    /// The same of our contents
+    sent: u64
+    allowed: u64
+    /// Our FIN went, and was confirmed.
+    fin_out: bool
+    acked: bool
+    /// The peer reads no more.
+    stopped: bool
+    /// Either side gave it up. The application has forgotten it.
+    gone: bool
+    /// The peer closed the channel; what came before may be unread.
+    cut: bool
+    /// We closed the channel.
+    shut: bool
+    ack_at: u64
+    linger_at: u64
+    /// When the application last read, or had nothing to read.
+    touched: u64
+}
+
+priv fn stream_add(mut s: Session, id: u64, inbound: bool, known: bool) {
+    s.places.insert(id, s.streams.len())
+    s.streams.push(Stream {
+        id, inbound, known, rx: std.bytes.Bytes.new(), body: std.VecDeque.new(), ready: 0, owed: std.VecDeque.new(), owed_sum: 0
+        fin_in: false, end_told: false, came: 0, granted: s.credit, sent: 0, allowed: if known { s.allowance ?? NEVER } else { NEVER }, fin_out: false, acked: false, stopped: false, gone: false, cut: false, shut: false
+        ack_at: NEVER, linger_at: NEVER, touched: s.seen
+    })
+    if inbound { s.inbound += 1 }
+}
+
+priv fn tell(mut s: Session, event: StreamEvent) { s.events.push_back(.Stream(event)) }
+
+priv fn send_flag(mut s: Session, i: u64, flag: u64, now: u64) {
+    if s.streams[i].shut { return }
+    let id = s.streams[i].id
+    // It fails only when the association is over, which ends the stream anyway.
+    if (try s.sctp.send(id, flag_frame(flag), now)) is .Err(_) { s.streams[i].stopped = true }
+}
+
+/// Sends all of `data`, whatever is buffered already.
+priv fn send_all(mut s: Session, i: u64, data: [u8], now: u64) {
+    let id = s.streams[i].id
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + PAYLOAD_MAX, data.len())
+        if (try s.sctp.send(id, data_frame(data[at..end]), now)) is .Err(_) { return }
+        at = end
+    }
+}
+
+// ---- in ----
+
+/// How large the pieces of `body` get
+priv const PIECE: u64 = 16_384
+
+/// Takes in all that waits in the channel. Flags count at once, even behind data that nobody has read: the
+/// application should learn of a reset. The contents still hold the window. The stream may be gone after it.
+priv fn pump(mut s: Session, i: u64, now: u64) {
+    let id = s.streams[i].id
+    let quiet = s.streams[i].ready == 0
+    while !s.streams[i].gone && s.sctp.recv(id) is .Some(m) {
+        s.streams[i].owed.push_back(m.len())
+        s.streams[i].owed_sum += m.len()
+        s.streams[i].rx.push_bytes(m)
+        if !take_frames(mut s, i, now) || is_over_credit(s, i) { return give_up(mut s, i, now) }
+    }
+    release_read(mut s, i, now)
+    if quiet && s.streams[i].ready > 0 && s.streams[i].known && !s.streams[i].gone { tell(mut s, .Readable(id)) }
+    after_reading(mut s, i, now)
+}
+
+/// Whether the peer has sent more on this stream than we let it.
+priv fn is_over_credit(s: Session, i: u64) -> bool { s.allowance is .Some(_) && s.streams[i].known && s.streams[i].came > s.streams[i].granted }
+
+/// Handles the whole frames in `rx`. False for one that makes no sense.
+priv fn take_frames(mut s: Session, i: u64, now: u64) -> bool {
+    let at: u64 = 0
+    loop {
+        let .Ok(found) = (try p2p.multi.peek_frame(s.streams[i].rx, at, FRAME_MAX)) else { return false }
+        let .Some(f) = found else { break }
+        at = f.to
+        // Contents and flags are all optional.
+        if f.from == f.to { continue }
+        let bytes = s.streams[i].rx.view_range(f.from, f.to).to_vec()
+        let .Ok(frame) = (try frame_read(bytes)) else { return false }
+        if frame.credit is .Some(n) { s.streams[i].allowed = std.num.max(s.streams[i].allowed, n) }
+        take_frame_in(mut s, i, frame, bytes, now)
+        if s.streams[i].gone { return true }
+    }
+    s.streams[i].rx.consume(at)
+    true
+}
+
+/// What follows once the application has read everything: the end of the stream, if it has come.
+priv fn after_reading(mut s: Session, i: u64, now: u64) {
+    let id = s.streams[i].id
+    if s.streams[i].ready == 0 {
+        if s.streams[i].fin_in && !s.streams[i].end_told && s.streams[i].known && !s.streams[i].gone {
+            s.streams[i].end_told = true
+            tell(mut s, .RemoteClosed(id))
+        }
+        channel_drained(mut s, i, now)
+    }
+    tidy(mut s, i, now)
+}
+
+/// Keeps contents for the application.
+priv fn keep(mut x: Stream, b: [u8]) {
+    x.ready += b.len()
+    if x.body.pop_back() is .Some(last) {
+        let room = last.len() + b.len() <= PIECE
+        if room { last.push_bytes(b) }
+        x.body.push_back(move last)
+        if room { return }
+    }
+    x.body.push_back(std.bytes.Bytes.from_vec(b.to_vec()))
+}
+
+/// Moves up to `max` bytes of the contents to `into`. Answers how many.
+priv fn take_out(mut x: Stream, mut into: std.bytes.Bytes, max: u64) -> u64 {
+    let n = std.num.min(max, x.ready)
+    let left = n
+    while left > 0 {
+        let .Some(piece) = x.body.pop_front() else { break }
+        let k = std.num.min(left, piece.len())
+        into.push_bytes(piece.view_range(0, k))
+        left -= k
+        if k < piece.len() {
+            piece.consume(k)
+            x.body.push_front(move piece)
+        }
+    }
+    x.ready -= n
+    n
+}
+
+priv fn drop_unread(mut x: Stream) {
+    x.body.clear()
+    x.ready = 0
+    x.rx.clear()
+}
+
+priv fn take_frame_in(mut s: Session, i: u64, frame: Frame, bytes: [u8], now: u64) {
+    // Nothing may follow a FIN.
+    if frame.to > frame.from && !s.streams[i].fin_in && !s.streams[i].gone {
+        s.streams[i].came += frame.to - frame.from
+        keep(mut s.streams[i], bytes[frame.from..frame.to])
+    }
+    let .Some(flag) = frame.flag else { return }
+    let id = s.streams[i].id
+    if flag == FLAG_FIN && !s.streams[i].fin_in {
+        s.streams[i].fin_in = true
+        let at_once = s.streams[i].fin_out || !s.streams[i].known
+        if at_once { send_flag(mut s, i, FLAG_FIN_ACK, now) } else { s.streams[i].ack_at = now + ACK_DELAY }
+    } else if flag == FLAG_FIN_ACK && s.streams[i].fin_out {
+        s.streams[i].acked = true
+    } else if flag == FLAG_STOP_SENDING && !s.streams[i].stopped {
+        stop(mut s, i)
+        // What the application still had to say has no reader, so our direction ends here. Our FIN has to
+        // go all the same: js-libp2p keeps its stream until it comes, and the application may take
+        // Stopped for the end and never close.
+        if s.streams[i].known && !s.streams[i].fin_out { send_fin(mut s, i, now) }
+    } else if flag == FLAG_RESET {
+        forget(mut s, i)
+        if s.streams[i].known { tell(mut s, .Reset(id)) }
+    }
+}
+
+/// The peer reads no more.
+priv fn stop(mut s: Session, i: u64) {
+    s.streams[i].stopped = true
+    let id = s.streams[i].id
+    if s.streams[i].known && !s.streams[i].fin_out { tell(mut s, .Stopped(id)) }
+}
+
+/// Nothing waits in the channel. If the peer closed it, that is all there will be.
+priv fn channel_drained(mut s: Session, i: u64, now: u64) {
+    if !s.streams[i].cut || s.streams[i].shut { return }
+    let id = s.streams[i].id
+    shut_channel(mut s, i, now)
+    if s.streams[i].fin_in {
+        if !s.streams[i].stopped { stop(mut s, i) }
+    } else if !s.streams[i].gone {
+        // It closed without a FIN, so something may be missing.
+        forget(mut s, i)
+        if s.streams[i].known { tell(mut s, .Reset(id)) }
+    }
+}
+
+/// The peer sent nonsense: ends the stream both ways.
+priv fn give_up(mut s: Session, i: u64, now: u64) {
+    let id = s.streams[i].id
+    let known = s.streams[i].known && !s.streams[i].gone
+    abandon(mut s, i, now)
+    if known { tell(mut s, .Reset(id)) }
+}
+
+/// Lets the peer send as much again as is no longer here. What is here came with the last messages.
+priv fn release_read(mut s: Session, i: u64, now: u64) {
+    let here = s.streams[i].ready + s.streams[i].rx.len()
+    while s.streams[i].owed.pop_front() is .Some(len) {
+        if s.streams[i].owed_sum - len < here {
+            s.streams[i].owed.push_front(len)
+            return
+        }
+        s.streams[i].owed_sum -= len
+        s.sctp.release(len, now)
+    }
+}
+
+/// Lets the peer send more on this stream as the application reads it. A stream that has been read well gets more at once.
+priv fn give_credit(mut s: Session, i: u64, now: u64) {
+    if s.allowance is .None || s.streams[i].fin_in || s.streams[i].gone || s.streams[i].shut { return }
+    let read = s.streams[i].came - s.streams[i].ready
+    let most = std.num.min(std.num.max(read, s.credit), s.credit_most)
+    if read + most < s.streams[i].granted + most / 2 { return }
+    s.streams[i].granted = read + most
+    let id = s.streams[i].id
+    // Without an association there is nobody to tell.
+    if (try s.sctp.send(id, credit_frame(read + most), now)) is .Err(_) { return }
+}
+
+// ---- the end ----
+
+/// The application's part is over: nothing buffered matters any more.
+priv fn forget(mut s: Session, i: u64) {
+    let id = s.streams[i].id
+    s.streams[i].gone = true
+    drop_unread(mut s.streams[i])
+    if !s.streams[i].shut { s.sctp.discard(id) }
+}
+
+/// Gives a stream up from our side.
+priv fn abandon(mut s: Session, i: u64, now: u64) {
+    forget(mut s, i)
+    send_flag(mut s, i, FLAG_RESET, now)
+    send_flag(mut s, i, FLAG_STOP_SENDING, now)
+    tidy(mut s, i, now)
+}
+
+/// Ends our direction.
+priv fn finish_writing(mut s: Session, i: u64, now: u64) {
+    send_fin(mut s, i, now)
+    tidy(mut s, i, now)
+}
+
+priv fn send_fin(mut s: Session, i: u64, now: u64) {
+    send_flag(mut s, i, FLAG_FIN, now)
+    s.streams[i].fin_out = true
+    if s.streams[i].fin_in && s.streams[i].ack_at != NEVER {
+        send_flag(mut s, i, FLAG_FIN_ACK, now)
+        s.streams[i].ack_at = NEVER
+    }
+}
+
+priv fn shut_channel(mut s: Session, i: u64, now: u64) {
+    if s.streams[i].shut { return }
+    let id = s.streams[i].id
+    s.streams[i].shut = true
+    s.streams[i].linger_at = NEVER
+    s.streams[i].ack_at = NEVER
+    s.sctp.close(id, now)
+}
+
+/// Closes the channel if it has served its purpose, and drops the stream if the application has too.
+priv fn tidy(mut s: Session, i: u64, now: u64) {
+    let id = s.streams[i].id
+    let ended = s.streams[i].fin_out && (s.streams[i].fin_in || !s.streams[i].known)
+    if s.streams[i].gone || (ended && s.streams[i].acked && s.streams[i].fin_in) {
+        shut_channel(mut s, i, now)
+    } else if ended && !s.streams[i].shut && s.streams[i].linger_at == NEVER {
+        s.streams[i].linger_at = now + LINGER
+        s.lingering.push_back(id)
+    }
+    let over = s.streams[i].gone || !s.streams[i].known || (s.streams[i].end_told && s.streams[i].fin_out)
+    if over && s.streams[i].shut { stream_remove(mut s, i, now) }
+}
+
+priv fn stream_remove(mut s: Session, i: u64, now: u64) {
+    drop_unread(mut s.streams[i])
+    release_read(mut s, i, now)
+    let _ = s.places.remove(s.streams[i].id)
+    if s.streams[i].inbound { s.inbound -= 1 }
+    let last = s.streams.len() - 1
+    if i != last {
+        let moved = s.streams[last].id
+        s.places.insert(moved, i)
+    }
+    if (try s.streams.swap_remove(i)) is .Err(_) { return }
+}
+
+/// What a stream's data that the application hasn't read counts against the window, about.
+priv fn unread(x: Stream) -> u64 { if x.gone { 0 } else { x.owed_sum } }
+
+/// Resets streams nobody reads, the fullest first, while they hold half of the window.
+priv fn free_window(mut s: Session, now: u64) {
+    loop {
+        let held: u64 = 0
+        let most: u64 = 0
+        let worst: Option<u64> = .None
+        for i in 0..s.streams.len() {
+            let n = unread(s.streams[i])
+            if n == 0 { s.streams[i].touched = now }
+            if !s.streams[i].known || now < s.streams[i].touched + s.stall { continue }
+            held += n
+            if n > most {
+                most = n
+                worst = .Some(i)
+            }
+        }
+        let .Some(i) = worst else { return }
+        if held < s.window / 2 { return }
+        give_up(mut s, i, now)
+    }
+}
+
+/// Sends FIN_ACKs that have waited long enough, and stops waiting for those of the peer.
+priv fn timers(mut s: Session, now: u64) {
+    s.seen = now
+    if s.proven { free_window(mut s, now) }
+    let due: Vec<u64> = []
+    for x in s.streams { if x.ack_at <= now { due.push(x.id) } }
+    for id in due {
+        let .Some(i) = s.places.lookup(id) else { continue }
+        s.streams[i].ack_at = NEVER
+        send_flag(mut s, i, FLAG_FIN_ACK, now)
+    }
+    if s.lingering.is_empty() { return }
+    let excess = std.u64.saturating_sub(s.lingering.len(), LINGER_MOST)
+    let rest = std.VecDeque.new<u64>()
+    while s.lingering.pop_front() is .Some(id) {
+        let .Some(i) = s.places.lookup(id) else { continue }
+        if s.streams[i].shut { continue }
+        if s.streams[i].linger_at <= now || (excess > 0 && s.sctp.buffered(id) == 0) {
+            excess = std.u64.saturating_sub(excess, 1)
+            shut_channel(mut s, i, now)
+            tidy(mut s, i, now)
+        } else {
+            rest.push_back(id)
+        }
+    }
+    s.lingering = rest
+}
+
+/// Tells streams with a short write that there is room again.
+priv fn unblock(mut s: Session) {
+    if s.blocked.is_empty() || s.sctp.held() > s.connection_buffer / 2 { return }
+    let rest: Vec<u64> = []
+    for id in std.mem.take(mut s.blocked) {
+        let .Some(i) = s.places.lookup(id) else { continue }
+        if s.streams[i].gone || s.streams[i].stopped || s.streams[i].fin_out { continue }
+        let none = s.streams[i].sent >= s.streams[i].allowed
+        if none || s.sctp.buffered(id) > s.stream_buffer / 2 { rest.push(id) } else { tell(mut s, .Writable(id)) }
+    }
+    s.blocked = rest
+}
+
+// ---- for the application ----
+
+priv fn place_of(s: Session, id: u64) -> u64 fails { Error } {
+    let i = s.places.lookup(id) ?? fail Error.NoStream
+    if !s.streams[i].known || s.streams[i].gone { fail .NoStream }
+    i
+}
+
+priv fn stream_open(mut s: Session, now: u64) -> u64 fails { Error } {
+    let id = s.sctp.open(now) catch {
+        p2p.sctp.Error.TooManyChannels => fail Error.TooManyStreams
+        _ => fail Error.NoConnection
+    }
+    stream_add(mut s, id, false, true)
+    id
+}
+
+priv fn stream_write(mut s: Session, id: u64, data: [u8], now: u64) -> u64 fails { Error } {
+    let i = place_of(s, id)?
+    if s.streams[i].fin_out || s.streams[i].stopped || s.streams[i].shut { fail .WriteClosed }
+    let room = std.num.min(
+        std.u64.saturating_sub(s.stream_buffer, s.sctp.buffered(id)), std.u64.saturating_sub(s.connection_buffer, s.sctp.held()),
+    )
+    let n = std.num.min(std.num.min(room, std.u64.saturating_sub(s.streams[i].allowed, s.streams[i].sent)), data.len())
+    s.streams[i].sent += n
+    send_all(mut s, i, data[..n], now)
+    if n < data.len() && !s.blocked.contains(id) { s.blocked.push(id) }
+    n
+}
+
+priv fn stream_close_write(mut s: Session, id: u64, now: u64) fails { Error } {
+    let i = place_of(s, id)?
+    // The FIN went when the peer stopped reading.
+    if s.streams[i].stopped && s.streams[i].fin_out { return }
+    if s.streams[i].fin_out { fail .WriteClosed }
+    finish_writing(mut s, i, now)
+}
+
+priv fn stream_read(mut s: Session, id: u64, mut into: std.bytes.Bytes, max: u64, now: u64) -> u64 fails { Error } {
+    let i = place_of(s, id)?
+    let n = take_out(mut s.streams[i], mut into, max)
+    if n == 0 { return 0 }
+    s.streams[i].touched = now
+    release_read(mut s, i, now)
+    give_credit(mut s, i, now)
+    if s.streams[i].ready > 0 { tell(mut s, .Readable(id)) } else { after_reading(mut s, i, now) }
+    n
+}
+
+priv fn stream_reset(mut s: Session, id: u64, now: u64) fails { Error } {
+    let i = place_of(s, id)?
+    abandon(mut s, i, now)
+}

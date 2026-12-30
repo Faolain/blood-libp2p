@@ -1,0 +1,575 @@
+/// Gets a certificate and keeps it fresh. Once the node is reachable from the internet, it orders one from the authority,
+/// has the broker put the answer to the authority's challenge into the DNS, waits until it can be seen there, and
+/// fetches what the authority has signed. Long before that runs out, it does the same again.
+///
+/// One thing at a time: a request goes out, on a connection of its own, and the next only after its answer.
+namespace p2p.autotls
+
+priv const SECOND: u64 = 1_000_000_000
+/// For a whole request. The broker dials us before it answers.
+priv const CALL_NS: u64 = 60 * SECOND
+/// How long the DNS or the authority may take to get ready, as the spec has it, and the longest time between two looks
+priv const PATIENCE: u64 = 180 * SECOND
+priv const LONGEST_LOOK: u64 = 30 * SECOND
+/// How long to stay away after a failure: twice as long each time. Let's Encrypt allows five failed checks an hour. No
+/// authority or broker can make us wait longer than a day.
+priv const FIRST_PAUSE: u64 = 120 * SECOND
+priv const LONGEST_PAUSE: u64 = 21_600 * SECOND
+priv const LONGEST_RETRY_S: u64 = 86_400
+/// The shortest time between two certificates, however soon they run out
+priv const LEAST_REST: u64 = 30 * SECOND
+/// A wait is cut into pieces this long, since the clock on the wall may jump.
+priv const LONGEST_NAP: u64 = 3600 * SECOND
+/// How many requests in one try may be repeated because the authority didn't like their nonces
+priv const NONCES: u64 = 10
+priv const MAX_ADDRS: u64 = 16
+
+pub struct Config {
+    /// The directory of the ACME authority. By default that is Let's Encrypt. Using it means agreeing to its terms, and all that it
+    /// signs is in public logs for good, with the peer ID.
+    pub ca: str = "https://acme-v02.api.letsencrypt.org/directory"
+    /// The broker, and the domain whose DNS it runs. By default those of the libp2p project
+    pub broker: str = "https://registration.libp2p.direct"
+    pub domain: str = "libp2p.direct"
+    /// A password for a broker that isn't open to all
+    pub token: str = ""
+    /// Where the authority can reach somebody, such as `mailto:me@example.com`. None by default
+    pub contact: str = ""
+    /// What both see as `User-Agent`
+    pub agent: str = "blood-libp2p/0.1.0"
+    /// Tell others of the listener as `/dns4/NAME/tcp/PORT/tls/ws`, and not as `/ip4/IP/tcp/PORT/tls/sni/NAME/ws`. The long
+    /// form can be dialed without asking the DNS, but not everybody knows it.
+    pub short: bool = false
+    /// Go ahead with addresses that aren't on the internet. Only for tests with a broker of one's own
+    pub private: bool = false
+    /// What [[Event.Save]] had, in an earlier run
+    pub saved: Option<Saved> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// One of the URLs isn't `https` or can't be read.
+    BadUrl
+    /// The domain, or a text that goes into a header, has characters that don't belong there, or is too long.
+    BadText
+}
+
+@derive(Copy, Eq, Show)
+pub enum Party { Ca, Broker }
+
+/// Why there is no new certificate
+@derive(Eq, Show)
+pub enum Fault {
+    /// It couldn't be reached, or wasn't done in time.
+    NoAnswer(Party)
+    /// It has no certificate that we trust. See `web_roots` of the node.
+    Untrusted(Party)
+    /// It gave an answer that makes no sense.
+    Broken(Party)
+    /// It said no, with this status of HTTP, or 0 if it said so later. `why` is the name of an ACME error, or empty.
+    Refused { by: Party, status: u16, why: str }
+    /// The broker took the answer to the challenge, but it doesn't show up in the DNS.
+    NotInDns
+    /// The authority gave us one that we can't use: for another name or key, or already out of date.
+    BadCertificate
+}
+
+pub enum Event {
+    /// Connect to `host` over TLS, whose certificate has to be good for that name, send this, and pass what comes back to
+    /// [[Manager.answered]].
+    Fetch { id: u64, host: str, port: u16, request: Vec<u8> }
+    /// Close that connection, if it is still there.
+    Cancel { id: u64 }
+    /// Look up the TXT records of this name, and pass them to [[Manager.resolved]].
+    Ask { id: u64, name: str }
+    /// Keep this for the next run. It holds keys.
+    Save(Saved)
+    /// There is a certificate where there was none, good until then in Unix seconds. [[Manager.certificate]] has it.
+    Obtained { until: u64 }
+    /// There is a new one in place of the old.
+    Renewed { until: u64 }
+    /// That didn't work, and will be tried again after this time. A certificate that we have is good until it runs out.
+    Failed { why: Fault, retry_ns: u64 }
+    /// The certificate has run out.
+    Expired
+}
+
+@derive(Copy, Eq, Show)
+priv enum Step {
+    /// Is the broker there at all? If not, the authority needn't be bothered.
+    Health
+    Directory
+    Account
+    Order
+    /// The challenge
+    Authz
+    /// To the broker: who we are, and then the answer to the challenge
+    Hello
+    Prove
+    /// Until the answer is in the DNS
+    Dns
+    /// Have the authority look, and wait until it has
+    Check
+    Checked
+    Finalize
+    Finalized
+    Download
+}
+
+/// What is asked now. A nonce may have to come before the step's own request.
+priv struct Work { id: u64, nonce: bool, reader: p2p.h1.Reader, until: u64 }
+
+/// What one try has gathered
+priv struct Try {
+    step: Step
+    /// Looks since the step began, and until when to look
+    looks: u64
+    look_until: u64
+    /// Requests that failed for their nonce
+    nonces: u64
+    /// The account was made in this try.
+    fresh: bool
+    directory: Directory
+    nonce: str
+    order: str
+    authorization: str
+    finalize: str
+    challenge: str
+    /// What has to be in the DNS
+    answer: str
+    download: str
+    key: [u8; 32]
+    auth: p2p.httpauth.Client
+    /// `Authorization` and `Cookie` for the second request to the broker
+    proof: str
+    cookies: str
+}
+
+pub struct Manager {
+    priv cfg: Config
+    priv key: p2p.peer.Keypair
+    /// `<peer ID>.<domain>`
+    priv zone: str
+    priv ca: Place
+    priv broker: Place
+    priv rng: p2p.multi.Prng
+    priv now: u64
+    priv unix_s: u64
+    /// Where the broker can reach us
+    priv addrs: Vec<p2p.multi.Multiaddr>
+    priv account: str
+    priv account_key: [u8; 32]
+    /// Each of these three is empty or one: a list can be changed in place.
+    priv certificate: Vec<Certificate>
+    /// When to get a new one, in Unix seconds, and before when not to, whatever the reason
+    priv renew_s: u64
+    priv at: u64
+    priv pause: u64
+    priv running: Vec<Try>
+    priv work: Vec<Work>
+    priv next_id: u64
+    priv events: std.VecDeque<Event>
+}
+
+/// `key` is the node's own, whose peer ID the certificate will name. `seed` has to be fresh random bytes: the keys of the account and the
+/// certificates come from it.
+pub fn Manager.new(move config: Config, key: p2p.peer.Keypair, seed: [u8; 32], now_ns: u64, unix_s: u64) -> Manager fails { Error } {
+    let (.Some(ca), .Some(broker)) = (place_of(config.ca), place_of(config.broker)) else { fail .BadUrl }
+    let agent: str = config.agent.replace(" ", "")
+    for t in [config.token.clone(), config.contact.clone(), agent] { if t.len() > MAX_ECHO || !is_plain(t) { fail .BadText } }
+    let .Some(label) = peer_label(key.peer_id()) else { fail .BadText }
+    let zone: str = "$label.${config.domain}"
+    // The longest name that is looked up has to fit too.
+    if !is_host(config.domain) || zone.len() > 220 { fail .BadText }
+    let saved: Option<Saved> = std.mem.take(mut config.saved)
+    let m = Manager {
+        cfg: config, key: key.clone(), zone, ca, broker, rng: p2p.multi.Prng.new(seed), now: now_ns, unix_s, addrs: [], account: "", account_key: [0; 32], certificate: []
+        renew_s: 0, at: 0, pause: FIRST_PAUSE, running: [], work: [], next_id: 0, events: std.VecDeque.new()
+    }
+    if saved is .Some(s) && s.ca == m.cfg.ca { take_saved(mut m, s) }
+    m
+}
+
+/// Whatever of it is still good
+priv fn take_saved(mut m: Manager, s: Saved) {
+    if own_link(s.account, m.ca) is .Some(url) && (try p2p.peer.Keypair.ecdsa(s.account_key)).is_ok() {
+        m.account = url
+        m.account_key = s.account_key
+    }
+    let .Some(c) = s.certificate else { return }
+    let .Some(good) = read_certificate(c.chain, c.key, "*.${m.zone}", m.unix_s) else { return }
+    adopt(mut m, good)
+}
+
+/// The next thing to do. Drain this after every call.
+pub fn Manager.poll(mut m: Manager) -> Option<Event> { m.events.pop_front() }
+
+/// The certificate, if there is one that hasn't run out
+pub fn Manager.certificate(m: Manager) -> Option<view Certificate> from { m } { m.certificate.get_view(0) }
+
+/// Our listener `a` for secure WebSockets under its name, once there is a certificate. `.None` too if `a` isn't public.
+pub fn Manager.announced(m: Manager, a: p2p.multi.Multiaddr) -> Option<p2p.multi.Multiaddr> {
+    if m.certificate.is_empty() || !(m.cfg.private || is_provable(a)) { return .None }
+    named(a, m.zone, m.cfg.short)
+}
+
+/// Where others have reached this node, by their own word. Without one address over TCP nothing is ordered: nobody could
+/// use the certificate, and the broker wouldn't help.
+pub fn Manager.set_reachable(mut m: Manager, addrs: Vec<p2p.multi.Multiaddr>, now_ns: u64, unix_s: u64) {
+    set_clocks(mut m, now_ns, unix_s)
+    m.addrs = []
+    for a in addrs {
+        let good: bool = (m.cfg.private || is_provable(a)) && !(a.transport() is .Wss)
+        if good && m.addrs.len() < MAX_ADDRS && !m.addrs.contains(a) { m.addrs.push(a.split_peer().0.clone()) }
+    }
+    go_on(mut m)
+}
+
+priv fn is_reachable(m: Manager) -> bool { m.addrs.any({ a => a.transport() is .Tcp | .Ws }) }
+
+/// When `tick` is next needed.
+pub fn Manager.deadline(m: Manager) -> u64 {
+    let at: u64 = if m.certificate.is_empty() { std.u64.MAX } else { at_unix(m, m.certificate[0].until + 1) }
+    if !m.work.is_empty() { return std.num.min(at, m.work[0].until) }
+    if !m.running.is_empty() { return std.num.min(at, m.at) }
+    if !is_reachable(m) { return at }
+    std.num.min(at, std.num.max(m.at, if m.certificate.is_empty() { 0 } else { at_unix(m, m.renew_s) }))
+}
+
+/// A time in Unix seconds on the other clock, or an hour from now if that is sooner
+priv fn at_unix(m: Manager, unix_s: u64) -> u64 { m.now.saturating_add(std.num.min(unix_s.saturating_sub(m.unix_s).saturating_mul(SECOND), LONGEST_NAP)) }
+
+/// Nothing may count from an old time: a manager with nothing to do isn't ticked for as long as that lasts.
+priv fn set_clocks(mut m: Manager, now_ns: u64, unix_s: u64) {
+    m.now = std.num.max(m.now, now_ns)
+    m.unix_s = unix_s
+}
+
+pub fn Manager.tick(mut m: Manager, now_ns: u64, unix_s: u64) {
+    set_clocks(mut m, now_ns, unix_s)
+    if !m.certificate.is_empty() && unix_s > m.certificate[0].until {
+        m.certificate = []
+        m.events.push_back(.Expired)
+    }
+    if !m.work.is_empty() && m.now >= m.work[0].until {
+        if m.running[0].step == .Dns {
+            m.work = []
+            look_again(mut m, 0)
+        } else { failed(mut m, .NoAnswer(party(m)), 0) }
+    }
+    go_on(mut m)
+}
+
+/// Takes what came over connection `id`. `ended` says that nothing more will.
+pub fn Manager.answered(mut m: Manager, id: u64, data: [u8], ended: bool, now_ns: u64, unix_s: u64) {
+    set_clocks(mut m, now_ns, unix_s)
+    if !is_waiting(m, id) { return }
+    let whole: Result<bool, p2p.h1.Error> = try m.work[0].reader.read(data, ended)
+    if whole == .Ok(false) { return }
+    let .Ok(w) = try m.work.remove(0) else { return }
+    if !ended { m.events.push_back(.Cancel { id }) }
+    if whole is .Err(_) { failed(mut m, if w.reader.is_blank() { .NoAnswer(party(m)) } else { .Broken(party(m)) }, 0) } else { on_reply(mut m, w.reader, w.nonce) }
+    go_on(mut m)
+}
+
+/// Whether question `id` is the one under way
+priv fn is_waiting(m: Manager, id: u64) -> bool { !m.work.is_empty() && m.work[0].id == id }
+
+/// Connection `id` couldn't be made. `untrusted` says that the server's certificate was the reason.
+pub fn Manager.unreached(mut m: Manager, id: u64, untrusted: bool, now_ns: u64, unix_s: u64) {
+    set_clocks(mut m, now_ns, unix_s)
+    if !is_waiting(m, id) { return }
+    m.work = []
+    failed(mut m, if untrusted { .Untrusted(party(m)) } else { .NoAnswer(party(m)) }, 0)
+}
+
+/// The TXT records that question `id` was for, or none if there is no answer.
+pub fn Manager.resolved(mut m: Manager, id: u64, texts: Vec<Vec<u8>>, now_ns: u64, unix_s: u64) {
+    set_clocks(mut m, now_ns, unix_s)
+    if !is_waiting(m, id) || m.running[0].step != .Dns { return }
+    m.work = []
+    if texts.contains(std.bytes.of_str(m.running[0].answer)) { enter(mut m, .Check) } else { look_again(mut m, 0) }
+    go_on(mut m)
+}
+
+/// Whom the current step is about
+priv fn party(m: Manager) -> Party { if !m.running.is_empty() && m.running[0].step is .Health | .Hello | .Prove { .Broker } else { .Ca } }
+
+// Going from step to step
+
+/// Does what is due, if there is anything.
+priv fn go_on(mut m: Manager) {
+    if !m.work.is_empty() || m.now < m.at { return }
+    if !m.running.is_empty() && m.running[0].step is .Hello | .Prove && !is_reachable(m) {
+        // Nobody can reach us any more, so there is no use in asking the broker.
+        rest(mut m, FIRST_PAUSE)
+        return
+    }
+    if m.running.is_empty() {
+        let wanted: bool = m.certificate.is_empty() || m.unix_s >= m.renew_s
+        if !wanted || !is_reachable(m) { return }
+        m.running.push(Try {
+            step: .Health, looks: 0, look_until: 0, nonces: 0, fresh: false, directory: Directory { nonce: "", account: "", order: "" }, nonce: "", order: "", authorization: "", finalize: "", challenge: "", answer: "", download: ""
+            key: fresh_key(mut m), auth: p2p.httpauth.Client.new(m.broker.host, m.rng.next_seed()), proof: "", cookies: ""
+        })
+    }
+    ask(mut m)
+    // Every URL has been looked at before, so there is always something to ask. Nothing would wake us up again otherwise.
+    if m.work.is_empty() { failed(mut m, .Broken(party(m)), 0) }
+}
+
+/// A private key for P-256. One draw in 2^32 is none.
+priv fn fresh_key(mut m: Manager) -> [u8; 32] {
+    loop {
+        let raw: [u8; 32] = m.rng.next_seed()
+        if (try p2p.peer.Keypair.ecdsa(raw)).is_ok() { return raw }
+    }
+}
+
+priv fn enter(mut m: Manager, step: Step) {
+    m.running[0].step = step
+    m.running[0].looks = 0
+    m.running[0].look_until = m.now.saturating_add(PATIENCE)
+}
+
+/// Asks what the current step is about.
+priv fn ask(mut m: Manager) {
+    let bearer: str = if m.cfg.token.is_empty() { "" } else { "Forge-Authorization: ${m.cfg.token}\r\n" }
+    match m.running[0].step {
+        .Health => fetch(mut m, at_broker(m, "/v1/health"), Question { headers: bearer })
+        .Directory => fetch(mut m, m.ca.clone(), Question {})
+        .Account => {
+            if m.account_key == [0; 32] { m.account_key = fresh_key(mut m) }
+            let contact: str = if m.cfg.contact.is_empty() { "" } else { ",\"contact\":[${std.json.encode(m.cfg.contact)}]" }
+            post(mut m, m.running[0].directory.account.clone(), "{\"termsOfServiceAgreed\":true$contact}")
+        }
+        .Order => post(mut m, m.running[0].directory.order.clone(), "{\"identifiers\":[{\"type\":\"dns\",\"value\":\"*.${m.zone}\"}]}")
+        .Authz | .Checked => post(mut m, m.running[0].authorization.clone(), "")
+        .Hello => fetch(mut m, at_broker(m, "/v1/_acme-challenge"), Question { method: "POST", headers: "${bearer}Authorization: ${m.running[0].auth.hello(m.key)}\r\n" })
+        .Prove => {
+            let cookies: str = if m.running[0].cookies.is_empty() { "" } else { "Cookie: ${m.running[0].cookies}\r\n" }
+            let addrs: Vec<str> = [a.to_text() for a in m.addrs]
+            let body: str = "{\"value\":\"${m.running[0].answer}\",\"addresses\":${std.json.encode(addrs)}}"
+            fetch(mut m, at_broker(m, "/v1/_acme-challenge"), Question { method: "POST", headers: "${bearer}Authorization: ${m.running[0].proof}\r\n$cookies", kind: "application/json", body })
+        }
+        .Dns => {
+            m.next_id += 1
+            m.events.push_back(.Ask { id: m.next_id, name: "_acme-challenge.${m.zone}" })
+            wait_for(mut m, false)
+        }
+        .Check => post(mut m, m.running[0].challenge.clone(), "{}")
+        .Finalize => if (try p2p.peer.Keypair.ecdsa(m.running[0].key)) is .Ok(key) && (try certificate_request(key, "*.${m.zone}")) is .Ok(der) { post(mut m, m.running[0].finalize.clone(), "{\"csr\":\"${b64(der)}\"}") }
+        .Finalized => post(mut m, m.running[0].order.clone(), "")
+        .Download => post(mut m, m.running[0].download.clone(), "")
+    }
+}
+
+/// Question `next_id` is under way.
+priv fn wait_for(mut m: Manager, nonce: bool) {
+    let reader = p2p.h1.Reader.new(p2p.h1.Limits { head: 16_384, body: MAX_CHAIN })
+    m.work.push(Work { id: m.next_id, nonce, reader, until: m.now.saturating_add(CALL_NS) })
+}
+
+priv fn at_broker(m: Manager, path: str) -> Place {
+    let base: str = m.broker.target.clone()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    Place { host: m.broker.host.clone(), port: m.broker.port, target: "$base$path" }
+}
+
+priv fn fetch(mut m: Manager, at: Place, q: Question) {
+    m.next_id += 1
+    m.events.push_back(.Fetch { id: m.next_id, host: at.host.clone(), port: at.port, request: request(at, m.cfg.agent, q) })
+    wait_for(mut m, false)
+}
+
+/// Sends a signed request to the authority, or first asks for the nonce that it needs.
+priv fn post(mut m: Manager, url: str, payload: str) {
+    let nonce: str = std.mem.replace(mut m.running[0].nonce, "")
+    if nonce.is_empty() {
+        let .Some(at) = place_of(m.running[0].directory.nonce) else { return }
+        fetch(mut m, at, Question {})
+        m.work[0].nonce = true
+        return
+    }
+    let step: Step = m.running[0].step
+    let .Some(at) = place_of(url) else { return }
+    let .Ok(key) = try p2p.peer.Keypair.ecdsa(m.account_key) else { return }
+    let .Ok(body) = try signed(key, Purpose { url: url.clone(), nonce, account: if step == .Account { "" } else { m.account.clone() } }, payload) else { return }
+    fetch(mut m, at, Question { method: "POST", headers: if step == .Download { "Accept: application/pem-certificate-chain\r\n" } else { "" }, kind: "application/jose+json", body })
+}
+
+// Answers
+
+priv fn on_reply(mut m: Manager, r: p2p.h1.Reader, nonce: bool) {
+    let by: Party = party(m)
+    let step: Step = m.running[0].step
+    if by == .Ca && r.header("replay-nonce") is .Some(x) && is_base64url(x) { m.running[0].nonce = x }
+    if step == .Hello && r.status == 401 { return on_challenged(mut m, r) }
+    if r.status < 200 || r.status > 299 { return on_refused(mut m, by, r) }
+    if nonce {
+        if m.running[0].nonce.is_empty() { failed(mut m, .Broken(.Ca), 0) }
+        return
+    }
+    if !on_good(mut m, step, r) { failed(mut m, if step == .Download { .BadCertificate } else { .Broken(by) }, 0) }
+}
+
+/// Goes on after an answer that isn't a refusal. False if it makes no sense.
+priv fn on_good(mut m: Manager, step: Step, r: p2p.h1.Reader) -> bool {
+    match step {
+        .Health => enter(mut m, .Directory)
+        .Directory => {
+            let .Some(d) = read_directory(r.body, m.ca) else { return false }
+            m.running[0].directory = d
+            enter(mut m, if m.account.is_empty() { .Account } else { .Order })
+        }
+        .Account => {
+            let .Some(url) = own_link(r.header("location") ?? "", m.ca) else { return false }
+            m.account = url
+            m.running[0].fresh = true
+            save(mut m)
+            enter(mut m, .Order)
+        }
+        .Order => {
+            let .Some(url) = own_link(r.header("location") ?? "", m.ca) else { return false }
+            m.running[0].order = url
+            return on_order(mut m, r)
+        }
+        .Finalize | .Finalized => return on_order(mut m, r)
+        .Authz | .Checked => return on_authorization(mut m, step, r)
+        // It wanted no proof of who we are, and so it can't know whom to help.
+        .Hello => return false
+        .Prove => return on_proven(mut m, r)
+        .Check => {
+            enter(mut m, .Checked)
+            look_again(mut m, retry_after(r))
+        }
+        .Dns => return false
+        .Download => {
+            let .Some(c) = read_certificate(r.body, m.running[0].key, "*.${m.zone}", m.unix_s) else { return false }
+            let until: u64 = c.until
+            let event: Event = if m.certificate.is_empty() { .Obtained { until } } else { .Renewed { until } }
+            adopt(mut m, c)
+            save(mut m)
+            m.events.push_back(event)
+            m.pause = FIRST_PAUSE
+            rest(mut m, LEAST_REST)
+        }
+    }
+    true
+}
+
+priv fn on_order(mut m: Manager, r: p2p.h1.Reader) -> bool {
+    let .Some(o) = read_order(r.body, m.ca) else { return false }
+    let step: Step = m.running[0].step
+    m.running[0].authorization = o.authorization.clone()
+    m.running[0].finalize = o.finalize.clone()
+    m.running[0].download = o.certificate ?? ""
+    match o.status {
+        .Valid => enter(mut m, .Download)
+        .Invalid => failed(mut m, .Refused { by: .Ca, status: 0, why: "" }, 0)
+        .Ready if step == .Order => enter(mut m, .Finalize)
+        .Pending if step == .Order => enter(mut m, .Authz)
+        _ => {
+            if step != .Finalized { enter(mut m, .Finalized) }
+            look_again(mut m, retry_after(r))
+        }
+    }
+    true
+}
+
+priv fn on_authorization(mut m: Manager, step: Step, r: p2p.h1.Reader) -> bool {
+    let .Some(a) = read_authorization(r.body, m.ca, m.zone) else { return false }
+    match a.status {
+        .Valid => enter(mut m, .Finalize)
+        .Invalid => failed(mut m, .Refused { by: .Ca, status: 0, why: a.why.clone() }, 0)
+        _ if step == .Checked => look_again(mut m, retry_after(r))
+        _ => {
+            let .Ok(key) = try p2p.peer.Keypair.ecdsa(m.account_key) else { return false }
+            m.running[0].challenge = a.challenge.clone()
+            m.running[0].answer = dns_answer(key.public_key(), a.token)
+            enter(mut m, .Hello)
+        }
+    }
+    true
+}
+
+/// The broker wants to know who we are.
+priv fn on_challenged(mut m: Manager, r: p2p.h1.Reader) {
+    m.running[0].cookies = cookies_of(r)
+    for h in r.headers {
+        // There may be other schemes beside ours.
+        if h.0 != "www-authenticate" { continue }
+        let .Ok(proof) = try m.running[0].auth.answer(m.key, h.1) else { continue }
+        m.running[0].proof = proof
+        return enter(mut m, .Prove)
+    }
+    failed(mut m, .Broken(.Broker), 0)
+}
+
+/// The broker has passed on what we asked for. If it hasn't proven yet who it is, it does so now.
+priv fn on_proven(mut m: Manager, r: p2p.h1.Reader) -> bool {
+    if (try m.running[0].auth.finish(m.key, r.header("authentication-info") ?? "")).is_err() { return false }
+    enter(mut m, .Dns)
+    true
+}
+
+priv fn on_refused(mut m: Manager, by: Party, r: p2p.h1.Reader) {
+    let why: str = if by == .Ca { read_problem(r.body) } else { "" }
+    if why == "badNonce" && m.running[0].nonces < NONCES {
+        m.running[0].nonces += 1
+    } else if why == "accountDoesNotExist" && !m.running[0].fresh {
+        m.account = ""
+        m.account_key = [0; 32]
+        enter(mut m, .Account)
+    } else { failed(mut m, .Refused { by, status: r.status, why }, retry_after(r)) }
+}
+
+/// In seconds, if it says so. The date that it may be instead is ignored.
+priv fn retry_after(r: p2p.h1.Reader) -> u64 {
+    let s: u64 = (try std.num.parse_u64((r.header("retry-after") ?? "").trim())).ok() ?? 0
+    std.num.min(s, LONGEST_RETRY_S)
+}
+
+/// Looks again after a while, unless this has gone on for too long.
+priv fn look_again(mut m: Manager, asked_s: u64) {
+    let wait: u64 = std.num.min(std.num.max(SECOND << std.num.min(m.running[0].looks, 5), asked_s * SECOND), LONGEST_LOOK)
+    m.running[0].looks += 1
+    m.at = m.now.saturating_add(wait)
+    if m.at > m.running[0].look_until { failed(mut m, if m.running[0].step == .Dns { .NotInDns } else { .NoAnswer(.Ca) }, 0) }
+}
+
+/// Gives up for now.
+priv fn failed(mut m: Manager, move why: Fault, asked_s: u64) {
+    let wait: u64 = m.pause - m.pause / 10 + m.rng.below(m.pause / 5)
+    m.pause = std.num.min(m.pause * 2, LONGEST_PAUSE)
+    rest(mut m, std.num.max(wait, asked_s * SECOND))
+    m.events.push_back(.Failed { why, retry_ns: m.at - m.now })
+}
+
+/// Ends a try. Nothing new begins before the time is up.
+priv fn rest(mut m: Manager, wait_ns: u64) {
+    if !m.work.is_empty() { m.events.push_back(.Cancel { id: m.work[0].id }) }
+    m.work = []
+    if !m.running.is_empty() { std.mem.volatile_zero(mut m.running[0].key) }
+    m.running = []
+    m.at = m.now.saturating_add(wait_ns)
+}
+
+/// Uses a certificate from now on, and picks the time for the next: when a third of its life is left, as go does, or up to a
+/// twentieth earlier, so that not all who began together come back together.
+priv fn adopt(mut m: Manager, move c: Certificate) {
+    let life: u64 = c.until - c.from
+    m.renew_s = c.until - life / 3 - m.rng.below(life / 20)
+    m.certificate = [c]
+}
+
+priv fn save(mut m: Manager) { m.events.push_back(.Save(Saved { ca: m.cfg.ca.clone(), account: m.account.clone(), account_key: m.account_key, certificate: m.certificate.get_cloned(0) })) }
+
+/// Forgets the keys. Whatever is under way has to be closed by the caller.
+pub fn Manager.wipe(mut m: Manager) {
+    rest(mut m, 0)
+    m.events.clear()
+    m.key.zeroize()
+    std.mem.volatile_zero(mut m.account_key)
+    if !m.certificate.is_empty() { m.certificate[0].wipe() }
+}

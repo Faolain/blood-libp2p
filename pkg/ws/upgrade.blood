@@ -1,0 +1,167 @@
+/// The HTTP/1.1 exchange that turns a connection into a WebSocket (RFC 6455, section 4).
+namespace p2p.ws
+
+/// The longest request or response head accepted, blank line included.
+pub const MAX_HEAD: u64 = 16_384
+
+/// The most header fields accepted. Proxies in front of a listener add many.
+pub const MAX_FIELDS: u64 = 100
+
+priv const ACCEPT_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// A parsed request or response head. Field names are in lower case.
+priv struct Head {
+    first: str
+    fields: Vec<(str, str)>
+}
+
+/// The value of a field that is there exactly once.
+priv fn Head.only(h: Head, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (key, value) in h.fields {
+        if key == name {
+            if found.is_some() { return .None }
+            found = .Some(value.clone())
+        }
+    }
+    found
+}
+
+priv fn Head.has(h: Head, name: str) -> bool {
+    for (key, _) in h.fields { if key == name { return true } }
+    false
+}
+
+/// Whether a comma-separated field lists `token`, in any case.
+priv fn Head.lists(h: Head, name: str, token: str) -> bool {
+    for (key, value) in h.fields {
+        if key != name { continue }
+        for item in value.split(",") { if item.trim().eq_ignore_ascii_case(token) { return true } }
+    }
+    false
+}
+
+/// Takes the head at the start of `rx`, blank line included, or `.None` until it has all arrived.
+/// `scan` is where the search for its end resumes. `opening` is how it has to begin, so that a peer
+/// speaking something else is refused at once.
+priv fn take_head(mut rx: std.bytes.Bytes, mut scan: u64, opening: str) -> Option<Head> fails { Error } {
+    let known: u64 = std.num.min(rx.len(), opening.len())
+    if !std.slice.eq(rx.view_range(0, known), std.bytes.of_str(opening).view_of()[0..known]) { fail .BadHead }
+    let end: u64 = scan
+    let limit: u64 = std.num.min(rx.len(), MAX_HEAD)
+    while end + 4 <= limit && !std.slice.eq(rx.view_range(end, end + 4), b"\r\n\r\n") { end += 1 }
+    scan = end
+    if end + 4 > limit { if limit == MAX_HEAD { fail .HeadTooLarge } else { return .None } }
+    let head: Head = parse_head(rx.view_range(0, end + 2))?
+    rx.consume(end + 4)
+    .Some(head)
+}
+
+/// Parses lines that each end in CRLF.
+priv fn parse_head(src: [u8]) -> Head fails { Error } {
+    let first: Option<str> = .None
+    let fields: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < src.len() {
+        let end: u64 = std.bytes.find_byte(src, at, src.len(), '\r')
+        if end + 1 >= src.len() || src[end + 1] != '\n' { fail .BadHead }
+        let line: [u8] = src[at..end]
+        for b in line { if b < 32 && b != '\t' || b == 127 { fail .BadHead } }
+        at = end + 2
+        if first is .None {
+            first = .Some(std.text.from_utf8_lossy(line))
+            continue
+        }
+        if fields.len() == MAX_FIELDS { fail .HeadTooLarge }
+        // This also refuses a line folded onto the one before it, which starts with a space.
+        let colon: u64 = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon == line.len() || !is_token(line[0..colon]) { fail .BadHead }
+        let name: str = std.text.from_utf8_lossy(line[0..colon])
+        let value: str = std.text.from_utf8_lossy(line[colon + 1..])
+        fields.push((std.text.lower(name), value.trim()))
+    }
+    Head { first: first ?? "", fields }
+}
+
+/// What a field name may hold besides letters and digits (RFC 9110, section 5.6.2).
+priv const TOKEN_MARKS: str = "!#$%&'*+-.^_`|~"
+
+priv fn is_token(src: [u8]) -> bool {
+    for b in src {
+        let word: bool = b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+        if !word && std.bytes.find_byte(TOKEN_MARKS, 0, TOKEN_MARKS.len(), b) == TOKEN_MARKS.len() { return false }
+    }
+    true
+}
+
+priv fn is_visible(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b <= 32 || b >= 127 { return false } }
+    !text.is_empty()
+}
+
+/// The `Sec-WebSocket-Accept` that answers `key` (section 4.2.2).
+priv fn accept_for(key: str) -> str {
+    std.enc.base64_str(std.crypto.sha1("$key$ACCEPT_GUID"), .Standard)
+}
+
+/// Writes the dialer's request and returns the accept value that must come back.
+priv fn put_request(cfg: Config, nonce: [u8; 16], mut tx: std.bytes.Bytes) -> str fails { Error } {
+    if !is_visible(cfg.host) || !is_visible(cfg.path) || !cfg.path.starts_with("/") { fail .BadTarget }
+    let key: str = std.enc.base64_str(nonce, .Standard)
+    tx.push_str("GET ${cfg.path} HTTP/1.1\r\nHost: ${cfg.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    tx.push_str("Sec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    accept_for(key)
+}
+
+/// Checks the listener's answer as section 4.1 asks.
+priv fn check_reply(h: Head, accept: str) fails { Error } {
+    let status: u64 = reply_status(h.first)?
+    if status != 101 { fail .Refused(status.to_u16()) }
+    let upgrade: str = h.only("upgrade") ?? ""
+    if !upgrade.eq_ignore_ascii_case("websocket") || !h.lists("connection", "upgrade") { fail .BadHead }
+    if (h.only("sec-websocket-accept") ?? "") != accept { fail .BadHead }
+    // We asked for neither.
+    if h.has("sec-websocket-extensions") || h.has("sec-websocket-protocol") { fail .BadHead }
+}
+
+/// The number in `HTTP/1.1 101 Any text`.
+priv fn reply_status(line: str) -> u64 fails { Error } {
+    let b: Vec<u8> = std.bytes.of_str(line)
+    if b.len() < 12 || !line.starts_with("HTTP/1.1 ") || b.len() > 12 && b[12] != ' ' { fail .BadHead }
+    let n: u64 = 0
+    for i in 9..12 {
+        if b[i] < '0' || b[i] > '9' { fail .BadHead }
+        n = n * 10 + (b[i] - '0').to_u64()
+    }
+    n
+}
+
+/// Checks a dialer's request as section 4.2.1 asks and returns its key, or the HTTP status to refuse
+/// it with. `Origin` doesn't matter: libp2p authenticates peers itself.
+priv fn check_request(h: Head) -> Result<str, u16> {
+    let words: Vec<str> = h.first.split(" ")
+    if words.len() != 3 || words[0] != "GET" || !is_visible(words[1]) || words[2] != "HTTP/1.1" { return .Err(400) }
+    if h.only("host").is_none() || !h.lists("upgrade", "websocket") || !h.lists("connection", "upgrade") { return .Err(400) }
+    // What follows the head has to be frames, not a body.
+    if h.has("transfer-encoding") || h.has("content-length") && h.only("content-length") != .Some("0") { return .Err(400) }
+    let .Some(version) = h.only("sec-websocket-version") else { return .Err(400) }
+    if version != "13" { return .Err(426) }
+    let .Some(key) = h.only("sec-websocket-key") else { return .Err(400) }
+    let nonce: Vec<u8> = std.enc.base64_decode_vec(key, .Standard) ?? []
+    if key.len() == 24 && nonce.len() == 16 { .Ok(key) } else { .Err(400) }
+}
+
+priv fn put_accept(key: str, mut tx: std.bytes.Bytes) {
+    tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    tx.push_str("Sec-WebSocket-Accept: ${accept_for(key)}\r\n\r\n")
+}
+
+priv fn put_refusal(status: u16, mut tx: std.bytes.Bytes) {
+    tx.push_str(match status {
+        // Section 4.2.2: say which version would do.
+        426 => "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
+        431 => "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+        _ => "HTTP/1.1 400 Bad Request\r\n"
+    })
+    tx.push_str("Connection: close\r\nContent-Length: 0\r\n\r\n")
+}

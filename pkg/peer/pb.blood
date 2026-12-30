@@ -1,0 +1,63 @@
+/// The protobuf reading and writing envelopes and records need. Unlike a key message, these may
+/// carry fields this package does not know, in any order: those are checked and skipped.
+namespace p2p.peer
+
+@derive(Copy)
+priv struct BadPb {}
+
+@derive(Copy)
+priv struct PbField {
+    num: u64
+    /// Whether the field is length-delimited, with its bytes at `from..to`.
+    bytes: bool
+    /// The varint's value, for wire type 0.
+    value: u64
+    from: u64
+    to: u64
+}
+
+/// A varint of up to ten bytes holding 64 bits.
+priv fn pb_varint(src: [u8], mut at: u64) -> u64 fails { BadPb } {
+    let v: u64 = 0
+    for i in 0u64..10 {
+        if at >= src.len { fail BadPb {} }
+        let b = src[at]
+        at += 1
+        if i == 9 && b > 1 { fail BadPb {} }
+        v = v | ((b & 127).to_u64() << (7 * i))
+        if b < 128 { return v }
+    }
+    fail BadPb {}
+}
+
+/// Reads the field at `at` and steps over it. `.None` at the end of `src`.
+priv fn pb_next(src: [u8], mut at: u64) -> Option<PbField> fails { BadPb } {
+    if at >= src.len { return .None }
+    let key = pb_varint(src, mut at)?
+    let num = key >> 3
+    if num == 0 || num > 0x1fff_ffff { fail BadPb {} }
+    let f = PbField { num, bytes: false, value: 0, from: at, to: at }
+    match key & 7 {
+        0 => { f.value = pb_varint(src, mut at)? }
+        2 => {
+            let len = pb_varint(src, mut at)?
+            if len > src.len - at { fail BadPb {} }
+            f = PbField { num, bytes: true, value: 0, from: at, to: at + len }
+            at += len
+        }
+        1 | 5 => {
+            let len: u64 = if key & 7 == 1 { 8 } else { 4 }
+            if len > src.len - at { fail BadPb {} }
+            at += len
+        }
+        _ => { fail BadPb {} }
+    }
+    .Some(f)
+}
+
+/// Field `num` holding `body`, left out when empty as proto3 does.
+priv fn pb_put_bytes(mut out: std.bytes.Bytes, num: u8, body: [u8]) requires num < 16 {
+    if body.len == 0 { return }
+    out.push_byte((num << 3) | 2)
+    p2p.multi.put_frame(mut out, body)
+}

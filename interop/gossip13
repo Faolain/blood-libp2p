@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""gossipsub 1.0 to 1.3 between Blood, go, rust and js, in the VM. Set BLOOD_PEER; RUST_PARTIAL_PEER names
+the rust peer that is built with `--features partial`.
+
+  interop/gossip13 pairs      every ordered pair of implementations and versions, a listener and a dialer
+  interop/gossip13 parts      partial messages: every ordered pair of blood, go and rust, and each way to take part
+  interop/gossip13 nets       networks of mixed peers, some with 1.3 and its extensions
+  interop/gossip13 controls   networks where Blood's peers have meshes of other sizes, a filter, the gater and so on (PBTRACE
+                              names the build of peers/go/cmd/pbtrace)
+  interop/gossip13 all        all of these; --only TEXT picks the cases whose name has it
+
+A case passes when both sides got each other's message once and speak the version that they should.
+"""
+import argparse, itertools, json, os, pathlib, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = pathlib.Path(__file__).resolve().parent / "peers"
+ENV = dict(os.environ, NODE_ENV="production")
+ALL = ["1.3", "1.2", "1.1", "1.0"]
+LOCK = threading.Lock()
+
+
+class Peer:
+    def __init__(self, impl, seed, mode, *options, partial=False, timeout=30):
+        cmd = [os.environ["RUST_PARTIAL_PEER"]] if partial else ["sh", str(ROOT / impl / "peer.sh")]
+        self.impl, self.name, self.events, self.id, self.addr = impl, f"m{seed}", [], None, None
+        self.up = threading.Event()
+        self.proc = subprocess.Popen([*cmd, "--do", "gossipsub", "--mode", mode, "--seed", f"{seed:02x}" * 32, "--timeout", str(timeout),
+                                      "--message", self.name, *map(str, options)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=ENV)
+        self.reader = threading.Thread(target=self.read)
+        self.reader.start()
+
+    def read(self):
+        for line in self.proc.stdout:
+            if not line.startswith("{"):
+                continue
+            e = json.loads(line)
+            self.events.append(e)
+            if e["event"] == "listening" and self.addr is None:
+                self.id, self.addr = e["peer"], e["addr"]
+                self.up.set()
+        self.proc.wait()
+        self.up.set()
+
+    def ready(self):
+        if not self.up.wait(15) or self.addr is None:
+            raise RuntimeError(f"{self.impl} doesn't listen: {self.events[-1:]}")
+        return self
+
+    def stop(self):
+        self.proc.terminate()
+        self.reader.join(10)
+
+    def all(self, name):
+        return [e for e in self.events if e["event"] == name]
+
+    def got(self):
+        return [e["data"] for e in self.all("message")]
+
+    def spoke(self):
+        return {e["protocol"][len("/meshsub/"):-2] for e in self.all("gossip")}
+
+
+def versions_of(impl):
+    """What can be set: rust takes one version or all."""
+    lists = [["1.0"], ["1.1"], ["1.2"], ["1.2", "1.1", "1.0"]]
+    if impl == "js":
+        return lists
+    return lists + ([["1.3"]] if impl != "rust" else []) + [ALL]
+
+
+def limit(versions):
+    return ["--gossip-versions", ",".join(versions)]
+
+
+def pair(case):
+    (li, lv), (di, dv) = case
+    want = next((v for v in ALL if v in lv and v in dv), None)
+    a = Peer(li, 1, "listen", *limit(lv)).ready()
+    if want is None:
+        b = Peer(di, 2, "dial", "--peer", a.addr, *limit(dv), timeout=5)
+    else:
+        b = Peer(di, 2, "dial", "--peer", a.addr, *limit(dv), timeout=20)
+    b.reader.join()
+    a.stop()
+    if want is None:
+        # Nothing in common: they must stay apart, connected and unharmed.
+        return [] if not a.got() and not b.got() and a.all("connected") else ["they should not have understood each other"]
+    bad = []
+    if a.got() != ["m2"] or b.got() != ["m1"]:
+        bad.append(f"listener got {a.got()}, dialer got {b.got()}, {b.events[-1:]}")
+    for p in (a, b):
+        if p.impl in ("go", "blood") and p.spoke() != {want}:
+            bad.append(f"{p.impl} spoke {p.spoke()}, not {want}")
+    return bad
+
+
+def parts(case):
+    """Both start with half of the parts, and end with all of them if they want parts."""
+    (li, lm), (di, dm), test = case
+    def options(impl, mode, have):
+        return ["--parts", mode, "--have", have, *(["--test-extension", 1] if test and impl != "rust" else [])]
+    a = Peer(li, 1, "listen", *options(li, lm, 0x0F), partial=li == "rust").ready()
+    b = Peer(di, 2, "listen", "--peer", a.addr, *options(di, dm, 0xF0), partial=di == "rust").ready()
+    time.sleep(8)
+    a.stop(), b.stop()
+    bad = []
+    for me, mode, other, start in ((a, lm, b, 0x0F), (b, dm, a, 0xF0)):
+        have = max([start, *(e["have"] for e in me.all("parts"))])
+        # rust 0.57 sends parts to whoever supports them, asked or not (its PR 6926). Blood drops those.
+        spoilt = other.impl == "rust" and me.impl != "blood" and mode == "supports"
+        if have != (255 if mode == "requests" or spoilt else start):
+            bad.append(f"{me.impl} ({mode}) has {have:08b}")
+        # Whoever wants parts gets no whole message.
+        want = [] if mode == "requests" else [other.name]
+        if me.got() != want:
+            bad.append(f"{me.impl} ({mode}) got messages {me.got()}, not {want}")
+        shown = len(me.all("test_extension"))
+        if shown != (1 if test and "rust" not in (li, di) else 0):
+            bad.append(f"{me.impl} was shown the test extension {shown} times")
+        # rust calls it an error when nobody wants the whole message.
+        wrong = [e for e in me.all("error") if e["message"] != "NoPeersSubscribedToTopic"]
+        if wrong:
+            bad.append(f"{me.impl}: {wrong[0]}")
+        if me.impl in ("go", "blood") and me.spoke() != {"1.3"}:
+            bad.append(f"{me.impl} spoke {me.spoke()}")
+    return bad
+
+
+def speaks(kind):
+    """The versions of a peer in a network."""
+    impl, options, _ = kind
+    if "--gossip-versions" in options:
+        return set(options[options.index("--gossip-versions") + 1].split(","))
+    # js stops at 1.2, and so does Blood unless an extension is on.
+    return set(ALL if impl in ("go", "rust") or "--parts" in options else ALL[1:])
+
+
+def layout(kinds, seed):
+    """Whom each peer dials: a ring with chords, and one link more wherever two peers of a network that is
+    joined otherwise would share no version."""
+    dials, part = [], list(range(len(kinds)))
+    for k in range(len(kinds)):
+        near = {j for j in (k - 1, k // 2, k - 3 - seed % 3) if 0 <= j < k}
+        for j in range(k):
+            if speaks(kinds[k]) & speaks(kinds[j]) and part[j] != part[k]:
+                near.add(j)
+                old = part[j]
+                part = [part[k] if x == old else x for x in part]
+        dials.append(sorted(near))
+    assert len(set(part)) == 1, "a network in two halves proves nothing"
+    return dials
+
+
+def net(case):
+    """A ring with chords. Every peer's message must reach everybody once; whoever wants parts must end with all."""
+    _, kinds, seed = case
+    peers = []
+    for (impl, options, partial), dials in zip(kinds, layout(kinds, seed)):
+        k, near = len(peers), [peers[j].addr for j in dials]
+        p = Peer(impl, 10 + k, "listen", "--settle", 8000, *(["--peer", ",".join(near)] if near else []), *options, partial=partial, timeout=40)
+        peers.append(p.ready())
+    time.sleep(20)
+    for p in peers:
+        p.stop()
+    bad, said = [], {p.name for p in peers}
+    whole = [p for p, k in zip(peers, kinds) if "requests" not in k[1]]
+    for p in whole:
+        got = p.got()
+        if len(got) != len(set(got)):
+            bad.append(f"{p.impl} {p.name} got some twice")
+        if set(got) != said - {p.name}:
+            bad.append(f"{p.impl} {p.name} missed {sorted(said - {p.name} - set(got))}")
+    for p, k in zip(peers, kinds):
+        if "requests" in k[1] and max([0, *(e["have"] for e in p.all("parts"))]) != 255:
+            bad.append(f"{p.impl} {p.name} lacks parts")
+    return bad
+
+
+def controls_of(kind):
+    options = kind[1]
+    text = options[options.index("--gossip") + 1] if "--gossip" in options else ""
+    return dict((x.split("=", 1) + [""])[:2] for x in text.split(",") if x)
+
+
+def topic_of(kind):
+    return "other" if "other" in kind[1] else "interop"
+
+
+def controlled(case):
+    """Peers of a second topic hang on to those of the first. Everybody gets all of its own topic once, a relay nothing; a filter
+    lets no word of the second topic in; and go reads the traces."""
+    name, kinds, dials = case
+    peers = []
+    for k, (impl, options, partial) in enumerate(kinds):
+        near = [peers[j].addr for j in dials[k]]
+        peers.append(Peer(impl, 10 + k, "listen", "--settle", 8000, *(["--peer", ",".join(near)] if near else []), *options, timeout=45).ready())
+    time.sleep(22)
+    for p in peers:
+        p.stop()
+    bad, said = [], {"interop": set(), "other": set()}
+    own = []
+    for p, k in zip(peers, kinds):
+        own.append({p.name, *(f"{p.name}-{i}" for i in range(1, int(controls_of(k).get("batch", 1))))})
+        said[topic_of(k)] |= own[-1]
+    for p, k, mine in zip(peers, kinds, own):
+        got, c = p.got(), controls_of(k)
+        want = set() if "relay" in c else said[topic_of(k)] - mine
+        if len(got) != len(set(got)):
+            bad.append(f"{p.impl} {p.name} got some twice")
+        if set(got) != want:
+            bad.append(f"{p.impl} {p.name} missed {sorted(want - set(got))}, has {sorted(set(got) - want)} too many")
+        if p.all("error"):
+            bad.append(f"{p.impl} {p.name}: {p.all('error')[0]}")
+        if "filter" in c and any(e["topic"] == "other" for e in p.all("subscribed")):
+            bad.append(f"{p.impl} {p.name} let the other topic in")
+        if "trace" in c:
+            t = json.loads(subprocess.run([os.environ["PBTRACE"], c["trace"]], check=True, capture_output=True, text=True).stdout)
+            if t["Peer"] != p.id or len(t["Delivered"]) != len(got) or len(t["Published"]) != len(mine) or not t["Topics"].get("interop"):
+                bad.append(f"the trace of {p.name} says {t}")
+            for e in ("ON_NEW_OUTBOUND_STREAM", "RECV_RPC", "SEND_RPC", "GRAFT"):
+                if not t["Events"].get(e):
+                    bad.append(f"the trace of {p.name} has no {e}")
+            kinds_by_id = {x.id: x.impl for x in peers}
+            refused = [f"{n} {why.split(', from ')[0]} from {kinds_by_id[why.split(', from ')[1]]}" for why, n in t["Rejected"].items()]
+            print(f"{name}: {p.name}: {t['Events']} {refused or ''}", flush=True)
+    return bad
+
+
+def pairs_cases():
+    sides = [(i, v) for i in ("blood", "go", "rust", "js") for v in versions_of(i) if not (i == "rust" and len(v) == 3)]
+    for l, d in itertools.product(sides, sides):
+        yield f"{l[0]} {','.join(l[1])} <- {d[0]} {','.join(d[1])}", (l, d)
+
+
+def parts_cases():
+    sides = [(i, m) for i in ("blood", "go", "rust") for m in ("requests", "supports")]
+    for l, d in itertools.product(sides, sides):
+        yield f"{l[0]} {l[1]} <- {d[0]} {d[1]}", (l, d, False)
+    for l, d in itertools.product(("blood", "go", "rust"), repeat=2):
+        yield f"{l} requests <- {d} requests, with the test extension", ((l, "requests"), (d, "requests"), True)
+
+
+def nets_cases():
+    v = lambda *x: ["--gossip-versions", ",".join(x)]
+    plain = [("blood", [], False), ("go", [], False), ("rust", [], False), ("js", [], False)]
+    old = [("blood", v("1.1"), False), ("go", v("1.0"), False), ("rust", v("1.2"), False), ("js", v("1.1"), False),
+           ("blood", v(*ALL), False), ("go", v("1.2", "1.1"), False), ("rust", v("1.0"), False), ("blood", v("1.0"), False)]
+    parts = lambda mode, have, test=1: ["--parts", mode, "--have", have] + (["--test-extension", 1] if test else [])
+    some = [("blood", parts("supports", 1), False), ("go", parts("supports", 2), False), ("rust", parts("supports", 4, 0), True), ("js", [], False),
+            ("blood", [], False), ("go", [], False)]
+    want = [(i, parts("requests", 1 << k % 8, i != "rust"), i == "rust") for k, i in enumerate(["blood", "go", "rust"] * 4)]
+    for seed in range(3):
+        yield f"net of 16 with their own defaults, {seed}", ("plain", plain * 4, seed)
+        yield f"net of 16 with versions 1.0 to 1.3, {seed}", ("old", old * 2, seed)
+        yield f"net of 12 where some have extensions, {seed}", ("some", some * 2, seed)
+        yield f"net of 12 where all want parts, {seed}", ("want", want, seed)
+
+
+def controls_cases():
+    others = ["go", "rust", "js"]
+    def ring(n, seed):
+        return [sorted({j for j in (k - 1, k // 2, k - 3 - seed % 3) if 0 <= j < k}) for k in range(n)]
+    def mixed(control, blood=4):
+        return [("blood", ["--gossip", control], False) if k % 4 == 0 and k // 4 < blood else (others[k % 3], [], False) for k in range(16)]
+    for seed in range(2):
+        for control in ("mesh=2", "mesh=1", "mesh=10", "gater,validate=30", "replay", "batch=5", "mesh=3,gater,validate=50,replay,batch=3"):
+            yield f"net of 16, Blood with {control}, {seed}", (control, mixed(control), ring(16, seed))
+        yield f"net of 16, Blood with a trace, {seed}", (f"trace {seed}", [
+            ("blood", ["--gossip", f"trace=/tmp/gossip-{os.getpid()}-{seed}-{k}.pb"], False) if k % 4 == 0 else (others[k % 3], [], False) for k in range(16)], ring(16, seed))
+        # Eight of the other topic, in a ring of their own, each with a link to one of the first eight
+        first = [("blood", ["--gossip", "filter=inter*"], False) if k % 2 == 0 else (others[k // 2 % 3], [], False) for k in range(8)]
+        second = [(["blood", *others][k % 4], ["--topic", "other"], False) for k in range(8)]
+        near = ring(8, seed)
+        yield f"net of two topics, Blood with a filter for one, {seed}", ("filter", first + second, near + [[8 + j for j in near[k]] + [k] for k in range(8)])
+    # The only way between the others is through Blood, which takes nothing for itself.
+    for hub in ("relay", "relay,mesh=2"):
+        kinds = [("blood", ["--gossip", hub], False)] + [(others[k % 3], [], False) for k in range(6)]
+        yield f"six around a Blood peer with {hub}", ("hub", kinds, [[]] + [[0]] * 6)
+        kinds = [("go", [], False), ("blood", ["--gossip", hub], False), ("rust", [], False), ("blood", ["--gossip", hub], False), ("js", [], False), ("blood", [], False)]
+        yield f"a line of six, two of them Blood with {hub}", ("line", kinds, [[], [0], [1], [2], [3], [4]])
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("what", choices=["pairs", "parts", "nets", "controls", "all"])
+    p.add_argument("--only", default="")
+    p.add_argument("--without", default="")
+    p.add_argument("--jobs", type=int, default=0)
+    a = p.parse_args()
+    failed = 0
+    for what, cases, run, jobs in (("pairs", pairs_cases, pair, 12), ("parts", parts_cases, parts, 8), ("nets", nets_cases, net, 1), ("controls", controls_cases, controlled, 1)):
+        if a.what not in (what, "all"):
+            continue
+        todo = [c for c in cases() if a.only in c[0] and not (a.without and a.without in c[0])]
+        def one(c):
+            try:
+                bad = run(c[1])
+            except Exception as e:
+                bad = [f"{type(e).__name__}: {e}"]
+            with LOCK:
+                if bad:
+                    print(f"FAIL {c[0]}: {'; '.join(bad)[:600]}", flush=True)
+            return bool(bad)
+        with ThreadPoolExecutor(a.jobs or jobs) as ex:
+            wrong = sum(ex.map(one, todo))
+        print(f"{what}: {len(todo) - wrong} of {len(todo)} passed", flush=True)
+        failed += wrong
+    sys.exit(failed > 0)
+
+
+main()

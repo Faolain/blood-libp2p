@@ -1,0 +1,139 @@
+/// The messages of NAT-PMP (RFC 6886) and of its successor PCP (RFC 6887), which share a port and are told apart by
+/// their first byte.
+namespace p2p.portmap
+
+/// Where a router listens for both.
+pub const PMP_PORT: u16 = 5351
+/// The codes for "network failure" in the two protocols: the router isn't connected to anything.
+priv const PMP_NO_NETWORK: u8 = 3
+priv const PCP_NO_NETWORK: u8 = 7
+
+priv const PMP_ADDRESS: u8 = 0
+priv const PCP_ANNOUNCE: u8 = 0
+priv const PCP_MAP: u8 = 1
+priv const PCP_VERSION: u8 = 2
+/// Set in the operation of every answer
+priv const ANSWER: u8 = 128
+priv const PCP_HEAD: u64 = 24
+priv const PCP_MAP_SIZE: u64 = 60
+
+@derive(Copy, Eq, Show)
+pub enum Protocol { Tcp, Udp }
+
+/// A port that this node listens on
+@derive(Copy, Eq, Show)
+pub struct Port { pub protocol: Protocol, pub number: u16 }
+
+/// An answer of either protocol, taken apart but not yet matched with a question. What a kind of answer doesn't have is 0.
+@derive(Copy, Eq, Show)
+priv struct Answer {
+    version: u8
+    /// Without [[ANSWER]]
+    op: u8
+    code: u8
+    /// Seconds since the router lost its mappings
+    epoch: u32
+    lifetime: u32 = 0
+    nonce: [u8; 12] = [0; 12]
+    protocol: Option<Protocol> = .None
+    internal: u16 = 0
+    external: u16 = 0
+    ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
+}
+
+priv fn pmp_op(p: Protocol) -> u8 { if p == .Udp { 1 } else { 2 } }
+
+/// The number of the protocol in an IP packet
+priv fn ip_protocol(p: Protocol) -> u8 { if p == .Udp { 17 } else { 6 } }
+
+/// Asks for the router's address outside. The answer also has its epoch.
+priv fn pmp_address() -> Vec<u8> { [0, PMP_ADDRESS] }
+
+/// Asks for `external`, or another port if that is taken. Without a lifetime it asks to end the mapping.
+priv fn pmp_map(port: Port, external: u16, lifetime: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes([0, pmp_op(port.protocol), 0, 0])
+    out.push_u16_be(port.number)
+    out.push_u16_be(if lifetime == 0 { 0 } else { external })
+    out.push_u32_be(lifetime)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pcp_head(op: u8, lifetime: u32, own: std.sys.Ipv4Addr) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes([PCP_VERSION, op, 0, 0])
+    out.push_u32_be(lifetime)
+    push_mapped(mut out, own)
+    out
+}
+
+/// An IPv4 address where PCP has room for IPv6
+priv fn push_mapped(mut out: std.bytes.Bytes, ip: std.sys.Ipv4Addr) {
+    out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff])
+    out.push_bytes(ip.octets())
+}
+
+/// Asks for nothing but an answer, which has the epoch.
+priv fn pcp_announce(own: std.sys.Ipv4Addr) -> Vec<u8> { std.bytes.Bytes.into_vec(move pcp_head(PCP_ANNOUNCE, 0, own)) }
+
+/// Like [[pmp_map]]. The nonce is what makes the mapping ours: without it nobody can change or end it.
+priv fn pcp_map(own: std.sys.Ipv4Addr, nonce: [u8; 12], port: Port, external: u16, lifetime: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = pcp_head(PCP_MAP, lifetime, own)
+    out.push_bytes(nonce)
+    out.push_bytes([ip_protocol(port.protocol), 0, 0, 0])
+    out.push_u16_be(port.number)
+    out.push_u16_be(external)
+    push_mapped(mut out, std.sys.Ipv4Addr.UNSPECIFIED)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn be16(d: [u8], at: u64) -> u16 { (d[at].to_u16() << 8) | d[at + 1].to_u16() }
+priv fn be32(d: [u8], at: u64) -> u32 { (be16(d, at).to_u32() << 16) | be16(d, at + 2).to_u32() }
+priv fn ip_at(d: [u8], at: u64) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([d[at], d[at + 1], d[at + 2], d[at + 3]]) }
+
+/// `.None` for whatever isn't an answer of one of the two.
+priv fn read_answer(d: [u8]) -> Option<Answer> {
+    if d.len() < 8 || d.len() > 1100 || d[1] & ANSWER == 0 { return .None }
+    let op: u8 = d[1] & 127
+    if d[0] == 0 { return read_pmp(d, op) }
+    if d[0] != PCP_VERSION || d.len() < PCP_HEAD { return .None }
+    let a = Answer { version: PCP_VERSION, op, code: d[3], lifetime: be32(d, 4), epoch: be32(d, 8) }
+    if op != PCP_MAP { return .Some(a) }
+    if d.len() < PCP_MAP_SIZE { return .None }
+    for i in 0..12 { a.nonce[i] = d[PCP_HEAD + i] }
+    a.protocol = if d[36] == 6 { .Some(.Tcp) } else if d[36] == 17 { .Some(.Udp) } else { .None }
+    a.internal = be16(d, 40)
+    a.external = be16(d, 42)
+    // Anything but an IPv4 address leaves us with none.
+    let mapped: bool = d[54] == 0xff && d[55] == 0xff
+    for i in 44..54 { if d[i] != 0 { mapped = false } }
+    if mapped { a.ip = ip_at(d, 56) }
+    .Some(a)
+}
+
+/// A router that has nothing to say but an error may leave out the rest.
+priv fn read_pmp(d: [u8], op: u8) -> Option<Answer> {
+    let code: u16 = be16(d, 2)
+    let a = Answer { version: 0, op, code: std.num.min(code, 255).to_u8(), epoch: be32(d, 4) }
+    if op == PMP_ADDRESS {
+        if d.len() >= 12 { a.ip = ip_at(d, 8) } else if code == 0 { return .None }
+    } else if op <= 2 {
+        a.protocol = .Some(if op == 1 { .Udp } else { .Tcp })
+        if d.len() < 16 { return .None }
+        a.internal = be16(d, 8)
+        a.external = be16(d, 10)
+        a.lifetime = be32(d, 12)
+    }
+    .Some(a)
+}
+
+/// Whether a router's clock has gone on as ours has since the last answer (RFC 6887, section 8.5). If not, it has started
+/// anew and forgotten the mappings, or has another address now. Both times are in seconds.
+priv fn epoch_holds(last: (u32, u64), epoch: u32, now_s: u64) -> bool {
+    let (before, then): (u64, u64) = (last.0.to_u64(), last.1)
+    let after: u64 = epoch.to_u64()
+    if after + 1 < before { return false }
+    let ours: u64 = now_s.saturating_sub(then)
+    let theirs: u64 = after.saturating_sub(before)
+    ours + 2 >= theirs - theirs / 16 && theirs + 2 >= ours - ours / 16
+}

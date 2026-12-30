@@ -1,0 +1,440 @@
+/// What is to be sent: fragments in flight, finding losses, and congestion control (RFC 9260 §6, §7).
+/// Everything is delivered; giving up on messages (RFC 3758) is left out.
+namespace p2p.sctp
+
+/// The most fragments sent and not confirmed.
+priv const FLIGHT_MAX: u64 = 4096
+/// What a fragment or a queued message counts for besides its bytes.
+priv const HOLDING: u64 = 128
+
+priv const RTO_FIRST: u64 = 1_000_000_000
+/// Below RFC 9260's second, but above any delayed report (200 ms at most) plus a usual round trip.
+priv const RTO_MIN: u64 = 400_000_000
+priv const RTO_MAX: u64 = 10_000_000_000
+/// The shortest silence after which the last fragment is sent again, and a peer's longest delay of a report.
+priv const TAIL_MIN: u64 = 10_000_000
+priv const PEER_DELAY: u64 = 200_000_000
+/// A longer round trip is a clock or a peer that lies.
+priv const RTT_MAX: u64 = 60_000_000_000
+
+@derive(Copy, Eq)
+priv enum Fate {
+    Flying
+    /// Reported past a gap. The peer may still take that back, so the data is kept.
+    Reported
+    /// To be sent again.
+    Lost
+}
+
+/// A sent fragment. Its number follows from its place in `Outbound.sent`.
+priv struct Sent {
+    fate: Fate
+    flags: u8
+    stream: u16
+    ssn: u16
+    ppid: u32
+    slot: u64
+    data: Vec<u8>
+    sends: u32
+    at: u64
+    /// Position among all transmissions. Loss is judged by what was sent later, so a fragment sent
+    /// again can be found lost again.
+    order: u64
+    /// Reports that confirmed something sent later.
+    missed: u32
+}
+
+/// A message on its way into fragments, of which `done` bytes are gone.
+priv struct Queued {
+    stream: u16
+    ppid: u32
+    slot: u64
+    data: Vec<u8>
+    done: u64
+}
+
+/// The sending side of one stream. Kept by the slot of its channel.
+@derive(Copy)
+priv struct Lane {
+    ssn: u16
+    /// Bytes not confirmed yet.
+    buffered: u64
+}
+
+/// What a report was worth.
+@derive(Copy, Eq)
+priv enum News {
+    /// It makes no sense, and nothing has changed.
+    Senseless
+    /// Nothing new has arrived.
+    Nothing
+    /// Something has. Or there is no room for it, which the peer is still there to say.
+    Good
+}
+
+priv struct Outbound {
+    mtu: u64
+    /// Everything up to here is confirmed.
+    cum: u32
+    /// The numbers after `cum`, in a row.
+    sent: Vec<Sent>
+    queue: std.VecDeque<Queued>
+    lanes: Vec<Lane>
+    /// Bytes not confirmed yet, on all streams.
+    buffered: u64
+    /// Bytes sent and neither confirmed nor lost.
+    flight: u64
+    orders: u64
+    lost: u64
+    cwnd: u64
+    threshold: u64
+    grown: u64
+    /// Fast recovery lasts until this number is confirmed.
+    recovery: Option<u32>
+    peer_room: u64
+    /// The packet in flight went out into a closed window, to ask whether it still is.
+    probing: bool
+    srtt: u64
+    rttvar: u64
+    rto: u64
+    resend_at: u64
+    /// When silence makes the last fragment go again, which that was, and whether it is due. See [[outbound_ask]].
+    tail_at: u64
+    tail: u64
+    tail_due: bool
+}
+
+priv fn outbound_new(first: u32, mtu: u64) -> Outbound {
+    Outbound {
+        mtu, cum: serial_past(first, 1), sent: [], queue: std.VecDeque.new(), lanes: []
+        buffered: 0, flight: 0, orders: 0, lost: 0
+        cwnd: first_flight(mtu), threshold: std.u64.MAX, grown: 0, recovery: .None
+        peer_room: 0, probing: false, srtt: 0, rttvar: 0, rto: RTO_FIRST, resend_at: std.u64.MAX
+        tail_at: std.u64.MAX, tail: 0, tail_due: false
+    }
+}
+
+/// RFC 9260 §7.2.1
+priv fn first_flight(mtu: u64) -> u64 { std.num.min(4 * mtu, std.num.max(2 * mtu, 4404)) }
+
+/// The number the next new fragment gets.
+priv fn next_tsn(o: Outbound) -> u32 { serial_add(o.cum, o.sent.len().to_u32() + 1) }
+
+/// Everything kept for sending, at what it costs.
+priv fn outbound_held(o: Outbound) -> u64 { o.buffered + (o.sent.len() + o.queue.len()) * HOLDING }
+
+/// Starts the lane of a channel at sequence number 0.
+priv fn lane_open(mut o: Outbound, slot: u64) {
+    let fresh = Lane { ssn: 0, buffered: 0 }
+    // Slots are handed out one after the other.
+    if slot < o.lanes.len() { o.lanes[slot] = fresh } else { o.lanes.push(fresh) }
+}
+
+priv fn outbound_queue(mut o: Outbound, slot: u64, stream: u16, ppid: u32, data: [u8]) {
+    o.lanes[slot].buffered += data.len()
+    o.buffered += data.len()
+    o.queue.push_back(Queued { stream, ppid, slot, data: data.to_vec(), done: 0 })
+}
+
+/// Forgets the messages of a channel that no part of has been sent. Those that open it stay: without
+/// them the peer wouldn't know the stream, and never close its direction.
+priv fn outbound_discard(mut o: Outbound, slot: u64) {
+    let rest = std.VecDeque.new<Queued>()
+    while o.queue.pop_front() is .Some(q) {
+        if q.slot == slot && q.done == 0 && q.ppid != PPID_CONTROL {
+            o.lanes[slot].buffered -= q.data.len()
+            o.buffered -= q.data.len()
+        } else {
+            rest.push_back(move q)
+        }
+    }
+    o.queue = rest
+}
+
+/// Whether `len` more bytes may fly. With nothing in flight one packet always may, which also probes a
+/// closed window.
+priv fn may_send(o: Outbound, len: u64) -> bool {
+    o.flight == 0 || (o.flight < o.cwnd && o.flight + len < o.cwnd + o.mtu && len <= o.peer_room)
+}
+
+/// Appends DATA chunks while there is something to send and room for it.
+priv fn outbound_fill(mut o: Outbound, mut p: std.bytes.Bytes, now: u64) {
+    if o.tail_due && !repeat_tail(mut o, mut p, now) { return }
+    for i in 0..o.sent.len() {
+        if o.lost == 0 { break }
+        if o.sent[i].fate != Fate.Lost { continue }
+        let len = o.sent[i].data.len()
+        if p.len() + DATA_HEAD + padded(len) > o.mtu || !may_send(o, len) { return }
+        o.lost -= 1
+        transmit_one(mut o, i, mut p, now)
+        // The timer guards the earliest (RFC 9260 §7.2.4).
+        if i == 0 { o.resend_at = now + o.rto }
+    }
+    while o.sent.len() < FLIGHT_MAX {
+        let .Some(q) = o.queue.front() else { return }
+        let left = q.data.len() - q.done
+        let len = std.num.min(left, o.mtu - HEAD - DATA_HEAD)
+        if p.len() + DATA_HEAD + padded(len) > o.mtu || !may_send(o, len) { return }
+        cut_fragment(mut o, len, now)
+        let last = o.sent.len() - 1
+        transmit_one(mut o, last, mut p, now)
+    }
+}
+
+/// After about two round trips without a report, the fragment sent last goes once more, whatever the window
+/// says. Its report shows what is missing. When the end of a window was lost, nothing else would before the
+/// timer (as RFC 8985 §7 has it for TCP).
+priv fn outbound_ask(mut o: Outbound) {
+    o.tail_at = std.u64.MAX
+    o.tail_due = o.flight > 0
+}
+
+/// False if it didn't fit.
+priv fn repeat_tail(mut o: Outbound, mut p: std.bytes.Bytes, now: u64) -> bool {
+    let last: Option<u64> = .None
+    let order: u64 = 0
+    for i in 0..o.sent.len() {
+        if o.sent[i].fate == Fate.Flying && o.sent[i].order > order {
+            last = .Some(i)
+            order = o.sent[i].order
+        }
+    }
+    if last is .Some(i) {
+        let len = o.sent[i].data.len()
+        if p.len() + DATA_HEAD + padded(len) > o.mtu { return false }
+        o.flight -= len
+        o.peer_room += len
+        transmit_one(mut o, i, mut p, now)
+        o.tail = o.orders
+    }
+    o.tail_at = std.u64.MAX
+    o.tail_due = false
+    true
+}
+
+/// Starts the wait for a report anew.
+priv fn await_report(mut o: Outbound, now: u64) {
+    o.tail_due = false
+    o.tail_at = std.u64.MAX
+    if o.flight == 0 || o.srtt == 0 || o.probing { return }
+    let wait = std.num.max(2 * o.srtt, TAIL_MIN)
+    // The peer may hold back the report for a single packet.
+    o.tail_at = now + if o.sent.len() == 1 { wait + PEER_DELAY } else { wait }
+}
+
+/// Moves the next `len` bytes of the first queued message to the end of `sent`.
+priv fn cut_fragment(mut o: Outbound, len: u64, now: u64) {
+    let .Some(q) = o.queue.pop_front() else { return }
+    let end = q.done + len
+    let whole = end == q.data.len()
+    let flags = (if q.done == 0 { DATA_BEGIN } else { 0u8 }) | (if whole { DATA_END } else { 0u8 })
+    let ssn = o.lanes[q.slot].ssn
+    if whole { o.lanes[q.slot].ssn = ssn_next(ssn) }
+    o.sent.push(Sent {
+        fate: .Lost, flags, stream: q.stream, ssn, ppid: q.ppid, slot: q.slot, data: q.data[q.done..end].to_vec()
+        sends: 0, at: now, order: 0, missed: 0
+    })
+    q.done = end
+    if !whole { o.queue.push_front(move q) }
+}
+
+priv fn transmit_one(mut o: Outbound, i: u64, mut p: std.bytes.Bytes, now: u64) {
+    let tsn = serial_add(o.cum, i.to_u32() + 1)
+    let len = o.sent[i].data.len()
+    p.push_byte(DATA)
+    p.push_byte(o.sent[i].flags)
+    p.push_u16_be((DATA_HEAD + len).to_u16())
+    p.push_u32_be(tsn)
+    p.push_u16_be(o.sent[i].stream)
+    p.push_u16_be(o.sent[i].ssn)
+    p.push_u32_be(o.sent[i].ppid)
+    p.push_bytes(o.sent[i].data)
+    pad(mut p)
+    o.orders += 1
+    o.sent[i].order = o.orders
+    o.sent[i].sends += 1
+    o.sent[i].at = now
+    o.sent[i].missed = 0
+    o.sent[i].fate = .Flying
+    o.flight += len
+    if len > o.peer_room { o.probing = true }
+    o.peer_room = std.u64.saturating_sub(o.peer_room, len)
+    if o.resend_at == std.u64.MAX { o.resend_at = now + o.rto }
+    await_report(mut o, now)
+}
+
+/// Takes in a number up to which the peer has everything, as a SHUTDOWN has it.
+priv fn outbound_confirm(mut o: Outbound, cum: u32, now: u64) -> News {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_be(cum)
+    b.push_u32_be(std.num.min(o.peer_room + o.flight, 0xffff_ffff).to_u32())
+    b.push_u32_be(0)
+    outbound_sack(mut o, b, now)
+}
+
+/// Takes in a report.
+priv fn outbound_sack(mut o: Outbound, b: [u8], now: u64) -> News {
+    if b.len() < 12 { return .Senseless }
+    let cum = std.bytes.load_u32_be(b, 0)
+    let gaps = std.bytes.load_u16_be(b, 8).to_u64()
+    if b.len() < 12 + 4 * gaps { return .Senseless }
+    // An older report that was overtaken.
+    if serial_after(o.cum, cum) { return .Nothing }
+    let gone = serial_past(cum, o.cum).to_u64()
+    if gone > o.sent.len() || !gaps_make_sense(b, gaps, o.sent.len() - gone) { return .Senseless }
+    let before = o.flight
+    let newest: u64 = 0
+    let gained: u64 = 0
+    let trip: Option<u64> = .None
+    for i in 0..gone {
+        if o.sent[i].fate != Fate.Reported {
+            gained += settle(mut o, i)
+            if o.sent[i].order > newest { newest = o.sent[i].order }
+            if o.sent[i].sends == 1 { trip = .Some(std.u64.saturating_sub(now, o.sent[i].at)) }
+        }
+        let len = o.sent[i].data.len()
+        let slot = o.sent[i].slot
+        o.lanes[slot].buffered -= len
+        o.buffered -= len
+    }
+    if gone > 0 { o.sent.drop_front(gone) }
+    o.cum = cum
+    for g in 0..gaps {
+        let from = std.bytes.load_u16_be(b, 12 + 4 * g).to_u64()
+        let to = std.bytes.load_u16_be(b, 14 + 4 * g).to_u64()
+        for i in from - 1..to {
+            if o.sent[i].fate == Fate.Reported { continue }
+            gained += settle(mut o, i)
+            if o.sent[i].order > newest { newest = o.sent[i].order }
+            if o.sent[i].sends == 1 { trip = .Some(std.u64.saturating_sub(now, o.sent[i].at)) }
+            o.sent[i].fate = .Reported
+        }
+    }
+    if trip is .Some(t) { measure(mut o, t) }
+    if newest > 0 { find_losses(mut o, newest) }
+    if o.recovery is .Some(end) && !serial_after(end, o.cum) { o.recovery = .None }
+    if gone > 0 && gained > 0 && o.recovery is .None && before + o.mtu >= o.cwnd { grow(mut o, gained) }
+    let room = std.bytes.load_u32_be(b, 4).to_u64()
+    o.peer_room = std.u64.saturating_sub(room, o.flight)
+    // No room for the next in line (RFC 9260 §6.1 A). A fragment that finds none says nothing about the path.
+    let full = !o.sent.is_empty() && room < o.sent[0].data.len()
+    o.probing = full
+    if o.sent.is_empty() {
+        o.resend_at = std.u64.MAX
+    } else if gone > 0 {
+        o.resend_at = now + o.rto
+    }
+    if gone > 0 || gained > 0 { await_report(mut o, now) }
+    if gone > 0 || gained > 0 || full { .Good } else { .Nothing }
+}
+
+/// Gap blocks have to go up without touching what is below, and stay within what was sent. That also
+/// limits the work of reading them.
+priv fn gaps_make_sense(b: [u8], gaps: u64, left: u64) -> bool {
+    let above: u64 = 0
+    for g in 0..gaps {
+        let from = std.bytes.load_u16_be(b, 12 + 4 * g).to_u64()
+        let to = std.bytes.load_u16_be(b, 14 + 4 * g).to_u64()
+        if from <= above || to < from || to > left { return false }
+        above = to
+    }
+    true
+}
+
+/// A fragment arrived: takes it out of the counts. Answers its size.
+priv fn settle(mut o: Outbound, i: u64) -> u64 {
+    let len = o.sent[i].data.len()
+    if o.sent[i].fate == Fate.Lost { o.lost -= 1 } else { o.flight -= len }
+    len
+}
+
+/// Counts a report against everything that was sent before `newest` and is still missing. The third
+/// one makes it lost (RFC 9260 §7.2.4), or the first if it is about the fragment that asked: that went out long after.
+priv fn find_losses(mut o: Outbound, newest: u64) {
+    let found = false
+    for i in 0..o.sent.len() {
+        if o.sent[i].fate != Fate.Flying || o.sent[i].order >= newest { continue }
+        o.sent[i].missed += if newest == o.tail { 3 } else { 1 }
+        if o.sent[i].missed >= 3 {
+            lose(mut o, i)
+            found = true
+        }
+    }
+    if found && o.recovery is .None {
+        o.threshold = std.num.max(o.cwnd / 2, 4 * o.mtu)
+        o.cwnd = o.threshold
+        o.grown = 0
+        o.recovery = .Some(serial_past(next_tsn(o), 1))
+    }
+}
+
+priv fn lose(mut o: Outbound, i: u64) {
+    o.sent[i].fate = .Lost
+    o.lost += 1
+    o.flight -= o.sent[i].data.len()
+}
+
+/// Slow start, then one packet more per window (RFC 9260 §7.2.1, §7.2.2).
+priv fn grow(mut o: Outbound, gained: u64) {
+    if o.cwnd <= o.threshold {
+        o.cwnd += std.num.min(gained, 2 * o.mtu)
+        return
+    }
+    o.grown += gained
+    if o.grown >= o.cwnd {
+        o.grown -= o.cwnd
+        o.cwnd += o.mtu
+    }
+}
+
+/// RFC 9260 §6.3.1.
+priv fn measure(mut o: Outbound, trip: u64) {
+    let r = std.num.max(std.num.min(trip, RTT_MAX), 1)
+    if o.srtt == 0 {
+        o.srtt = r
+        o.rttvar = r / 2
+    } else {
+        let off = if r > o.srtt { r - o.srtt } else { o.srtt - r }
+        o.rttvar = (3 * o.rttvar + off) / 4
+        o.srtt = (7 * o.srtt + r) / 8
+    }
+    o.rto = std.num.min(std.num.max(o.srtt + 4 * o.rttvar, RTO_MIN), RTO_MAX)
+}
+
+/// The resend timer went off: everything unconfirmed counts as lost. That includes what was reported
+/// past a gap, since the peer is allowed to have dropped it again.
+priv fn outbound_expire(mut o: Outbound, now: u64) {
+    for i in 0..o.sent.len() {
+        if o.sent[i].fate == Fate.Flying {
+            lose(mut o, i)
+        } else if o.sent[i].fate == Fate.Reported {
+            o.sent[i].fate = .Lost
+            o.lost += 1
+        }
+    }
+    // A closed window says nothing about the path.
+    if !o.probing {
+        o.threshold = std.num.max(o.cwnd / 2, 4 * o.mtu)
+        o.cwnd = o.mtu
+        o.grown = 0
+        o.recovery = .None
+    }
+    o.tail_at = std.u64.MAX
+    o.tail_due = false
+    o.rto = std.num.min(2 * o.rto, RTO_MAX)
+    o.resend_at = if o.sent.is_empty() { std.u64.MAX } else { now + o.rto }
+}
+
+/// Everything goes over another path from now on: all that is unconfirmed is sent again, and nothing is known of its
+/// delay and room.
+priv fn outbound_moved(mut o: Outbound, now: u64) {
+    if !o.sent.is_empty() { outbound_expire(mut o, now) }
+    o.cwnd = first_flight(o.mtu)
+    o.threshold = std.u64.MAX
+    o.grown = 0
+    o.recovery = .None
+    o.srtt = 0
+    o.rttvar = 0
+    o.rto = RTO_FIRST
+    if !o.sent.is_empty() { o.resend_at = now + o.rto }
+}

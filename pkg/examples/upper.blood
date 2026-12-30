@@ -1,0 +1,140 @@
+/// A protocol of our own: the dialer sends a text, and the listener sends it back in capitals. One stream carries one
+/// request, whose end is the end of what the dialer writes.
+///
+///     blood run p2p.examples.upper.main -- serve /ip4/127.0.0.1/tcp/4001
+///     blood run p2p.examples.upper.main -- ask /ip4/127.0.0.1/tcp/4001/p2p/ID "some words"
+namespace p2p.examples.upper
+
+priv const PROTOCOL: str = "/guide/upper/1.0.0"
+/// The longest text. It is less than `Limits.stream_buffer`, so one `write` on a new stream takes all of it.
+priv const MOST: u64 = 32_768
+/// How long a whole request may take, on either side
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
+@derive(Show)
+pub struct Stop { why: str }
+
+/// Why there is no answer
+@derive(Copy, Eq, Show)
+pub enum AskError {
+    TooLong
+    /// The peer doesn't speak our protocol.
+    NotSpoken
+    /// The peer dropped the stream, or the connection ended.
+    Refused
+    TooSlow
+}
+
+/// A request that is still coming in
+pub struct Asked { stream: p2p.swarm.StreamId, text: std.bytes.Bytes, until: u64 }
+
+priv fn no_answer(e: AskError) -> Stop { Stop { why: "no answer: $e" } }
+
+priv fn capitals(text: [u8]) -> Vec<u8> { [if b >= 'a' && b <= 'z' { b - 32 } else { b } for b in text] }
+
+/// Takes in what one event says about the requests. Streams that we have dropped aren't among them.
+priv fn hear(mut n: p2p.swarm.Node, mut open: Vec<Asked>, e: p2p.swarm.Event, now: u64) fails { p2p.swarm.Error } {
+    match e {
+        .StreamOpened { stream, protocol, side: .Listener, .. } => if protocol == PROTOCOL {
+            open.push(Asked { stream, text: std.bytes.Bytes.new(), until: now + PATIENCE_NS })
+        }
+        .Readable(id) => if open.find_index({ a => a.stream == id }) is .Some(i) {
+            let _ = n.read(id, mut open[i].text, MOST + 1)?
+            if open[i].text.len() > MOST { n.reset(id)? }
+        }
+        .RemoteClosed(id) => if open.find_index({ a => a.stream == id }) is .Some(i) {
+            let _ = n.write(id, capitals(open[i].text))?
+            n.close_write(id)?
+            open.retain { a => a.stream != id }
+        }
+        .StreamReset(id) => open.retain { a => a.stream != id }
+        _ => {}
+    }
+}
+
+/// Runs the node until its next event, or until a request has taken too long.
+priv fn serve(mut n: p2p.swarm.Node, mut open: Vec<Asked>) needs { p2p.swarm.NodeIo } fails { std.sys.IoError, p2p.swarm.Error } {
+    let now: u64 = std.sys.Clock.now()
+    for a in open { if a.until <= now { n.reset(a.stream) ?? () } }
+    open.retain { a => a.until > now }
+    // The oldest request comes first, so its time is over first.
+    let left: Option<u64> = if open.is_empty() { .None } else { .Some(open[0].until - now) }
+    let .Some(e) = n.poll(left)? else { return }
+    // The stream may have ended while we were at it. That concerns nobody else.
+    hear(mut n, mut open, e, std.sys.Clock.now()) catch { p2p.swarm.Error.NoStream => {}, _ => ? }
+}
+
+/// Sends `text` to a peer that we are connected to and answers what comes back.
+priv fn ask(mut n: p2p.swarm.Node, conn: p2p.swarm.ConnId, text: str) -> str needs { p2p.swarm.NodeIo } fails { AskError, p2p.swarm.Error, std.sys.IoError, std.Malformed } {
+    if text.len() > MOST { fail .TooLong }
+    let id = n.open_stream_on(conn, [PROTOCOL])?
+    let answer = std.bytes.Bytes.new()
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= until || answer.len() > MOST {
+            n.reset(id)?
+            fail if now >= until { AskError.TooSlow } else { AskError.TooLong }
+        }
+        match n.poll(.Some(until - now))? {
+            // We could write before this and save a round trip, but js-libp2p 3.6.1 often loses a request whose end comes
+            // before the protocol is agreed on.
+            .Some(.StreamOpened { stream, .. }) => if stream == id {
+                n.write(id, std.bytes.of_str(text))?
+                n.close_write(id)?
+            }
+            .Some(.Readable(x)) => if x == id { let _ = n.read(id, mut answer, MOST + 1)? }
+            .Some(.RemoteClosed(x)) => if x == id { return answer.to_str()? }
+            .Some(.StreamFailed(x)) => if x == id { fail .NotSpoken }
+            .Some(.StreamReset(x)) => if x == id { fail .Refused }
+            _ => {}
+        }
+    }
+}
+
+/// Dials `address` and waits for the connection.
+priv fn connect(mut n: p2p.swarm.Node, address: str) -> p2p.swarm.ConnId needs { p2p.swarm.NodeIo } fails { Stop, std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    n.dial(p2p.multi.Multiaddr.parse(address)?)?
+    loop {
+        match n.poll(.None)? {
+            .Some(.Connected(c)) => return c.conn
+            .Some(.DialFailed { failures, .. }) => fail Stop { why: "can't connect: ${[f.why for f in failures]}" }
+            _ => {}
+        }
+    }
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, std.Malformed, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env } fails { Stop, std.sys.IoError, std.os.Errno, std.Malformed, p2p.multi.AddrError, p2p.swarm.Error } {
+    let args = std.os.args()
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key }, p2p.swarm.random_seed()?)?
+    if args.len() == 3 && args[0] == "ask" {
+        let conn = connect(mut n, args[1])?
+        let answer = ask(mut n, conn, args[2]) catch {
+            AskError.NotSpoken => fail Stop { why: "the peer doesn't speak $PROTOCOL" }
+            AskError.TooLong => fail no_answer(.TooLong)
+            AskError.Refused => fail no_answer(.Refused)
+            AskError.TooSlow => fail no_answer(.TooSlow)
+            _ => ?
+        }
+        std.sys.Stdio.write_out("$answer\n")?
+        n.stop(1_000_000_000)?
+        return
+    }
+    if args.len() != 2 || args[0] != "serve" { fail Stop { why: "usage: upper serve ADDRESS | upper ask ADDRESS TEXT" } }
+    let at = n.listen(p2p.multi.Multiaddr.parse(args[1])?)?
+    n.handle(PROTOCOL)?
+    std.sys.Stdio.write_out("${at.to_text()}/p2p/${n.peer_id().to_text()}\n")?
+    let open: Vec<Asked> = []
+    while true { serve(mut n, mut open)? }
+}

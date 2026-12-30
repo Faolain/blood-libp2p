@@ -1,0 +1,46 @@
+namespace p2p.gossipsub
+
+priv fn full_rpc() -> Rpc {
+    Rpc {
+        subscriptions: [Subscription { subscribe: true, topic: "a" }, Subscription { subscribe: false, topic: "b" }]
+        publish: [Message { author: .Some([1, 2]), data: .Some([]), seqno: .Some([0, 0, 0, 0, 0, 0, 0, 7]), topic: "a", signature: .Some([9]), key: .Some([8]) }]
+        ihave: [IHave { topic: "a", ids: [[1], [2, 3]] }]
+        iwant: [[4], [5]]
+        graft: ["a"]
+        prune: [Prune { topic: "b", peers: [PeerInfo { id: [1, 2, 3], record: [4] }, PeerInfo { id: [5] }], backoff: .Some(60) }]
+        idontwant: [[6]]
+        extensions: .Some(BOTH)
+        partial: .Some(Partial { topic: "a", group: [7], parts: .Some([]), metadata: .Some([8, 9]) })
+        test_extension: true
+    }
+}
+
+test "rpc round trip" {
+    let m = full_rpc()
+    assert Rpc.decode(m.encode(), Limits {})? == m
+}
+test "malformed: every truncation is an error or a shorter rpc, never a trap" {
+    let wire = full_rpc().encode()
+    let refused: u64 = 0
+    for n in 0..wire.len() {
+        if (try Rpc.decode(wire.view_of()[0..n], Limits {})).is_err() { refused += 1 }
+    }
+    assert refused > 40
+}
+
+priv fn by(first: Vec<u8>, author: Option<Vec<u8>>) -> Vec<u8> {
+    Rpc { publish: [Message { author: .Some(first.clone()), topic: "a" }, Message { author: author.clone(), topic: "a" }] }.encode()
+}
+priv fn offer(first: Vec<u8>, id: Vec<u8>) -> Vec<u8> {
+    Rpc { prune: [Prune { topic: "a", peers: [PeerInfo { id: first.clone() }, PeerInfo { id: id.clone(), record: [1] }], backoff: .None }] }.encode()
+}
+test "an RPC names a rare key where an author or an offered peer has a hash for its ID" {
+    let ed: Vec<u8> = p2p.peer.Keypair.ed25519([1; 32]).peer_id().to_bytes()
+    let hashed: Vec<u8> = p2p.peer.Keypair.ecdsa([1; 32])?.peer_id().to_bytes()
+    assert names_rare_key(by(ed.clone(), .Some(hashed.clone()))) && names_rare_key(offer(ed.clone(), hashed.clone()))
+    assert !names_rare_key(by(ed.clone(), .Some(ed.clone()))) && !names_rare_key(by(ed.clone(), .None)) && !names_rare_key(offer(ed.clone(), ed.clone()))
+    // The same bytes elsewhere name nobody.
+    assert !names_rare_key(Rpc { publish: [Message { data: .Some(hashed.clone()), topic: "a" }], iwant: [hashed.clone()] }.encode())
+    let wire = by(ed, .Some(hashed))
+    for n in 0..wire.len() { let _ = names_rare_key(wire.view_of()[0..n]) }
+}

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""What GitHub Actions runs on every push, also usable by hand. Works in a mirror, through tools/iso.
+
+  tools/ci check          type-check every package under pkg/
+  tools/ci test GROUP     all tests of the packages of one group
+  tools/ci examples       builds the programs of pkg/examples and runs them against each other
+  tools/ci shim           the C part of pkg/quic against models of a peer, under the sanitizers
+  tools/ci list           the groups and their packages
+
+A package that no group names belongs to `core`, so a new one is tested without a change here. A package that
+runs no tests fails the run, and so does a test that is refused. Every test is run, whatever ran before.
+"""
+import collections, json, os, pathlib, re, subprocess, sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+GROUPS = {
+    "core": [],
+    "node": ["swarm", "gossipsub", "kad", "proto"],
+    "native": ["quic", "webrtc", "webrtc_peer", "engines", "peerd", "homepunch", "kadlab", "lanlab", "pubdht", "soak", "secp_native", "web", "examples"],
+}
+WITHOUT_TESTS = {"kadlab", "lanlab", "webrtc_peer"}  # programs for trials, which may have none; they are type-checked
+PACKAGES = sorted(p.parent.name for p in ROOT.glob("pkg/*/package.blood"))
+named = [p for g in GROUPS.values() for p in g]
+if set(named) - set(PACKAGES) or len(named) != len(set(named)):
+    sys.exit("tools/ci: a group names a package twice, or one that isn't there")
+GROUPS["core"] = [p for p in PACKAGES if p not in named]
+
+
+def iso(name, verb, packages, *flags, **how):
+    """`name` is that of the mirror. Runs at the same time need different ones."""
+    cmd = ["sh", str(ROOT / "tools/iso"), f"ci-{name}", verb, *(f"pkg/{p}" for p in packages), "--", *flags]
+    return subprocess.run(cmd, env=os.environ | {"BLOOD_NO_VERDICT_CACHE": "1"}, **how)
+
+
+def declared(package):
+    return sum(len(re.findall(r"^test\b", f.read_text(), re.M)) for f in (ROOT / "pkg" / package).rglob("*.blood"))
+
+
+def test(group):
+    packages = [p for p in GROUPS[group] if p not in WITHOUT_TESTS or declared(p)]
+    # Release builds check bounds and overflow too, and the tests of keys take a twelfth of the time.
+    # Blood's own limit of 30 seconds is too short for the storm of swarm on a slow runner.
+    run = iso(group, "test", packages, "--json", "--release", "--timeout", "300", stdout=subprocess.PIPE, text=True)
+    try:
+        report = json.loads(run.stdout)
+    except ValueError:
+        sys.exit(f"no report from blood, exit code {run.returncode}:\n{run.stdout[-5000:]}")
+    bad = 0
+    for r in report["refusals"]:
+        bad += 1
+        print(f"REFUSED {r['name']}\n{r['why']}\n")
+    ran = collections.Counter()
+    for t in report["choices"]:
+        seen = t["observation"] or {}
+        if seen.get("stop") == "Complete" and seen["ran"] > 0:
+            ran[t["name"].split(".")[1]] += 1
+        elif not t["refusal"]:
+            bad += 1
+            print(f"FAILED {t['name']}: {seen.get('stop')}\n{seen.get('detail', '')}{seen.get('stdout', '')}{seen.get('stderr', '')}\n")
+    for p in packages:
+        short = ran[p] < max(declared(p), 1)
+        bad += short
+        print(f"{p:<14} {ran[p]:>4} of {declared(p):>4} tests passed{'   <-- NOT ALL' if short else ''}")
+    print(" ".join(f"{k}={report[k]}" for k in ("picked", "executed", "passed", "failed", "skipped", "refused", "exit_code")))
+    return bool(bad or run.returncode or not report["ok"] or not report["passed"])
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case ["check"]:
+            sys.exit(iso("check", "check", PACKAGES).returncode)
+        case ["test", group] if group in GROUPS:
+            sys.exit(test(group))
+        case ["examples"]:
+            sys.exit(subprocess.run([sys.executable, str(ROOT / "interop/examples")]).returncode)
+        case ["shim"]:
+            sys.exit(subprocess.run(["sh", str(ROOT / "interop/quic/check.sh")]).returncode)
+        case ["list"]:
+            for g, packages in GROUPS.items():
+                print(f"{g}: {' '.join(packages)}")
+        case _:
+            sys.exit(__doc__)

@@ -1,0 +1,65 @@
+/// HTTP between peers: one serves a path, and the other asks for it. No certificate and no host name are needed, and the
+/// server knows by its peer ID who asks.
+///
+///     blood run p2p.examples.http.main -- serve /ip4/127.0.0.1/tcp/4001
+///     blood run p2p.examples.http.main -- get ADDRESS_OF_THE_SERVER /guide/hello/1.0.0/you
+namespace p2p.examples.http
+
+priv const PROTOCOL: str = "/guide/hello/1.0.0"
+
+@derive(Show)
+pub struct Stop { why: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn serve(mut n: p2p.swarm.Node, address: str) needs { p2p.swarm.NodeIo, std.sys.Stdio } fails { std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    n.http_serve(p2p.http.Mount { protocol: PROTOCOL, who: .Peers })?
+    let at = n.listen(p2p.multi.Multiaddr.parse(address)?)?
+    say("${at.to_text()}/p2p/${n.peer_id().to_text()}")?
+    while true {
+        let .Some(.Http(.Asked { id, request })) = n.poll(.None)? else { continue }
+        // `path` is what follows the protocol's own path, and `who: .Peers` means that `peer` is always there.
+        let who: str = if request.peer is .Some(p) { p.to_text() } else { "" }
+        let text: str = "hello ${request.path[1..]}, you are $who\n"
+        // Whoever asked may be gone by now.
+        n.http_answer(id, 200, [("Content-Type", "text/plain")], .Whole(std.bytes.of_str(text))) ?? ()
+    }
+}
+
+priv fn get(mut n: p2p.swarm.Node, address: str, path: str) needs { p2p.swarm.NodeIo, std.sys.Stdio } fails { Stop, std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    n.dial(p2p.multi.Multiaddr.parse(address)?)?
+    let body = std.bytes.Bytes.new()
+    while true {
+        match n.poll(.Some(20_000_000_000))? {
+            .Some(.Connected(c)) => { let _ = n.http_ask(c.peer, path, p2p.swarm.HttpAsk {})? }
+            .Some(.Http(.Answered { status, .. })) => say("$status")?
+            .Some(.Http(.Readable(id))) => { let _ = n.http_read(id, mut body, 65_536)? }
+            .Some(.Http(.Ended(_))) => return std.sys.Stdio.write_out(body)?
+            .Some(.Http(.Failed { why, .. })) => fail Stop { why: "$why" }
+            .Some(.DialFailed { failures, .. }) => fail Stop { why: "can't connect: ${[f.why for f in failures]}" }
+            .None => fail Stop { why: "no answer" }
+            _ => {}
+        }
+    }
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Stdio, std.sys.Env } fails { Stop, std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    let args = std.os.args()
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key }, p2p.swarm.random_seed()?)?
+    n.start_http(p2p.swarm.HttpConfig {})
+    if args.len() == 2 && args[0] == "serve" { return serve(mut n, args[1])? }
+    if args.len() != 3 || args[0] != "get" { fail Stop { why: "usage: http serve ADDRESS | http get ADDRESS PATH" } }
+    get(mut n, args[1], args[2])?
+    n.stop(1_000_000_000)?
+}

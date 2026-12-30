@@ -1,0 +1,130 @@
+namespace p2p.gossipsub
+
+priv fn signed(seed: u8, topic: str, data: [u8]) -> Message fails { p2p.peer.KeyError } {
+    let key = p2p.peer.Keypair.ed25519([seed; 32])
+    let m = Message { author: .Some(key.peer_id().to_bytes()), data: .Some(data.to_vec()), seqno: .Some([0, 0, 0, 0, 0, 0, 0, 1]), topic: topic.clone() }
+    m.sign(key)?
+    m
+}
+
+test "signing covers the prefix and the message without signature and key" {
+    let m = Message { author: .Some([1, 2]), data: .Some([3]), seqno: .Some([4]), topic: "t", signature: .Some([5]), key: .Some([6]) }
+    let want: Vec<u8> = []
+    for c in b"libp2p-pubsub:" { want.push(c) }
+    for c in [0x0au8, 2, 1, 2, 0x12, 1, 3, 0x1a, 1, 4, 0x22, 1, 't'] { want.push(c) }
+    assert m.signing_bytes() == want
+}
+
+test "every field position on the wire" {
+    let m = Message { author: .Some([1]), data: .Some([]), seqno: .None, topic: "t", signature: .Some([5]), key: .Some([6]) }
+    assert m.encode() == [0x0a, 1, 1, 0x12, 0, 0x22, 1, 't', 0x2a, 1, 5, 0x32, 1, 6]
+}
+
+test "strict signing accepts a good message and names each fault" { // js test/signature-policy.spec.ts
+    let m = signed(1, "t", [1, 2, 3])?
+    assert m.key.is_none()
+    m.check(.StrictSign)?
+    m.check(.LaxSign)?
+    m.check(.LaxNoSign)?
+    assert (try m.check(.StrictNoSign)).err() == .Some(MessageFault.Unexpected)
+    assert (try Message { data: .Some([9]), ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.BadSignature)
+    assert (try Message { data: .Some([9]), ..m.clone() }.check(.LaxNoSign)).err() == .Some(MessageFault.BadSignature)
+    assert (try Message { topic: "u", ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.BadSignature)
+    assert (try Message { signature: .None, ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.Missing)
+    assert (try Message { seqno: .None, ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.Missing)
+    assert (try Message { seqno: .Some([1]), ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.BadSeqno)
+    assert (try Message { author: .Some([1]), ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.BadAuthor)
+    let other = p2p.peer.Keypair.ed25519([2; 32])
+    assert (try Message { key: .Some(other.public_key().to_proto()), ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.BadKey)
+    assert (try Message { key: .Some([1]), ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.BadKey)
+    // js-libp2p always attaches the key.
+    Message { key: .Some(p2p.peer.Keypair.ed25519([1; 32]).public_key().to_proto()), ..m.clone() }.check(.StrictSign)?
+}
+
+test "unsigned messages pass every policy but strict signing" {
+    let m = Message { topic: "t", data: .Some([1]) }
+    m.check(.StrictNoSign)?
+    m.check(.LaxSign)?
+    m.check(.LaxNoSign)?
+    assert (try m.check(.StrictSign)).err() == .Some(MessageFault.Missing)
+    assert (try Message { seqno: .Some([]), ..m.clone() }.check(.StrictNoSign)).err() == .Some(MessageFault.Unexpected)
+}
+
+test "a key that does not fit in the peer ID travels with the message" {
+    let key = p2p.peer.Keypair.ecdsa([7; 32])?
+    let m = Message { author: .Some(key.peer_id().to_bytes()), data: .Some([1]), seqno: .Some([0, 0, 0, 0, 0, 0, 0, 1]), topic: "t" }
+    m.sign(key)?
+    assert m.key.is_some()
+    m.check(.StrictSign)?
+    assert (try Message { key: .None, ..m.clone() }.check(.StrictSign)).err() == .Some(MessageFault.BadKey)
+}
+
+test "unknown fields survive and are signed" {
+    let raw = signed(1, "t", [1])?.encode()
+    for c in [0x7au8, 1, 9] { raw.push(c) }
+    let rpc = proto.Writer.new()
+    rpc.message(2, raw)
+    let m = Rpc.decode(rpc.view_of(), Limits {})?.publish[0].clone()
+    assert m.encode() == raw
+    assert (try m.check(.StrictSign)).err() == .Some(MessageFault.BadSignature)
+    m.sign(p2p.peer.Keypair.ed25519([1; 32]))?
+    m.check(.StrictSign)?
+}
+
+priv fn first_byte(m: Message) -> Vec<u8> { [m.payload()[0]] }
+
+test "message IDs under each scheme" {
+    let m = signed(1, "t", [1, 2, 3])?
+    let author = m.author.clone() ?? []
+    let id = IdScheme.Origin.of(m)
+    assert id.len() == 46 && std.bytes.eq(id.view_of()[0..38], author) && id[45] == 1
+    let who = p2p.peer.PeerId.from_bytes(author)?
+    let rust: Vec<u8> = std.bytes.of_str("${who.to_text()}1")
+    assert IdScheme.OriginRust.of(m) == rust
+    let js = IdScheme.OriginJs.of(m)
+    assert js.len() == 44 && js == id.slice(2, 46)
+    let sha: [u8; 32] = std.crypto.sha256([1, 2, 3])
+    assert IdScheme.DataSha256.of(m) == sha.to_vec()
+    assert IdScheme.Origin.of(Message { topic: "t", data: .Some([1, 2, 3]) }) == sha.to_vec()
+    assert IdScheme.Custom(first_byte).of(m) == [1]
+}
+
+test "protocol names, and which are offered" {
+    let old: Vec<Protocol> = [.V12, .V11, .V10, .Floodsub]
+    assert [p.name() for p in old] == ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0", "/floodsub/1.0.0"]
+    let all: Vec<Protocol> = [.V13, .V12, .V11, .V10, .Floodsub]
+    for p in all { assert Protocol.parse(p.name()) == .Some(p) }
+    assert Protocol.parse("/meshsub/1.4.0").is_none()
+    assert test_config().offers() == old
+    assert Config { test_extension: true, ..test_config() }.offers() == all
+    assert Config { partial: .Some(PartialConfig {}), ..test_config() }.offers() == all
+    assert Config { versions: [.V10, .V13], ..test_config() }.offers() == [.V13, .V10]
+    assert Config { versions: [.V11], partial: .Some(PartialConfig {}), ..test_config() }.offers() == [.V13, .V11]
+    assert (try Config { versions: [], ..test_config() }.check()).err() == .Some(ConfigError { field: "versions" })
+}
+
+test "no changed byte of a signed message passes, or traps" {
+    let raw: Vec<u8> = signed(1, "t", [1, 2])?.encode()
+    for i in 0..raw.len() {
+        for x in [1u8, 2, 4, 8, 16, 32, 64, 128, 255, 127] {
+            let w = proto.Writer.new()
+            let m: Vec<u8> = raw.clone()
+            m[i] = m[i] ^ x
+            w.message(2, m)
+            let .Some(rpc) = (try Rpc.decode(w.finish(), Limits {})).ok() else { continue }
+            for got in rpc.publish { assert (try got.check(.StrictSign)).is_err() }
+        }
+    }
+}
+
+test "seqnos and authors of any shape get an ID under each scheme" {
+    for n in 0u64..12 {
+        for fill in [0u8, 1, 127, 128, 255] {
+            let some: Vec<u8> = []
+            for _ in 0..n { some.push(fill) }
+            let m = Message { author: .Some(some.clone()), seqno: .Some(some.clone()), key: .Some(some.clone()), topic: "t" }
+            for scheme in [IdScheme.Origin, .OriginRust, .OriginJs, .DataSha256] { let _ = scheme.of(m) }
+            assert (try m.check(.StrictSign)).is_err()
+        }
+    }
+}

@@ -1,0 +1,82 @@
+/// RPCs that go-libp2p-pubsub and js-libp2p's gossipsub encoded alike, from
+/// interop/vectors/messages.json. rust-libp2p keeps its encoder private, so it isn't there.
+namespace p2p.gossipsub
+
+/// The Ed25519 key of specs/peer-ids/peer-ids.md, and its peer ID.
+priv const VECTOR_SEED: str = "7e0830617c4a7de83925dfb2694556b12936c477a0e1feb2e148ec9da60fee7d"
+priv const VECTOR_ID: str = "0024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e"
+
+/// The peer record in the PRUNE, sealed by that key.
+priv const VECTOR_RECORD: str = "0a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e120203011a6d0a260024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1080e2cfaa061a0a0a08047f000001060fa11a190a17290000000000000000000000000000000191020fa1cd031a160a14360b6578616d706c652e636f6d0601bbc003dd032a4033a4d64b24e3861039f946dccdccf0d3ca9c050a5da454b230ad43b067a714874b6012ac45a43899940e53190f864ef81f7ffc90789568a1d0b4f837aa7d9b0e"
+
+priv const VECTOR_SIGNATURE: str = "d4ffab6bc34a7d41adf56c7cf4cedf7ad528475e991bfc8de80ba35a27a3b9e0b260a38b2b6d438424d5f12473a50c8c3458169ca81dcbf656b4c398dbda3002"
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+/// `raw` must decode to `rpc`, and `rpc` encode to `raw`.
+priv fn check_rpc(raw: str, rpc: Rpc) fails { RpcError } {
+    assert Rpc.decode(unhex(raw), Limits {})? == rpc
+    assert std.enc.hex_str(rpc.encode()) == raw
+}
+
+priv fn vector_key() -> p2p.peer.Keypair {
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut seed, unhex(VECTOR_SEED))
+    p2p.peer.Keypair.ed25519(seed)
+}
+
+test "vectors: subscriptions" {
+    check_rpc("0a0b08011207696e7465726f700a07080012036f6c64", Rpc {
+        subscriptions: [Subscription { subscribe: true, topic: "interop" }, Subscription { subscribe: false, topic: "old" }]
+    })?
+}
+
+test "vectors: a signed message" {
+    let key = vector_key()
+    assert std.enc.hex_str(key.peer_id().to_bytes()) == VECTOR_ID
+    let m = Message { author: .Some(unhex(VECTOR_ID)), data: .Some(b"hello gossip"[..].to_vec()), seqno: .Some([0, 0, 0, 0, 0, 0, 0, 1]), topic: "interop" }
+    let body = "0a26${VECTOR_ID}120c68656c6c6f20676f737369701a0800000000000000012207696e7465726f70"
+    // The prefix is `libp2p-pubsub:`.
+    assert std.enc.hex_str(m.signing_bytes()) == "6c69627032702d7075627375623a$body"
+    m.sign(key)?
+    let signed_hex = "${body}2a40$VECTOR_SIGNATURE"
+    assert std.enc.hex_str(m.encode()) == signed_hex
+    check_rpc("128b01$signed_hex", Rpc { publish: [m.clone()] })?
+    m.check(.StrictSign)?
+    assert std.enc.hex_str(IdScheme.of(.Origin, m)) == "${VECTOR_ID}0000000000000001"
+}
+
+test "vectors: control messages" {
+    let first = unhex("${VECTOR_ID}0000000000000001")
+    let ids: Vec<Vec<u8>> = [first.clone(), [0xff, 0, 0xfe]]
+    let have = "0a3e0a07696e7465726f70122e${VECTOR_ID}00000000000000011203ff00fe"
+    let want = "12300a2e${VECTOR_ID}0000000000000001"
+    let graft = "1a090a07696e7465726f70"
+    let prune = "2294020a07696e7465726f701286020a26${VECTOR_ID}12db01${VECTOR_RECORD}183c"
+    check_rpc("1a9403$have$want$graft$prune", Rpc {
+        ihave: [IHave { topic: "interop", ids: ids.clone() }]
+        iwant: [first.clone()]
+        graft: ["interop"]
+        prune: [Prune { topic: "interop", peers: [PeerInfo { id: unhex(VECTOR_ID), record: unhex(VECTOR_RECORD) }], backoff: .Some(60) }]
+    })?
+    check_rpc("1a372a350a2e${VECTOR_ID}00000000000000010a03ff00fe", Rpc { idontwant: ids.clone() })?
+    let rec = p2p.peer.PeerRecord.open(unhex(VECTOR_RECORD))?
+    assert rec.peer == vector_key().peer_id() && rec.seq == 1_700_000_000 && rec.addrs.len() == 3
+}
+
+test "vectors: gossipsub 1.3, from go" {
+    let wants = Subscription { subscribe: true, topic: "interop", requests_partial: true, supports_partial: true }
+    check_rpc("0a0f08011207696e7465726f70180120011a09320750019091e21801", Rpc { subscriptions: [wants], extensions: .Some(BOTH) })?
+    check_rpc("9291e21800", Rpc { test_extension: true })?
+    // rust-libp2p 0.57.1 encodes the partial message alike: its private encoder was run for this.
+    let parts = Partial { topic: "interop", group: [1, 0], parts: .Some([3, 4]), metadata: .Some([5]) }
+    check_rpc("52140a07696e7465726f70120201001a020304220105", Rpc { partial: .Some(parts.clone()) })?
+    check_rpc("52100a07696e7465726f7012020100220105", Rpc { partial: .Some(Partial { parts: .None, ..parts }) })?
+}
+
+test "vectors: gossipsub 1.3, from rust" {
+    // It says no in so many words, and names its extensions even without any.
+    assert Rpc.decode(unhex("0a0f08011207696e7465726f7018002000"), Limits {})? == topic_rpc(["interop"])
+    assert Rpc.decode(unhex("1a023200"), Limits {})? == Rpc { extensions: .Some(Extensions {}) }
+    check_rpc("1a0432025001", Rpc { extensions: .Some(Extensions { partial: true }) })?
+}

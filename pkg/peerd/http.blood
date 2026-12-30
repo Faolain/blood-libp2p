@@ -1,0 +1,265 @@
+/// `--do http`: the listener serves a few paths, and the dialer asks `--count` times for one and prints what it gets.
+namespace p2p.peerd
+
+/// Anyone may ask for these. The answer to a body is what came, or how much and its hash. See interop/http/README.md.
+priv const HTTP_OPEN: str = "/interop/http/1.0.0"
+/// Here we have to know who asks.
+priv const HTTP_CLOSED: str = "/interop/private/1.0.0"
+priv const HTTP_CHUNK: u64 = 65_536
+/// Between the pieces of `/slow`
+priv const SLOW_NS: u64 = 300_000_000
+
+/// The byte at `i` of every body that we make up
+priv fn filler(from: u64, to: u64) -> Vec<u8> { [(i % 251).to_u8() for i in from..to] }
+
+priv fn hex_hash(d: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in std.crypto.sha256(d) { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn http_names(a: Args) -> Vec<str> { if a.names.is_empty() { [] } else { a.names.split(",") } }
+
+priv fn start_http(mut n: p2p.swarm.Node, a: Args) fails { Stop } {
+    n.start_http(p2p.swarm.HttpConfig { token_s: a.token, names: http_names(a) })
+    if a.mode != "listen" { return }
+    n.http_serve(p2p.http.Mount { protocol: HTTP_OPEN, max_body: 100_000_000 }) catch { e => fail halt("start", "$e") }
+    n.http_serve(p2p.http.Mount { protocol: HTTP_CLOSED, who: .Peers }) catch { e => fail halt("start", "$e") }
+}
+
+/// Requests that a listener is answering
+pub struct Answers { list: Vec<Answering> }
+
+pub struct Answering {
+    id: p2p.swarm.HttpId
+    path: str
+    /// What has come and isn't sent back yet, or all of it if its hash is wanted
+    got: std.bytes.Bytes
+    ended: bool
+    /// Bytes of ours that have gone, and those that will
+    sent: u64
+    size: u64
+    next: u64
+}
+
+pub fn Answers.hear(mut all: Answers, mut n: p2p.swarm.Node, e: p2p.swarm.Event, now: u64) needs { std.sys.Stdio } {
+    let .Http(h) = e else { return }
+    let id: p2p.swarm.HttpId = match h {
+        .Asked { id, request } => {
+            let l = Line.new("asked")
+            l.str("method", request.method)
+            l.str("path", request.path)
+            l.str("host", request.host)
+            l.str("peer", if request.peer is .Some(p) { p.to_text() } else { "" })
+            l.print()
+            if begin(mut n, id, request) is .Some(x) {
+                x.next = now
+                all.list.push(x)
+            }
+            id
+        }
+        .Readable(id) | .Writable(id) => id
+        .Ended(id) => {
+            if all.list.find_index({ x => x.id == id }) is .Some(i) { all.list[i].ended = true }
+            id
+        }
+        .Failed { id, why } => {
+            let l = Line.new("lost")
+            l.str("why", "$why")
+            l.print()
+            all.list.retain { x => x.id != id }
+            return
+        }
+        .Answered { .. } => return
+    }
+    if all.list.find_index({ x => x.id == id }) is .Some(i) && all.list[i].go_on(mut n, now) { let _ = try all.list.swap_remove(i) }
+}
+
+pub fn Answers.tick(mut all: Answers, mut n: p2p.swarm.Node, now: u64) {
+    let i: u64 = 0
+    while i < all.list.len() {
+        if all.list[i].path == "/slow" && all.list[i].go_on(mut n, now) { let _ = try all.list.swap_remove(i) } else { i += 1 }
+    }
+}
+
+/// Starts an answer. `.None` if that is all of it.
+priv fn begin(mut n: p2p.swarm.Node, id: p2p.swarm.HttpId, r: p2p.http.Request) -> Option<Answering> {
+    let who: str = if r.peer is .Some(p) { p.to_text() } else { "nobody" }
+    let (status, text): (u16, str) = match r.path {
+        "/hello" => (200, "hello from blood")
+        "/who" => (200, who)
+        "/fail" => (500, "it failed")
+        _ => (0, "")
+    }
+    let known: Vec<str> = ["/echo", "/count", "/slow", "/abort"]
+    let plain: Vec<(str, str)> = [("Content-Type", "text/plain")]
+    let size: u64 = if r.path.starts_with("/bytes/") { std.num.parse_u64(r.path[7..]) ?? 0 } else { 0 }
+    let out = Answering { id, path: r.path.clone(), got: std.bytes.Bytes.new(), ended: false, sent: 0, size, next: 0 }
+    let body: p2p.http.Send = if status != 0 { .Whole(std.bytes.of_str(text)) } else if size > 0 { .Sized(size) } else if r.path == "/abort" { .Sized(100) } else { .Pieces }
+    if status == 0 && size == 0 && !known.contains(r.path) { status = 404 }
+    // It may be gone by now, and then there is nobody to tell.
+    if r.path == "/count" { return .Some(out) }
+    if (try n.http_answer(id, if status == 0 { 200 } else { status }, plain, if status == 404 { .None } else { body })).is_err() || status != 0 { return .None }
+    .Some(out)
+}
+
+/// Does what can be done now. True if it is over.
+priv fn Answering.go_on(mut x: Answering, mut n: p2p.swarm.Node, now: u64) -> bool {
+    if (try x.step(mut n, now)) is .Ok(over) { over } else { true }
+}
+
+priv fn Answering.step(mut x: Answering, mut n: p2p.swarm.Node, now: u64) -> bool fails { p2p.swarm.Error } {
+    if x.size > 0 {
+        loop {
+            if x.sent == x.size {
+                n.http_finish(x.id)?
+                return true
+            }
+            let took: u64 = n.http_write(x.id, filler(x.sent, std.num.min(x.size, x.sent + HTTP_CHUNK)))?
+            if took == 0 { return false }
+            x.sent += took
+        }
+    }
+    if x.path == "/slow" {
+        if now < x.next { return false }
+        x.next = now + SLOW_NS
+        let _ = n.http_write(x.id, std.bytes.of_str("piece ${x.sent}\n"))?
+        x.sent += 1
+        if x.sent == 3 { n.http_finish(x.id)? }
+        return x.sent == 3
+    }
+    if x.path == "/abort" {
+        let _ = n.http_write(x.id, b"short")?
+        n.http_cancel(x.id)?
+        return true
+    }
+    loop {
+        let took: u64 = n.http_read(x.id, mut x.got, if x.path == "/count" { HTTP_CHUNK } else { HTTP_CHUNK.saturating_sub(x.got.len()) })?
+        let sent: u64 = if x.path == "/count" || x.got.is_empty() { 0 } else { n.http_write(x.id, x.got)? }
+        if x.path != "/count" { x.got.consume(sent) }
+        if took == 0 && sent == 0 { break }
+    }
+    if !x.ended { return false }
+    if x.path == "/count" {
+        n.http_answer(x.id, 200, [], .Whole(std.bytes.of_str("${x.got.len()} ${hex_hash(x.got)}")))?
+        return true
+    }
+    if x.got.is_empty() { n.http_finish(x.id)? }
+    x.got.is_empty()
+}
+
+priv fn http_dial(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let to: p2p.http.Place = http_place(mut n, a, end)?
+    if !a.find.is_empty() { to.target = "${http_path(mut n, a, to, end)?}${a.target}" }
+    let proof: str = if a.login == "wrong" { lie(mut n, a, to, end)? } else { "" }
+    for i in 0..a.count {
+        let ready: u64 = std.sys.Clock.now() + a.pause * 1_000_000
+        while i > 0 && std.sys.Clock.now() < ready { let _ = next(mut n, ready)? }
+        let _ = http_round(mut n, a, to, proof, end)?
+    }
+    close(mut n)?
+    Line.new("done").out()
+}
+
+priv fn http_body(a: Args) -> p2p.http.Send fails { Stop } {
+    match a.body {
+        "none" => .None
+        "whole" => .Whole(filler(0, a.bytes))
+        "sized" => .Sized(a.bytes)
+        "pieces" => .Pieces
+        _ => fail halt("args", "--body needs none, whole, sized or pieces")
+    }
+}
+
+/// The place that `--peer` and `--target` name: a peer, to which it connects, or with `https://HOST:PORT` a web server
+priv fn http_place(mut n: p2p.swarm.Node, a: Args, end: u64) -> p2p.http.Place needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    if a.peer.starts_with("https:") {
+        let .Some(web) = p2p.http.Place.parse("${a.peer}${a.target}") else { fail halt("args", "bad address ${a.peer}${a.target}") }
+        return web
+    }
+    let conn: p2p.swarm.ConnId = connect(mut n, a, end)?
+    let .Some(peer) = n.peer_of(conn) else { fail halt("connection", "it is gone") }
+    p2p.http.Place.of_peer(peer, a.target)
+}
+
+/// Where the server has the protocol of `--find`
+priv fn http_path(mut n: p2p.swarm.Node, a: Args, to: p2p.http.Place, end: u64) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let list: p2p.http.Place = to.clone()
+    list.target = p2p.http.WELL_KNOWN.clone()
+    let id: p2p.swarm.HttpId = n.http_ask_at(list, p2p.swarm.HttpAsk {}) catch { e => fail halt("http", "$e") }
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let .Http(h) = expect_event(mut n, end)? else { continue }
+        match h {
+            .Readable(of) => if of == id { while (n.http_read(id, mut got, HTTP_CHUNK) ?? 0) > 0 {} }
+            .Ended(of) => if of == id { break }
+            .Failed { id: of, why } => if of == id { fail halt("http", "the list of protocols: $why") }
+            _ => {}
+        }
+    }
+    for m in p2p.http.read_listing(got) { if m.0 == a.find { return if m.1.ends_with("/") { m.1[..m.1.len() - 1].clone() } else { m.1.clone() } } }
+    fail halt("http", "the server has no ${a.find}")
+}
+
+/// A login where the key that we name isn't the one that signs
+priv fn lie(mut n: p2p.swarm.Node, a: Args, to: p2p.http.Place, end: u64) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let c = p2p.httpauth.Client.new(if !a.host.is_empty() { a.host.clone() } else if to.peer() is .Some(p) { p.to_label() } else { "localhost" }, random_seed()?)
+    let asked: str = http_round(mut n, a, to, c.hello(p2p.peer.Keypair.ed25519(random_seed()?)), end)?
+    // The server's proof is for the key that we named. Without it, any key can sign, and the text doesn't say whose it should be.
+    let from: u64 = asked.find("sig=\"") ?? asked.len()
+    let to_quote: u64 = asked.find_from("\"", from + 5) ?? asked.len()
+    if to_quote >= asked.len() { fail halt("http", "the server wants no proof") }
+    let rest: str = asked[to_quote + 1..].clone()
+    let bare: str = "${asked[..from]}${if rest.starts_with(",") { rest[1..].clone() } else { rest.clone() }}"
+    let other = p2p.peer.Keypair.ed25519(random_seed()?)
+    let signed: str = c.answer(other, bare) catch { e => fail halt("http", "$e") }
+    let at: u64 = signed.find("opaque=") ?? 0
+    "${p2p.httpauth.SCHEME} ${signed[at..]}"
+}
+
+/// Sends a request, takes the answer and prints it. Answers what the server wants of a login.
+priv fn http_round(mut n: p2p.swarm.Node, a: Args, to: p2p.http.Place, proof: str, end: u64) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let start: u64 = std.sys.Clock.now()
+    let ask = p2p.swarm.HttpAsk { method: a.method.clone(), host: a.host.clone(), login: a.login == "1", body: http_body(a)?, headers: if proof.is_empty() { [] } else { [("Authorization", proof.clone())] } }
+    let id: p2p.swarm.HttpId = n.http_ask_at(to, ask) catch { e => fail halt("http", "$e") }
+    let l = Line.new("http")
+    let asked: str = ""
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (sent, first): (u64, u64) = (0, 0)
+    let done: bool = a.body != "sized" && a.body != "pieces"
+    loop {
+        // With a login, writing begins later. If the request is gone, an event says how.
+        while !done && (try n.http_write(id, filler(sent, std.num.min(a.bytes, sent + HTTP_CHUNK)))) is .Ok(took) {
+            sent += took
+            if sent == a.bytes {
+                done = true
+                n.http_finish(id) catch { _ => {} }
+            } else if took == 0 { break }
+        }
+        let .Http(h) = expect_event(mut n, end)? else { continue }
+        match h {
+            .Answered { id: of, status, headers, server } => if of == id {
+                l.u64("status", status.to_u64())
+                l.str("server", if server is .Some(p) { p.to_text() } else { "" })
+                l.str("type", p2p.h1.header(headers, "content-type") ?? "")
+                asked = p2p.h1.header(headers, "www-authenticate") ?? ""
+                l.str("location", p2p.h1.header(headers, "location") ?? "")
+            }
+            .Readable(of) => if of == id {
+                if first == 0 { first = std.sys.Clock.now() }
+                while (n.http_read(id, mut got, HTTP_CHUNK) ?? 0) > 0 {}
+            }
+            .Ended(of) => if of == id { break }
+            .Failed { id: of, why } => if of == id { fail halt("http", "$why after ${got.len()} bytes") }
+            _ => {}
+        }
+    }
+    let now: u64 = std.sys.Clock.now()
+    l.u64("bytes", got.len())
+    l.str("sha256", hex_hash(got))
+    if got.len() <= 300 { l.str("text", std.text.from_utf8_lossy(got)) }
+    l.u64("first_ms", (if first == 0 { now } else { first } - start) / 1_000_000)
+    l.u64("all_ms", (now - start) / 1_000_000)
+    l.print()
+    asked
+}

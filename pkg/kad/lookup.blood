@@ -1,0 +1,300 @@
+/// One iterative search: asks ever nearer peers until the `k` nearest have all answered.
+///
+/// At most `alpha` requests at a time, and up to `k` once `alpha` answers in a row brought nothing
+/// nearer. Only the `k` nearest that haven't failed are asked, as the specification says: rust-libp2p goes
+/// on to farther ones while a near one is silent, which on the public network costs hundreds of requests.
+namespace p2p.kad
+
+@derive(Copy, Eq)
+priv enum Progress {
+    Fresh
+    Asked(u64)
+    /// Asked, and silent for so long that the search goes on without it. Its answer still counts.
+    Slow(u64)
+    Answered
+    Failed
+}
+
+priv struct Candidate {
+    peer: p2p.peer.PeerId
+    addrs: Vec<Named>
+    key: Key
+    state: Progress
+}
+
+pub struct Lookup {
+    priv target: Key
+    priv me: p2p.peer.PeerId
+    priv k: u64
+    priv alpha: u64
+    priv timeout_ns: u64
+    /// How long a peer may be silent before it is slow
+    priv patience_ns: u64
+    priv max_addrs: u64
+    /// Nearest first.
+    priv peers: Vec<Candidate>
+    /// Requests under way, and those of them that are slow.
+    priv asked: u64
+    priv slow: u64
+    /// Peers asked so far, whatever came of it.
+    priv sent: u64
+    priv fruitless: u64
+    priv done: bool
+    /// Whether a peer has turned slow since `next` last had nothing to give.
+    priv eased: bool
+}
+
+/// The part of its time after which a silent peer is slow, while nothing is known of how long others take.
+/// On the public network every fourth peer that others name is gone, so most searches would wait for the whole
+/// timeout. The rest take a second or two.
+priv const SLOW_PART: u64 = 3
+/// No peer is slow before this part of its time, however fast the others are: a lost packet of a handshake is
+/// sent again after a second.
+priv const EARLY_PART: u64 = 8
+
+/// How long peers take from the request to the answer, the dial included. Estimated as TCP does it for its round
+/// trips (RFC 6298).
+@derive(Copy)
+priv struct Pace {
+    mean: u64 = 0
+    spread: u64 = 0
+}
+
+priv fn note_pace(mut p: Pace, took: u64) {
+    if p.mean == 0 {
+        p.mean = std.num.max(took, 1)
+        p.spread = took / 2
+        return
+    }
+    let off = if took > p.mean { took - p.mean } else { p.mean - took }
+    p.spread = p.spread - p.spread / 4 + off / 4
+    p.mean = std.num.max(p.mean - p.mean / 8 + took / 8, 1)
+}
+
+/// When a peer that was given `timeout_ns` counts as slow
+priv fn patience(p: Pace, timeout_ns: u64) -> u64 {
+    let most = timeout_ns / SLOW_PART
+    if p.mean == 0 { return most }
+    std.num.clamp(p.mean.saturating_add(p.spread.saturating_mul(4)), timeout_ns / EARLY_PART, most)
+}
+
+/// Candidates remembered at once. The farthest ones make way for nearer ones.
+priv const MAX_CANDIDATES: u64 = 512
+/// Peers asked in one search. Honest ones take a few dozen; this ends one whose every answer names
+/// somebody nearer.
+priv const MAX_ASKED: u64 = 512
+
+pub fn Lookup.new(target: Key, me: p2p.peer.PeerId, k: u64, alpha: u64, timeout_ns: u64, move seeds: Vec<Contact>) -> Lookup {
+    let l = Lookup { target, me: me.clone(), k, alpha, timeout_ns, patience_ns: timeout_ns / SLOW_PART, max_addrs: 16, peers: [], asked: 0, slow: 0, sent: 0, fruitless: 0, done: false, eased: false }
+    for c in move seeds { let _ = insert_candidate(mut l, move c) }
+    l
+}
+
+/// Where `key` is, or where it would go.
+priv fn place_of(l: Lookup, key: Key) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = l.peers.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match l.target.nearer(l.peers[mid].key, key) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => { return (mid, true) },
+        }
+    }
+    (lo, false)
+}
+
+priv fn contact_of(l: Lookup, i: u64) -> Contact {
+    Contact { peer: l.peers[i].peer.clone(), addrs: best_addrs(l.peers[i].addrs, l.max_addrs) }
+}
+
+/// Adds a peer, or the addresses of a known one, and gives its index if it was added.
+priv fn insert_candidate(mut l: Lookup, move c: Contact) -> Option<u64> {
+    if c.peer == l.me { return .None }
+    let key = c.key()
+    let (at, known) = place_of(l, key)
+    if known {
+        if l.peers[at].state == .Fresh { name_addrs(mut l.peers[at].addrs, c.addrs, l.max_addrs) }
+        return .None
+    }
+    if l.peers.len() >= MAX_CANDIDATES {
+        // Those being asked stay, or their answers would be lost.
+        let last = l.peers.len()
+        while last > at && l.peers[last - 1].state is .Asked(_) | .Slow(_) { last -= 1 }
+        if last == at { return .None }
+        let _ = l.peers.try_remove(last - 1)
+    }
+    let addrs: Vec<Named> = []
+    name_addrs(mut addrs, c.addrs, l.max_addrs)
+    l.peers.insert(at, Candidate { peer: c.peer.clone(), addrs, key, state: .Fresh }) catch { NotFound => { return .None } }
+    .Some(at)
+}
+
+/// Slow peers leave their places to others, but only so far: a table full of dead peers must not set
+/// off a burst. When half the network is gone, `k` answers take more than `2 * k` questions.
+priv fn at_capacity(l: Lookup) -> bool {
+    let most = if l.fruitless >= l.alpha { std.num.max(l.k, l.alpha) } else { l.alpha }
+    l.asked - l.slow >= most || l.asked >= std.num.max(l.k, l.alpha) * 3
+}
+
+/// One request is over.
+priv fn settle_ask(mut l: Lookup, at: u64, to: Progress) {
+    if l.peers[at].state is .Slow(_) { l.slow -= 1 }
+    l.peers[at].state = to
+    l.asked -= 1
+}
+
+/// The next peer to ask, now marked as asked. `.None` means wait for an answer, or, if
+/// `finished`, that the search is over.
+pub fn Lookup.next(mut l: Lookup, now_ns: u64) -> Option<Contact> {
+    if l.done { return .None }
+    let full = at_capacity(l)
+    let answered: u64 = 0
+    let pending: u64 = 0
+    for i in 0..l.peers.len() {
+        match l.peers[i].state {
+            .Asked(_) => {
+                if full { return .None }
+                pending += 1
+            },
+            .Answered => {
+                answered += 1
+                if pending == 0 && answered >= l.k {
+                    l.done = true
+                    return .None
+                }
+            },
+            .Fresh => {
+                if full || answered + pending >= l.k { return .None }
+                if l.sent >= MAX_ASKED { break }
+                l.sent += 1
+                l.peers[i].state = .Asked(now_ns.saturating_add(l.timeout_ns))
+                l.asked += 1
+                return .Some(contact_of(l, i))
+            },
+            .Slow(_) | .Failed => {},
+        }
+    }
+    if l.asked == 0 { l.done = true }
+    .None
+}
+
+priv fn waiting_at(l: Lookup, peer: p2p.peer.PeerId) -> Option<u64> {
+    let (at, known) = place_of(l, Key.of(peer.to_bytes()))
+    if known && l.peers[at].state is .Asked(_) | .Slow(_) { .Some(at) } else { .None }
+}
+
+/// How long a peer has been silent, if it owes an answer
+priv fn silent_for(l: Lookup, peer: p2p.peer.PeerId, now_ns: u64) -> Option<u64> {
+    let at = waiting_at(l, peer)?
+    match l.peers[at].state {
+        .Asked(until) | .Slow(until) => .Some(now_ns.saturating_sub(until.saturating_sub(l.timeout_ns)))
+        _ => .None
+    }
+}
+
+/// The request to a peer goes out only now, so its time starts again.
+priv fn restart_clock(mut l: Lookup, peer: p2p.peer.PeerId, now_ns: u64) {
+    let .Some(at) = waiting_at(l, peer) else { return }
+    if l.peers[at].state is .Slow(_) { l.slow -= 1 }
+    l.peers[at].state = .Asked(now_ns.saturating_add(l.timeout_ns))
+}
+
+/// Takes the answer of a peer that was asked. False if it wasn't, and nothing changes then.
+pub fn Lookup.answered(mut l: Lookup, peer: p2p.peer.PeerId, move closer: Vec<Contact>) -> bool {
+    let .Some(at) = waiting_at(l, peer) else { return false }
+    if l.done { return false }
+    settle_ask(mut l, at, .Answered)
+    let progress = l.peers.len() < l.k
+    // Any peer that ranks among the k nearest counts as progress.
+    for c in move closer {
+        if insert_candidate(mut l, move c) is .Some(i) && i < l.k { progress = true }
+    }
+    l.fruitless = if progress { 0 } else { l.fruitless + 1 }
+    true
+}
+
+/// Gives up on a peer that was asked. False if it wasn't.
+pub fn Lookup.failed(mut l: Lookup, peer: p2p.peer.PeerId) -> bool {
+    let .Some(at) = waiting_at(l, peer) else { return false }
+    if l.done { return false }
+    settle_ask(mut l, at, .Failed)
+    true
+}
+
+/// Gives up on every peer whose time has run out, and names them.
+pub fn Lookup.expire(mut l: Lookup, now_ns: u64) -> Vec<p2p.peer.PeerId> {
+    let out: Vec<p2p.peer.PeerId> = []
+    if l.asked == 0 { return out }
+    for i in 0..l.peers.len() {
+        if l.peers[i].state is .Asked(until) && now_ns >= slow_at(l, until) {
+            l.peers[i].state = .Slow(until)
+            l.slow += 1
+            l.eased = true
+        }
+        if l.peers[i].state is .Slow(until) && now_ns >= until {
+            settle_ask(mut l, i, .Failed)
+            out.push(l.peers[i].peer.clone())
+        }
+    }
+    out
+}
+
+pub fn Lookup.finished(l: Lookup) -> bool { l.done }
+
+/// Ends the search with what it has.
+pub fn Lookup.finish(mut l: Lookup) { l.done = true }
+
+priv fn slow_at(l: Lookup, until: u64) -> u64 { until - (l.timeout_ns - std.num.min(l.patience_ns, l.timeout_ns)) }
+
+/// Whether `expire` has made room for `next` since the last call.
+pub fn Lookup.has_eased(mut l: Lookup) -> bool { std.mem.replace(mut l.eased, false) }
+
+/// When the first unanswered request turns slow or times out.
+pub fn Lookup.deadline(l: Lookup) -> Option<u64> {
+    let first: Option<u64> = .None
+    for p in l.peers {
+        let at: u64 = match p.state {
+            .Asked(until) => slow_at(l, until)
+            .Slow(until) => until
+            _ => continue
+        }
+        if (first ?? std.u64.MAX) > at { first = .Some(at) }
+    }
+    first
+}
+
+/// Peers that were asked and haven't answered.
+pub fn Lookup.waiting(l: Lookup) -> Vec<p2p.peer.PeerId> {
+    [p.peer.clone() for p in l.peers if p.state is .Asked(_) | .Slow(_)]
+}
+
+/// Those of them that are slow.
+priv fn slow_ones(l: Lookup) -> Vec<p2p.peer.PeerId> { [p.peer.clone() for p in l.peers if p.state is .Slow(_)] }
+
+/// The contact of a peer in the search.
+pub fn Lookup.get(l: Lookup, peer: p2p.peer.PeerId) -> Option<Contact> {
+    let (at, known) = place_of(l, Key.of(peer.to_bytes()))
+    if known { .Some(contact_of(l, at)) } else { .None }
+}
+
+/// The `k` nearest peers that answered, nearest first.
+pub fn Lookup.result(l: Lookup) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    for i in 0..l.peers.len() {
+        if out.len() == l.k { break }
+        if l.peers[i].state == .Answered { out.push(contact_of(l, i)) }
+    }
+    out
+}
+
+/// The `k` nearest peers known that haven't failed, whether or not they answered.
+pub fn Lookup.nearest(l: Lookup) -> Vec<p2p.peer.PeerId> {
+    let out: Vec<p2p.peer.PeerId> = []
+    for p in l.peers {
+        if out.len() == l.k { break }
+        if p.state != .Failed { out.push(p.peer.clone()) }
+    }
+    out
+}

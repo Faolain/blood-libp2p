@@ -1,0 +1,139 @@
+/// Many small pieces, and whole sessions with a changed byte.
+namespace p2p.tls
+
+/// A ClientHello of 30,000 bytes with a byte in each record, read by a listener in pieces.
+fn t_drip(piece: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let l = t_channel(.Listener, 2, .None, [YAMUX])
+    let tx = std.bytes.Bytes.new()
+    l.start(mut tx)?
+    let head: [u8; 4] = [HS_CLIENT_HELLO, 0, 0x75, 0x2c]
+    let wire = std.bytes.Bytes.new()
+    for i in 0u64..30_000 { wire.push_bytes([REC_HANDSHAKE, 3, 3, 0, 1, if i < 4 { head[i] } else { 3 }]) }
+    let (spent, at): (u64, u64) = (0, 0)
+    let rx = std.bytes.Bytes.new()
+    while at < wire.len() {
+        let end = std.num.min(at + piece, wire.len())
+        rx.push_bytes(wire.view_range(at, end))
+        at = end
+        let t = std.sys.Clock.now()
+        let r = try l.handshake(mut rx, mut tx)
+        spent += std.sys.Clock.now() - t
+        // Only the last byte makes it a message, and a bad one.
+        assert r.is_err() == (at == wire.len())
+    }
+    spent
+}
+
+/// 20,000 session tickets, given to a dialer's handshake in pieces of so many.
+fn t_tickets(piece: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let ticket = message(HS_NEW_SESSION_TICKET, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0])
+    let p = t_connected()?
+    let some: Vec<u8> = []
+    for _ in 0..piece { some.push_bytes(ticket) }
+    let t = std.sys.Clock.now()
+    for _ in 0..20_000 / piece { p.d.core.receive(some)? }
+    std.sys.Clock.now() - t
+}
+
+// Both compare the same work all at once and in small reads. The time was 20 and more times as long when every
+// record moved what lay behind it. The shortest of five runs, so that a busy machine disturbs it little.
+
+test "small records that arrive together cost no more than one after the other" {
+    provide { std.sys.Clock.Live } {
+        let (whole, pieces) = (std.u64.MAX, std.u64.MAX)
+        for _ in 0u64..5 {
+            whole = std.num.min(whole, t_drip(std.u64.MAX / 2)?)
+            pieces = std.num.min(pieces, t_drip(3000)?)
+        }
+        assert whole < 5 * pieces
+    }
+}
+
+test "session tickets that arrive together cost no more than one after the other" {
+    provide { std.sys.Clock.Live } {
+        let (whole, pieces) = (std.u64.MAX, std.u64.MAX)
+        for _ in 0u64..5 {
+            whole = std.num.min(whole, t_tickets(20_000)?)
+            pieces = std.num.min(pieces, t_tickets(50)?)
+        }
+        assert whole < 5 * pieces
+    }
+}
+
+test "records that lead nowhere end the handshake" {
+    let p = t_plain_pair()?
+    let tx = std.bytes.Bytes.new()
+    p.l.handshake(mut p.to_l, mut tx)?
+    let taken: u64 = 0
+    while taken < 100 {
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes([REC_CCS, 3, 3, 0, 1, 1])
+        if (try p.l.handshake(mut rx, mut tx)).is_err() { break }
+        taken += 1
+    }
+    assert taken == MAX_IDLE_RECORDS
+}
+
+/// Moves up to `n` bytes, with one of them changed when `bad` falls among them. Counts what has passed.
+fn t_move(mut from: std.bytes.Bytes, mut to: std.bytes.Bytes, n: u64, mut passed: u64, bad: u64, mask: u8) -> bool {
+    let k = std.num.min(from.len(), n)
+    let start = to.len()
+    to.push_bytes(from.view_range(0, k))
+    from.consume(k)
+    let hit = bad >= passed && bad < passed + k
+    if hit { to.set(start + bad - passed, to.byte(start + bad - passed) ^ mask) }
+    passed += k
+    hit
+}
+
+test "random traffic with a changed byte: no trap, no wrong peer, and nothing but what was sent" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let p = t_plain_pair()?
+    let (rx_l, rx_d, out_l, out_d) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (sent_d, sent_l): (Vec<u8>, Vec<u8>) = ([], [])
+    let (gone_l, gone_d): (u64, u64) = (0, 0)
+    let bad = if rng.below(4) == 0 { std.u64.MAX } else { rng.below(if rng.below(2) == 0 { 1800 } else { 20_000 }) }
+    let to_listener = rng.below(2) == 0
+    let mask = (1 + rng.below(255)).to_u8()
+    let hit = false
+    let (dead_l, dead_d) = (false, false)
+    for _ in 0u64..400 {
+        let step = 1 + rng.below([3u64, 40, 700, 20_000][rng.below(4)])
+        if rng.below(2) == 0 {
+            hit = t_move(mut p.to_l, mut rx_l, step, mut gone_l, if to_listener { bad } else { std.u64.MAX }, mask) || hit
+            if p.l.core.is_done() { dead_l = (try p.l.open(mut rx_l, mut out_l)).is_err() || dead_l } else { dead_l = (try p.l.handshake(mut rx_l, mut p.to_d)).is_err() || dead_l }
+            p.l.flush(mut p.to_d)
+        } else {
+            hit = t_move(mut p.to_d, mut rx_d, step, mut gone_d, if to_listener { std.u64.MAX } else { bad }, mask) || hit
+            if p.d.core.is_done() { dead_d = (try p.d.open(mut rx_d, mut out_d)).is_err() || dead_d } else { dead_d = (try p.d.handshake(mut rx_d, mut p.to_l)).is_err() || dead_d }
+            p.d.flush(mut p.to_l)
+        }
+        if rng.below(3) == 0 {
+            let words = std.rand.stream_bytes(rng.next(), rng.below(3000))
+            if (try p.d.seal(words, mut p.to_l)).is_ok() { sent_d.push_bytes(words) }
+        }
+        if rng.below(3) == 0 {
+            let words = std.rand.stream_bytes(rng.next(), rng.below(3000))
+            if (try p.l.seal(words, mut p.to_d)).is_ok() { sent_l.push_bytes(words) }
+        }
+        // Keys change in the middle, asked for and not.
+        if rng.below(12) == 0 && p.d.core.is_done() && !p.d.ended { p.d.wants_rekey = true }
+        if rng.below(12) == 0 && p.l.core.is_done() && !p.l.ended { p.l.wants_rekey = true }
+        assert out_l.len() <= sent_d.len() && std.bytes.eq(out_l, sent_d[0..out_l.len()])
+        assert out_d.len() <= sent_l.len() && std.bytes.eq(out_d, sent_l[0..out_d.len()])
+        assert (p.l.remote_peer() ?? t_id(1)) == t_id(1) && (p.d.remote_peer() ?? t_id(2)) == t_id(2)
+        assert hit || (!dead_l && !dead_d)
+    }
+    if !hit {
+        for _ in 0..6 {
+            let _ = t_move(mut p.to_l, mut rx_l, std.u64.MAX, mut gone_l, std.u64.MAX, 0)
+            if p.l.core.is_done() { p.l.open(mut rx_l, mut out_l)? } else { p.l.handshake(mut rx_l, mut p.to_d)? }
+            p.l.flush(mut p.to_d)
+            let _ = t_move(mut p.to_d, mut rx_d, std.u64.MAX, mut gone_d, std.u64.MAX, 0)
+            if p.d.core.is_done() { p.d.open(mut rx_d, mut out_d)? } else { p.d.handshake(mut rx_d, mut p.to_l)? }
+            p.d.flush(mut p.to_l)
+        }
+        assert std.bytes.eq(out_l, sent_d) && std.bytes.eq(out_d, sent_l)
+        assert p.l.remote_peer() == .Some(t_id(1)) && p.d.remote_peer() == .Some(t_id(2))
+    }
+}

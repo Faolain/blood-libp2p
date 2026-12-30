@@ -1,0 +1,635 @@
+/// AutoNAT v2: can peers reach us at this address? A server dials it and hands back a number that
+/// only a peer we asked could know. Spec: `autonat/autonat-v2.md`.
+namespace p2p.proto.autonat2
+
+/// The client asks here for a dial.
+pub const REQUEST_PROTOCOL: str = "/libp2p/autonat/2/dial-request"
+/// The server brings the nonce back here, on the connection it dialed.
+pub const BACK_PROTOCOL: str = "/libp2p/autonat/2/dial-back"
+
+/// The largest message on a request stream, as in go-libp2p, and on a dial-back stream.
+pub const MAX_MESSAGE: u64 = 8_192
+pub const MAX_BACK_MESSAGE: u64 = 1_024
+
+/// How long a whole request may take, and one dial-back stream.
+pub const TIMEOUT_NS: u64 = 15_000_000_000
+pub const BACK_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// What a server asks for before it dials an IP address other than the client's.
+pub const MIN_DATA: u64 = 30_000
+pub const MAX_DATA: u64 = 100_000
+/// The most data in one message, and the least unless it is the last.
+priv const DATA_CHUNK: u64 = 4_096
+priv const MIN_CHUNK: u64 = 100
+
+/// Addresses looked at in one request.
+pub const MAX_ADDRS: u64 = 50
+
+priv const STATUS_INTERNAL: i32 = 0
+priv const STATUS_REJECTED: i32 = 100
+priv const STATUS_REFUSED: i32 = 101
+priv const STATUS_OK: i32 = 200
+
+@derive(Copy, Eq, Show)
+pub enum DialStatus {
+    /// Nobody answered at the address.
+    DialError
+    /// The connection came up, but the nonce could not be delivered.
+    BackError
+    Ok
+}
+
+priv fn DialStatus.code(s: DialStatus) -> i32 {
+    match s {
+        .DialError => 100
+        .BackError => 101
+        .Ok => 200
+    }
+}
+
+/// The `Message` on a request stream.
+@derive(Eq)
+pub enum Message {
+    Request { addrs: Vec<Vec<u8>>, nonce: u64 }
+    Response { status: i32, index: u32, dial: i32 }
+    DataRequest { index: u32, bytes: u64 }
+    /// How much data came; the data itself means nothing.
+    Data(u64)
+}
+
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let body = proto.Writer.new()
+    match m {
+        .Request { addrs, nonce } => {
+            for a in addrs { body.present_bytes(1, a) }
+            body.fixed64(2, nonce)
+            w.message(1, body.view_of())
+        }
+        .Response { status, index, dial } => {
+            body.enum_i32(1, status)
+            body.uint32(2, index)
+            body.enum_i32(3, dial)
+            w.message(2, body.view_of())
+        }
+        .DataRequest { index, bytes } => {
+            body.uint32(1, index)
+            body.uint64(2, bytes)
+            w.message(3, body.view_of())
+        }
+        .Data(n) => {
+            let zeros: Vec<u8> = Vec.filled(n, 0)
+            body.bytes(1, zeros)
+            w.message(4, body.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn Message.decode(data: [u8]) -> Message fails { p2p.proto.Error } {
+    let got: Option<Message> = read_message(data) catch { proto.Error { .. } => fail .BadMessage }
+    if move got is .Some(m) { m } else { fail .BadMessage }
+}
+
+/// The last of the four that is set, as protobuf's `oneof` has it.
+priv fn read_message(data: [u8]) -> Option<Message> fails { proto.Error } {
+    let out: Option<Message> = .None
+    let r = proto.Reader.new(data, p2p.proto.wire_options(MAX_MESSAGE))?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 0 || f.number() > 4 { continue }
+        let sub = r.child(data, f)?
+        let addrs: Vec<Vec<u8>> = []
+        let status: i32 = 0
+        let dial: i32 = 0
+        let index: u32 = 0
+        let number: u64 = 0
+        let len: u64 = 0
+        while sub.next(data)? is .Some(g) {
+            match (f.number(), g.number()) {
+                (1, 1) => {
+                    let a: Vec<u8> = sub.bytes(data, g)?
+                    if addrs.len() < MAX_ADDRS { addrs.push(a) }
+                }
+                (1, 2) => number = sub.fixed64(data, g)?
+                (2, 1) => status = sub.enum_i32(data, g)?
+                (2, 2) | (3, 1) => index = sub.uint32(data, g)?
+                (2, 3) => dial = sub.enum_i32(data, g)?
+                (3, 2) => number = sub.uint64(data, g)?
+                (4, 1) => {
+                    let filler: Vec<u8> = sub.bytes(data, g)?
+                    len = filler.len()
+                }
+                _ => {}
+            }
+        }
+        out = match f.number() {
+            1 => .Some(.Request { addrs, nonce: number })
+            2 => .Some(.Response { status, index, dial })
+            3 => .Some(.DataRequest { index, bytes: number })
+            _ => .Some(.Data(len))
+        }
+    }
+    out
+}
+
+/// An address to test.
+@derive(Eq)
+pub struct Candidate {
+    pub addr: p2p.multi.Multiaddr
+    /// Send up to 100 kB if a server wants that before it dials this address.
+    pub pay: bool = true
+}
+
+priv struct Pending {
+    nonce: u64
+    /// Where the nonce came in.
+    seen: Option<p2p.multi.Multiaddr> = .None
+}
+
+/// One per node: the nonces of the requests under way. It joins a request to the dial-back, which
+/// comes on another connection and maybe from another peer ID.
+pub struct Client {
+    priv pending: Vec<Pending> = []
+}
+
+pub fn Client.new() -> Client { Client {} }
+
+priv fn Client.find(c: Client, nonce: u64) -> Option<u64> { c.pending.find_index { p => p.nonce == nonce } }
+
+@derive(Eq)
+pub enum Event {
+    /// The server reached us at this address, and the nonce proves it.
+    Reachable { index: u64, addr: p2p.multi.Multiaddr }
+    /// The server tried this address and got no connection.
+    Unreachable { index: u64, addr: p2p.multi.Multiaddr }
+    /// The server dials none of the addresses. Try others with it, or another server.
+    Refused
+    /// The server is too busy, or had an error of its own.
+    Rejected
+    /// The server's answer contradicts what we saw, or a dial-back failed. Learn nothing from it.
+    Unproven
+    Failed(p2p.proto.Error)
+}
+
+/// A request to one server, on a `REQUEST_PROTOCOL` stream that we opened.
+pub struct Request {
+    priv asked: Vec<Candidate>
+    pub nonce: u64
+    priv paid: bool = false
+    /// The server's word on an address, waiting for the nonce.
+    priv claim: Option<(u64, bool)> = .None
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+/// Asks about `asked`, most important first: the server dials the first one it can.
+pub fn Request.start(
+    move asked: Vec<Candidate>,
+    seed: [u8; 32],
+    mut c: Client,
+    mut tx: std.bytes.Bytes,
+    now_ns: u64,
+) -> Request {
+    let rng = p2p.multi.Prng.new(seed)
+    let nonce: u64 = rng.next_u64()
+    asked.truncate(MAX_ADDRS)
+    let addrs: Vec<Vec<u8>> = []
+    let size: u64 = 16
+    for a in asked {
+        let raw: Vec<u8> = a.addr.to_bytes()
+        size += raw.len() + 3
+        // rust-libp2p takes no message longer than 4104 bytes.
+        if size > DATA_CHUNK { break }
+        addrs.push(raw)
+    }
+    asked.truncate(addrs.len())
+    c.pending.push(Pending { nonce })
+    p2p.multi.put_frame(mut tx, Message.Request { addrs, nonce }.encode())
+    Request { asked, nonce, link: p2p.proto.Link.within(now_ns, TIMEOUT_NS) }
+}
+
+pub fn Request.receive(mut s: Request, mut c: Client, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if !s.link.live() || s.claim.is_some() { return }
+    let got: Option<Message> = next_message(mut rx) catch { e => return Request.fail_with(mut s, mut c, e) }
+    let .Some(m) = got else { return }
+    match m {
+        .DataRequest { index, bytes } => {
+            let i: u64 = index.to_u64()
+            if s.paid || i >= s.asked.len() || bytes > MAX_DATA { return Request.fail_with(mut s, mut c, .Unexpected) }
+            if !s.asked[i].pay { return Request.finish(mut s, mut c, .Refused, .Reset) }
+            s.paid = true
+            let left: u64 = bytes
+            while left > 0 {
+                let n: u64 = std.num.min(left, DATA_CHUNK)
+                p2p.multi.put_frame(mut tx, Message.Data(n).encode())
+                left -= n
+            }
+            // An answer may already be here.
+            Request.receive(mut s, mut c, mut rx, mut tx, now_ns)
+        }
+        .Response { status, index, dial } => Request.judge(mut s, mut c, status, index.to_u64(), dial, now_ns)
+        _ => Request.fail_with(mut s, mut c, .Unexpected)
+    }
+}
+
+priv fn Request.judge(mut s: Request, mut c: Client, status: i32, index: u64, dial: i32, now_ns: u64) {
+    match status {
+        STATUS_OK => {}
+        STATUS_REFUSED => return Request.finish(mut s, mut c, .Refused, .Done)
+        STATUS_REJECTED | STATUS_INTERNAL => return Request.finish(mut s, mut c, .Rejected, .Done)
+        _ => return Request.fail_with(mut s, mut c, .BadMessage)
+    }
+    if index >= s.asked.len() { return Request.fail_with(mut s, mut c, .BadMessage) }
+    match dial {
+        100 => {
+            let addr = s.asked[index].addr.clone()
+            Request.finish(mut s, mut c, .Unreachable { index, addr }, .Done)
+        }
+        101 | 200 => {
+            s.claim = .Some((index, dial == 200))
+            s.link.deadline = now_ns.saturating_add(BACK_TIMEOUT_NS)
+            s.settle(mut c)
+        }
+        _ => Request.fail_with(mut s, mut c, .BadMessage)
+    }
+}
+
+/// Call it on the request with this nonce when a `BackIn` says `Verified`. The nonce and the
+/// server's answer come in either order, and both are needed.
+pub fn Request.settle(mut s: Request, mut c: Client) {
+    let .Some(claim) = s.claim else { return }
+    let .Some(at) = c.find(s.nonce) else { return }
+    let .Some(local) = c.pending[at].seen else {
+        // The server says that it failed to hand over the nonce, and it did.
+        if !claim.1 { Request.finish(mut s, mut c, .Unproven, .Done) }
+        return
+    }
+    let addr = s.asked[claim.0].addr.clone()
+    let event: Event = if same_kind(local, addr) { .Reachable { index: claim.0, addr } } else { .Unproven }
+    Request.finish(mut s, mut c, event, .Done)
+}
+
+/// The nonce came in on the kind of address the server says it dialed. Behind a NAT the IP address
+/// and port differ, so only the protocols are compared, as in go-libp2p.
+priv fn same_kind(local: p2p.multi.Multiaddr, asked: p2p.multi.Multiaddr) -> bool {
+    let a: Vec<u64> = kinds(local)
+    let b: Vec<u64> = kinds(asked)
+    if a.is_empty() || a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        let ip4: bool = a[i] == p2p.multi.P_IP4
+        let ip6: bool = a[i] == p2p.multi.P_IP6
+        let named: bool = match b[i] {
+            p2p.multi.P_DNS | p2p.multi.P_DNSADDR => ip4 || ip6
+            p2p.multi.P_DNS4 => ip4
+            p2p.multi.P_DNS6 => ip6
+            _ => false
+        }
+        if i != 0 || !named { return false }
+    }
+    true
+}
+
+/// The protocols that matter: `/wss` as `/tls/ws`, and nothing the listener can't tell.
+priv fn kinds(a: p2p.multi.Multiaddr) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in a.parts() {
+        match p.code {
+            p2p.multi.P_P2P | p2p.multi.P_CERTHASH | p2p.multi.P_SNI => {}
+            p2p.multi.P_WSS => {
+                out.push(p2p.multi.P_TLS)
+                out.push(p2p.multi.P_WS)
+            }
+            code => out.push(code)
+        }
+    }
+    out
+}
+
+pub fn Request.remote_closed(mut s: Request, mut c: Client) {
+    if s.link.live() && s.claim.is_none() { Request.fail_with(mut s, mut c, .Closed) }
+}
+
+/// Without an answer the request failed; without the nonce, the answer proves nothing.
+pub fn Request.expired(mut s: Request, mut c: Client, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    if s.claim.is_some() { Request.finish(mut s, mut c, .Unproven, .Done) } else { Request.fail_with(mut s, mut c, .TimedOut) }
+    true
+}
+
+/// Forgets the nonce. Call it when the connection breaks before the request ended.
+pub fn Request.abandon(s: Request, mut c: Client) { c.pending.retain { p => p.nonce != s.nonce } }
+
+pub fn Request.deadline(s: Request) -> u64 { s.link.deadline }
+
+pub fn Request.next(s: Request) -> p2p.proto.Next { s.link.next }
+
+pub fn Request.poll(mut s: Request) -> Option<Event> { s.events.pop_front() }
+
+priv fn Request.finish(mut s: Request, mut c: Client, move e: Event, next: p2p.proto.Next) {
+    s.abandon(mut c)
+    s.link.next = next
+    s.events.push_back(e)
+}
+
+priv fn Request.fail_with(mut s: Request, mut c: Client, e: p2p.proto.Error) {
+    Request.finish(mut s, mut c, .Failed(e), .Reset)
+}
+
+priv fn next_message(mut rx: std.bytes.Bytes) -> Option<Message> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, MAX_MESSAGE)? else { return .None }
+    .Some(Message.decode(body)?)
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackEvent {
+    /// To the client: a nonce of ours came in. Call `settle` on its request.
+    Verified(u64)
+    /// To the server: the client has the nonce.
+    Delivered
+    Failed(p2p.proto.Error)
+}
+
+/// The client's end of a dial-back: a `BACK_PROTOCOL` stream that anyone opened to us.
+pub struct BackIn {
+    priv local: p2p.multi.Multiaddr
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<BackEvent> = std.VecDeque.new()
+}
+
+/// `local` is our end of the connection that carries the stream.
+pub fn BackIn.new(local: p2p.multi.Multiaddr, now_ns: u64) -> BackIn {
+    BackIn { local: local.clone(), link: p2p.proto.Link.within(now_ns, BACK_TIMEOUT_NS) }
+}
+
+/// Takes a nonce once, if it belongs to a request under way. Others get a reset.
+pub fn BackIn.receive(mut s: BackIn, mut c: Client, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, _now_ns: u64) {
+    if !s.link.live() { return }
+    let got: Option<u64> = next_nonce(mut rx) catch { e => return BackIn.fail_with(mut s, e) }
+    let .Some(nonce) = got else { return }
+    let .Some(at) = c.find(nonce) else { return BackIn.fail_with(mut s, .Unexpected) }
+    if c.pending[at].seen.is_some() { return BackIn.fail_with(mut s, .Unexpected) }
+    c.pending[at].seen = .Some(s.local.clone())
+    // A `DialBackResponse` with status OK, which is the default and so takes no bytes.
+    p2p.multi.put_frame(mut tx, [])
+    s.link.next = .Done
+    s.events.push_back(.Verified(nonce))
+}
+
+priv fn next_nonce(mut rx: std.bytes.Bytes) -> Option<u64> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, MAX_BACK_MESSAGE)? else { return .None }
+    .Some(read_nonce(body) catch { proto.Error { .. } => fail .BadMessage })
+}
+
+priv fn read_nonce(data: [u8]) -> u64 fails { proto.Error } {
+    let nonce: u64 = 0
+    let r = proto.Reader.new(data, p2p.proto.wire_options(MAX_BACK_MESSAGE))?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { nonce = r.fixed64(data, f)? }
+    }
+    nonce
+}
+
+pub fn BackIn.remote_closed(mut s: BackIn) {
+    if s.link.live() { BackIn.fail_with(mut s, .Closed) }
+}
+
+pub fn BackIn.expired(mut s: BackIn, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    BackIn.fail_with(mut s, .TimedOut)
+    true
+}
+
+pub fn BackIn.deadline(s: BackIn) -> u64 { s.link.deadline }
+
+pub fn BackIn.next(s: BackIn) -> p2p.proto.Next { s.link.next }
+
+pub fn BackIn.poll(mut s: BackIn) -> Option<BackEvent> { s.events.pop_front() }
+
+priv fn BackIn.fail_with(mut s: BackIn, e: p2p.proto.Error) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}
+
+pub struct Config {
+    pub policy: p2p.proto.addr.DialPolicy = p2p.proto.addr.DialPolicy {}
+    /// Requests a minute: in all, from one peer, and those that need data first.
+    pub per_minute: u64 = 60
+    pub per_minute_per_peer: u64 = 12
+    pub per_minute_with_data: u64 = 12
+    /// Requests of one peer at the same time.
+    pub at_once_per_peer: u64 = 2
+    /// Before it dials an address that isn't the client's, the server waits a random time up to
+    /// this, so that many servers asked at once don't hit it together.
+    pub max_wait_ns: u64 = 3_000_000_000
+}
+
+/// One per node: what the server is busy with.
+pub struct Server {
+    priv config: Config
+    priv requests: p2p.proto.window.Window
+    priv with_data: p2p.proto.window.Window
+    priv active: Vec<p2p.peer.PeerId> = []
+}
+
+pub fn Server.new(move config: Config) -> Server {
+    Server {
+        requests: p2p.proto.window.Window.new(config.per_minute, config.per_minute_per_peer)
+        with_data: p2p.proto.window.Window.new(config.per_minute_with_data, config.per_minute_with_data)
+        config
+    }
+}
+
+priv fn Server.admit(mut n: Server, peer: p2p.peer.PeerId, now_ns: u64) -> bool {
+    let own: u64 = 0
+    for p in n.active {
+        if p == peer { own += 1 }
+    }
+    if own >= n.config.at_once_per_peer || !n.requests.take(peer, now_ns) { return false }
+    n.active.push(peer.clone())
+    true
+}
+
+@derive(Eq)
+pub enum ServeEvent {
+    /// Dial `addr`, and nothing else, not before `at_ns`: on a new connection, from a port we don't
+    /// listen on, expecting `peer`. Then run a `BackOut` with `nonce` and call `dialed`.
+    Dial { peer: p2p.peer.PeerId, addr: p2p.multi.Multiaddr, nonce: u64, at_ns: u64 }
+    /// The request ended without a dial.
+    Declined
+    Failed(p2p.proto.Error)
+}
+
+@derive(Copy, Eq)
+priv enum Phase { New, Reading, Paying(u64), Dialing }
+
+/// A `REQUEST_PROTOCOL` stream that a peer opened to us.
+pub struct Serve {
+    priv peer: p2p.peer.PeerId
+    priv observed: p2p.multi.Multiaddr
+    priv rng: p2p.multi.Prng
+    priv phase: Phase = .New
+    priv counted: bool = false
+    priv index: u64 = 0
+    priv addr: Option<p2p.multi.Multiaddr> = .None
+    priv nonce: u64 = 0
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<ServeEvent> = std.VecDeque.new()
+}
+
+/// `observed` is the other end of the connection that carries the stream.
+pub fn Serve.new(peer: p2p.peer.PeerId, observed: p2p.multi.Multiaddr, seed: [u8; 32], now_ns: u64) -> Serve {
+    Serve {
+        peer: peer.clone()
+        observed: observed.clone()
+        rng: p2p.multi.Prng.new(seed)
+        link: p2p.proto.Link.within(now_ns, TIMEOUT_NS)
+    }
+}
+
+pub fn Serve.receive(mut s: Serve, mut n: Server, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if s.phase is .New && s.link.live() {
+        s.phase = .Reading
+        s.counted = Server.admit(mut n, s.peer, now_ns)
+        if !s.counted { return Serve.decline(mut s, mut n, STATUS_REJECTED, mut tx) }
+    }
+    while s.link.live() && !(s.phase is .Dialing) {
+        let got: Option<Message> = next_message(mut rx) catch { e => return Serve.fail_with(mut s, mut n, e) }
+        let .Some(m) = got else { return }
+        match m {
+            .Request { addrs, nonce } if s.phase is .Reading => {
+                s.nonce = nonce
+                Serve.choose(mut s, mut n, addrs, mut tx, now_ns)
+            }
+            .Data(len) => {
+                let .Paying(left) = s.phase else { return Serve.fail_with(mut s, mut n, .Unexpected) }
+                // Tiny messages would cost us more to read than the peer to send.
+                if len < MIN_CHUNK && len < left { return Serve.fail_with(mut s, mut n, .Unexpected) }
+                if len < left {
+                    s.phase = .Paying(left - len)
+                } else {
+                    let wait: u64 = s.rng.below(n.config.max_wait_ns.saturating_add(1))
+                    Serve.dial(mut s, now_ns.saturating_add(wait))
+                }
+            }
+            _ => return Serve.fail_with(mut s, mut n, .Unexpected)
+        }
+    }
+}
+
+/// Takes the first address we are willing to dial, and asks for data if it isn't the client's own.
+priv fn Serve.choose(mut s: Serve, mut n: Server, addrs: Vec<Vec<u8>>, mut tx: std.bytes.Bytes, now_ns: u64) {
+    for i in 0..addrs.len() {
+        let .Some(a) = p2p.proto.read_addr(addrs[i]) else { continue }
+        if !n.config.policy.allows(a, s.peer) { continue }
+        s.index = i
+        s.addr = .Some(a.clone())
+        let own: Option<Vec<u8>> = p2p.proto.addr.observed_ip(s.observed)
+        if own.is_some() && own == p2p.proto.addr.observed_ip(a) { return Serve.dial(mut s, now_ns) }
+        if !n.with_data.take(s.peer, now_ns) { return Serve.decline(mut s, mut n, STATUS_REJECTED, mut tx) }
+        let bytes: u64 = MIN_DATA + s.rng.below(MAX_DATA - MIN_DATA + 1)
+        p2p.multi.put_frame(mut tx, Message.DataRequest { index: i.to_u32(), bytes }.encode())
+        s.phase = .Paying(bytes)
+        return
+    }
+    Serve.decline(mut s, mut n, STATUS_REFUSED, mut tx)
+}
+
+priv fn Serve.dial(mut s: Serve, at_ns: u64) {
+    let .Some(addr) = s.addr else { return }
+    s.phase = .Dialing
+    s.events.push_back(.Dial { peer: s.peer.clone(), addr: addr.clone(), nonce: s.nonce, at_ns })
+}
+
+/// How the dial went. This answers the client.
+pub fn Serve.dialed(mut s: Serve, mut n: Server, outcome: DialStatus, mut tx: std.bytes.Bytes) {
+    if !s.link.live() || !(s.phase is .Dialing) { return }
+    p2p.multi.put_frame(mut tx, Message.Response { status: STATUS_OK, index: s.index.to_u32(), dial: outcome.code() }.encode())
+    s.link.next = .Done
+    Serve.release(mut s, mut n)
+}
+
+priv fn Serve.decline(mut s: Serve, mut n: Server, status: i32, mut tx: std.bytes.Bytes) {
+    p2p.multi.put_frame(mut tx, Message.Response { status, index: 0, dial: 0 }.encode())
+    s.link.next = .Done
+    Serve.release(mut s, mut n)
+    s.events.push_back(.Declined)
+}
+
+/// Lets the peer make another request. Call it when the connection breaks before the request
+/// ended; it does nothing at other times.
+pub fn Serve.release(mut s: Serve, mut n: Server) {
+    if !s.counted { return }
+    s.counted = false
+    if n.active.find_index({ p => p == s.peer }) is .Some(i) {
+        let _ = n.active.swap_remove(i) catch { std.NotFound {} => return }
+    }
+}
+
+/// While we dial, a client may close its side. Before that it owes us something.
+pub fn Serve.remote_closed(mut s: Serve, mut n: Server) {
+    if s.link.live() && !(s.phase is .Dialing) { Serve.fail_with(mut s, mut n, .Closed) }
+}
+
+/// When true, give up the dial if one is under way.
+pub fn Serve.expired(mut s: Serve, mut n: Server, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    Serve.fail_with(mut s, mut n, .TimedOut)
+    true
+}
+
+pub fn Serve.deadline(s: Serve) -> u64 { s.link.deadline }
+
+pub fn Serve.next(s: Serve) -> p2p.proto.Next { s.link.next }
+
+pub fn Serve.poll(mut s: Serve) -> Option<ServeEvent> { s.events.pop_front() }
+
+priv fn Serve.fail_with(mut s: Serve, mut n: Server, e: p2p.proto.Error) {
+    Serve.release(mut s, mut n)
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}
+
+/// The server's end of a dial-back: a `BACK_PROTOCOL` stream on the connection it dialed.
+pub struct BackOut {
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<BackEvent> = std.VecDeque.new()
+}
+
+pub fn BackOut.start(nonce: u64, mut tx: std.bytes.Bytes, now_ns: u64) -> BackOut {
+    let w = proto.Writer.new()
+    w.fixed64(1, nonce)
+    p2p.multi.put_frame(mut tx, w.view_of())
+    let link = p2p.proto.Link.within(now_ns, BACK_TIMEOUT_NS)
+    link.next = .CloseWrite
+    BackOut { link }
+}
+
+/// Any answer means that the nonce arrived; older clients put nothing useful in it.
+pub fn BackOut.receive(mut s: BackOut, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, _now_ns: u64) {
+    if !s.link.live() || rx.is_empty() { return }
+    rx.clear()
+    s.link.next = .Done
+    s.events.push_back(.Delivered)
+}
+
+pub fn BackOut.remote_closed(mut s: BackOut) {
+    if s.link.live() { BackOut.fail_with(mut s, .Closed) }
+}
+
+pub fn BackOut.expired(mut s: BackOut, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    BackOut.fail_with(mut s, .TimedOut)
+    true
+}
+
+pub fn BackOut.deadline(s: BackOut) -> u64 { s.link.deadline }
+
+pub fn BackOut.next(s: BackOut) -> p2p.proto.Next { s.link.next }
+
+pub fn BackOut.poll(mut s: BackOut) -> Option<BackEvent> { s.events.pop_front() }
+
+priv fn BackOut.fail_with(mut s: BackOut, e: p2p.proto.Error) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}

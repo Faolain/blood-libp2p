@@ -1,0 +1,295 @@
+/// libp2p keys (specs/peer-ids): the four key types, their `Data` encodings, and the deterministic
+/// protobuf around them.
+namespace p2p.peer
+
+@derive(Copy, Eq, Show)
+pub enum KeyError {
+    /// Not the one deterministic encoding of a key message.
+    Malformed
+    /// A key type outside the four libp2p names.
+    UnknownType
+    /// The key data is not a valid key of its type, or its size is out of bounds.
+    BadKey
+    /// The public half stored with a private key belongs to another key.
+    Mismatch
+    /// The bytes or text are not a peer ID.
+    BadPeerId
+    /// The signature just made did not verify, so it was withheld.
+    SignFailed
+}
+
+/// The protobuf `KeyType`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum KeyType { Rsa, Ed25519, Secp256k1, Ecdsa }
+
+/// The wire number.
+pub fn KeyType.code(t: KeyType) -> u64 {
+    match t {
+        .Rsa => 0
+        .Ed25519 => 1
+        .Secp256k1 => 2
+        .Ecdsa => 3
+    }
+}
+
+/// A public key that parsed. Equal keys have equal encodings.
+@derive(Eq, Ord, Hash)
+pub struct PublicKey {
+    priv kind: KeyType
+    /// The canonical `Data` field.
+    priv data: Vec<u8>
+    /// 0x04 || X || Y for the two elliptic-curve types, else empty.
+    priv point: Vec<u8>
+}
+
+/// Prints the peer ID.
+impl std.Show for PublicKey {
+    fn show(x: Self, mut s: str) { s.push(x.peer_id().to_text()) }
+}
+
+/// A private key with its public half. `Show` prints only the peer ID. A clone holds its own copy
+/// of the secret, and `zeroize` wipes one copy.
+pub struct Keypair {
+    /// The Ed25519 seed, the big-endian scalar, or the PKCS#1 DER.
+    priv secret: Vec<u8>
+    priv public: PublicKey
+}
+
+impl std.Show for Keypair {
+    fn show(x: Self, mut s: str) {
+        s.push("Keypair(")
+        s.push(x.public.peer_id().to_text())
+        s.push(")")
+    }
+}
+
+priv fn bytes32(src: [u8]) -> [u8; 32] requires src.len == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 { out[i] = src[i] }
+    out
+}
+
+/// The `Type` of a key message and where its `Data` starts. The encoding must be the deterministic
+/// one: both fields, in order, minimally, with nothing else.
+priv fn key_message(src: [u8]) -> (KeyType, u64) fails { KeyError } {
+    if src.len < 4 || src[0] != 0x08 { fail .Malformed }
+    let kind = p2p.multi.read_uvarint(src, 1) catch { _ => { fail KeyError.Malformed } }
+    let t: KeyType = match kind.value {
+        0 => .Rsa
+        1 => .Ed25519
+        2 => .Secp256k1
+        3 => .Ecdsa
+        _ => { fail KeyError.UnknownType }
+    }
+    if kind.next >= src.len || src[kind.next] != 0x12 { fail .Malformed }
+    let size = p2p.multi.read_uvarint(src, kind.next + 1) catch { _ => { fail KeyError.Malformed } }
+    if size.value != src.len - size.next { fail .Malformed };
+    (t, size.next)
+}
+
+priv fn key_message_write(kind: KeyType, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len + 8)
+    out.push_byte(0x08)
+    p2p.multi.put_uvarint(mut out, kind.code())
+    out.push_byte(0x12)
+    p2p.multi.put_frame(mut out, data)
+    out.into_vec()
+}
+
+/// Reads a `PublicKey` protobuf message, which must fill `src`.
+pub fn PublicKey.from_proto(src: [u8]) -> PublicKey fails { KeyError } {
+    let (kind, at) = key_message(src)?
+    PublicKey.from_data(kind, src[at..])?
+}
+
+/// The deterministic `PublicKey` message, whose hash is the peer ID.
+pub fn PublicKey.to_proto(k: PublicKey) -> Vec<u8> { key_message_write(k.kind, k.data) }
+
+/// Reads the `Data` field of a key of type `kind`.
+pub fn PublicKey.from_data(kind: KeyType, data: [u8]) -> PublicKey fails { KeyError } {
+    match kind {
+        .Ed25519 => {
+            if data.len != 32 { fail KeyError.BadKey }
+            PublicKey { kind, data: data.to_vec(), point: [] }
+        }
+        .Secp256k1 => {
+            let .Some(point) = secp_point_read(data) else { fail KeyError.BadKey }
+            PublicKey { kind, data: secp_compress(point)[..].to_vec(), point: point[..].to_vec() }
+        }
+        .Ecdsa => ecdsa_public_read(data)?
+        .Rsa => {
+            if !rsa_public_ok(data) { fail KeyError.BadKey }
+            PublicKey { kind, data: data.to_vec(), point: [] }
+        }
+    }
+}
+
+/// The `Data` field: 32 raw bytes, a compressed point, or a DER SubjectPublicKeyInfo.
+pub fn PublicKey.data(k: PublicKey) -> [u8] from { k } { k.data.view_of() }
+
+pub fn PublicKey.key_type(k: PublicKey) -> KeyType { k.kind }
+
+/// Whether `signature` is this key's signature over `message`, in the scheme of its type. A
+/// secp256k1 signature must have a low `s`; an ECDSA one need not.
+pub fn PublicKey.verify(k: PublicKey, message: [u8], signature: [u8]) -> bool {
+    match k.kind {
+        .Ed25519 => has_ed25519() && signature.len == 64 && std.crypto.ed25519_verify_bytes(bytes32(k.data), message, signature) is .Valid
+        .Secp256k1 => secp_verify(k.point, std.crypto.sha256(message), signature)
+        .Ecdsa => has_rare_keys() && ecdsa_verify(k.point, std.crypto.sha256(message), signature)
+        .Rsa => has_rare_keys() && rsa_verify(k.data, std.crypto.sha256(message), signature)
+    }
+}
+
+pub fn PublicKey.peer_id(k: PublicKey) -> PeerId { peer_id_of(k.to_proto()) }
+
+/// Whether this program has Ed25519 of its own. Always, but in a browser: web/link takes that code out of the main module and has this
+/// say whether the page has loaded it. Everything that would run it asks here first, and without it signs and accepts nothing.
+// Without `black_box` the compiler may see through this, and drop the question, before web/link gets to it.
+@inline(never)
+pub fn has_ed25519() -> bool { true.black_box() }
+
+/// The same for RSA and ECDSA, which few peers have.
+@inline(never)
+pub fn has_rare_keys() -> bool { true.black_box() }
+
+pub fn KeyType.is_rare(t: KeyType) -> bool { t is .Rsa | .Ecdsa }
+
+priv const BASE: [u8; 32] = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The public key of an X25519 secret. The table of Ed25519 makes it fast; the result is the same without.
+pub fn x25519_public(secret: [u8; 32]) -> [u8; 32] {
+    if has_ed25519() { std.crypto.x25519_public(secret) } else { std.crypto.x25519(secret, BASE) }
+}
+
+/// The key pair of an Ed25519 seed. Without [[has_ed25519]] it can't sign, and its public key is none.
+pub fn Keypair.ed25519(seed: [u8; 32]) -> Keypair { ed25519_pair(seed) }
+
+priv fn ed25519_pair(seed: [u8]) -> Keypair requires seed.len == 32 {
+    if !has_ed25519() { return Keypair { secret: [], public: PublicKey { kind: .Ed25519, data: [0u8; 32][..].to_vec(), point: [] } } }
+    let public = PublicKey { kind: .Ed25519, data: std.crypto.ed25519_public_slice(seed)[..].to_vec(), point: [] }
+    Keypair { secret: seed.to_vec(), public }
+}
+
+/// The key pair of a big-endian secp256k1 scalar. Fails on zero and on a value not below the group
+/// order, which a random draw meets once in 2^128.
+pub fn Keypair.secp256k1(secret: [u8; 32]) -> Keypair fails { KeyError } { secp_pair(secret)? }
+
+priv fn secp_pair(secret: [u8]) -> Keypair fails { KeyError } {
+    if secret.len != 32 || !secp_scalar_valid(secret) { fail .BadKey }
+    let point = secp_public(secret)
+    let public = PublicKey { kind: .Secp256k1, data: secp_compress(point)[..].to_vec(), point: point[..].to_vec() }
+    Keypair { secret: secret.to_vec(), public }
+}
+
+/// The key pair of a PKCS#1 `RSAPrivateKey` of 2048 to 8192 bits, or 4096 in a browser. Every private value is checked.
+pub fn Keypair.rsa(pkcs1: [u8]) -> Keypair fails { KeyError } {
+    if !has_rare_keys() { fail .BadKey }
+    let data = rsa_private_check(pkcs1) catch { tls.BadDer { .. } => { fail KeyError.BadKey } }
+    Keypair { secret: pkcs1.to_vec(), public: PublicKey { kind: .Rsa, data, point: [] } }
+}
+
+pub fn Keypair.public_key(k: Keypair) -> PublicKey { k.public.clone() }
+
+pub fn Keypair.key_type(k: Keypair) -> KeyType { k.public.kind }
+
+pub fn Keypair.peer_id(k: Keypair) -> PeerId { k.public.peer_id() }
+
+/// Signs `message` in the scheme of the key's type. Every scheme here is deterministic. It fails
+/// after `zeroize`, and for an RSA key when the fault check on the finished signature does.
+pub fn Keypair.sign(k: Keypair, message: [u8]) -> Vec<u8> fails { KeyError } {
+    if k.secret.is_empty() { fail .SignFailed }
+    match k.public.kind {
+        .Ed25519 if !has_ed25519() => { fail KeyError.SignFailed }
+        .Ecdsa | .Rsa if !has_rare_keys() => { fail KeyError.SignFailed }
+        .Ed25519 => std.crypto.ed25519_sign_slice(k.secret, message)[..].to_vec()
+        .Secp256k1 => secp_sign(k.secret, std.crypto.sha256(message))
+        .Ecdsa => ecdsa_sign(k.secret, std.crypto.sha256(message))
+        .Rsa => {
+            let .Some(sig) = rsa_sign(k.secret, std.crypto.sha256(message)) else { fail KeyError.SignFailed }
+            sig
+        }
+    }
+}
+
+/// Reads a `PrivateKey` protobuf message, the format libp2p implementations keep on disk.
+pub fn Keypair.from_proto(src: [u8]) -> Keypair fails { KeyError } {
+    let (kind, at) = key_message(src)?
+    Keypair.from_data(kind, src[at..])?
+}
+
+/// The deterministic `PrivateKey` message. It holds the secret: wipe it after use.
+pub fn Keypair.to_proto(k: Keypair) -> Vec<u8> {
+    let data = k.to_data()
+    let out = key_message_write(k.public.kind, data)
+    data.zeroize()
+    out
+}
+
+/// Reads the `Data` field of a private key: an Ed25519 seed and public key (64 bytes, or 96 with
+/// the public key twice), a secp256k1 scalar, a SEC 1 ECPrivateKey, or a PKCS#1 RSAPrivateKey.
+pub fn Keypair.from_data(kind: KeyType, data: [u8]) -> Keypair fails { KeyError } {
+    match kind {
+        .Ed25519 => {
+            if data.len != 64 && data.len != 96 { fail KeyError.BadKey }
+            if data.len == 96 && !std.bytes.eq(data[32..64], data[64..96]) { fail KeyError.Mismatch }
+            let pair = ed25519_pair(data[0..32])
+            if !std.bytes.eq(pair.public.data, data[32..64]) {
+                pair.zeroize()
+                fail KeyError.Mismatch
+            }
+            pair
+        }
+        .Secp256k1 => secp_pair(data)?
+        .Ecdsa if !has_rare_keys() => { fail KeyError.BadKey }
+        .Ecdsa => ecdsa_private_read(data)?
+        .Rsa => Keypair.rsa(data)?
+    }
+}
+
+/// As [[Keypair.from_proto]], but the caller vouches for the numbers in the key. Only its form is checked, so sign with nothing but a key
+/// that [[Keypair.from_data]] has read.
+pub fn Keypair.vouched_proto(src: [u8]) -> Keypair fails { KeyError } {
+    let (kind, at) = key_message(src)?
+    Keypair.vouched_data(kind, src[at..])?
+}
+
+/// The same for the `Data` field. The numbers of a secp256k1 key are checked all the same.
+pub fn Keypair.vouched_data(kind: KeyType, data: [u8]) -> Keypair fails { KeyError } {
+    match kind {
+        .Secp256k1 => secp_pair(data)?
+        .Ecdsa => ecdsa_private_vouched(data)?
+        .Rsa => rsa_private_vouched(data) catch { tls.BadDer { .. } => { fail KeyError.BadKey } }
+        .Ed25519 => {
+            if data.len == 96 && !std.bytes.eq(data[32..64], data[64..96]) { fail KeyError.Mismatch }
+            if data.len != 64 && data.len != 96 { fail KeyError.BadKey }
+            let .Some(k) = Keypair.vouched(data[0..64]) else { fail KeyError.BadKey }
+            k
+        }
+    }
+}
+
+/// An Ed25519 key of 64 bytes whose public half the caller vouches for. Making it needs no arithmetic.
+pub fn Keypair.vouched(data: [u8]) -> Option<Keypair> {
+    if data.len != 64 { return .None }
+    let public = PublicKey { kind: .Ed25519, data: data[32..64].to_vec(), point: [] }
+    .Some(Keypair { secret: data[0..32].to_vec(), public })
+}
+
+/// The `Data` field `from_data` reads, in its preferred form. It holds the secret.
+pub fn Keypair.to_data(k: Keypair) -> Vec<u8> {
+    if k.secret.is_empty() { return [] }
+    match k.public.kind {
+        .Ed25519 => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            out.push_bytes(k.secret)
+            out.push_bytes(k.public.data)
+            out.into_vec()
+        }
+        .Ecdsa => ecdsa_private_write(k)
+        .Secp256k1 | .Rsa => k.secret.clone()
+    }
+}
+
+/// Overwrites the secret and drops it. The pair still answers its public key; signing fails, and
+/// `to_data` and `to_proto` hold no key.
+pub fn Keypair.zeroize(mut k: Keypair) { k.secret.zeroize() }

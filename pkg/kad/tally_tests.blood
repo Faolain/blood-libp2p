@@ -1,0 +1,28 @@
+namespace p2p.kad
+
+test "requests are counted by kind, both ways" {
+    let p = a_pair(Config {})
+    let _ = ask(mut p, Message { kind: .Ping })?
+    let _ = ask(mut p, Message { kind: .FindNode, key: b"x" })?
+    assert refusal(mut p, Message { kind: .FindNode }) == .Some(.BadKey)
+    let them = p.them.clone()
+    assert (try p.d.request(them, b"\xff\xff")).is_err()
+    let peers = meet(mut p, 3)
+    let q = p.d.start_get_value(b"/n/a", 0)?
+    assert asked(mut p.d).len() == 3
+    p.d.response(q, peers[0], Message { kind: .GetValue, key: b"/n/a" }.encode())
+    p.d.response(q, peers[1], b"\xff\xff")
+    p.d.tick(11 * SECOND)
+    let t = p.d.tally()
+    assert t.received == [0, 0, 0, 0, 2, 1] && t.sent[1] == 3
+    assert (t.answered, t.failed, t.late) == (1, 1, 1)
+    p.d.set_server(false)
+    // A provider record goes out as another kind than the search for its place.
+    let s = a_pair(Config {})
+    let near = meet(mut s, 1)
+    let k = s.d.start_provide(b"key")?
+    s.d.response(k, near[0], Message { kind: .FindNode }.encode())
+    s.d.delivered(k, near[0])
+    assert s.d.tally().sent == [0, 0, 1, 0, 1, 0]
+    assert kind_names()[kind_place(.AddProvider)] == "ADD_PROVIDER"
+}

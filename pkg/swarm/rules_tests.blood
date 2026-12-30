@@ -1,0 +1,176 @@
+/// The settings of the protocols that a node speaks by itself.
+namespace p2p.swarm
+
+/// Two nodes that listen, with these settings in both
+priv fn ruled(of: Builtin, r: ProtocolRules) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = plain_crowd(2)?
+    for i in 0..2 { w.nodes[i].set_rules(of, r.clone())? }
+    w
+}
+
+test "a protocol under another name works between nodes that both use it, and only there" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let own: Node = sim_node(9, Limits {})?
+        let ping: ProtocolRules = own.rules(.Ping)
+        ping.name = "/mine/ping/1.0.0"
+        let w: Crowd = ruled(.Ping, ping)?
+        w.join(1, 0)?
+        w.run(300)?
+        let conn: ConnId = w.nodes[1].connections(w.nodes[0].peer_id())[0]
+        assert w.nodes[1].conns[conn.raw & SLOT_MASK].info is .Some(info) && info.protocols.contains("/mine/ping/1.0.0") && !info.protocols.contains(p2p.proto.ping.PROTOCOL)
+        w.nodes[1].ping(conn)?
+        w.run(300)?
+        assert w.count(1, "pong") == 1
+        w.nodes[1].set_rules(.Ping, own.rules(.Ping))?
+        w.nodes[1].disconnect(conn)?
+        w.run(300)?
+        w.join(1, 0)?
+        w.run(300)?
+        w.nodes[1].ping(w.nodes[1].connections(w.nodes[0].peer_id())[0])?
+        w.run(300)?
+        assert w.count(1, "pong") == 1 && w.count(1, "ping failed Error.Refused") == 1
+        // Names that others have, or that can't be sent
+        for bad in [p2p.proto.identify.PROTOCOL, "", "a\nb"] {
+            ping.name = bad.clone()
+            assert (try own.set_rules(.Ping, ping.clone())) is .Err(.BadProtocol)
+        }
+        ping.name = "/x"
+        ping.timeout_ns = 0
+        assert (try own.set_rules(.Ping, ping)) is .Err(.Limit)
+    }
+}
+
+test "identify asks by itself only if it may, and takes no more than it should" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let own: Node = sim_node(9, Limits {})?
+        let rules: ProtocolRules = own.rules(.Identify)
+        rules.auto = false
+        rules.max_addrs = 0
+        let w: Crowd = ruled(.Identify, rules)?
+        w.join(1, 0)?
+        w.run(500)?
+        assert w.seen[1].log.all({ l => !l.starts_with("identif") })
+        let conn: ConnId = w.nodes[1].connections(w.nodes[0].peer_id())[0]
+        let c: u64 = conn.raw & SLOT_MASK
+        w.nodes[1].identify(conn)?
+        w.run(500)?
+        assert w.nodes[1].conns[c].info is .Some(info) && info.listen_addrs.is_empty() && !info.protocols.is_empty()
+        rules.max_message = 64
+        w.nodes[1].set_rules(.Identify, rules)?
+        w.nodes[1].identify(conn)?
+        w.run(500)?
+        assert w.count(1, "identify failed Error.TooLarge") == 1
+    }
+}
+
+test "a push waits until nothing changes for a while, or until it is asked for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let own: Node = sim_node(9, Limits {})?
+        let rules: ProtocolRules = own.rules(.Push)
+        rules.settle_ns = 400 * MS
+        rules.every_ns = 0
+        rules.parallel = 1
+        let w: Crowd = ruled(.Push, rules)?
+        w.join(1, 0)?
+        w.run(1000)?
+        let count = w.seen[1].log.len()
+        for i in 0..3 {
+            w.nodes[0].handle("/late/$i")?
+            w.run(200)?
+        }
+        assert w.seen[1].log.len() == count
+        w.run(500)?
+        let conn: ConnId = w.nodes[1].connections(w.nodes[0].peer_id())[0]
+        let c: u64 = conn.raw & SLOT_MASK
+        assert w.seen[1].log.len() == count + 1 && w.nodes[1].conns[c].info is .Some(info) && info.protocols.contains("/late/2")
+        rules.auto = false
+        w.nodes[0].set_rules(.Push, rules)?
+        w.nodes[0].handle("/late/3")?
+        w.run(1500)?
+        assert w.nodes[1].conns[c].info is .Some(before) && !before.protocols.contains("/late/3")
+        w.nodes[0].identify_push()
+        w.run(1500)?
+        assert w.nodes[1].conns[c].info is .Some(after) && after.protocols.contains("/late/3")
+    }
+}
+
+test "pushes go to so many peers at once, and to all of them in the end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = plain_crowd(6)?
+        let rules: ProtocolRules = w.nodes[0].rules(.Push)
+        rules.parallel = 2
+        w.nodes[0].set_rules(.Push, rules)?
+        for i in 1..6 { w.join(i, 0)? }
+        w.run(1500)?
+        w.nodes[0].handle("/late")?
+        let most: u64 = 0
+        for _ in 0..200 {
+            w.run(10)?
+            let now: u64 = 0
+            for c in 0..w.nodes[0].conns.len() { if pushes(w.nodes[0], c) { now += 1 } }
+            most = std.num.max(most, now)
+        }
+        assert most <= 2
+        for i in 1..6 {
+            let conn: ConnId = w.nodes[i].connections(w.nodes[0].peer_id())[0]
+            assert w.nodes[i].conns[conn.raw & SLOT_MASK].info is .Some(info) && info.protocols.contains("/late")
+        }
+    }
+}
+
+test "what may not run on a limited connection doesn't, on either side" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for refuse in [false, true] {
+            std.sim.Env.seed(2)
+            let w: Crowd = relayed(1_000_000, 60)?
+            for of in [Builtin.Identify, .Ping] {
+                let r: ProtocolRules = w.nodes[1].rules(of)
+                r.limited = !refuse
+                w.nodes[1].set_rules(of, r)?
+            }
+            w.nodes[2].dial(w.through())?
+            w.run(500)?
+            let .Some(c) = w.circuit() else { assert false }
+            assert w.nodes[2].conns[c].info.is_none() == refuse
+            w.nodes[2].ping(conn_id(w.nodes[2], c))?
+            w.run(500)?
+            assert w.count(2, "pong") == if refuse { 0 } else { 1 }
+            let back: ConnId = w.nodes[1].connections(w.nodes[2].peer_id())[0]
+            assert (try w.nodes[1].ping(back)).is_err() == refuse && (try w.nodes[1].identify(back)).is_err() == refuse
+        }
+    }
+}
+
+test "each connection of a peer has its own share of what keeps it alive, and no more" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = plain_crowd(2)?
+        w.nodes[0].serve_fetch(FetchConfig { prefixes: [""], per_peer: 3 })
+        for _ in 0..5 { let _ = w.nodes[1].dial(w.at[0])? }
+        w.run(1000)?
+        let conns: Vec<ConnId> = w.nodes[1].connections(w.nodes[0].peer_id())
+        assert conns.len() == 5 && w.count(1, "identify failed Error.Reset") == 0
+        for conn in conns { w.nodes[1].ping(conn)? }
+        w.run(1000)?
+        assert w.count(1, "pong") == 5
+        // By now each has a stream open for its pings. A second one is taken, a third isn't.
+        let names: Vec<str> = [p2p.proto.ping.PROTOCOL]
+        for conn in conns {
+            for _ in 0..2 { let _ = start_stream(mut w.nodes[1], conn.raw & SLOT_MASK, names.clone(), .App) }
+        }
+        w.run(1000)?
+        for c in 0..w.nodes[0].conns.len() { assert serving(w.nodes[0], c, p2p.proto.ping.PROTOCOL) == 2 }
+        // What costs more is still counted for the peer.
+        for conn in conns {
+            for _ in 0..2 { let _ = start_stream(mut w.nodes[1], conn.raw & SLOT_MASK, [p2p.proto.fetch.PROTOCOL], .App) }
+        }
+        w.run(1000)?
+        let asked: u64 = 0
+        for c in 0..w.nodes[0].conns.len() { asked += serving(w.nodes[0], c, p2p.proto.fetch.PROTOCOL) }
+        assert asked == 3
+    }
+}

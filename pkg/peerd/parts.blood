@@ -1,0 +1,57 @@
+/// `--parts`: a small use of partial messages, the same in the go and rust peers of interop/. The one
+/// group has eight parts of 512 bytes. A peer's metadata is a byte with a bit for each part it has, and
+/// parts travel as such a byte with the parts it names behind it.
+namespace p2p.peerd
+
+priv const PART: u64 = 512
+priv const SECOND: u64 = 1_000_000_000
+
+@derive(Copy)
+pub struct Parts { have: u8, on: bool, next: u64 }
+
+priv fn pack_parts(mask: u8) -> Vec<u8> {
+    let out: Vec<u8> = [mask]
+    for i in 0u8..8 {
+        if mask >> i & 1 == 1 { for _ in 0..PART { out.push(i + 1) } }
+    }
+    out
+}
+
+/// Takes in what a peer sent. There is something to tell or give right after that.
+pub fn Parts.learn(mut p: Parts, peer: p2p.peer.PeerId, m: p2p.gossipsub.Partial) needs { std.sys.Stdio } {
+    p.next = 0
+    let .Some(raw) = m.parts else { return }
+    if raw.is_empty() || raw != pack_parts(raw[0]) {
+        let l = Line.new("error")
+        l.str("stage", "parts")
+        l.str("message", "wrong bytes")
+        l.print()
+        return
+    }
+    p.have = p.have | raw[0]
+    let l = Line.new("parts")
+    l.str("peer", peer.to_text())
+    l.u64("got", raw[0].to_u64())
+    l.u64("have", p.have.to_u64())
+    l.print()
+}
+
+/// Says what we have, and gives each peer the parts it lacks: when something has changed, and each second.
+pub fn Parts.share(mut p: Parts, mut n: p2p.swarm.Node, topic: str) needs { std.sys.Clock } fails { Stop } {
+    let now: u64 = std.sys.Clock.now()
+    if !p.on || now < p.next { return }
+    p.next = now + SECOND
+    p.spread(mut n, topic) catch { _ => fail halt("parts", "sharing failed") }
+}
+
+pub fn Parts.spread(p: Parts, mut n: p2p.swarm.Node, topic: str) fails { p2p.swarm.Error, p2p.gossipsub.PartialError } {
+    let _ = n.offer_partial(topic, b"group", [p.have])?
+    for near in n.partial_peers(topic, b"group")? {
+        let .Some(said) = near.metadata else { continue }
+        let theirs: u8 = if said.len() == 1 { said[0] } else { 0 }
+        let give: u8 = p.have & ~theirs
+        if !near.wants_parts || give == 0 { continue }
+        let known: Vec<u8> = [theirs | give]
+        n.send_partial(near.peer, topic, b"group", p2p.gossipsub.PartialSend { parts: .Some(pack_parts(give)), known: .Some(known) })?
+    }
+}

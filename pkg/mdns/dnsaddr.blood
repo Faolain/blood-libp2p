@@ -1,0 +1,45 @@
+/// `dnsaddr=` strings, in the TXT records of mDNS and of `_dnsaddr.` names in the ordinary DNS.
+namespace p2p.mdns
+
+/// The multiaddr in one TXT string. `.None` if it isn't a `dnsaddr` or doesn't parse.
+pub fn parse_dnsaddr(txt: [u8]) -> Option<p2p.multi.Multiaddr> {
+    let lead = b"dnsaddr="
+    if txt.len() <= lead.len() || !std.bytes.eq(txt[..lead.len()], lead) { return .None }
+    let raw = txt[lead.len()..]
+    if !std.bytes.is_valid_utf8(raw) { return .None }
+    (try p2p.multi.Multiaddr.parse(std.text.from_utf8_lossy(raw))).ok()
+}
+
+/// The TXT string for an address, or `.None` if it is over the 255 bytes a string can hold.
+pub fn dnsaddr_text(a: p2p.multi.Multiaddr) -> Option<Vec<u8>> {
+    let out = std.bytes.of_str("dnsaddr=${a.to_text()}")
+    if out.len() <= 255 { .Some(out) } else { .None }
+}
+
+/// The question that resolves `/dnsaddr/DOMAIN`, for a unicast DNS server. Use a random `id`.
+pub fn dnsaddr_query(id: u16, domain: str) -> Vec<u8> fails { DnsError } {
+    let name = Name.parse("_dnsaddr.${domain}")?
+    // Recursion desired
+    DnsMessage { id, flags: 0x0100, questions: [Question { name, kind: T_TXT }] }.encode()?
+}
+
+/// The addresses in the answer to `dnsaddr_query`, up to `most`. The caller checks that the answer
+/// has the ID it sent, and came from the server it asked. `.None` if it isn't an answer to that
+/// question, or the server reports a failure or a cut-off answer.
+pub fn read_dnsaddr(m: DnsMessage, domain: str, most: u64) -> Option<Vec<p2p.multi.Multiaddr>> {
+    let name = (try Name.parse("_dnsaddr.${domain}")).ok()?
+    // 0x0200 marks an answer that was cut off.
+    if !m.is_response() || m.rcode() != 0 || m.flags & 0x0200 != 0 { return .None }
+    if m.questions.len() != 1 || !m.questions[0].name.same(name) || m.questions[0].kind != T_TXT { return .None }
+    let out: Vec<p2p.multi.Multiaddr> = []
+    // A CNAME leads to records of another name, so names aren't compared.
+    for a in m.answers {
+        if a.data is .Txt(strings) {
+            for s in strings.view_of() {
+                if out.len() >= most { return .Some(out) }
+                if parse_dnsaddr(s) is .Some(addr) { out.push(addr) }
+            }
+        }
+    }
+    .Some(out)
+}

@@ -1,0 +1,441 @@
+/// Runs one peer: listens until its time is up, or dials, does one thing and says how it went.
+namespace p2p.peerd
+
+/// Why a run ended early, for the `error` event.
+pub struct Stop { stage: str, message: str }
+
+priv fn print_connected(c: p2p.swarm.Connection) needs { std.sys.Stdio } {
+    let l = Line.new("connected")
+    l.str("peer", c.peer.to_text())
+    l.str("direction", if c.side is .Dialer { "outbound" } else { "inbound" })
+    l.str("addr", c.addr.to_text())
+    l.bool("relayed", c.relayed)
+    l.str("security", c.security)
+    l.str("muxer", c.muxer)
+    l.bool("early_muxer", c.early_muxer)
+    l.print()
+}
+
+priv fn print_identify(info: p2p.proto.identify.Info) needs { std.sys.Stdio } {
+    let l = Line.new("identify")
+    l.str("peer", info.peer.to_text())
+    l.str("protocol_version", info.protocol_version ?? "")
+    l.str("agent_version", info.agent_version ?? "")
+    l.list("protocols", info.protocols)
+    l.list("listen_addrs", [a.to_text() for a in info.listen_addrs])
+    l.str("observed_addr", if info.observed_addr is .Some(a) { a.to_text() } else { "" })
+    l.bool("signed_record", info.certified)
+    l.print()
+}
+
+priv fn print_near(event: str, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>) needs { std.sys.Stdio } {
+    let l = Line.new(event)
+    l.str("peer", peer.to_text())
+    l.list("addrs", [a.to_text() for a in addrs])
+    l.print()
+}
+
+priv fn print_mapping(event: str, m: p2p.portmap.Mapping) needs { std.sys.Stdio } {
+    let l = Line.new(event)
+    l.str("protocol", if m.port.protocol == .Tcp { "tcp" } else { "udp" })
+    l.u64("port", m.port.number.to_u64())
+    l.str("external", m.external.text())
+    l.print()
+}
+
+priv fn print_unmapped(why: p2p.portmap.Fault) needs { std.sys.Stdio } {
+    let l = Line.new("no_port_mapping")
+    l.str("why", "$why")
+    l.print()
+}
+
+priv fn halt(stage: str, message: str) -> Stop { Stop { stage: stage.clone(), message: message.clone() } }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.TlsRoots } {
+    provide { p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, p2p.engines.QuicEngines() } {
+        try {
+            let argv: Vec<str> = std.os.args()
+            let threads: u64 = threads_of(argv)
+            if threads > 1 {
+                provide { std.tasks.PoolTasks } { provide { p2p.swarm.SockCalls.Threaded(threads), p2p.engines.QuicThreads(threads) } { run(argv)? } }
+            } else { run(argv)? }
+            0
+        } catch {
+            Stop { stage, message } => {
+                let l = Line.new("error")
+                l.str("stage", stage)
+                l.str("message", message)
+                l.print()
+                1
+            }
+        }
+    }
+}
+
+/// `--threads N`
+priv fn threads_of(argv: Vec<str>) -> u64 {
+    for i in 1..argv.len() { if argv[i - 1] == "--threads" { return std.num.parse_u64(argv[i]) ?? 1 } }
+    1
+}
+
+priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let a: Args = Args.parse(argv) catch { Usage { message } => fail halt("args", message) }
+    check_supported(a)?
+    // Everybody on the machine sees the command line, but not a file.
+    if a.seed.starts_with("@") { a.seed = (std.sys.Fs.read_text(a.seed[1..a.seed.len()].clone()) catch { _ => fail halt("args", "can't read the file of --seed") }).trim() }
+    let seed: [u8; 32] = a.seed_bytes() catch { Usage { message } => fail halt("args", message) }
+    let fresh: [u8; 32] = random_seed()?
+    let cfg = p2p.swarm.Config {
+        psk: a.network() catch { Usage { message } => fail halt("args", message) }
+        port_mapping: a.port_mapping() catch { Usage { message } => fail halt("args", message) }
+        key: if a.identity.is_empty() { p2p.peer.Keypair.ed25519(seed) } else { identity(a.identity)? }
+        agent_version: a.agent.clone()
+        dns_servers: p2p.swarm.dns_servers_of(std.sys.Fs.read_text("/etc/resolv.conf") ?? "")
+        muxers: muxers(a)
+        insecure: if a.security == "plaintext" { .Some(p2p.plaintext.no_encryption_no_identity()) } else { .None }
+        security: [if a.security == "tls" { "/tls/1.0.0" } else { "/noise" }]
+        hole_punching: a.do == "dcutr"
+        // On loopback there are only private addresses. Elsewhere the default holds. Never copy this to a public
+        // node: it makes the node dial inside its own network whenever a peer asks.
+        punch_private: a.private || (a.do == "dcutr" && (a.listen.is_empty() || a.listen.contains("/127.")))
+        webrtc: a.transport == "webrtc" && (a.mode == "listen" || !a.relay.is_empty())
+        webrtc_restart: a.restart
+        stun_servers: stun_servers(a)?
+        turn_servers: turn_servers(a.turn)?
+        serve_perf: if a.do == "perf" && a.mode == "listen" { std.u64.MAX } else { 0 }
+        web_roots: web_roots(a)?
+    }
+    let n: p2p.swarm.Node = p2p.swarm.Node.new(move cfg, fresh) catch { e => fail halt("start", "$e") }
+    if !a.metrics.is_empty() { serve_metrics(mut n, a)? }
+    if !a.tls_cert.is_empty() {
+        let chain: Vec<u8> = file(a.tls_cert)?
+        let key: Vec<u8> = file(a.tls_key)?
+        n.serve_wss(chain, key) catch { e => fail halt("start", "$e") }
+    }
+    start_autotls(mut n, a)?
+    if a.do == "relay" {
+        // It serves peers on loopback, so it has to name loopback addresses. Never copy this to a public node.
+        n.serve_relay(p2p.proto.relay.Config { allow_private: true }) catch { e => fail halt("start", "$e") }
+    }
+    if a.do == "echo" { n.handle(ECHO) catch { e => fail halt("start", "$e") } }
+    if a.do == "http" { start_http(mut n, a)? }
+    if a.do == "autonat" { start_autonat(mut n, a) }
+    if uses_gossip(a) { start_gossip(mut n, a)? }
+    start_serving(mut n, a)?
+    if a.do == "kad" || asks_kad(a) || a.do == "perf" && a.mode == "dial" && a.bench == "kad" { start_dht(mut n, a)? }
+    let end: u64 = std.sys.Clock.now().saturating_add(a.timeout.saturating_mul(1_000_000_000))
+    if a.mode == "dial" && a.transport == "webrtc" { settle_in(mut n, a, end)? }
+    if a.mode == "dial" && a.do == "perf" {
+        measure(mut n, a, end)?
+    } else if a.mode == "dial" && asks_kad(a) {
+        kad_dial(mut n, a, end)?
+    } else if a.mode == "dial" && a.do == "echo" {
+        echo_dial(mut n, a, end)?
+    } else if a.mode == "dial" && a.do == "http" {
+        http_dial(mut n, a, end)?
+    } else if a.mode == "dial" && a.do == "gossipsub" {
+        gossip_dial(mut n, a, end)?
+    } else if a.mode == "dial" && (a.do == "autonat" || a.do == "dcutr") {
+        reach_dial(mut n, a, end)?
+    } else if a.mode == "dial" && looks_up(a) {
+        lookup_dial(mut n, a, end)?
+    } else if a.mode == "dial" { dial(mut n, a, end)? } else { listen(mut n, a, end)? }
+}
+
+/// `--metrics IP:PORT`, or `on` to count and tell nobody. Loopback only.
+priv fn serve_metrics(mut n: p2p.swarm.Node, a: Args) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, p2p.swarm.SockCalls } fails { Stop } {
+    if a.metrics == "on" { return n.start_metrics(p2p.swarm.MetricsConfig {}) catch { e => fail halt("start", "$e") } }
+    let at = std.sys.SocketAddr.parse(a.metrics) catch { _ => fail halt("args", "--metrics needs IP:PORT or on") }
+    let bound: std.sys.SocketAddr = n.serve_metrics(at, false) catch {
+        p2p.swarm.Error.BadAddress => fail halt("args", "--metrics takes only loopback addresses")
+        _ => fail halt("start", "serving metrics at ${a.metrics} failed")
+    }
+    let l = Line.new("metrics")
+    l.str("url", "http://${bound.text()}/metrics")
+    l.print()
+}
+
+/// Who may vouch for `/wss` servers and TURN servers over TLS: whoever `--tls-ca` names, or else those that this machine trusts.
+priv fn web_roots(a: Args) -> Option<p2p.swarm.WebRoots> needs { std.sys.Fs, std.sys.TlsRoots } fails { Stop } {
+    if !a.tls_ca.is_empty() {
+        let pem: Vec<u8> = file(a.tls_ca)?
+        return .Some(p2p.swarm.WebRoots.only(pem) catch { e => fail halt("args", "${a.tls_ca}: $e") })
+    }
+    if (a.mode != "dial" || a.transport != "wss") && !a.turn.contains("/tls/") && a.autotls.is_empty() { return .None }
+    .Some(p2p.swarm.WebRoots.system() catch { e => fail halt("start", "this machine's certificates: $e") })
+}
+
+priv fn stun_servers(a: Args) -> Vec<std.sys.SocketAddr> fails { Stop } {
+    if a.stun.is_empty() { return [] }
+    [std.sys.SocketAddr.parse(a.stun) catch { _ => fail halt("args", "--stun needs IP:PORT") }]
+}
+
+/// `--turn USER:PASSWORD@IP:PORT`, with `/tcp` or `/tls/NAME` behind it for the way there, or several with commas. Other programs should not take a password on the command line, where every user
+/// of the machine can read it.
+priv fn turn_servers(text: str) -> Vec<p2p.swarm.TurnServer> fails { Stop } {
+    if text.is_empty() { return [] }
+    let out: Vec<p2p.swarm.TurnServer> = []
+    for one in text.split(",") { out.push(turn_server(one) catch { _ => fail halt("args", "--turn needs USER:PASSWORD@IP:PORT[/tcp|/tls/NAME]") }) }
+    out
+}
+
+priv fn turn_server(text: str) -> p2p.swarm.TurnServer fails { NotFound } {
+    let at: u64 = text.find("@")?
+    let colon: u64 = text.find(":")?
+    if colon > at { fail std.NotFound {} }
+    let place: str = text[at + 1..].clone()
+    let end: u64 = place.find("/") ?? place.len()
+    let via: p2p.swarm.TurnVia = match place[end..] {
+        "" => .Udp
+        "/tcp" => .Tcp
+        way => if way.starts_with("/tls/") { .Tls(way[5..].clone()) } else { fail std.NotFound {} }
+    }
+    let addr = std.sys.SocketAddr.parse(place[..end]) catch { _ => fail std.NotFound {} }
+    p2p.swarm.TurnServer { addr, via, user: text[..colon].clone(), password: text[colon + 1..at].clone() }
+}
+
+priv fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    std.bytes.of_str(std.sys.Fs.read_text(path) catch { _ => fail halt("args", "can't read $path") })
+}
+
+priv fn muxers(a: Args) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in a.muxer.split(",") {
+        if m == "yamux" { out.push(p2p.yamux.PROTOCOL.clone()) }
+        if m == "mplex" { out.push(p2p.mplex.PROTOCOL.clone()) }
+    }
+    out
+}
+
+priv fn identity(hex: str) -> p2p.peer.Keypair fails { Stop } {
+    let raw: Vec<u8> = p2p.multi.Base.decode(.Base16, hex) catch { _ => fail halt("args", "--identity needs hex") }
+    p2p.peer.Keypair.from_proto(raw) catch { e => fail halt("args", "--identity: $e") }
+}
+
+priv fn check_supported(a: Args) fails { Stop } {
+    if a.mode != "listen" && a.mode != "dial" { fail halt("args", "unknown mode ${a.mode}") }
+    if muxers(a).len() != a.muxer.split(",").len() { fail halt("args", "unknown muxer ${a.muxer}") }
+    let known: Vec<str> = ["tcp", "ws", "wss", "quic", "webtransport", "webrtc-direct", "webrtc"]
+    if !known.contains(a.transport) { fail halt("unsupported", "transport ${a.transport}") }
+    if a.security != "noise" && a.security != "tls" && a.security != "plaintext" { fail halt("unsupported", "security ${a.security}") }
+    if !a.psk.is_empty() && (a.transport == "quic" || a.transport.starts_with("web")) { fail halt("unsupported", "a private network over ${a.transport}") }
+    let calls: Vec<str> = ["ping", "identify", "echo", "perf", "http"]
+    if a.transport == "webrtc" && !calls.contains(a.do) { fail halt("unsupported", "${a.do} over /webrtc") }
+    if a.transport == "webrtc" && a.mode == "listen" && a.relay.is_empty() { fail halt("args", "/webrtc needs a relay") }
+    if a.do == "perf" { return check_bench(a)? }
+    let dht: bool = if a.mode == "dial" { asks_kad(a) } else { a.do == "kad" }
+    let all: Vec<str> = ["ping", "identify", "echo", "http", "gossipsub", "autonat", "dcutr", if a.mode == "listen" { "fetch" } else { "fetch-get" }, "rendezvous-register", "rendezvous-discover"]
+    if !all.contains(a.do) && !dht && !((a.do == "relay" || a.do == "rendezvous") && a.mode == "listen") { fail halt("unsupported", "behaviour ${a.do}") }
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Stop } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail halt("start", "no randomness") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// Waits for the next event, or `.None` at `end`.
+priv fn next(mut n: p2p.swarm.Node, end: u64) -> Option<p2p.swarm.Event> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let left: u64 = end.saturating_sub(std.sys.Clock.now())
+    n.poll(.Some(left)) catch { e => fail halt("reactor", "$e") }
+}
+
+/// Listens on the addresses in `text`, with commas between them.
+priv fn listen_on(mut n: p2p.swarm.Node, text: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let all: Vec<str> = if text.is_empty() { [] } else { text.split(",") }
+    for one in all {
+        let at = p2p.multi.Multiaddr.parse(one) catch { _ => fail halt("args", "bad address $one") }
+        let bound: p2p.multi.Multiaddr = n.listen(at) catch {
+            p2p.swarm.Error.BadAddress => fail halt("listen", "can't listen on $one")
+            _ => fail halt("listen", "listening on $one failed")
+        }
+        let l = Line.new("listening")
+        l.str("peer", n.peer_id().to_text())
+        l.str("addr", "${bound.to_text()}/p2p/${n.peer_id().to_text()}")
+        l.list("addrs", [x.to_text() for x in n.addresses()])
+        l.print()
+    }
+}
+
+/// Dials the relay of `--relay`, if there is one, and answers its ID.
+priv fn dial_relay(mut n: p2p.swarm.Node, a: Args) -> Option<p2p.peer.PeerId> fails { Stop } {
+    if a.relay.is_empty() { return .None }
+    let through = p2p.multi.Multiaddr.parse(a.relay) catch { _ => fail halt("args", "bad address ${a.relay}") }
+    n.dial(through) catch { e => fail halt("relay", "$e") }
+    let .Some(relay) = peer_in(through) else { fail halt("args", "the relay's address needs its peer ID") }
+    .Some(relay)
+}
+
+/// What a caller does before it calls, if asked to: listens, and takes a slot at a relay.
+priv fn settle_in(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    listen_on(mut n, a.listen)?
+    let relay: Option<p2p.peer.PeerId> = dial_relay(mut n, a)?
+    while relay is .Some(_) {
+        let .Some(e) = next(mut n, end)? else { fail halt("timeout", "no slot at the relay") }
+        report(e)
+        hold_slot(mut n, relay, e)?
+        if e is .RelayReserved { .. } { return }
+    }
+}
+
+priv fn listen(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    listen_on(mut n, if a.listen.is_empty() { usual_address(a.transport) } else { a.listen.clone() })?
+    if !a.mdns.is_empty() { n.start_mdns(p2p.swarm.MdnsConfig { dial: a.mdns == "dial", loopback: a.mdns == "loopback" }) catch { e => fail halt("mdns", "$e") } }
+    let stopping = std.sys.Signals.open([.Term, .Int]) catch { e => fail halt("start", "$e") }
+    defer { stopping.close() ?? () }
+    let relay: Option<p2p.peer.PeerId> = dial_relay(mut n, a)?
+    dial_helpers(mut n, a)?
+    if meets(a) { start_errand(mut n, a, SEARCH_EVERY_NS)? }
+    let talk: Talk = Talk.new(a)
+    let judge: Judge = Judge.new(a.controls)
+    let echoes = Echoes { list: [] }
+    let answers = Answers { list: [] }
+    let got: u64 = 0
+    while std.sys.Clock.now() < end && (std.sys.Signals.try_recv(stopping) ?? .None) is .None {
+        if next(mut n, std.num.min(end, std.sys.Clock.now() + SIGNAL_CHECK_NS))? is .Some(e) {
+            report(e)
+            if e is .AddressesChanged | .PortMapped(_) | .PortUnmapped(_) | .CertificateObtained { .. } | .CertificateRenewed { .. } | .CertificateExpired {
+                let l = Line.new("addresses")
+                l.list("addrs", [x.to_text() for x in n.addresses()])
+                l.print()
+            }
+            hear_autotls(a, e)?
+            // A call can be restarted only with who can still be reached at the relay.
+            if a.restart && e is .RelayLost { .. } { let _ = dial_relay(mut n, a)? } else { hold_slot(mut n, relay, e)? }
+            talk.hear(n, e)
+            judge.hear(e)
+            echoes.hear(mut n, e)
+            answers.hear(mut n, e, std.sys.Clock.now())
+            hear_lookup(mut n, a, e)
+            if a.do == "perf" { count_messages(mut n, a, e, mut got) }
+        }
+        talk.say(mut n, a)?
+        judge.tick(mut n, a.controls)?
+        answers.tick(mut n, std.sys.Clock.now())
+    }
+    if a.do == "rendezvous-register" { leave_point(mut n, a)? }
+    close(mut n)?
+}
+
+priv fn peer_in(addr: p2p.multi.Multiaddr) -> Option<p2p.peer.PeerId> {
+    (try p2p.peer.PeerId.from_bytes(addr.peer_id_bytes()?)).ok()
+}
+
+/// Reserves a slot once the relay is connected, and prints the address it gives us.
+priv fn hold_slot(mut n: p2p.swarm.Node, relay: Option<p2p.peer.PeerId>, e: p2p.swarm.Event) needs { std.sys.Stdio } fails { Stop } {
+    let .Some(id) = relay else { return }
+    match e {
+        .Connected(c) => if c.peer == id { n.reserve(id) catch { why => fail halt("relay", "$why") } }
+        .DialFailed { peer, failures, .. } => if peer == relay { fail dial_stop(failures) }
+        .RelayLost { why, .. } => fail halt("relay", "$why")
+        .RelayReserved { relay: at, addrs, .. } => {
+            if addrs.is_empty() { fail halt("relay", "the relay gave no address") }
+            let l = Line.new("reservation")
+            l.str("relay", at.to_text())
+            l.str("addr", addrs[0].to_text())
+            l.print()
+            for x in addrs {
+                if !(x.transport() is .WebRtc) { continue }
+                let me: str = n.peer_id().to_text()
+                let text: str = x.to_text()
+                let here = Line.new("listening")
+                here.str("peer", me)
+                here.str("addr", if text.ends_with(me) { text } else { "$text/p2p/$me" })
+                here.print()
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn usual_address(transport: str) -> str {
+    match transport {
+        "quic" => "/ip4/127.0.0.1/udp/0/quic-v1"
+        "ws" => "/ip4/127.0.0.1/tcp/0/ws"
+        "webtransport" => "/ip4/127.0.0.1/udp/0/quic-v1/webtransport"
+        "webrtc-direct" => "/ip4/127.0.0.1/udp/0/webrtc-direct"
+        "webrtc" => ""
+        "wss" => "/ip4/127.0.0.1/tcp/0/tls/ws"
+        _ => "/ip4/127.0.0.1/tcp/0"
+    }
+}
+
+/// How long a signal may go unnoticed.
+priv const SIGNAL_CHECK_NS: u64 = 50_000_000
+
+/// Prints the events that both modes print.
+priv fn report(e: p2p.swarm.Event) needs { std.sys.Stdio } {
+    match e {
+        .Connected(c) => print_connected(c)
+        .Identified { info, .. } => print_identify(info)
+        .GossipSubscribed { peer, topic } => print_subscribed(peer, topic)
+        .Punched { peer, .. } => print_punched("punched", peer)
+        .PunchFailed { peer } => print_punched("punch_failed", peer)
+        .CallRestarted { peer, .. } => print_punched("call_restarted", peer)
+        .Reach { addr, peer, reachable, .. } => print_reach(addr, peer, .Some(reachable))
+        .ReachUnknown { addr, peer } => print_reach(addr, peer, .None)
+        .PeerFound { peer, addrs } => print_near("found", peer, addrs)
+        .PeerExpired { peer, addrs } => print_near("expired", peer, addrs)
+        .PortMapped(m) => print_mapping("mapped", m)
+        .PortUnmapped(m) => print_mapping("unmapped", m)
+        .NoPortMapping(why) => print_unmapped(why)
+        _ => {}
+    }
+}
+
+priv fn dial(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let target = p2p.multi.Multiaddr.parse(a.peer) catch { _ => fail halt("args", "bad address ${a.peer}") }
+    n.dial(target) catch { e => fail halt("dial", "$e") }
+    // Through a relay, its connection comes first and isn't the one that counts.
+    let wanted: Option<p2p.peer.PeerId> = peer_in(target)
+    let main: Option<p2p.swarm.ConnId> = .None
+    let pongs: u64 = 0
+    let finish: Option<u64> = .None
+    while next(mut n, finish ?? end)? is .Some(e) {
+        report(e)
+        match e {
+            .Connected(c) => {
+                // A call begins on a relayed connection.
+                let ours: bool = (wanted is .None || wanted == .Some(c.peer.clone())) && !(c.relayed && a.transport == "webrtc")
+                if ours && main is .None {
+                    main = .Some(c.conn)
+                    if a.do == "ping" { n.ping(c.conn) catch { why => fail halt("ping", "$why") } }
+                }
+            }
+            .DialFailed { failures, .. } => fail dial_stop(failures)
+            .Disconnected { conn, why, .. } => if main == .Some(conn) || a.transport != "webrtc" { fail halt("connection", "$why") }
+            .PingFailed { why, .. } => fail halt("ping", "$why")
+            .IdentifyFailed { why, .. } => if a.do == "identify" { fail halt("identify", "$why") }
+            // The other side needs a moment to identify us.
+            .Identified { conn, .. } => if a.do == "identify" && (main == .Some(conn) || a.transport != "webrtc") { finish = .Some(std.sys.Clock.now() + 500_000_000) }
+            .Pong { conn, rtt_ns } => {
+                let l = Line.new("ping")
+                l.str("peer", if n.peer_of(conn) is .Some(p) { p.to_text() } else { "" })
+                l.u64("rtt_us", rtt_ns / 1000)
+                l.print()
+                pongs += 1
+                if pongs >= a.count { finish = .Some(std.sys.Clock.now()) } else { n.ping(conn) catch { why => fail halt("ping", "$why") } }
+            }
+            _ => {}
+        }
+        if finish is .Some(at) && std.sys.Clock.now() >= at { break }
+    }
+    if finish is .None { fail halt("timeout", "${a.do} did not finish") }
+    close(mut n)?
+    Line.new("done").out()
+}
+
+priv fn dial_stop(failures: Vec<p2p.swarm.AddrFailure>) -> Stop {
+    let why: Vec<str> = ["${f.addr.to_text()}: ${f.why}" for f in failures]
+    halt("dial", if why.is_empty() { "no answer in time" } else { std.text.join(why, "; ") })
+}
+
+/// Says goodbye, for at most a second, and has the router close its ports, which takes longer if it doesn't answer.
+priv fn close(mut n: p2p.swarm.Node) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    let mapped: bool = !n.port_mappings().is_empty()
+    n.shutdown()
+    let end: u64 = std.sys.Clock.now() + if mapped { 2_500_000_000 } else { 1_000_000_000 }
+    while n.is_busy() && std.sys.Clock.now() < end { if next(mut n, end)? is .Some(.PortUnmapped(m)) { print_mapping("unmapped", m) } }
+    n.kill()
+}

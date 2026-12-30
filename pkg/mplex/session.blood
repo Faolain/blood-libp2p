@@ -1,0 +1,528 @@
+/// Mplex session: many ordered streams over one ordered byte pipe, without flow control for any of them (specs/mplex). It has been
+/// deprecated for years; `p2p.yamux` is better in every way, and this is for peers that have nothing else.
+///
+/// Sans I/O, with the calls of `p2p.yamux`. Feed bytes to [[Session.receive]], drain [[Session.poll]], send whatever is appended to `tx`.
+///
+/// Nothing in the protocol lets a reader slow one stream down. So when a stream has `Config.max_unread` bytes waiting, or all have
+/// `Config.max_total`, the session is held up: `receive` takes no more, whatever stream it is for. Reading ends that. If nobody reads
+/// for `Config.hold_ns`, the stream that is in the way is reset.
+namespace p2p.mplex
+
+/// The multistream-select name of this protocol.
+pub const PROTOCOL: str = "/mplex/6.7.0"
+
+/// The longest message, by the spec.
+priv const MAX_MESSAGE: u64 = 1_048_576
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// A drained receive buffer larger than this gives its storage back.
+priv const KEEP_CAPACITY: u64 = 65_536
+
+// The low three bits of a header. The receiver's flag is one below that of the initiator of a stream.
+priv const FLAG_NEW: u64 = 0
+priv const FLAG_MESSAGE: u64 = 2
+priv const FLAG_CLOSE: u64 = 4
+priv const FLAG_RESET: u64 = 6
+
+/// Why the peer broke the protocol.
+@derive(Copy, Eq, Show)
+pub enum Violation {
+    /// A header or a length that is no varint
+    Varint
+    Flag
+    /// A message over 1 MiB
+    TooLong
+    /// A new stream with the number of one that is still open
+    DuplicateStream
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The peer broke the protocol. The session is dead.
+    Protocol(Violation)
+    /// No live stream has this number: it was never opened, was reset, or has finished.
+    NoStream
+    /// `write` after `close_write`, or after a reset that left data to read.
+    WriteClosed
+    /// A stream limit, the peer's or ours, is used up.
+    TooManyStreams
+    /// Every number has been used. Only a new session helps.
+    IdsExhausted
+    /// [[Session.go_away]] was called.
+    GoingAway
+    /// The session ended with an earlier failure.
+    Dead
+}
+
+/// What [[Session.poll]] reports.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The peer opened a stream.
+    Opened(u32)
+    /// Data is waiting. Comes again after a `read` that took some of it but not all.
+    Readable(u32)
+    /// The peer finished writing and every byte has been read: end of stream.
+    RemoteClosed(u32)
+    /// The stream was reset: by the peer, or by us because nobody read it. It is gone, along with unread data. If the peer had finished
+    /// writing first, its data can still be read and this comes after `RemoteClosed`.
+    Reset(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Streams the peer may have open at once. Extra ones are reset.
+    pub max_inbound: u64 = 1024
+    /// Streams we may have open at once.
+    pub max_outbound: u64 = 1024
+    /// The most streams the peer allows in all. rust-libp2p allows 128 and resets what is more.
+    pub peer_max_streams: u64 = 128
+    /// Unread bytes of one stream that hold the session up.
+    pub max_unread: u64 = 1_048_576
+    /// The same for all streams together, and so the most the session can hold.
+    pub max_total: u64 = 16_777_216
+    /// How long the session is held up before the stream in the way is reset.
+    pub hold_ns: u64 = 5_000_000_000
+    /// The largest message we send. Smaller ones share the connection more fairly.
+    pub max_frame: u64 = 16_384
+}
+
+/// Numbers in ascending order, each with its slot. Binary search keeps lookups fast whatever numbers the peer picks.
+priv struct Names { ids: Vec<u64>, at: Vec<u64> }
+
+priv struct Stream {
+    live: bool
+    /// We opened it.
+    ours: bool
+    /// Its number at the caller, which is never used twice, and on the wire
+    id: u32
+    wire: u64
+    /// Poll has reported this stream (always true for our own).
+    announced: bool
+    local_fin: bool
+    remote_fin: bool
+    /// `RemoteClosed` was queued, so data can't follow any more.
+    ended: bool
+    /// A reset came after the peer's end, while data was still unread.
+    cut: bool
+    /// A `Readable` note is queued.
+    noted: bool
+    /// Received bytes, unread from `head` on.
+    data: std.bytes.Bytes
+    head: u64
+}
+
+pub struct Session {
+    priv cfg: Config
+    /// Live streams by the caller's number, and by the wire's: both ends count for themselves.
+    priv ids: Names
+    priv ours: Names
+    priv theirs: Names
+    priv slots: Vec<Stream>
+    priv free: Vec<u64>
+    priv next_id: u64
+    priv next_wire: u64
+    priv notes: std.VecDeque<Event>
+    /// The message being received: its stream, or `NONE` to throw it away, and the bytes still to come.
+    priv body_slot: u64
+    priv body_left: u64
+    /// Unread bytes of all streams
+    priv total: u64
+    /// Since when `receive` takes nothing more, and the stream that filled up, if it was one
+    priv held_since: Option<u64>
+    priv held_by: u64
+    priv dead: bool
+    priv away: bool
+    priv now_ns: u64
+}
+
+pub fn Session.new(config: Config) -> Session {
+    let c: Config = config
+    c.max_unread = std.num.max(c.max_unread, 1)
+    c.max_total = std.num.max(c.max_total, 1)
+    c.max_frame = std.num.clamp(c.max_frame, 1, MAX_MESSAGE)
+    Session {
+        cfg: c, ids: names(), ours: names(), theirs: names(), slots: [], free: [], next_id: 1, next_wire: 0, notes: std.VecDeque.new(),
+        body_slot: NONE, body_left: 0, total: 0, held_since: .None, held_by: NONE, dead: false, away: false, now_ns: 0,
+    }
+}
+
+// Stream table
+
+priv fn names() -> Names { Names { ids: [], at: [] } }
+
+/// The first place whose number is not below `id`.
+priv fn lower_bound(n: Names, id: u64) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = n.ids.len()) {
+        if lo >= hi { break lo }
+        let mid: u64 = lo + (hi - lo) / 2
+        if n.ids[mid] < id { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn look(n: Names, id: u64) -> u64 {
+    let i: u64 = lower_bound(n, id)
+    if i < n.ids.len() && n.ids[i] == id { n.at[i] } else { NONE }
+}
+
+priv fn enter(mut n: Names, id: u64, slot: u64) {
+    let i: u64 = lower_bound(n, id)
+    // `i` is at most the length, so neither insert can fail.
+    let _ = try n.ids.insert(i, id)
+    let _ = try n.at.insert(i, slot)
+}
+
+priv fn leave(mut n: Names, id: u64) {
+    let i: u64 = lower_bound(n, id)
+    // Only called for a live stream, which has an entry at `i`.
+    let _ = try n.ids.remove(i)
+    let _ = try n.at.remove(i)
+}
+
+priv fn need_slot(s: Session, id: u32) -> u64 fails { Error } {
+    if s.dead { fail .Dead }
+    let slot: u64 = look(s.ids, id.to_u64())
+    if slot == NONE { fail .NoStream }
+    slot
+}
+
+priv fn add_stream(mut s: Session, wire: u64, ours: bool) -> u32 {
+    let id: u32 = s.next_id.to_u32()
+    s.next_id += 1
+    let fresh = Stream {
+        live: true, ours, id, wire, announced: ours, local_fin: false, remote_fin: false, ended: false, cut: false, noted: false,
+        data: std.bytes.Bytes.new(), head: 0,
+    }
+    let slot: u64 = s.free.try_pop() ?? s.slots.len()
+    if slot == s.slots.len() { s.slots.push(move fresh) } else { s.slots[slot] = move fresh }
+    enter(mut s.ids, id.to_u64(), slot)
+    if ours { enter(mut s.ours, wire, slot) } else { enter(mut s.theirs, wire, slot) }
+    id
+}
+
+priv fn drop_stream(mut s: Session, slot: u64) {
+    s.total -= unread(s, slot)
+    leave(mut s.ids, s.slots[slot].id.to_u64())
+    if s.slots[slot].ours { leave(mut s.ours, s.slots[slot].wire) } else { leave(mut s.theirs, s.slots[slot].wire) }
+    s.slots[slot].live = false
+    s.slots[slot].data = std.bytes.Bytes.new()
+    s.slots[slot].head = 0
+    s.free.push(slot)
+    if s.body_slot == slot { s.body_slot = NONE }
+    if s.held_by == slot { s.held_by = NONE }
+}
+
+priv fn unread(s: Session, slot: u64) -> u64 { s.slots[slot].data.len() - s.slots[slot].head }
+
+/// Reports the end of the peer's data once it has all been read, and frees the stream once our side has closed too. The peer's late
+/// messages are then ignored as unknown.
+priv fn settle_end(mut s: Session, slot: u64) {
+    if !s.slots[slot].remote_fin || unread(s, slot) > 0 { return }
+    // For a stream `poll` hasn't reported yet, reporting it brings us back here.
+    if !s.slots[slot].announced { return }
+    let id: u32 = s.slots[slot].id
+    if !s.slots[slot].ended {
+        s.slots[slot].ended = true
+        s.notes.push_back(.RemoteClosed(id))
+        if s.slots[slot].cut { s.notes.push_back(.Reset(id)) }
+    }
+    if s.slots[slot].local_fin { drop_stream(mut s, slot) }
+}
+
+// Sending
+
+priv fn put(mut tx: std.bytes.Bytes, x: Stream, flag: u64, length: u64) {
+    p2p.multi.put_uvarint(mut tx, (x.wire << 3) | (if x.ours { flag } else { flag - 1 }))
+    p2p.multi.put_uvarint(mut tx, length)
+}
+
+/// Replaces `Config.peer_max_streams`, for when the peer turns out to allow more than rust-libp2p.
+pub fn Session.set_peer_max_streams(mut s: Session, limit: u64) { s.cfg.peer_max_streams = limit }
+
+/// Whether [[Session.open]] would succeed now.
+pub fn Session.can_open(s: Session) -> bool { open_refusal(s) is .None }
+
+priv fn open_refusal(s: Session) -> Option<Error> {
+    if s.dead { return .Some(.Dead) }
+    if s.away { return .Some(.GoingAway) }
+    if s.next_id > std.u32.MAX.to_u64() { return .Some(.IdsExhausted) }
+    if s.ours.ids.len() >= s.cfg.max_outbound || s.cfg.peer_max_streams > 0 && s.ids.ids.len() >= s.cfg.peer_max_streams { return .Some(.TooManyStreams) }
+    .None
+}
+
+/// Opens a stream and announces it at once, without a name. Data may be written straight away.
+pub fn Session.open(mut s: Session, mut tx: std.bytes.Bytes) -> u32 fails { Error } {
+    if open_refusal(s) is .Some(why) { fail why }
+    p2p.multi.put_uvarint(mut tx, (s.next_wire << 3) | FLAG_NEW)
+    tx.push_byte(0)
+    let id: u32 = add_stream(mut s, s.next_wire, true)
+    s.next_wire += 1
+    id
+}
+
+/// Sends all of `data`. The peer can't say how much it wants, so the caller bounds `tx`: stop writing while it is large.
+pub fn Session.write(mut s: Session, id: u32, data: [u8], mut tx: std.bytes.Bytes) -> u64 fails { Error } {
+    let slot: u64 = need_slot(s, id)?
+    if s.slots[slot].local_fin { fail .WriteClosed }
+    let sent: u64 = 0
+    while sent < data.len() {
+        let n: u64 = std.num.min(data.len() - sent, s.cfg.max_frame)
+        put(mut tx, s.slots[slot], FLAG_MESSAGE, n)
+        tx.push_bytes(data[sent..sent + n])
+        sent += n
+    }
+    sent
+}
+
+/// Bytes waiting to be read.
+pub fn Session.readable(s: Session, id: u32) -> u64 {
+    let slot: u64 = look(s.ids, id.to_u64())
+    if slot == NONE { 0 } else { unread(s, slot) }
+}
+
+/// The memory of all receive buffers, full or not.
+pub fn Session.room(s: Session) -> u64 {
+    let sum: u64 = 0
+    for x in s.slots { sum += x.data.cap() }
+    sum
+}
+
+/// Gives back the storage of empty receive buffers that take more than `keep` bytes, for a session that has gone quiet.
+pub fn Session.slim(mut s: Session, keep: u64) {
+    for i in 0..s.slots.len() {
+        if s.slots[i].data.is_empty() && s.slots[i].data.cap() > keep { s.slots[i].data = std.bytes.Bytes.new() }
+    }
+}
+
+/// Moves up to `max` received bytes to the end of `into` and returns how many. If that ends a hold-up ([[Session.is_held]]), call
+/// `receive` again for what `rx` still has. 0 means nothing is waiting; `RemoteClosed` marks the end.
+pub fn Session.read(mut s: Session, id: u32, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Error } {
+    let slot: u64 = need_slot(s, id)?
+    let head: u64 = s.slots[slot].head
+    let n: u64 = std.num.min(unread(s, slot), max)
+    if n > 0 {
+        into.push_bytes(s.slots[slot].data.view_range(head, head + n))
+        s.total -= n
+        let len: u64 = s.slots[slot].data.len()
+        s.slots[slot].head = head + n
+        if head + n == len {
+            if s.slots[slot].data.cap() > KEEP_CAPACITY { s.slots[slot].data = std.bytes.Bytes.new() } else { s.slots[slot].data.clear() }
+            s.slots[slot].head = 0
+        } else if head + n >= len / 2 {
+            s.slots[slot].data.consume(head + n)
+            s.slots[slot].head = 0
+        }
+        if unread(s, slot) > 0 { note_readable(mut s, slot) }
+    }
+    settle_end(mut s, slot)
+    n
+}
+
+/// Ends our side of the stream. The peer can still send. Closing twice is harmless.
+pub fn Session.close_write(mut s: Session, id: u32, mut tx: std.bytes.Bytes) fails { Error } {
+    let slot: u64 = need_slot(s, id)?
+    if s.slots[slot].local_fin { return }
+    s.slots[slot].local_fin = true
+    put(mut tx, s.slots[slot], FLAG_CLOSE, 0)
+    settle_end(mut s, slot)
+}
+
+/// Drops the stream in both directions at once, with no event on our side.
+pub fn Session.reset(mut s: Session, id: u32, mut tx: std.bytes.Bytes) fails { Error } {
+    let slot: u64 = need_slot(s, id)?
+    put(mut tx, s.slots[slot], FLAG_RESET, 0)
+    drop_stream(mut s, slot)
+}
+
+/// From here on no stream opens, and new ones of the peer are reset. Mplex has no message that would tell the peer.
+pub fn Session.go_away(mut s: Session) { s.away = true }
+
+// Events
+
+/// The next event, oldest first. Notes about streams that have gone in the meantime are skipped, so an event's number is live except
+/// for `Reset` and `RemoteClosed`.
+pub fn Session.poll(mut s: Session) -> Option<Event> {
+    while s.notes.pop_front() is .Some(note) {
+        match note {
+            .RemoteClosed(_) | .Reset(_) => return .Some(note)
+            .Opened(id) => {
+                let slot: u64 = look(s.ids, id.to_u64())
+                if slot == NONE { continue }
+                s.slots[slot].announced = true
+                settle_end(mut s, slot)
+                return .Some(note)
+            }
+            .Readable(id) => {
+                let slot: u64 = look(s.ids, id.to_u64())
+                if slot == NONE { continue }
+                s.slots[slot].noted = false
+                if unread(s, slot) > 0 { return .Some(note) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn note_readable(mut s: Session, slot: u64) {
+    if s.slots[slot].noted { return }
+    s.slots[slot].noted = true
+    s.notes.push_back(.Readable(s.slots[slot].id))
+}
+
+/// Live streams, both directions.
+pub fn Session.stream_count(s: Session) -> u64 { s.ids.ids.len() }
+
+// Receiving
+
+/// Processes what is in `rx`, except a partial header at the end, and whatever is left when the session is held up. Bodies are taken as
+/// they arrive, so `rx` never has to hold a whole message. On failure the session is dead; events from before the bad message can still
+/// be polled.
+pub fn Session.receive(mut s: Session, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) fails { Error } {
+    if s.dead { fail .Dead }
+    if s.is_held() { return }
+    s.held_since = .None
+    let at: u64 = 0
+    let bad: Option<Violation> = .None
+    while true {
+        if s.body_left > 0 {
+            let n: u64 = std.num.min(s.body_left, rx.len() - at)
+            if n == 0 { break }
+            let took: u64 = take_body(mut s, rx.view_range(at, at + n))
+            at += took
+            if took < n { break }
+            continue
+        }
+        match try take_header(mut s, rx, at, mut tx) {
+            .Ok(next) => {
+                if next == at { break }
+                at = next
+            }
+            .Err(why) => {
+                bad = .Some(why)
+                break
+            }
+        }
+    }
+    if bad is .Some(why) {
+        s.dead = true
+        rx.clear()
+        fail .Protocol(why)
+    }
+    rx.consume(at)
+}
+
+/// Delivers a part of the current message, or discards it if its stream has gone. Less than all of it when a limit is reached.
+priv fn take_body(mut s: Session, chunk: [u8]) -> u64 {
+    let slot: u64 = s.body_slot
+    let n: u64 = chunk.len()
+    if slot != NONE {
+        let own: u64 = s.cfg.max_unread.saturating_sub(unread(s, slot))
+        let all: u64 = s.cfg.max_total.saturating_sub(s.total)
+        n = std.num.min(n, std.num.min(own, all))
+        if n < chunk.len() {
+            s.held_since = .Some(s.now_ns)
+            s.held_by = if own <= all { slot } else { NONE }
+        }
+        if n > 0 {
+            s.slots[slot].data.push_bytes(chunk[0..n])
+            s.total += n
+            note_readable(mut s, slot)
+        }
+    }
+    s.body_left -= n
+    n
+}
+
+/// Reads the header at `at` and answers where the next thing starts, or `at` if it isn't whole yet.
+priv fn take_header(mut s: Session, rx: std.bytes.Bytes, at: u64, mut tx: std.bytes.Bytes) -> u64 fails { Violation } {
+    let raw: [u8] = rx.view_range(at, std.num.min(rx.len(), at + 2 * p2p.multi.MAX_VARINT_LEN))
+    let head = p2p.multi.read_uvarint(raw, 0) catch {
+        p2p.multi.VarintError.Truncated => return at
+        p2p.multi.VarintError.Overflow | p2p.multi.VarintError.NotMinimal => fail Violation.Varint
+    }
+    if head.value & 7 == 7 { fail .Flag }
+    let size = p2p.multi.read_uvarint(raw, head.next) catch {
+        p2p.multi.VarintError.Truncated => return at
+        p2p.multi.VarintError.Overflow | p2p.multi.VarintError.NotMinimal => fail Violation.Varint
+    }
+    if size.value > MAX_MESSAGE { fail .TooLong }
+    // Until a stream below claims it, the body is thrown away. For a new stream it is the name.
+    s.body_slot = NONE
+    s.body_left = size.value
+    on_header(mut s, head.value >> 3, head.value & 7, mut tx)?
+    at + size.next
+}
+
+priv fn on_header(mut s: Session, wire: u64, flag: u64, mut tx: std.bytes.Bytes) fails { Violation } {
+    if flag == FLAG_NEW { return on_new(mut s, wire, mut tx)? }
+    let slot: u64 = if flag % 2 == 0 { look(s.theirs, wire) } else { look(s.ours, wire) }
+    if slot == NONE { return }
+    if flag >= FLAG_RESET - 1 {
+        on_reset(mut s, slot)
+    } else if flag >= FLAG_CLOSE - 1 {
+        s.slots[slot].remote_fin = true
+        settle_end(mut s, slot)
+    } else if !s.slots[slot].remote_fin {
+        // What comes behind the end is thrown away.
+        s.body_slot = slot
+    }
+}
+
+priv fn on_new(mut s: Session, wire: u64, mut tx: std.bytes.Bytes) fails { Violation } {
+    if look(s.theirs, wire) != NONE { fail .DuplicateStream }
+    if s.away || s.theirs.ids.len() >= s.cfg.max_inbound || s.next_id > std.u32.MAX.to_u64() {
+        p2p.multi.put_uvarint(mut tx, (wire << 3) | (FLAG_RESET - 1))
+        tx.push_byte(0)
+        return
+    }
+    s.notes.push_back(.Opened(add_stream(mut s, wire, false)))
+}
+
+priv fn on_reset(mut s: Session, slot: u64) {
+    // Peers that are done often close and then reset. The data before that is complete, so it can still be read; only writing is over.
+    if s.slots[slot].remote_fin && unread(s, slot) > 0 {
+        if !s.slots[slot].local_fin { s.slots[slot].cut = true }
+        s.slots[slot].local_fin = true
+        return
+    }
+    if s.slots[slot].announced { s.notes.push_back(.Reset(s.slots[slot].id)) }
+    drop_stream(mut s, slot)
+}
+
+// Holding up
+
+/// Whether `receive` takes nothing now. It goes on once half of the full stream has been read, or a quarter of the total.
+pub fn Session.is_held(s: Session) -> bool {
+    if s.held_since is .None { return false }
+    s.held_by != NONE && unread(s, s.held_by) > s.cfg.max_unread / 2 || s.total > s.cfg.max_total / 4 * 3
+}
+
+/// Whether a hold-up has ended since the last `receive`, which has to be called again even if nothing has arrived.
+pub fn Session.is_released(s: Session) -> bool { s.held_since.is_some() && !s.is_held() }
+
+/// Moves the clock, and resets the streams in the way once the session has been held up for `Config.hold_ns`. Call it before `receive`,
+/// and by [[Session.deadline]].
+pub fn Session.tick(mut s: Session, now_ns: u64, mut tx: std.bytes.Bytes) fails { Error } {
+    if s.dead { fail .Dead }
+    s.now_ns = std.num.max(s.now_ns, now_ns)
+    let .Some(due) = s.deadline() else { return }
+    if s.now_ns < due { return }
+    while s.is_held() {
+        let slot: u64 = if s.held_by != NONE { s.held_by } else { fullest(s) }
+        put(mut tx, s.slots[slot], FLAG_RESET, 0)
+        if s.slots[slot].announced { s.notes.push_back(.Reset(s.slots[slot].id)) }
+        drop_stream(mut s, slot)
+    }
+}
+
+/// The stream with the most unread bytes. There is one while the session is held up for its total.
+priv fn fullest(s: Session) -> u64 {
+    let best: u64 = 0
+    for i in 1..s.slots.len() { if unread(s, i) > unread(s, best) { best = i } }
+    best
+}
+
+/// When `tick` next has something to do. `.None` if never.
+pub fn Session.deadline(s: Session) -> Option<u64> {
+    if s.dead { return .None }
+    let since: u64 = s.held_since?
+    if s.is_held() { .Some(since.saturating_add(s.cfg.hold_ns)) } else { .None }
+}

@@ -1,0 +1,22 @@
+// Values that the page's side of the node needs checked, apart from any node.
+namespace p2p.web
+
+/// Reads a signed peer record. -3 if the code for its key isn't there yet, -1 if its signature isn't one for the record's domain, 0 if somebody else signed it.
+priv fn peer_record(data: [u8]) -> i32 needs { Host } {
+    let .Ok(e) = try p2p.peer.SignedEnvelope.from_bytes(data) else { return -1 }
+    if e.key.key_type().is_rare() && !p2p.peer.has_rare_keys() { return -3 }
+    if !e.verify(p2p.peer.PEER_RECORD_DOMAIN) { return -1 }
+    let .Ok(r) = try p2p.peer.PeerRecord.from_bytes(e.payload) else { return -2 }
+    let signer = e.key.peer_id()
+    Host.result(signer.view_bytes())
+    if signer != r.peer { return 0 }
+    emit("${r.seq}")
+    for a in r.addrs { Host.result(a.view_bytes()) }
+    1
+}
+
+@export("web_record")
+pub fn record(data: [u8]) -> i32 needs { Host } {
+    if data.len() > 1_048_576 { return -1 }
+    peer_record(data)
+}

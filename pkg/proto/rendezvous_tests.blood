@@ -1,0 +1,425 @@
+namespace p2p.proto.rendezvous
+
+priv fn at(text: str) -> p2p.multi.Multiaddr { (try p2p.multi.Multiaddr.parse(text)).ok() ?? p2p.multi.Multiaddr.empty() }
+
+priv fn id(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519([n; 32]).peer_id() }
+
+priv fn map_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7; 16]) }
+
+priv fn buf() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+priv const NOW: u64 = 1_700_000_000
+
+priv fn record(n: u8) -> Vec<u8> {
+    let r = p2p.peer.PeerRecord { peer: id(n), seq: 3, addrs: [at("/ip4/1.1.1.1/tcp/1")] }
+    match try r.seal_rfc(p2p.peer.Keypair.ed25519([n; 32])) {
+        .Ok(e) => e.to_bytes()
+        .Err(_) => []
+    }
+}
+
+// Field numbers from rendezvous/README.md, written out by hand.
+test "the messages on the wire" {
+    let pairs: Vec<(Message, Vec<u8>)> = [
+        (Message.Register(Registration { ns: "a", record: [7], ttl_s: .Some(300) }), [0x08, 0, 0x12, 9, 0x0a, 1, 0x61, 0x12, 1, 7, 0x18, 0xac, 2]),
+        (Message.Registered { status: 0, ttl_s: 300 }, [0x08, 1, 0x1a, 5, 0x08, 0, 0x18, 0xac, 2]),
+        (Message.Unregister("a"), [0x08, 2, 0x22, 3, 0x0a, 1, 0x61]),
+        (Message.Discover { ns: "a", limit: 5, cookie: [9] }, [0x08, 3, 0x2a, 8, 0x0a, 1, 0x61, 0x10, 5, 0x1a, 1, 9]),
+        (Message.Discovered { status: 0, found: [Registration { ns: "a" }], cookie: [9] }, [0x08, 4, 0x32, 10, 0x0a, 3, 0x0a, 1, 0x61, 0x12, 1, 9, 0x18, 0]),
+    ]
+    for p in pairs {
+        assert p.0.encode() == p.1
+        assert Message.decode(p.1, MAX_REQUEST)? == p.0
+    }
+    let lone: Vec<u8> = [0x08, 3]
+    assert (try Message.decode(lone, MAX_REQUEST)) is .Err(_)
+    let unknown: Vec<u8> = [0x08, 9]
+    assert (try Message.decode(unknown, MAX_REQUEST)) is .Err(_)
+}
+
+/// Where all peers come from, unless a test says otherwise
+priv const HOME: [u8; 4] = [10, 0, 0, 1]
+
+priv fn register(mut n: Server, peer: u8, ns: str, record_of: u8, ttl_s: Option<u64>, unix_s: u64) -> Option<Event> {
+    give(mut n, peer, HOME, ns, record(record_of), ttl_s, unix_s)
+}
+
+priv fn give(mut n: Server, peer: u8, source: [u8], ns: str, record: Vec<u8>, ttl_s: Option<u64>, unix_s: u64) -> Option<Event> {
+    let up = buf()
+    let down = buf()
+    let c = Client.register(ns, record, ttl_s, mut up, 0, TIMEOUT_NS)
+    let s = Serve.new(id(peer), source, 0, IDLE_NS)
+    s.receive(mut n, mut up, mut down, 1, unix_s)
+    c.receive(mut down, mut up, 2)
+    c.poll()
+}
+
+priv fn discover(mut n: Server, ns: str, limit: u64, cookie: Vec<u8>, unix_s: u64) -> Option<Event> {
+    let up = buf()
+    let down = buf()
+    let c = Client.discover(ns, limit, cookie, mut up, 0, TIMEOUT_NS)
+    let s = Serve.new(id(99), HOME, 0, IDLE_NS)
+    s.receive(mut n, mut up, mut down, 1, unix_s)
+    c.receive(mut down, mut up, 2)
+    c.poll()
+}
+
+test "peers register, and others find them page by page" {
+    let n = Server.new(Config {}, map_key(), NOW)
+    for p in 1u8..=5 { assert register(mut n, p, if p == 4 { "other" } else { "app" }, p, .None, NOW) == .Some(.Registered(DEFAULT_TTL_S)) }
+    let .Some(.Discovered { found, cookie }) = discover(mut n, "app", 2, [], NOW + 10) else { fail p2p.proto.Error.Closed }
+    assert found.len() == 2 && found[0].peer == id(1) && found[1].peer == id(2)
+    assert found[0].ns == "app" && found[0].ttl_s == DEFAULT_TTL_S - 10 && found[0].addrs == [at("/ip4/1.1.1.1/tcp/1")] && found[0].seq == 3
+    let .Some(.Discovered { found: rest, cookie: last }) = discover(mut n, "app", 0, cookie, NOW + 10) else { fail p2p.proto.Error.Closed }
+    assert rest.len() == 2 && rest[0].peer == id(3) && rest[1].peer == id(5)
+    let .Some(.Discovered { found: none, cookie: same }) = discover(mut n, "app", 0, last, NOW + 10) else { fail p2p.proto.Error.Closed }
+    assert none.is_empty() && same == last
+    // Registering again counts as new.
+    assert register(mut n, 1, "app", 1, .None, NOW + 20) is .Some(.Registered(_))
+    assert n.len() == 5
+    let .Some(.Discovered { found: again, .. }) = discover(mut n, "app", 0, last, NOW + 20) else { fail p2p.proto.Error.Closed }
+    assert again.len() == 1 && again[0].peer == id(1)
+    let .Some(.Discovered { found: all, .. }) = discover(mut n, "", 0, [], NOW + 20) else { fail p2p.proto.Error.Closed }
+    assert all.len() == 5
+}
+
+test "registrations expire and can be taken back" {
+    let n = Server.new(Config {}, map_key(), NOW)
+    assert register(mut n, 1, "a", 1, .Some(7_200), NOW) == .Some(.Registered(7_200))
+    assert register(mut n, 2, "a", 2, .Some(9_000), NOW) == .Some(.Registered(9_000))
+    let .Some(.Discovered { found, .. }) = discover(mut n, "a", 0, [], NOW + 7_200) else { fail p2p.proto.Error.Closed }
+    assert found.len() == 1 && found[0].peer == id(2) && n.len() == 1
+    let up = buf()
+    let down = buf()
+    unregister("a", mut up)
+    let other = Serve.new(id(1), HOME, 0, IDLE_NS)
+    other.receive(mut n, mut up, mut down, 1, NOW)
+    // Peer 1 can't remove what peer 2 registered.
+    assert n.len() == 1
+    unregister("a", mut up)
+    let own = Serve.new(id(2), HOME, 0, IDLE_NS)
+    own.receive(mut n, mut up, mut down, 1, NOW)
+    assert n.len() == 0 && down.is_empty()
+    own.remote_closed(up)
+    assert own.next() is .Done
+}
+
+test "every refusal has its status" {
+    let n = Server.new(Config { max_per_peer: 2, max_total: 3 }, map_key(), NOW)
+    let long: str = "x".repeat(256)
+    assert register(mut n, 1, "", 1, .None, NOW) == .Some(.Refused(.InvalidNamespace))
+    assert register(mut n, 1, long, 1, .None, NOW) == .Some(.Refused(.InvalidNamespace))
+    assert register(mut n, 1, "a", 1, .Some(7_199), NOW) == .Some(.Refused(.InvalidTtl))
+    assert register(mut n, 1, "a", 1, .Some(259_201), NOW) == .Some(.Refused(.InvalidTtl))
+    assert register(mut n, 1, "a", 2, .None, NOW) == .Some(.Refused(.NotAuthorized))
+    assert discover(mut n, long, 0, [], NOW) == .Some(.Refused(.InvalidNamespace))
+    assert register(mut n, 1, "a", 1, .None, NOW) is .Some(.Registered(_))
+    assert register(mut n, 1, "b", 1, .None, NOW) is .Some(.Registered(_))
+    assert register(mut n, 1, "c", 1, .None, NOW) == .Some(.Refused(.Unavailable))
+    assert register(mut n, 1, "b", 1, .None, NOW) is .Some(.Registered(_))
+    assert register(mut n, 2, "a", 2, .None, NOW) is .Some(.Registered(_))
+    // Full: the first peer has two, and gives one up. Then all have one.
+    assert register(mut n, 3, "a", 3, .None, NOW) is .Some(.Registered(_))
+    assert register(mut n, 4, "a", 4, .None, NOW) == .Some(.Refused(.Unavailable))
+    let bad = Registration { ns: "a", record: [1, 2, 3] }
+    let up = buf()
+    let down = buf()
+    p2p.multi.put_frame(mut up, Message.Register(bad).encode())
+    let s = Serve.new(id(1), HOME, 0, IDLE_NS)
+    s.receive(mut n, mut up, mut down, 1, NOW)
+    let .Some(body) = p2p.multi.take_frame(mut down, MAX_MESSAGE)? else { fail p2p.proto.Error.Closed }
+    assert Message.decode(body, MAX_MESSAGE)? == Message.Registered { status: 101, ttl_s: 0 }
+}
+
+test "a cookie is good for its own namespace and server only" {
+    let n = Server.new(Config {}, map_key(), NOW)
+    assert register(mut n, 1, "a", 1, .None, NOW) is .Some(.Registered(_))
+    let .Some(.Discovered { cookie, .. }) = discover(mut n, "a", 0, [], NOW) else { fail p2p.proto.Error.Closed }
+    // The layout that rust-libp2p's client reads: a big-endian u64, then the namespace.
+    assert cookie.len() == 9 && cookie[8] == 0x61
+    assert discover(mut n, "b", 0, cookie, NOW) == .Some(.Refused(.InvalidCookie))
+    assert discover(mut n, "a", 0, [1, 2, 3], NOW) == .Some(.Refused(.InvalidCookie))
+    let future: Vec<u8> = [0xffu8; 8].to_vec()
+    assert discover(mut n, "", 0, future, NOW) == .Some(.Refused(.InvalidCookie))
+    // A cookie from before a restart shows all that came after it.
+    let later = Server.new(Config {}, map_key(), NOW + 100)
+    assert register(mut later, 2, "a", 2, .None, NOW + 100) is .Some(.Registered(_))
+    let .Some(.Discovered { found, .. }) = discover(mut later, "a", 0, cookie, NOW + 100) else { fail p2p.proto.Error.Closed }
+    assert found.len() == 1
+}
+
+test "one stream carries many requests, split anywhere" {
+    let wire = buf()
+    p2p.multi.put_frame(mut wire, Message.Register(Registration { ns: "a", record: record(1) }).encode())
+    p2p.multi.put_frame(mut wire, Message.Discover { ns: "a", limit: 0, cookie: [] }.encode())
+    for cut in 0..=wire.len() {
+        let n = Server.new(Config {}, map_key(), NOW)
+        let s = Serve.new(id(1), HOME, 0, IDLE_NS)
+        let up = buf()
+        let down = buf()
+        up.push_bytes(wire.view_range(0, cut))
+        s.receive(mut n, mut up, mut down, 1, NOW)
+        up.push_bytes(wire.view_range(cut, wire.len()))
+        s.receive(mut n, mut up, mut down, 1, NOW)
+        s.remote_closed(up)
+        assert s.next() is .Done && s.poll() == .Some(.Registered("a")) && s.poll() == .None
+        let .Some(_) = p2p.multi.take_frame(mut down, MAX_MESSAGE)? else { fail p2p.proto.Error.Closed }
+        let .Some(body) = p2p.multi.take_frame(mut down, MAX_MESSAGE)? else { fail p2p.proto.Error.Closed }
+        let .Discovered { found, .. } = Message.decode(body, MAX_MESSAGE)? else { fail p2p.proto.Error.Closed }
+        assert found.len() == 1
+    }
+}
+
+test "a client skips what it can't verify or didn't ask for" {
+    let up = buf()
+    let down = buf()
+    let c = Client.discover("a", 0, [], mut up, 0, TIMEOUT_NS)
+    let forged: Vec<u8> = record(2)
+    let end: u64 = forged.len() - 1
+    forged[end] = forged[end] ^ 1
+    let list: Vec<Registration> = [Registration { ns: "a", record: forged }, Registration { ns: "b", record: record(3) }, Registration { ns: "a", record: record(4) }]
+    p2p.multi.put_frame(mut down, Message.Discovered { status: 0, found: list, cookie: [] }.encode())
+    c.receive(mut down, mut up, 1)
+    let .Some(.Discovered { found, .. }) = c.poll() else { fail p2p.proto.Error.Closed }
+    assert found.len() == 1 && found[0].peer == id(4)
+}
+
+test "a flood waits until the answers are sent" {
+    let n = Server.new(Config {}, map_key(), NOW)
+    for i in 0..300 { assert register(mut n, 1, "n${i}", 1, .None, NOW) is .Some(.Registered(_)) }
+    let up = buf()
+    let down = buf()
+    for _ in 0..8 { p2p.multi.put_frame(mut up, Message.Discover { ns: "", limit: 0, cookie: [] }.encode()) }
+    let s = Serve.new(id(2), HOME, 0, IDLE_NS)
+    s.receive(mut n, mut up, mut down, 1, NOW)
+    assert !up.is_empty() && down.len() < 2 * p2p.proto.MAX_PENDING
+    s.remote_closed(up)
+    assert s.next() is .Open
+    for _ in 0..20 {
+        down.clear()
+        s.receive(mut n, mut up, mut down, 2, NOW)
+    }
+    assert up.is_empty() && s.next() is .Done
+}
+
+test "ends, silence and wrong messages" {
+    let up = buf()
+    let down = buf()
+    let c = Client.discover("a", 0, [], mut up, 0, 9)
+    c.remote_closed()
+    assert c.poll() == .Some(.Failed(.Closed))
+    let d = Client.discover("a", 0, [], mut up, 0, 9)
+    p2p.multi.put_frame(mut down, Message.Registered { status: 0, ttl_s: 9 }.encode())
+    d.receive(mut down, mut up, 1)
+    assert d.poll() == .Some(.Failed(.Unexpected))
+    let e = Client.discover("a", 0, [], mut up, 0, 9)
+    assert !e.expired(8) && e.expired(9) && e.poll() == .Some(.Failed(.TimedOut))
+    let n = Server.new(Config {}, map_key(), NOW)
+    let s = Serve.new(id(1), HOME, 0, 9)
+    assert s.expired(9) && s.next() is .Done
+    let t = Serve.new(id(1), HOME, 0, 9)
+    up.clear()
+    up.push_bytes([5, 1])
+    t.receive(mut n, mut up, mut down, 1, NOW)
+    t.remote_closed(up)
+    assert t.next() is .Reset && t.poll() == .Some(.Failed(.Closed))
+}
+
+test "damaged messages never trap" {
+    let list: Vec<Registration> = [Registration { ns: "a", record: record(2), ttl_s: .Some(9) }]
+    let good: Vec<u8> = Message.Discovered { status: 0, found: list, cookie: [1, 2] }.encode()
+    let rng = p2p.multi.Prng.new([3; 32])
+    let refused: u64 = 0
+    for _ in 0..500 {
+        let raw: Vec<u8> = good.clone()
+        for _ in 0..3 { raw[rng.below(std.num.min(good.len(), 24))] = rng.below(256).to_u8() }
+        raw.truncate(rng.below(good.len() + 1))
+        if (try Message.decode(raw, MAX_MESSAGE)) is .Err(_) { refused += 1 }
+    }
+    assert refused > 0
+}
+
+/// A server that is full: what ten keys can register by the rules.
+priv fn full_server() -> Server {
+    let n = Server.new(Config {}, map_key(), NOW)
+    for p in 1u8..=10 {
+        let s = Serve.new(id(p), HOME, 0, IDLE_NS)
+        let r = record(p)
+        for i in 0..1000u64 {
+            let rx = buf()
+            let tx = buf()
+            let _ = Client.register("space $i", r, .Some(MAX_TTL_S), mut rx, 0, TIMEOUT_NS)
+            s.receive(mut n, mut rx, mut tx, 1, NOW)
+        }
+    }
+    assert n.len() == 10_000
+    n
+}
+
+test "a few peers can't shut everyone else out for days" {
+    let n = full_server()
+    let later = NOW + 2 * 86_400
+    assert register(mut n, 50, "app", 50, .None, later) is .Some(.Registered(_))
+}
+
+test "who has the most makes room, and only for one with fewer" {
+    let n = Server.new(Config { max_per_peer: 4, max_total: 7 }, map_key(), NOW)
+    for i in 0..4 { assert register(mut n, 1, "n$i", 1, .None, NOW) is .Some(.Registered(_)) }
+    for i in 0..3 { assert register(mut n, 2, "n$i", 2, .None, NOW) is .Some(.Registered(_)) }
+    assert register(mut n, 2, "n3", 2, .None, NOW) == .Some(.Refused(.Unavailable))
+    assert register(mut n, 3, "n0", 3, .None, NOW) is .Some(.Registered(_))
+    let .Some(.Discovered { found, .. }) = discover(mut n, "n0", 0, [], NOW) else { fail p2p.proto.Error.Closed }
+    // The first peer's oldest is gone.
+    assert n.len() == 7 && found.len() == 2 && found[0].peer == id(2) && found[1].peer == id(3)
+    // Renewing needs no room.
+    assert register(mut n, 2, "n1", 2, .None, NOW) is .Some(.Registered(_))
+    assert n.len() == 7
+}
+
+test "a stream of requests without an answer is taken in parts" {
+    let n = Server.new(Config {}, map_key(), NOW)
+    let rx = buf()
+    let tx = buf()
+    for _ in 0..150 { unregister("x", mut rx) }
+    let s = Serve.new(id(50), HOME, 0, IDLE_NS)
+    let calls: u64 = 0
+    loop {
+        s.receive(mut n, mut rx, mut tx, 1, NOW)
+        calls += 1
+        if !s.stalled() { break }
+    }
+    assert calls == 3 && rx.is_empty()
+    s.remote_closed(rx)
+    assert s.next() is .Done
+}
+
+test "an answer is no larger than a thousand ordinary records, and the rest can be had" {
+    let n = Server.new(Config {}, map_key(), NOW)
+    let addrs: Vec<p2p.multi.Multiaddr> = [at("/dns4/${"x".repeat(60)}/tcp/${i + 1}") for i in 0..48u64]
+    let r = p2p.peer.PeerRecord { peer: id(1), seq: 1, addrs }
+    let sealed: Vec<u8> = r.seal_rfc(p2p.peer.Keypair.ed25519([1; 32]))?.to_bytes()
+    assert sealed.len() > 3000 && sealed.len() <= MAX_RECORD
+    let s = Serve.new(id(1), HOME, 0, IDLE_NS)
+    for i in 0..100u64 {
+        let up = buf()
+        let down = buf()
+        let _ = Client.register("n$i", sealed, .None, mut up, 0, TIMEOUT_NS)
+        s.receive(mut n, mut up, mut down, 1, NOW)
+    }
+    let up = buf()
+    let down = buf()
+    let _ = Client.discover("", 0, [], mut up, 0, TIMEOUT_NS)
+    s.receive(mut n, mut up, mut down, 1, NOW)
+    assert down.len() <= MAX_ANSWER
+    let got: u64 = 0
+    let cookie: Vec<u8> = []
+    for _ in 0..3 {
+        let .Some(.Discovered { found, cookie: next }) = discover(mut n, "", 0, cookie, NOW) else { fail p2p.proto.Error.Closed }
+        got += found.len()
+        cookie = next
+    }
+    assert got == 100
+}
+
+/// Random registrations, withdrawals and passing time, against a plain list.
+test "the server's indexes agree with a plain list" {
+    let n = Server.new(Config { min_ttl_s: 1, max_per_peer: 5, max_total: 100 }, map_key(), NOW)
+    let rng = p2p.multi.Prng.new([4; 32])
+    let model: Vec<(u8, str, u64)> = []
+    let now: u64 = NOW
+    for _ in 0..1500 {
+        let p: u8 = rng.below(8).to_u8() + 1
+        let ns: str = "n${rng.below(7)}"
+        now += rng.below(3)
+        model.retain { m => m.2 > now }
+        if rng.below(3) == 0 {
+            n.unregister(id(p), ns)
+            model.retain { m => m.0 != p || m.1 != ns }
+        } else {
+            let ttl: u64 = rng.below(60) + 1
+            let ok = register(mut n, p, ns, p, .Some(ttl), now) is .Some(.Registered(_))
+            let count: u64 = 0
+            for m in model { if m.0 == p && m.1 != ns { count += 1 } }
+            assert ok == (count < 5)
+            if ok {
+                model.retain { m => m.0 != p || m.1 != ns }
+                model.push((p, ns.clone(), now + ttl))
+            }
+        }
+        let .Some(.Discovered { found, .. }) = discover(mut n, ns, 0, [], now) else { fail p2p.proto.Error.Closed }
+        let want: Vec<p2p.peer.PeerId> = [id(m.0) for m in model if m.1 == ns]
+        assert [f.peer.clone() for f in found] == want
+        n.expire(now)
+        assert n.len() == model.len() && n.order.len() == model.len() && n.owned.len() == model.len()
+        assert (n.bytes == 0) == model.is_empty() && n.sources.len() == std.num.min(model.len(), 1)
+    }
+}
+
+test "a client verifies no more records than it asked for" {
+    let up = buf()
+    let down = buf()
+    let c = Client.discover("", 3, [], mut up, 0, TIMEOUT_NS)
+    let found: Vec<Registration> = [Registration { ns: "a", record: record(3), ttl_s: .Some(9) } for _ in 0..50]
+    p2p.multi.put_frame(mut down, Message.Discovered { status: 0, found, cookie: [] }.encode())
+    c.receive(mut down, mut up, 1)
+    let .Some(.Discovered { found: got, .. }) = c.poll() else { fail p2p.proto.Error.Closed }
+    assert got.len() == 3
+}
+
+/// A record of `count` addresses
+priv fn long_record(n: u8, count: u64) -> Vec<u8> {
+    let r = p2p.peer.PeerRecord { peer: id(n), seq: 3, addrs: [at("/dns4/${"x".repeat(60)}/tcp/${i + 1}") for i in 0..count] }
+    match try r.seal_rfc(p2p.peer.Keypair.ed25519([n; 32])) {
+        .Ok(e) => e.to_bytes()
+        .Err(_) => []
+    }
+}
+
+test "many peer IDs from one address can't fill the server" {
+    let n = Server.new(Config { max_total: 20 }, map_key(), NOW)
+    for p in 1u8..=20 { assert give(mut n, p, [6, 6, 6, 6], "app", record(p), .None, NOW) is .Some(.Registered(_)) }
+    // Each has one. The next from there gets nothing, but those from elsewhere do, until nobody has more than they.
+    assert give(mut n, 21, [6, 6, 6, 6], "app", record(21), .None, NOW) == .Some(.Refused(.Unavailable))
+    for p in 30u8..40 { assert give(mut n, p, [7, 7, 7, p], "app", record(p), .None, NOW) is .Some(.Registered(_)) }
+    assert n.len() == 20 && n.sources.get_cloned([6, 6, 6, 6]) == .Some(10)
+    // One of them registers again, which takes no more room.
+    assert give(mut n, 20, [6, 6, 6, 6], "app", record(20), .None, NOW) is .Some(.Registered(_))
+    assert n.len() == 20 && n.counts.len() == 20
+}
+
+test "many peer IDs from one address can't push out somebody else's registrations" {
+    let n = Server.new(Config { max_total: 20 }, map_key(), NOW)
+    for i in 0..4 { assert give(mut n, 1, [7, 7, 7, 7], "n$i", record(1), .None, NOW) is .Some(.Registered(_)) }
+    for p in 2u8..18 { assert give(mut n, p, [6, 6, 6, 6], "app", record(p), .None, NOW) is .Some(.Registered(_)) }
+    // Each new ID has nothing yet, and peer 1 has four, but its address has the least.
+    for p in 18u8..30 { assert give(mut n, p, [6, 6, 6, 6], "app", record(p), .None, NOW) == .Some(.Refused(.Unavailable)) }
+    assert n.counts.get_cloned(id(1).to_bytes()) == .Some(4) && n.len() == 20
+}
+
+test "large records take the room of many small ones, also when they replace them" {
+    let size: u64 = size_of("n0", long_record(1, 40))
+    assert size > 3000
+    let n = Server.new(Config { max_bytes: 4 * size }, map_key(), NOW)
+    for i in 0..4 { assert give(mut n, 1, HOME, "n$i", long_record(1, 40), .None, NOW) is .Some(.Registered(_)) }
+    assert n.bytes() == 4 * size
+    assert give(mut n, 1, HOME, "n4", long_record(1, 40), .None, NOW) == .Some(.Refused(.Unavailable))
+    assert give(mut n, 1, HOME, "n3", long_record(1, 40), .None, NOW) is .Some(.Registered(_))
+    // Another peer has fewer, so the first gives up what it takes.
+    assert register(mut n, 2, "n0", 2, .None, NOW) is .Some(.Registered(_))
+    assert n.len() == 4 && n.bytes() <= 4 * size
+    assert give(mut n, 2, HOME, "n0", long_record(2, 40), .None, NOW) is .Some(.Registered(_))
+    assert n.len() == 4 && n.bytes() == 4 * size
+    for s in [1u64, 2] { n.expire(NOW + s * MAX_TTL_S) }
+    assert n.len() == 0 && n.bytes() == 0 && n.sources.is_empty() && n.counts.is_empty()
+}
+
+test "a record that rust-libp2p can't read stays out, unless asked for" {
+    let r = p2p.peer.PeerRecord { peer: id(1), seq: 3, addrs: [] }
+    let gos: Vec<u8> = r.seal(p2p.peer.Keypair.ed25519([1; 32]))?.to_bytes()
+    let n = Server.new(Config {}, map_key(), NOW)
+    assert give(mut n, 1, HOME, "a", gos, .None, NOW) == .Some(.Refused(.InvalidRecord))
+    let all = Server.new(Config { any_record: true }, map_key(), NOW)
+    assert give(mut all, 1, HOME, "a", gos, .None, NOW) is .Some(.Registered(_)) && register(mut all, 2, "a", 2, .None, NOW) is .Some(.Registered(_))
+    let .Some(.Discovered { found, .. }) = discover(mut all, "a", 0, [], NOW) else { fail p2p.proto.Error.Closed }
+    assert found.len() == 2
+}

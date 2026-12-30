@@ -1,0 +1,99 @@
+/// The expected bytes are worked out by hand from the schema in `specs/kad-dht/README.md`; the
+/// `clusterLevelRaw` values are the ones `rust-libp2p/protocols/kad/src/protocol.rs` sends.
+namespace p2p.kad
+
+priv fn sample() -> Message {
+    Message {
+        kind: .GetValue,
+        key: b"k",
+        record: .Some(Record { key: b"k", value: b"val", time_received: "1970-01-01T00:00:00Z", publisher: b"p", ttl: 9 }),
+        closer: [WirePeer { id: b"id", addrs: [b"a1", b"a2"], link: .Connected }],
+        providers: [WirePeer { id: b"x" }],
+    }
+}
+
+test "FIND_NODE encodes as in the spec's schema" {
+    let m = Message { kind: .FindNode, key: b"abc" }
+    let want: Vec<u8> = b"\x08\x04\x12\x03abc"
+    assert m.encode() == want
+}
+
+test "PUT_VALUE leaves out its zero type, as proto3 writers do" {
+    let m = Message { kind: .PutValue, key: b"k", record: .Some(Record { key: b"k", value: b"v" }) }
+    let want: Vec<u8> = b"\x12\x01k\x1a\x06\x0a\x01k\x12\x01v"
+    assert m.encode() == want
+    assert Message.decode(want)? == m
+}
+
+test "peers use fields 8 and 9 with id, addrs and connection" {
+    let m = Message { kind: .GetProviders, closer: [WirePeer { id: b"i", addrs: [b"a"], link: .Connected }], providers: [WirePeer { id: b"j" }] }
+    let want: Vec<u8> = b"\x08\x03\x42\x08\x0a\x01i\x12\x01a\x18\x01\x4a\x03\x0a\x01j"
+    assert m.encode() == want
+}
+
+test "the rust-only record fields use numbers 666 and 777" {
+    let m = Message { kind: .GetValue, record: .Some(Record { publisher: b"p", ttl: 5 }) }
+    // 666 << 3 | 2 = 5330 = d2 29; 777 << 3 = 6216 = c8 30
+    let want: Vec<u8> = b"\x08\x01\x1a\x07\xd2\x29\x01p\xc8\x30\x05"
+    assert m.encode() == want
+}
+
+test "every field survives a round trip" {
+    let m = sample()
+    assert Message.decode(m.encode())? == m
+}
+
+test "rust's clusterLevelRaw and unknown fields are ignored" {
+    let src: Vec<u8> = b"\x08\x04\x12\x03abc\x50\x0a\x7a\x02zz"
+    let m = Message.decode(src)?
+    assert m.kind == .FindNode
+    assert m.key == [97, 98, 99]
+}
+
+test "an unknown type is refused by name" {
+    let src: Vec<u8> = b"\x08\x06"
+    assert try { let _ = Message.decode(src)?; false } catch { e => e == MessageError.UnknownKind(6) }
+}
+
+test "an unknown connection type reads as not connected" {
+    let src: Vec<u8> = b"\x08\x04\x42\x05\x0a\x01i\x18\x09"
+    assert Message.decode(src)?.closer[0].link == .NotConnected
+}
+
+test "a message cut at any byte never traps, and never yields the whole message" {
+    let m = sample()
+    let wire = m.encode()
+    for n in 0..wire.len() {
+        let cut = wire.slice(0, n)
+        assert try { Message.decode(cut)? != m } catch { MessageError.Malformed | MessageError.UnknownKind(_) | MessageError.FieldTooLong => true }
+    }
+}
+
+test "any single damaged byte is read or refused without a trap" {
+    let wire = sample().encode()
+    let read: u64 = 0
+    for i in 0..wire.len() {
+        for bit in 0u8..8 {
+            let bad = wire.clone()
+            bad[i] = bad[i] ^ (1u8 << bit)
+            read += try { let _ = Message.decode(bad)?; 1 } catch { MessageError.Malformed | MessageError.UnknownKind(_) | MessageError.FieldTooLong => 1 }
+        }
+    }
+    assert read == wire.len() * 8
+}
+
+test "peers beyond the limit are skipped" {
+    let m = Message { kind: .FindNode }
+    for _ in 0..1100 { m.closer.push(WirePeer { id: b"i" }) }
+    assert Message.decode(m.encode())?.closer.len() == 1000
+}
+
+test "an oversized peer ID is refused" {
+    let m = Message { kind: .FindNode, closer: [WirePeer { id: Vec.filled(200, 1u8) }] }
+    assert try { let _ = Message.decode(m.encode())?; false } catch { e => e == MessageError.FieldTooLong }
+}
+
+test "a message over 4 MiB is refused" {
+    let big: Vec<u8> = Vec.filled(MAX_MESSAGE + 1, 0u8)
+    assert try { let _ = Message.decode(big)?; false } catch { e => e == MessageError.Malformed }
+}

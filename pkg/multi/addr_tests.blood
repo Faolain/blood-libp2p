@@ -1,0 +1,239 @@
+namespace p2p.multi
+
+priv const PEER_A: str = "12D3KooWR7EfNv5SLtgjMRjUwR8AvNu3hP4fLrtSa9fmHHXKYWNG"
+priv const PEER_B: str = "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"
+priv const ONION3: str = "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234"
+
+priv fn addr_error(text: str) -> Option<AddrError> { (try Multiaddr.parse(text)).err() }
+
+priv fn bytes_error(raw: str) -> Option<AddrError> { (try Multiaddr.from_bytes(hex(raw))).err() }
+
+priv fn check_trip(text: str) {
+    assert addr_error(text) == .None
+    let .Ok(a) = try Multiaddr.parse(text) else { return }
+    assert a.to_text() == text
+    assert (try Multiaddr.from_bytes(a.to_bytes())).ok() == .Some(a.clone())
+    assert (try Multiaddr.from_parts(a.parts())).ok() == .Some(a.clone())
+}
+
+test "multiaddr: addresses from the libp2p implementations' tests round trip" {
+    // Read from go-libp2p, rust-libp2p, js-libp2p and specs/addressing.
+    let good: Vec<str> = [
+        "/ip4/127.0.0.1/udp/44874/quic-v1/webtransport/certhash/uEiCaDd1Ca1A8IVJ3hsIxIyi11cwxaDKqzVrBkGJbKZU5ng/certhash/uEiDv-VGW8oXxui_G_Kqp-87YjvET-Hr2qYAMYPePJDcsjQ/p2p/12D3KooWR7EfNv5SLtgjMRjUwR8AvNu3hP4fLrtSa9fmHHXKYWNG",
+        "/ip6/::1/udp/1234/webrtc-direct/certhash/uEiAsGPzpiPGQzSlVHRXrUCT5EkTV7YFrV4VZ3hpEKTd_zg",
+        "/ip4/198.51.100.1/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit/p2p/12D3KooWGzBXWNvHpLALvz3jhwdCF6kfv9MfhMn9CuS2MBD2GpSy",
+        "/ip4/1.2.3.4/udp/123/quic-v1/webtransport/certhash/uEgNmb28",
+        "/dns/example.com/udp/1234/p2p-circuit/dns/example.com/p2p-circuit/dns/example.com",
+        "/ip4/1.2.3.4/tcp/443/tls/sni/sub.example.com/ws",
+        "/ip4/1.2.3.4/tcp/4001/tls/sni/*.example.net/ws",
+        "/dns/example.com/tcp/443/tls/http",
+        "/ip6zone/eth0/ip6/fe80::1/tcp/4001",
+        "/ip4/1.2.3.0/ipcidr/24",
+        "/ip6/1:2:3::/ipcidr/58",
+        "/ip6/2604:1380:4602:5c00::3/udp/4001/quic-v1/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
+        "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
+        "/memory/1639174018481",
+        "/memory/18446744073709551615",
+        "/unix/%2Fa%2Fb%2Fc",
+        "/ip4/1.2.3.4/tcp/1/noise",
+        "/dns6/example.com/tcp/443/wss",
+        "/ip4/1.2.3.4/udp/1/quic",
+        "/dns4/example.com/tcp/80/http/http-path/a%2Fb%20c%2B",
+        "/ip4/1.2.3.4/sctp/9/dccp/8/utp/udt/https/p2p-webrtc-direct/plaintextv2",
+        ONION3,
+    ]
+    for text in good { check_trip(text) }
+}
+
+test "multiaddr: garlic64 round trips" {
+    let raw: Vec<u8> = []
+    for i in 0..387 { raw.push((i * 7 & 255).to_u8()) }
+    let a: Multiaddr = Multiaddr.from_parts([Part { code: P_GARLIC64, value: raw.clone() }])?
+    let text: str = a.to_text()
+    assert text.contains("-") && text.contains("~") && !text.contains("+")
+    assert !text["/garlic64/".len()..].contains("/")
+    check_trip(text)
+    let short: Vec<Part> = [Part { code: P_GARLIC64, value: raw.slice(0, 385) }]
+    assert (try Multiaddr.from_parts(short)).err() == .Some(.BadValue(P_GARLIC64))
+}
+
+test "multiaddr: text has one canonical form" {
+    let want: Vec<(str, str)> = [
+        // RFC 5952, sections 4.1 to 4.3 and 5: checked against the RFC. The rows for 4.2.3's
+        // longest run, 4.3 and `::` apply its rules to addresses of ours.
+        ("/ip6/2001:0db8::0001", "/ip6/2001:db8::1"),
+        ("/ip6/2001:db8:0:0:0:0:2:1", "/ip6/2001:db8::2:1"),
+        ("/ip6/2001:db8:0:1:1:1:1:1", "/ip6/2001:db8:0:1:1:1:1:1"),
+        ("/ip6/2001:0:0:1:0:0:0:1", "/ip6/2001:0:0:1::1"),
+        ("/ip6/2001:db8:0:0:1:0:0:1", "/ip6/2001:db8::1:0:0:1"),
+        ("/ip6/2001:DB8::AAAA", "/ip6/2001:db8::aaaa"),
+        ("/ip6/0:0:0:0:0:0:0:0", "/ip6/::"),
+        ("/ip6/::ffff:7f00:1", "/ip6/::ffff:127.0.0.1"),
+        ("/tcp/0080/", "/tcp/80"),
+        ("/ipfs/QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N", "/p2p/QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"),
+        ("/p2p/bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe", "/p2p/QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"),
+        ("/unix/hello/", "/unix/hello"),
+        ("/http-path/a%2fb", "/http-path/a%2Fb"),
+        ("/ip4/1.2.3.4/udp/1/webrtc-direct/certhash/f1203666f6f", "/ip4/1.2.3.4/udp/1/webrtc-direct/certhash/uEgNmb28"),
+    ]
+    for w in want { assert Multiaddr.parse(w.0)?.to_text() == w.1 }
+}
+
+test "multiaddr: wire values" {
+    let hex_of: Vec<(str, str)> = [
+        ("/memory/1", "89060000000000000001"),
+        ("/dns4/a.b/ws", "3603612e62dd03"),
+        ("/ip4/1.2.3.0/ipcidr/24", "04010203002b18"),
+        ("/unix/%2Fa", "9003022f61"),
+        ("/p2p-circuit", "a202"),
+        ("/tls/sni/x/noise", "c003c1030178c603"),
+        ("/quic/quic-v1/webtransport", "cc03cd03d103"),
+        ("/webrtc-direct/webrtc", "98029902"),
+        ("/wss/http/http-path/x", "de03e003e1030178"),
+        ("/certhash/uEgNmb28", "d203051203666f6f"),
+    ]
+    for w in hex_of { assert std.enc.hex_str(Multiaddr.parse(w.0)?.to_bytes()) == w.1 }
+}
+
+test "multiaddr: typed errors" {
+    assert addr_error("") == .Some(.Empty) && addr_error("///") == .Some(.Empty)
+    assert addr_error("ip4/1.2.3.4") == .Some(.NoSlash)
+    assert addr_error("/ip4/1.2.3.4//tcp/1") == .Some(.UnknownName)
+    assert addr_error("/nope") == .Some(.UnknownName)
+    assert addr_error("/ip4/1.2.3.4/tcp") == .Some(.MissingValue(P_TCP))
+    assert addr_error("/tcp/1x") == .Some(.BadValue(P_TCP))
+    assert addr_error("/p2p/bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy") == .Some(.BadValue(P_P2P))
+    assert bytes_error("") == .Some(.Empty)
+    assert bytes_error("047f0000") == .Some(.Truncated)
+    assert bytes_error("8400") == .Some(.BadVarint)
+    assert bytes_error("05") == .Some(.UnknownCode(5))
+    assert bytes_error("3500") == .Some(.BadValue(P_DNS))
+    assert bytes_error("35032f6161") == .Some(.BadValue(P_DNS))
+    assert bytes_error("3501ff") == .Some(.BadValue(P_DNS))
+    assert bytes_error("35ffffffffffffffff7f61") == .Some(.Truncated)
+    assert bytes_error("900300") == .Some(.BadValue(P_UNIX))
+    assert bytes_error("a50303120161") == .Some(.BadValue(P_P2P))
+    assert bytes_error("e10300") == .Some(.BadValue(P_HTTP_PATH))
+    assert (try Multiaddr.from_parts([Part { code: P_TCP, value: [1] }])).err() == .Some(.BadValue(P_TCP))
+    assert (try Multiaddr.from_parts([Part { code: P_TLS, value: [1] }])).err() == .Some(.BadValue(P_TLS))
+    assert (try Multiaddr.from_parts([])).err() == .Some(.Empty)
+}
+
+test "multiaddr: an overlong peer ID is refused before base58" {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_uvarint(mut wire, P_P2P)
+    put_frame(mut wire, Multihash { code: HASH_IDENTITY, digest: std.bytes.Bytes.zeroed(1000).into_vec() }.to_bytes())
+    assert (try Multiaddr.from_bytes(wire)).err() == .Some(.BadValue(P_P2P))
+}
+
+test "multiaddr: a cut address is an error or a shorter address" {
+    let a: Multiaddr = Multiaddr.parse("/ip6zone/eth0/ip6/fe80::1/udp/1/quic-v1/webtransport/certhash/uEgNmb28/p2p/$PEER_B")?
+    let raw: Vec<u8> = a.to_bytes()
+    let whole: u64 = 0
+    for cut in 0..raw.len() {
+        if (try Multiaddr.from_bytes(raw.view_of()[..cut])) is .Ok(b) {
+            whole += 1
+            assert a.to_text().starts_with(b.to_text())
+        }
+    }
+    assert whole == a.parts().len() - 1
+}
+
+test "multiaddr: mutated bytes never trap and always round trip when accepted" {
+    let p: Prng = Prng.new([1; 32])
+    let seeds: Vec<str> = [
+        "/ip4/1.2.3.4/tcp/443/tls/sni/x.example/ws/p2p/$PEER_A",
+        "/ip6/fe80::1/udp/1/quic-v1/webtransport/certhash/uEgNmb28/p2p-circuit/p2p/$PEER_B",
+        "/dns4/a.b/tcp/80/http/http-path/a%2Fb/memory/7/ip4/1.2.3.0/ipcidr/24",
+        "/ip4/1.2.3.4$ONION3/unix/%2Fa%2Fb",
+    ]
+    let accepted: u64 = 0
+    for round in 0..4000 {
+        let raw: Vec<u8> = Multiaddr.parse(seeds[round % seeds.len()])?.to_bytes()
+        for _ in 0..1 + p.below(3) { raw[p.below(raw.len())] = p.below(256).to_u8() }
+        if (try Multiaddr.from_bytes(raw)) is .Ok(a) {
+            accepted += 1
+            assert a.to_bytes() == raw
+            assert Multiaddr.parse(a.to_text())? == a
+        }
+    }
+    assert accepted > 100
+}
+
+test "multiaddr: a unix path is one percent-encoded segment" {
+    // github.com/multiformats/multiaddr protocols/unix.md, the examples table.
+    let want: Vec<(str, [u8])> = [
+        ("/unix/%2Fdir%2Ffile.socket", b"/dir/file.socket"),
+        ("/unix/%252F", b"%2F"),
+        ("/unix/socket", b"socket"),
+    ]
+    for w in want {
+        let a: Multiaddr = Multiaddr.parse(w.0)?
+        assert std.bytes.eq(a.value_of(P_UNIX) ?? [], w.1) && a.to_text() == w.0
+    }
+    assert Multiaddr.parse("/unix/%2Fa/tls")?.parts().len() == 2
+    assert addr_error("/unix/%2") == .Some(.BadValue(P_UNIX))
+    // Bytes that are not UTF-8 still have a text form.
+    assert Multiaddr.from_bytes(hex("9003022fff"))?.to_text() == "/unix/%2F%FF"
+}
+
+test "multiaddr: the examples in multiaddr's own repository" {
+    // protocols/http-path.md and test/multiaddr.feature.
+    let want: Vec<(str, [u8])> = [
+        ("/http-path/user", b"user"),
+        ("/http-path/api%2Fv0%2Flogin", b"api/v0/login"),
+        ("/http-path/tmp%2Ffoo%2F..%2Fbar", b"tmp/foo/../bar"),
+        ("/http-path/a%2520space", b"a%20space"),
+        ("/http-path/a%252Fslash", b"a%2Fslash"),
+    ]
+    for w in want {
+        let a: Multiaddr = Multiaddr.parse(w.0)?
+        assert std.bytes.eq(a.value_of(P_HTTP_PATH) ?? [], w.1) && a.to_text() == w.0
+    }
+    // `+` is an ordinary character in an RFC 3986 path segment. go reads it as a space.
+    assert Multiaddr.parse("/http-path/a+b")?.to_text() == "/http-path/a%2Bb"
+    assert std.enc.hex_str(Multiaddr.parse("/ip4/192.0.2.42/tcp/443")?.to_bytes()) == "04c000022a0601bb"
+}
+
+test "multiaddr: at most 1024 bytes are read, from either form" {
+    // 512 times /ws, which is two bytes.
+    let most: Vec<u8> = []
+    for _ in 0..MAX_ADDR / 2 { most.push_bytes([0xdd, 0x03]) }
+    let a = Multiaddr.from_bytes(most)?
+    assert a.parts().len() == 512 && Multiaddr.parse(a.to_text())? == a
+    most.push_bytes([0xdd, 0x03])
+    assert (try Multiaddr.from_bytes(most)).err() == .Some(.TooLong)
+    assert (try Multiaddr.parse("${a.to_text()}/ws")).err() == .Some(.TooLong)
+    let name = std.text.repeat("a", 1021)
+    assert Multiaddr.parse("/dns/$name")?.to_bytes().len() == 1024
+    assert (try Multiaddr.parse("/dns/${name}a")).err() == .Some(.TooLong)
+    // The longest canonical text there is.
+    let wordy = Multiaddr.parse(std.text.repeat("/p2p-webrtc-direct", 512))?
+    assert Multiaddr.parse(wordy.to_text())? == wordy
+    assert (try Multiaddr.parse(std.text.repeat("/", 20_000))).err() == .Some(.TooLong)
+}
+
+test "multiaddr: a peer ID has the limits of p2p.peer" {
+    for n in [0u64, 42, 43] {
+        let id = Multihash.identity(Vec.filled(n, 7u8)).to_bytes()
+        let r = try Multiaddr.from_parts([Part { code: P_P2P, value: id.clone() }])
+        assert r.err() == (if n > 42 { .Some(.BadValue(P_P2P)) } else { .None })
+        let text = try Multiaddr.parse("/p2p/${base58_encode(id)}")
+        assert text.is_ok() == (n <= 42)
+    }
+}
+
+test "multiaddr: names of the past, and ECH" {
+    // Codes and sizes from the raw protocols.csv, read on 2026-12-27. js-multiaddr and rust-multiaddr read the first three.
+    check_trip("/ip4/1.2.3.4/tcp/443/wss/p2p-webrtc-star/p2p/$PEER_B")
+    check_trip("/ip4/1.2.3.4/tcp/443/wss/p2p-stardust")
+    check_trip("/ip4/1.2.3.4/tcp/443/ws/p2p-websocket-star")
+    let old = Multiaddr.parse("/p2p-webrtc-star/p2p-stardust/p2p-websocket-star")?
+    assert std.enc.hex_str(old.to_bytes()) == "93029502df03"
+    // One configuration without contents, which only tests the frame
+    check_trip("/dns4/example.com/tcp/443/tls/ech/uAAT-DQAA/ws")
+    assert Multiaddr.parse("/ech/f0004fe0d0000")?.to_text() == "/ech/uAAT-DQAA"
+    assert std.enc.hex_str(Multiaddr.parse("/ech/uAAT-DQAA")?.to_bytes()) == "f94c060004fe0d0000"
+    for bad in ["/ech/uAAA", "/ech/uAAX-DQAA", "/ech/u", "/ech/?"] { assert addr_error(bad) == .Some(.BadValue(P_ECH)) }
+    assert addr_error("/tls/ech") == .Some(.MissingValue(P_ECH))
+}

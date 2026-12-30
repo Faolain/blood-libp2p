@@ -1,0 +1,265 @@
+/// A node that sends datagrams and answers those of others.
+///   dgpeer listen MULTIADDR SEED SECONDS [OPTIONS]
+///   dgpeer dial MULTIADDR SEED [OPTIONS]
+/// Both sides may ask. A datagram is a byte 0 for a question or 1 for its answer, four bytes with its number, and
+/// bytes that follow from the number. An empty one is only counted. Options, each as NAME=VALUE:
+///   off=1      the node has datagrams turned off
+///   sizes=1    first ask with every length around the limits
+///   rate=N     questions a second (0: as many as fit), for `secs` seconds, of `size` bytes
+///   stream=N   at the same time echo N bytes on a stream of /dg/echo/1.0.0
+///   ask=1      a listener asks as well
+///   linger=S   the dialer stays for S seconds more
+namespace p2p.dgpeer
+
+priv const ECHO: str = "/dg/echo/1.0.0"
+priv const SECOND: u64 = 1_000_000_000
+priv const HOLD: u64 = 262_144
+
+pub struct Halt { why: str }
+
+priv struct Echo { stream: p2p.swarm.StreamId, back: std.bytes.Bytes, ended: bool }
+
+/// The questions of one side
+priv struct Asked {
+    sent: u64 = 0
+    /// When each was sent, or 0 once its answer is there
+    at: Vec<u64> = []
+    back: u64 = 0
+    twice: u64 = 0
+    lost: u64 = 0
+    full: u64 = 0
+    late: u64 = 0
+    newest: u64 = 0
+    rtts: Vec<u64> = []
+}
+
+priv struct App {
+    asked: Asked = Asked {}
+    answered: u64 = 0
+    unanswered: u64 = 0
+    wrong: u64 = 0
+    empty: u64 = 0
+    /// The longest that came
+    longest: u64 = 0
+    echoes: Vec<Echo> = []
+    conn: Option<p2p.swarm.ConnId> = .None
+    peer: Option<p2p.peer.PeerId> = .None
+    gone: bool = false
+    stream: Option<p2p.swarm.StreamId> = .None
+    stream_open: bool = false
+    stream_total: u64 = 0
+    stream_sent: u64 = 0
+    stream_got: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream_back: u64 = 0
+    stream_from: u64 = 0
+    stream_ns: u64 = 0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, p2p.engines.QuicEngines() } {
+        try { run(std.os.args())?; 0 } catch { Halt { why } => { say("error $why"); 1 } }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+priv fn stop(why: str) -> Halt { Halt { why: why.clone() } }
+
+priv fn setting(args: Vec<str>, name: str, usual: u64) -> u64 fails { Halt } {
+    for a in args { if a.starts_with("$name=") { return std.num.parse_u64(a[name.len() + 1..]) catch { _ => fail stop("bad $name") } } }
+    usual
+}
+
+priv fn question(n: u64, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte(0)
+    out.push_u32_be(n.to_u32())
+    for i in 5..size { out.push_byte(((n * 31 + i * 7) % 256).to_u8()) }
+    out.into_vec()
+}
+
+priv fn right(data: [u8]) -> bool {
+    if data.len() < 5 { return false }
+    let n = number(data)
+    for i in 5..data.len() { if data[i] != ((n * 31 + i * 7) % 256).to_u8() { return false } }
+    true
+}
+
+priv fn number(data: [u8]) -> u64 { (data[1].to_u64() << 24) + (data[2].to_u64() << 16) + (data[3].to_u64() << 8) + data[4].to_u64() }
+
+priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Halt } {
+    if args.len() < 3 { fail stop("see the head of main.blood") }
+    let listening = args[0] == "listen"
+    let addr = p2p.multi.Multiaddr.parse(args[1]) catch { _ => fail stop("bad address") }
+    let seed = std.crypto.sha256(std.bytes.of_str("dgpeer ${args[2]}"))
+    let fresh: [u8; 32] = [0; 32]
+    let raw = std.sys.Random.bytes(32) catch { _ => fail stop("no randomness") }
+    for i in 0..32u64 { fresh[i] = raw[i] }
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(seed), agent_version: "dgpeer", datagrams: setting(args, "off", 0)? == 0 }
+    let n = p2p.swarm.Node.new(move cfg, fresh) catch { e => fail stop("$e") }
+    n.handle(ECHO) catch { e => fail stop("$e") }
+    let a = App {}
+    if listening {
+        let at = n.listen(addr) catch { _ => fail stop("cannot listen") }
+        say("listening ${at.to_text()}/p2p/${n.peer_id().to_text()}")
+        let secs = std.num.parse_u64(args[3]) catch { _ => fail stop("bad seconds") }
+        let end = std.sys.Clock.now() + secs * SECOND
+        while std.sys.Clock.now() < end {
+            let began = a.conn
+            a.turn(mut n, end)?
+            if began is .None && a.conn is .Some(conn) && setting(args, "ask", 0)? == 1 { a.ask(mut n, conn, args)?; a.report("asked") }
+            if a.gone {
+                a.report("served")
+                a = App {}
+            }
+        }
+        n.kill()
+        return
+    }
+    n.dial(addr) catch { e => fail stop("$e") }
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while a.conn is .None && std.sys.Clock.now() < end { a.turn(mut n, end)? }
+    let .Some(conn) = a.conn else { fail stop("no connection") }
+    if setting(args, "sizes", 0)? == 1 { a.sizes(mut n, conn)? }
+    if setting(args, "secs", 0)? > 0 || setting(args, "stream", 0)? > 0 { a.ask(mut n, conn, args)? }
+    a.wait(mut n, setting(args, "linger", 0)? * SECOND)?
+    a.report("asked")
+    n.disconnect(conn) catch { _ => () }
+    a.wait(mut n, SECOND / 5)?
+    n.kill()
+    say("done")
+}
+
+priv fn App.wait(mut a: App, mut n: p2p.swarm.Node, ns: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Halt } {
+    let end = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < end { a.turn(mut n, end)? }
+}
+
+priv fn App.report(a: App, what: str) needs { std.sys.Stdio } {
+    let r = a.asked.rtts.clone()
+    r.sort()
+    let mid = if r.is_empty() { 0 } else { r[r.len() / 2] / 1000 }
+    let high = if r.is_empty() { 0 } else { r[r.len() * 99 / 100] / 1000 }
+    say("$what sent=${a.asked.sent} back=${a.asked.back} told_lost=${a.asked.lost} twice=${a.asked.twice} late=${a.asked.late} full=${a.asked.full} median_us=$mid p99_us=$high answered=${a.answered} unanswered=${a.unanswered} wrong=${a.wrong} empty=${a.empty} longest=${a.longest} stream=${a.stream_back} stream_ms=${a.stream_ns / 1_000_000}")
+}
+
+priv fn App.sizes(mut a: App, mut n: p2p.swarm.Node, conn: p2p.swarm.ConnId) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Halt } {
+    let first = n.datagram_room(conn)
+    // Some round trips, so that the path's limit is found
+    a.wait(mut n, SECOND)?
+    let room = n.datagram_room(conn)
+    say("room first=$first now=$room")
+    if room == 0 {
+        let r: Result<u64, p2p.swarm.Error> = try n.send_datagram(conn, b"x")
+        say("no room: $r")
+        return
+    }
+    let _ = n.send_datagram(conn, b"") catch { why => fail stop("empty: $why") }
+    let good = a.asked.back
+    let tried: u64 = 0
+    for size in [5u64, 6, 62, 63, 64, 65, 500, 1000, 1100, 1150, 1180, 1200, room - 1, room, room + 1, 1500, 65_535, 100_000] {
+        let r: Result<u64, p2p.swarm.Error> = try n.send_datagram(conn, question(a.asked.sent, size))
+        if size > room { if r != .Err(.TooLarge) { fail stop("size $size: $r") }; continue }
+        if r is .Err(why) { fail stop("size $size: $why") }
+        a.asked.at.push(std.sys.Clock.now())
+        a.asked.sent += 1
+        tried += 1
+        a.wait(mut n, SECOND / 10)?
+        if a.asked.back != good + tried { say("no answer to $size bytes"); tried -= 1 }
+    }
+    say("sizes answered=$tried")
+}
+
+priv fn App.ask(mut a: App, mut n: p2p.swarm.Node, conn: p2p.swarm.ConnId, args: Vec<str>) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Halt } {
+    let (rate, secs) = (setting(args, "rate", 1000)?, setting(args, "secs", 0)?)
+    let size = setting(args, "size", 200)?
+    a.stream_total = setting(args, "stream", 0)?
+    let from = std.sys.Clock.now()
+    if a.stream_total > 0 {
+        a.stream = .Some(n.open_stream_on(conn, [ECHO]) catch { why => fail stop("stream: $why") })
+        a.stream_from = from
+    }
+    let end = from + secs * SECOND
+    let base = a.asked.sent
+    while !a.gone {
+        let now = std.sys.Clock.now()
+        if now >= end && (a.stream is .None || a.stream_back == a.stream_total) { break }
+        if now >= end + 120 * SECOND { fail stop("the stream takes too long") }
+        let due: u64 = if now >= end { 0 } else if rate == 0 { 64 } else { std.num.min(((now - from) * rate / SECOND + 1).saturating_sub(a.asked.sent - base), 64) }
+        if n.datagram_room(conn) == 0 { due = 0 }
+        for _ in 0..due {
+            match (try n.send_datagram(conn, question(a.asked.sent, size))) {
+                .Ok(_) => { a.asked.at.push(now); a.asked.sent += 1 }
+                .Err(.Limit) => { a.asked.full += 1; break }
+                .Err(why) => fail stop("send: $why")
+            }
+        }
+        a.turn(mut n, now + (if now >= end { SECOND / 100 } else if rate == 0 { 1000 } else { SECOND / rate }))?
+    }
+    a.wait(mut n, SECOND)?
+}
+
+/// Has the node do something, and hears of one event at most.
+priv fn App.turn(mut a: App, mut n: p2p.swarm.Node, until: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Halt } {
+    let wait = std.num.min(until.saturating_sub(std.sys.Clock.now()), SECOND / 10)
+    for _ in 0..200u64 {
+        let .Some(e) = n.poll(.Some(wait)) catch { why => fail stop("$why") } else { break }
+        wait = 0
+        a.hear(mut n, e)?
+    }
+    a.pump(mut n)
+}
+
+priv fn App.hear(mut a: App, mut n: p2p.swarm.Node, e: p2p.swarm.Event) needs { std.sys.Stdio, std.sys.Clock, p2p.swarm.Quic } fails { Halt } {
+    match e {
+        .Connected(c) => { a.conn = .Some(c.conn); a.peer = .Some(c.peer.clone()); say("connected ${c.peer.to_text()} ${c.security}") }
+        .Disconnected { why, .. } => { a.gone = true; say("disconnected $why") }
+        .DialFailed { failures, .. } => fail stop("dial: ${if failures.is_empty() { "" } else { "${failures[0].why}" }}")
+        .DatagramLost { .. } => a.asked.lost += 1
+        .Datagram { conn, peer, bytes } => {
+            if a.peer != .Some(peer.clone()) { fail stop("a datagram of somebody else") }
+            a.longest = std.num.max(a.longest, bytes.len())
+            if bytes.is_empty() { a.empty += 1; return }
+            if !right(bytes) { a.wrong += 1; return }
+            if bytes[0] == 0 {
+                let back = bytes.clone()
+                back[0] = 1
+                if (try n.send_datagram(conn, back)) is .Ok(_) { a.answered += 1 } else { a.unanswered += 1 }
+                return
+            }
+            let k = number(bytes)
+            if k >= a.asked.sent { a.wrong += 1; return }
+            if a.asked.at[k] == 0 { a.asked.twice += 1; return }
+            a.asked.back += 1
+            a.asked.rtts.push(std.sys.Clock.now() - a.asked.at[k])
+            a.asked.at[k] = 0
+            if k < a.asked.newest { a.asked.late += 1 }
+            a.asked.newest = std.num.max(a.asked.newest, k)
+        }
+        .StreamOpened { stream, side, .. } => if side is .Dialer { a.stream_open = true } else { a.echoes.push(Echo { stream, back: std.bytes.Bytes.new(), ended: false }) }
+        .RemoteClosed(stream) => for x in mut a.echoes { if x.stream == stream { x.ended = true } }
+        .StreamReset(stream) | .StreamFailed(stream) => {
+            if a.stream == .Some(stream) { fail stop("the stream ended") }
+            a.echoes.retain { x => x.stream != stream }
+        }
+        _ => {}
+    }
+}
+
+priv fn App.pump(mut a: App, mut n: p2p.swarm.Node) needs { std.sys.Clock } {
+    for x in mut a.echoes {
+        let _ = try n.read(x.stream, mut x.back, HOLD.saturating_sub(x.back.len()))
+        if !x.back.is_empty() { if (try n.write(x.stream, x.back)) is .Ok(took) { x.back.consume(took) } }
+        if x.ended && x.back.is_empty() { let _ = try n.close_write(x.stream) }
+    }
+    let .Some(id) = a.stream else { return }
+    if !a.stream_open || a.stream_back == a.stream_total { return }
+    if a.stream_sent < a.stream_total {
+        let part = std.bytes.Bytes.zeroed(std.num.min(HOLD, a.stream_total - a.stream_sent))
+        if (try n.write(id, part)) is .Ok(took) { a.stream_sent += took }
+        if a.stream_sent == a.stream_total { let _ = try n.close_write(id) }
+    }
+    let _ = try n.read(id, mut a.stream_got, 1_000_000)
+    a.stream_back += a.stream_got.len()
+    a.stream_got.clear()
+    if a.stream_back == a.stream_total { a.stream_ns = std.sys.Clock.now() - a.stream_from }
+}

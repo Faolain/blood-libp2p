@@ -1,0 +1,376 @@
+/// From a relayed connection to a direct one (DCUtR): first an ordinary dial, then both sides dial at
+/// the same moment, from the ports they listen on, so that the NATs on the way let the packets in.
+namespace p2p.swarm
+
+/// How long all dials of one attempt may take together.
+priv const PUNCH_NS: u64 = 10_000_000_000
+/// How long the ordinary dial before that may take. A home with IPv6 names an address that its router doesn't let
+/// anybody in at, and the punch that helps waits for this.
+priv const DIRECT_NS: u64 = 3_000_000_000
+/// A relayed connection goes this long after there is a direct one, or later when its last stream ends.
+priv const RETIRE_NS: u64 = 10_000_000_000
+/// Hole punches waiting for their moment. One peer has one relayed connection as a rule.
+priv const MAX_PUNCHES: u64 = 256
+/// Dials that one peer, and all of them together, may cause within [[PUNCH_WINDOW_NS]], whoever leads. A
+/// peer names the addresses, so without this it could have us dial whatever it likes for as long as it
+/// likes, by asking again or by coming back through the relay. Two rounds fit: one takes at most four.
+/// Peers can make up IDs, so with enough of them they can use up the second number. Then nobody gets
+/// past the relay for a while, but nothing else suffers.
+priv const PUNCH_WINDOW_NS: u64 = 600_000_000_000
+/// The same for a call that we take. A phone that changes networks calls again and again, and on one that lets no call
+/// through it fails each time, so calls count for a shorter while.
+priv const CALL_WINDOW_NS: u64 = 30_000_000_000
+priv const PEER_PUNCHES: u64 = 8
+priv const NODE_PUNCHES: u64 = 512
+/// Addresses we were seen at, and the peers remembered for each.
+priv const MAX_SEEN: u64 = 16
+priv const MAX_WITNESSES: u64 = 8
+/// Places that peers at one address may bring in alone, so that they can't push out those of others.
+priv const NEAR_PLACES: u64 = 4
+/// How many have to see us at an address, unless a relay that we use does. Peers at one address count once.
+priv const ENOUGH_WITNESSES: u64 = 3
+
+/// Our side of a relayed connection that a peer opened to us.
+priv struct Climb {
+    conn: ConnId
+    peer: p2p.peer.PeerId
+    plan: p2p.proto.dcutr.Upgrade
+    /// The dial under way, or 0
+    dial: u64
+}
+
+/// A dial agreed on over the relayed connection `conn`. At most one for each peer.
+priv struct PlannedPunch { conn: ConnId, peer: p2p.peer.PeerId, what: p2p.proto.dcutr.Punch, leading: bool }
+
+/// Where others see a port that we listen on.
+priv struct Seen { addr: p2p.multi.Multiaddr, by: Vec<Witness> }
+
+/// A connected peer and where it is, if we know
+priv struct Witness { peer: p2p.peer.PeerId, from: Option<Origin> }
+
+priv fn punch_policy(n: Node) -> p2p.proto.addr.DialPolicy {
+    let policy = own_policy(n, n.cfg.punch_private)
+    // The others punch holes for TCP and QUIC only.
+    policy.transports.retain { t => t != .Ws }
+    policy
+}
+
+/// Where the plain dial to a peer that came through a relay may go
+priv fn climb_policy(n: Node) -> p2p.proto.addr.DialPolicy {
+    let policy = punch_policy(n)
+    for t in n.cfg.direct_over { if !policy.transports.contains(t) { policy.transports.push(t) } }
+    policy
+}
+
+/// What we can dial, and so what we can be asked about ourselves
+priv fn own_policy(n: Node, allow_private: bool) -> p2p.proto.addr.DialPolicy {
+    let transports: Vec<p2p.multi.Transport> = [p2p.multi.Transport.Tcp, p2p.multi.Transport.Ws]
+    for s in n.udp { if s.addr is .Some(_) && !transports.contains(.QuicV1) { transports.push(.QuicV1) } }
+    p2p.proto.addr.DialPolicy { allow_private, transports }
+}
+
+/// Remembers where a peer sees us, if it sees a port that we listen on.
+@inline(never)
+priv fn note_seen(mut n: Node, c: u64, info: p2p.proto.identify.Info) {
+    let .Some(full) = info.observed_addr else { return }
+    let ours: bool = n.conns[c].side is .Listener || n.conns[c].bound
+    if !ours || n.conns[c].via is .Some(_) { return }
+    let addr: p2p.multi.Multiaddr = full.split_peer().0
+    let private: bool = n.cfg.punch_private || !n.reach.is_empty() && n.reach[0].allow_private
+    if addr.transport() != n.conns[c].addr.transport() || !own_policy(n, private).allows(addr, n.me) { return }
+    // A peer sees us at one place for each transport.
+    for i in 0..n.seen.len() {
+        if n.seen[i].addr.transport() == addr.transport() { n.seen[i].by.retain { w => w.peer != info.peer } }
+    }
+    n.seen.retain { s => !s.by.is_empty() }
+    let one = Witness { peer: info.peer.clone(), from: if seen_ip(n, c) is .Some(ip) { .Some(network(ip)) } else { .None } }
+    for i in 0..n.seen.len() {
+        if n.seen[i].addr != addr { continue }
+        // Of peers at one address, one is enough.
+        if n.seen[i].by.len() == MAX_WITNESSES && !drop_double(mut n, i) { return }
+        n.seen[i].by.push(one)
+        return
+    }
+    let alone: Vec<u64> = [i for i in 0..n.seen.len() if n.seen[i].by.all({ w => w.from == one.from })]
+    let out: Option<u64> = if alone.len() >= NEAR_PLACES { .Some(alone[0]) } else if n.seen.len() == MAX_SEEN { weakest(n) } else { .None }
+    if out is .Some(i) && (try n.seen.remove(i)).is_err() { return }
+    n.seen.push(Seen { addr, by: [one] })
+}
+
+/// How many have seen us there: peers at one address count once, and so do all whose address we don't know.
+priv fn votes(s: Seen) -> u64 {
+    let from: Vec<Option<Origin>> = []
+    for w in s.by { if !from.contains(w.from) { from.push(w.from) } }
+    from.len()
+}
+
+/// Whether a relay where we have a slot has seen us there.
+priv fn is_vouched(n: Node, s: Seen) -> bool { s.by.any({ w => find_held(n, w.peer) is .Some(_) }) }
+
+/// The place with the fewest votes, and the oldest of those.
+priv fn weakest(n: Node) -> Option<u64> {
+    let (at, fewest): (Option<u64>, u64) = (.None, std.u64.MAX)
+    for i in 0..n.seen.len() {
+        let count: u64 = votes(n.seen[i])
+        if count < fewest && !is_vouched(n, n.seen[i]) {
+            at = .Some(i)
+            fewest = count
+        }
+    }
+    at
+}
+
+/// Takes out a witness that isn't the only one at its address. False if there is none.
+priv fn drop_double(mut n: Node, i: u64) -> bool {
+    for k in 0..n.seen[i].by.len() {
+        let w: Witness = n.seen[i].by[k].clone()
+        if find_held(n, w.peer) is .Some(_) { continue }
+        for j in 0..k { if n.seen[i].by[j].from == w.from { return (try n.seen[i].by.remove(k)).is_ok() } }
+    }
+    false
+}
+
+/// `peer` has no direct connection any more, so its word is out of date.
+priv fn forget_witness(mut n: Node, peer: p2p.peer.PeerId) {
+    for s in mut n.seen { s.by.retain { w => w.peer != peer } }
+    n.seen.retain { s => !s.by.is_empty() }
+}
+
+/// Addresses at which a peer might reach us directly. `relay` is trusted with what it sees.
+priv fn own_places(n: Node, relay: Option<p2p.peer.PeerId>, policy: p2p.proto.addr.DialPolicy) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = policy.pick(n.addresses(), n.me, p2p.proto.dcutr.MAX_ADDRS)
+    for s in n.seen {
+        let trusted: bool = relay is .Some(r) && s.by.any({ w => w.peer == r })
+        if (trusted || votes(s) >= ENOUGH_WITNESSES) && policy.allows(s.addr, n.me) && !out.contains(s.addr) { out.push(s.addr.clone()) }
+    }
+    out
+}
+
+priv fn punch_setup(n: Node, c: u64, peer: p2p.peer.PeerId) -> p2p.proto.dcutr.Setup {
+    let relay: Option<p2p.peer.PeerId> = .None
+    if n.conns[c].via is .Some(v) { relay = n.conns[v.stream.conn.raw & SLOT_MASK].peer.clone() }
+    p2p.proto.dcutr.Setup {
+        peer: peer.clone()
+        own_addrs: own_places(n, relay, punch_policy(n))
+        policy: punch_policy(n)
+        relayed: n.conns[c].via is .Some(_)
+        outbound: n.conns[c].side is .Dialer
+        timeout_ns: n.rules.dcutr.timeout_ns
+    }
+}
+
+/// Where a peer says it is, as far as we could dial it directly.
+priv fn punch_places(n: Node, info: Option<p2p.proto.identify.Info>) -> Vec<p2p.multi.Multiaddr> {
+    let .Some(i) = info else { return [] }
+    climb_policy(n).pick(i.listen_addrs, i.peer, p2p.proto.dcutr.MAX_ADDRS)
+}
+
+/// A peer that came through a relay has said where it is, so we can try to do without the relay.
+priv fn start_climb(mut n: Node, c: u64, info: p2p.proto.identify.Info) {
+    if n.conns[c].via is .None || n.conns[c].side is .Dialer { return }
+    if direct(n, info.peer) is .Some(_) || find_climb(n, info.peer) is .Some(_) || is_calling(n, info.peer) { return }
+    if punch_spent(n, info.peer) {
+        n.events.push_back(.PunchFailed { peer: info.peer.clone() })
+        return
+    }
+    let plan = p2p.proto.dcutr.Upgrade.start(info.peer, info.listen_addrs, climb_policy(n), n.rules.dcutr.attempts)
+    n.climbs.push(Climb { conn: conn_id(n, c), peer: info.peer.clone(), plan: move plan, dial: 0 })
+    climb(mut n, info.peer)
+}
+
+priv fn find_climb(n: Node, peer: p2p.peer.PeerId) -> Option<u64> {
+    for i in 0..n.climbs.len() { if n.climbs[i].peer == peer { return .Some(i) } }
+    .None
+}
+
+/// Does what the plan for a peer says next.
+priv fn climb(mut n: Node, peer: p2p.peer.PeerId) {
+    while find_climb(n, peer) is .Some(i) {
+        let .Some(step) = n.climbs[i].plan.poll() else { return }
+        match step {
+            .DialDirect(addrs) => {
+                n.climbs[i].dial = punch_dial(mut n, peer, addrs, .Dialer, DIRECT_NS)
+                if n.climbs[i].dial == 0 { n.climbs[i].plan.failed() }
+            }
+            .OpenStream(_) => if !lead(mut n, n.climbs[i].conn, peer) { n.climbs[i].plan.failed() }
+            .Upgraded => {
+                n.climbs.retain { x => x.peer != peer }
+                if direct(n, peer) is .Some(c) { n.events.push_back(.Punched { peer: peer.clone(), conn: conn_id(n, c) }) }
+            }
+            .GaveUp => {
+                n.climbs.retain { x => x.peer != peer }
+                n.events.push_back(.PunchFailed { peer: peer.clone() })
+            }
+        }
+    }
+}
+
+priv fn climb_failed(mut n: Node, peer: p2p.peer.PeerId) {
+    let .Some(i) = find_climb(n, peer) else { return }
+    n.climbs[i].dial = 0
+    n.climbs[i].plan.failed()
+    climb(mut n, peer)
+}
+
+/// Asks the peer to dial at the same time as we do.
+priv fn lead(mut n: Node, conn: ConnId, peer: p2p.peer.PeerId) -> bool {
+    let .Some(c) = conn_slot(n, conn) else { return false }
+    let .Some(s) = start_stream(mut n, c, [n.rules.dcutr.name.clone()], .Drain) else { return false }
+    let setup = punch_setup(n, c, peer)
+    n.conns[c].streams[s].handler = .PunchLead(p2p.proto.dcutr.Initiator.start(move setup, mut n.conns[c].streams[s].io.tx, n.now))
+    true
+}
+
+/// Whether a peer may lead us on relayed connection `c`. It gets the attempts that the protocol gives it,
+/// and none if it or the node has used up the dials of this time. If each of us leads on a connection of
+/// its own, the peer with the smaller ID gives way, so that one of us dials as the client.
+priv fn may_lead(n: Node, c: u64, peer: p2p.peer.PeerId) -> bool {
+    if n.conns[c].punched >= n.rules.dcutr.attempts || punch_spent(n, peer) || is_calling(n, peer) { return false }
+    find_climb(n, peer) is .None || n.me.to_bytes() < peer.to_bytes()
+}
+
+/// Whether `peer`, or all peers together, have caused as many dials as they may for now.
+priv fn punch_spent(n: Node, peer: p2p.peer.PeerId) -> bool {
+    let (all, own): (u64, u64) = (0, 0)
+    for p in n.punched {
+        if n.now >= p.1 { continue }
+        all += 1
+        if p.0 == peer { own += 1 }
+    }
+    all >= NODE_PUNCHES || own >= PEER_PUNCHES
+}
+
+priv fn punch_leading(mut n: Node, c: u64, s: u64, move m: p2p.proto.dcutr.Initiator) {
+    run_machine(mut m, mut n.conns[c].streams[s].io, n.now)
+    let answer: Option<p2p.proto.dcutr.Event> = m.poll()
+    n.conns[c].streams[s].handler = .PunchLead(move m)
+    if answer is .Some(e) && n.conns[c].peer.clone() is .Some(peer) {
+        // The stream's end says nothing more.
+        n.conns[c].streams[s].handler = .Drain
+        punch_agreed(mut n, c, peer, e, true)
+    }
+}
+
+priv fn punch_follow(n: Node, c: u64, peer: p2p.peer.PeerId) -> Handler { .PunchFollow(p2p.proto.dcutr.Responder.new(punch_setup(n, c, peer), n.now)) }
+
+priv fn punch_following(mut n: Node, c: u64, s: u64, move m: p2p.proto.dcutr.Responder) {
+    run_machine(mut m, mut n.conns[c].streams[s].io, n.now)
+    let answer: Option<p2p.proto.dcutr.Event> = m.poll()
+    n.conns[c].streams[s].handler = .PunchFollow(move m)
+    if answer is .Some(e) && n.conns[c].peer.clone() is .Some(peer) { punch_agreed(mut n, c, peer, e, false) }
+}
+
+/// Plans the dial that a stream has agreed on, or takes note that it hasn't. We lead, or follow.
+priv fn punch_agreed(mut n: Node, c: u64, peer: p2p.peer.PeerId, e: p2p.proto.dcutr.Event, leading: bool) {
+    // A climb that has given way needs no dial any more.
+    let wanted: bool = if leading { find_climb(n, peer) is .Some(_) } else { may_lead(n, c, peer) }
+    match e {
+        .Punch(what) if wanted && n.punches.len() < MAX_PUNCHES => {
+            if !leading { n.climbs.retain { x => x.peer != peer } }
+            // The latest takes the place of one that still waits.
+            n.punches.retain { p => p.peer != peer }
+            n.punches.push(PlannedPunch { conn: conn_id(n, c), peer: peer.clone(), what: what.clone(), leading })
+        }
+        _ => if leading { climb_failed(mut n, peer) }
+    }
+}
+
+priv fn punches_due(n: Node) -> u64 {
+    let due: u64 = std.u64.MAX
+    for p in n.punches { due = std.num.min(due, p.what.at_ns) }
+    due
+}
+
+priv fn punch_tick(mut n: Node) {
+    let rest: Vec<PlannedPunch> = []
+    for p in std.mem.replace(mut n.punches, []) {
+        if n.now < p.what.at_ns {
+            rest.push(p.clone())
+            continue
+        }
+        // Not the one whose SYN is first, but the one the protocol names, is the dialer in what follows.
+        let side: Side = if p.what.role is .Dialer { .Dialer } else { .Listener }
+        let dial: u64 = punch_dial(mut n, p.peer, p.what.addrs, side, PUNCH_NS)
+        if !p.leading {
+            if dial != 0 && conn_slot(n, p.conn) is .Some(c) { n.conns[c].punched += 1 }
+            continue
+        }
+        if find_climb(n, p.peer) is .Some(i) { n.climbs[i].dial = dial }
+        if dial == 0 { climb_failed(mut n, p.peer) }
+    }
+    n.punches = rest
+}
+
+/// Dials all of `addrs` at once, for at most `limit_ns`, without telling the application. Answers 0 if that
+/// can't be. An earlier punch for the same peer that is still under way ends: the peer has given up on it, or it
+/// wouldn't have agreed on another.
+priv fn punch_dial(mut n: Node, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, side: Side, limit_ns: u64) -> u64 {
+    if direct(n, peer) is .Some(_) || punch_spent(n, peer) || quiet_full(n) { return 0 }
+    for d in 0..n.dials.len() {
+        if n.dials[d].quiet && n.dials[d].back is .None && n.dials[d].peer == .Some(peer.clone()) { n.dials[d].deadline = n.now }
+    }
+    let .Ok(id) = try start_dial(mut n, .Some(peer.clone()), addrs, Named {}) else { return 0 }
+    let d: u64 = n.dials.len() - 1
+    n.dials[d].quiet = true
+    n.dials[d].side = side
+    n.dials[d].deadline = n.now.saturating_add(limit_ns)
+    count_punch(mut n, peer, PUNCH_WINDOW_NS)
+    id.raw
+}
+
+/// Remembers for `window_ns` a dial that a peer has had us make.
+priv fn count_punch(mut n: Node, peer: p2p.peer.PeerId, window_ns: u64) {
+    let kept: Vec<(p2p.peer.PeerId, u64)> = []
+    for p in std.mem.replace(mut n.punched, []) { if n.now < p.1 { kept.push(p.clone()) } }
+    kept.push((peer.clone(), n.now.saturating_add(window_ns)))
+    n.punched = kept
+}
+
+/// Something better than a punch is under way with this peer.
+priv fn stop_climb(mut n: Node, peer: p2p.peer.PeerId) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    n.climbs.retain { x => x.peer != peer }
+    n.punches.retain { p => p.peer != peer }
+    let spare: Vec<u64> = [d.id for d in n.dials if d.quiet && d.back is .None && d.peer == .Some(peer.clone())]
+    for id in spare { end_dial(mut n, id) }
+}
+
+/// A quiet dial has come to nothing.
+priv fn punch_missed(mut n: Node, dial: u64, peer: Option<p2p.peer.PeerId>) {
+    let .Some(who) = peer else { return }
+    if has_punching() && find_climb(n, who) is .Some(i) && n.climbs[i].dial == dial { climb_failed(mut n, who) }
+}
+
+/// There is a direct connection to `peer`, whoever dialed it.
+@inline(never)
+priv fn punch_met(mut n: Node, peer: p2p.peer.PeerId) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    n.punches.retain { p => p.peer != peer }
+    let spare: Vec<u64> = [d.id for d in n.dials if d.quiet && d.back is .None && d.peer == .Some(peer.clone())]
+    for id in spare { end_dial(mut n, id) }
+    if has_punching() && find_climb(n, peer) is .Some(i) {
+        n.climbs[i].plan.connected()
+        climb(mut n, peer)
+    }
+    // Those through relays may go soon. The peer still has a moment to use them.
+    for id in n.connections(peer) {
+        let c: u64 = id.raw & SLOT_MASK
+        if n.conns[c].via is .None { continue }
+        n.conns[c].spare_since = n.now
+        wake(mut n, c)
+    }
+}
+
+/// A relayed connection takes no more work.
+priv fn climb_left(mut n: Node, id: ConnId) { n.climbs.retain { x => x.conn != id } }
+
+/// Our end for a dial from a port we listen on: the listener's address that fits, if there is one.
+priv fn listening_port(n: Node, to: p2p.multi.Multiaddr, at: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    let web: bool = to.transport() is .Ws
+    for l in n.listeners {
+        if l.http || l.web != web { continue }
+        let .Some(own) = l.addr.socket_addr() else { continue }
+        if own.is_v4() != at.is_v4() { continue }
+        let any: bool = own.with_port(0) == wildcard(at)
+        if any || own.ip() == at.ip() || (!is_loopback(own.ip()) && !is_loopback(at.ip())) { return .Some(own) }
+    }
+    .None
+}

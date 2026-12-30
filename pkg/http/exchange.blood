@@ -1,0 +1,303 @@
+/// One request and its answer, as either side sees it. The caller moves the bytes: what has come waits in `rx` until somebody reads
+/// it, and what is to be sent waits in `tx` until it has gone out, so whoever is too fast has to wait.
+namespace p2p.http
+
+pub enum Event {
+    /// At the server. It decides with [[Exchange.admit]] or [[Exchange.answer]].
+    Asked(p2p.h1.Request)
+    /// At the client
+    Answered(p2p.h1.Answer)
+    /// There is something for [[Exchange.read]]. Comes again after a read has emptied the buffer.
+    Readable
+    /// The other side's message is over, and all of it has been read.
+    Ended
+    /// A short [[Exchange.write]] can go on.
+    Writable
+    /// Nothing more will come of it.
+    Failed(Fault)
+}
+
+/// How far the other side's message has come
+@derive(Copy, Eq)
+priv enum In {
+    Head
+    /// The request is there, and nobody has said yet whether we want its body.
+    Judged
+    Body
+    Done
+}
+
+/// What is left of ours
+@derive(Copy, Eq)
+priv enum Out {
+    /// Nobody has said anything yet.
+    Head
+    Bytes(u64)
+    Chunks
+    /// Up to the end of the stream, for HTTP/1.0
+    Open
+    /// The answer to `HEAD`, or one that has no body: whatever is written goes nowhere.
+    Mute
+    Done
+}
+
+pub struct Exchange {
+    priv limits: Limits
+    priv server: bool
+    priv came: In
+    priv body: p2p.h1.Body
+    /// How the request says that its body ends, while that is of interest
+    priv framing: p2p.h1.Framing
+    priv method: str
+    priv minor: u8
+    priv expects: bool
+    priv out: Out
+    /// A whole body, and how much of it has gone to `tx`
+    priv rest: Vec<u8>
+    priv at: u64
+    priv told: bool
+    priv blocked: bool
+    priv broken: bool
+    priv cut: bool
+    /// What was in the buffers at the last look, and when that changed
+    priv rx_len: u64
+    priv tx_len: u64
+    priv idle_at: u64
+    priv end_at: u64
+    priv events: std.VecDeque<Event>
+}
+
+priv fn exchange(limits: Limits, server: bool, now: u64) -> Exchange {
+    let end_at: u64 = if limits.total_ns == 0 { std.u64.MAX } else { now.saturating_add(limits.total_ns) }
+    let idle_at: u64 = now.saturating_add(if server { limits.head_ns } else { limits.idle_ns })
+    Exchange { limits, server, came: .Head, body: p2p.h1.Body.nothing(), framing: .None, method: "", minor: 1, expects: false, out: .Head, rest: [], at: 0, told: false, blocked: false, broken: false, cut: false, rx_len: 0, tx_len: 0, idle_at, end_at, events: std.VecDeque.new() }
+}
+
+/// Waits for a request.
+pub fn Exchange.serve(limits: Limits, now: u64) -> Exchange { exchange(limits, true, now) }
+
+/// Sends a request. `target` is a path with its query, and `host` goes into the header of that name.
+pub fn Exchange.ask(limits: Limits, method: str, target: str, host: str, headers: Vec<(str, str)>, move body: Send, mut tx: std.bytes.Bytes, now: u64) -> Exchange fails { Error } {
+    if !p2p.h1.is_name(method) || !is_target(target) || !p2p.h1.is_value(host) || !may_send(headers) { fail .BadHead }
+    let x: Exchange = exchange(limits, false, now)
+    x.method = method.clone()
+    let all: Vec<(str, str)> = [("Host", host.clone()), ("Connection", "close")]
+    for h in headers { all.push((h.0.clone(), h.1.clone())) }
+    // A server may want to hear that a `POST` has nothing in it.
+    let quiet: bool = body is .None && !(method == "POST" || method == "PUT" || method == "PATCH")
+    send_head(mut x, mut tx, "$method $target HTTP/1.1", move all, move body, quiet)
+    x
+}
+
+/// Takes the body of the request that has come, of at most `most` bytes. It fails if that has more.
+pub fn Exchange.admit(mut x: Exchange, most: u64, mut tx: std.bytes.Bytes) fails { Fault } {
+    if x.came != .Judged { return }
+    x.body = p2p.h1.Body.new(x.framing, most) catch { _ => fail .TooLarge }
+    x.came = .Body
+    if x.expects && !x.body.is_done() { tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+}
+
+/// Begins the answer. With `.Whole` or `.None` that is all of it.
+pub fn Exchange.answer(mut x: Exchange, status: u16, headers: Vec<(str, str)>, move body: Send, mut tx: std.bytes.Bytes) fails { Error } {
+    if !x.server || x.broken || x.out != .Head || x.came == .Head { fail .NotNow }
+    if status < 200 || status > 999 || !may_send(headers) { fail .BadHead }
+    let all: Vec<(str, str)> = [("Connection", "close")]
+    for h in headers { all.push((h.0.clone(), h.1.clone())) }
+    let quiet: bool = !p2p.h1.has_body(status)
+    let pieces: bool = body is .Sized(_) | .Pieces
+    send_head(mut x, mut tx, "HTTP/1.1 $status ${reason(status)}", move all, move body, quiet)
+    if quiet || x.method == "HEAD" {
+        x.rest = []
+        x.out = if pieces { .Mute } else { .Done }
+    }
+}
+
+/// Answers `status` to a request that can't be served, whatever is wrong with it, and nothing more is read.
+pub fn Exchange.refuse(mut x: Exchange, status: u16, mut tx: std.bytes.Bytes) {
+    x.came = if x.came == .Head { .Judged } else { x.came }
+    x.answer(status, [], .None, mut tx) catch { _ => x.broken = true }
+    x.came = .Done
+}
+
+/// Writes a head and as much of a whole body as there is room for. `quiet` leaves out that there is no body.
+priv fn send_head(mut x: Exchange, mut tx: std.bytes.Bytes, first: str, move headers: Vec<(str, str)>, move body: Send, quiet: bool) {
+    match move body {
+        .None => {
+            if !quiet { headers.push(("Content-Length", "0")) }
+            x.out = .Done
+        }
+        .Whole(d) => {
+            if !quiet { headers.push(("Content-Length", "${d.len()}")) }
+            x.out = if d.is_empty() { .Done } else { .Bytes(d.len()) }
+            x.rest = d
+        }
+        .Sized(size) => {
+            if !quiet { headers.push(("Content-Length", "$size")) }
+            x.out = if size == 0 { .Done } else { .Bytes(size) }
+        }
+        .Pieces => if x.minor == 0 { x.out = .Open } else {
+            if !quiet { headers.push(("Transfer-Encoding", "chunked")) }
+            x.out = .Chunks
+        }
+    }
+    p2p.h1.put_head(mut tx, first, headers)
+}
+
+/// Writes as much of `data` as there is room for, and answers how much. After a short write, `Writable` says when to go on.
+pub fn Exchange.write(mut x: Exchange, data: [u8], mut tx: std.bytes.Bytes) -> u64 fails { Error } {
+    if x.broken || !x.rest.is_empty() || x.out == .Head || x.out == .Done { fail .NotNow }
+    if x.out == .Mute { return data.len() }
+    if x.out is .Bytes(left) && data.len() > left { fail .WrongSize }
+    let count: u64 = std.num.min(data.len(), x.limits.buffer.saturating_sub(tx.len()))
+    if count < data.len() { x.blocked = true }
+    if x.out == .Chunks { p2p.h1.put_chunk(mut tx, data[..count]) } else { tx.push_bytes(data[..count]) }
+    if x.out is .Bytes(left) { x.out = .Bytes(left - count) }
+    count
+}
+
+/// Everything has been written.
+pub fn Exchange.finish(mut x: Exchange, mut tx: std.bytes.Bytes) fails { Error } {
+    if x.broken || !x.rest.is_empty() || x.out == .Head { fail .NotNow }
+    if x.out is .Bytes(left) && left > 0 { fail .WrongSize }
+    if x.out == .Chunks { p2p.h1.put_last_chunk(mut tx) }
+    x.out = .Done
+}
+
+/// Moves up to `max` bytes of the other side's body to the end of `into`, and answers how many.
+pub fn Exchange.read(mut x: Exchange, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut into: std.bytes.Bytes, max: u64) -> u64 {
+    if x.came != .Body || x.broken { return 0 }
+    let before: u64 = into.len()
+    if (try x.body.read(mut rx, mut into, max)) is .Err(e) { body_broken(mut x, mut tx, e) }
+    // Whoever has no room for more would hear of the rest without end.
+    x.told = x.told && x.body.is_ready(rx)
+    into.len() - before
+}
+
+pub fn Exchange.is_server(x: Exchange) -> bool { x.server }
+
+pub fn Exchange.poll(mut x: Exchange) -> Option<Event> { x.events.pop_front() }
+
+/// Looks at what has come, and goes on with what is to be sent. `ended` says that nothing more will come after `rx`.
+pub fn Exchange.receive(mut x: Exchange, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, ended: bool, now: u64) {
+    if x.broken { return }
+    if x.came == .Head { head_came(mut x, mut rx, mut tx, ended) }
+    if x.came == .Body { body_came(mut x, mut rx, mut tx, ended) }
+    if !x.rest.is_empty() {
+        let count: u64 = std.num.min(x.rest.len() - x.at, x.limits.buffer.saturating_sub(tx.len()))
+        tx.push_bytes(x.rest[x.at..x.at + count])
+        x.at += count
+        if x.at == x.rest.len() {
+            x.rest = []
+            x.out = .Done
+        }
+    }
+    if x.blocked && tx.len() < x.limits.buffer {
+        x.blocked = false
+        x.events.push_back(.Writable)
+    }
+    if rx.len() != x.rx_len || tx.len() != x.tx_len || !is_waiting(x, tx) {
+        // A head has one time for all of it, or a byte now and then would hold a place for long.
+        if x.came != .Head || !x.server { x.idle_at = now.saturating_add(x.limits.idle_ns) }
+        x.rx_len = rx.len()
+        x.tx_len = tx.len()
+    }
+    if now >= x.deadline() { break_off(mut x, .TimedOut) }
+}
+
+/// Whether it is up to the other side to do something
+priv fn is_waiting(x: Exchange, tx: std.bytes.Bytes) -> bool { !tx.is_empty() || x.came == .Head || x.came == .Body && !x.told }
+
+priv fn head_came(mut x: Exchange, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, ended: bool) {
+    let limits = p2p.h1.Limits { head: x.limits.head, headers: x.limits.headers }
+    if x.server {
+        let done: Result<bool, p2p.h1.Error> = try request_came(mut x, mut rx, limits)
+        match done {
+            .Ok(true) => {}
+            .Ok(false) => if ended { break_off(mut x, .Closed) }
+            .Err(e) => x.refuse(match e { .Bad => 400, .TooLarge => 431, .Version => 505 }, mut tx)
+        }
+    } else {
+        match (try answer_came(mut x, mut rx, limits)) {
+            .Ok(true) => {}
+            .Ok(false) => if ended { break_off(mut x, .Closed) }
+            .Err(e) => break_off(mut x, fault_of(e))
+        }
+    }
+}
+
+priv fn request_came(mut x: Exchange, mut rx: std.bytes.Bytes, limits: p2p.h1.Limits) -> bool fails { p2p.h1.Error } {
+    let .Some(r) = p2p.h1.take_request(mut rx, limits)? else { return false }
+    x.framing = r.framing()?
+    x.method = r.method.clone()
+    x.minor = r.minor
+    x.expects = r.minor == 1 && std.text.eq_ignore_ascii_case(p2p.h1.header(r.headers, "expect") ?? "", "100-continue")
+    x.came = .Judged
+    x.events.push_back(.Asked(r))
+    true
+}
+
+priv fn answer_came(mut x: Exchange, mut rx: std.bytes.Bytes, limits: p2p.h1.Limits) -> bool fails { p2p.h1.Error } {
+    // Those below 200 only say that the answer is still to come.
+    for _ in 0..8 {
+        let .Some(a) = p2p.h1.take_answer(mut rx, limits)? else { return false }
+        if a.status == 101 { fail .Bad }
+        if a.status < 200 { continue }
+        x.body = p2p.h1.Body.new(a.framing(x.method)?, std.u64.MAX)?
+        x.came = .Body
+        x.events.push_back(.Answered(a))
+        return true
+    }
+    fail .Bad
+}
+
+/// Tells what has come of the body, without taking it.
+priv fn body_came(mut x: Exchange, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, ended: bool) {
+    let nothing: std.bytes.Bytes = std.bytes.Bytes.new()
+    if (try x.body.read(mut rx, mut nothing, 0)) is .Err(e) { return body_broken(mut x, mut tx, e) }
+    if x.body.is_ready(rx) {
+        if !x.told { x.events.push_back(.Readable) }
+        x.told = true
+        return
+    }
+    if ended && !x.body.is_done() && (x.cut || (try x.body.end()).is_err()) { return break_off(mut x, .Closed) }
+    if x.body.is_done() {
+        x.came = .Done
+        x.events.push_back(.Ended)
+    }
+}
+
+/// A server can still say so if it hasn't answered yet.
+priv fn body_broken(mut x: Exchange, mut tx: std.bytes.Bytes, e: p2p.h1.Error) {
+    if x.server && x.out == .Head {
+        x.refuse(if e == .TooLarge { 413 } else { 400 }, mut tx)
+        x.events.push_back(.Failed(fault_of(e)))
+    } else { break_off(mut x, fault_of(e)) }
+}
+
+priv fn fault_of(e: p2p.h1.Error) -> Fault { if e == .TooLarge { .TooLarge } else { .Malformed } }
+
+/// The stream has to be reset now, or the other side would take what it has got for all there is.
+priv fn break_off(mut x: Exchange, why: Fault) {
+    if x.broken { return }
+    x.broken = true
+    x.rest = []
+    x.events.push_back(.Failed(why))
+}
+
+/// The stream is gone.
+pub fn Exchange.lost(mut x: Exchange) { if !x.is_over() { break_off(mut x, .Closed) } }
+
+/// The connection has ended without a word. What is whole by itself still counts, but not a body that goes on up to the end.
+pub fn Exchange.cut(mut x: Exchange) { x.cut = true }
+
+pub fn Exchange.deadline(x: Exchange) -> u64 { std.num.min(x.idle_at, x.end_at) }
+
+/// Nothing sensible can follow. The stream should be reset.
+pub fn Exchange.is_broken(x: Exchange) -> bool { x.broken }
+
+/// Everything of ours is in `tx`, and our side of the stream can end with it.
+pub fn Exchange.is_said(x: Exchange) -> bool { !x.broken && x.out == .Done && x.rest.is_empty() }
+
+/// There is nothing left to do but send what is in `tx`. The server's part is over when it has answered, even if it hasn't read all of the
+/// request, and the client's when it has read the answer.
+pub fn Exchange.is_over(x: Exchange) -> bool { if x.server { x.is_said() } else { !x.broken && x.came == .Done } }

@@ -1,0 +1,234 @@
+/// ICE restarts: a call whose path has died gets another, and its streams go on. The one who called connects to the peer
+/// through the relay again, and either opens a stream there on which both exchange new names and addresses, as for a
+/// new call. The messages are those of `/webrtc-signaling/0.0.1`, after one of our own that says which call is meant.
+///
+/// libp2p has no protocol for this. Its signaling stream ends with the call, and js-libp2p would take one that comes
+/// later for a new call. So this one has a name of its own, which others refuse, and is off by default.
+namespace p2p.swarm
+
+priv const RESTART_PROTOCOL: str = "/blood-libp2p/webrtc-restart/0.0.1"
+/// How long to go on trying. The connection ends after 30 seconds of silence.
+priv const RESTART_NS: u64 = 28_000_000_000
+priv const RESTART_AGAIN_NS: u64 = 2_000_000_000
+/// How long the relay and the peer may take to answer. A relayed connection that is slower has probably died like the
+/// path.
+priv const RESTART_ANSWER_NS: u64 = 4_000_000_000
+/// The one who was called leaves it to the other for this long, who can connect to the relay.
+priv const RESTART_YIELD_NS: u64 = 1_000_000_000
+/// How often to look whether there is a relayed connection by now
+priv const RESTART_LOOK_NS: u64 = 100_000_000
+/// Two names, of at most 256 bytes each (RFC 8839 §5.4), and what is between them
+priv const NAMES_MAX: u64 = 513
+
+/// A call that is to have another path, or a peer that asks for it
+@derive(Copy)
+priv struct Restart {
+    /// The call, or 0 while the peer hasn't said which one it means
+    conn: ConnId
+    stream: Option<StreamId>
+    answering: bool
+    /// The engine is at it.
+    begun: bool
+    /// When to do something next, and when to give up
+    at: u64
+    until: u64
+}
+
+priv fn is_call(n: Node, c: u64) -> bool {
+    n.conns[c].state is .Open && n.conns[c].quic is .Some(q) && q.kind is .WebRtc && p2p.proto.addr.is_relayed(n.conns[c].addr)
+}
+
+priv fn has_restarts(n: Node) -> bool {
+    if !is_restarting(n) { return false }
+    for c in 0..n.conns.len() { if is_call(n, c) { return true } }
+    false
+}
+
+/// The path of call `x` is of no use any more.
+priv fn want_restart(mut n: Node, x: u64) {
+    if n.down || !is_call(n, x) || n.restarts.any({ r => r.conn == conn_id(n, x) }) { return }
+    let wait: u64 = if n.conns[x].side is .Dialer { 0 } else { RESTART_YIELD_NS }
+    n.restarts.push(Restart { conn: conn_id(n, x), stream: .None, answering: false, begun: false, at: n.now.saturating_add(wait), until: n.now.saturating_add(RESTART_NS) })
+}
+
+/// This machine doesn't have these addresses any more. Whatever began there has lost its way back, and TCP would wait for
+/// minutes.
+priv fn moved_away(mut n: Node, gone: Vec<std.sys.IpAddr>) needs { SockCalls } {
+    if gone.is_empty() { return }
+    for c in 0..n.conns.len() {
+        if is_call(n, c) { want_restart(mut n, c) }
+        if n.conns[c].fd < 0 || n.conns[c].state is .Free { continue }
+        if SockCalls.own(n.conns[c].fd) is .Some(own) && gone.contains(plain_ip(own.ip())) {
+            if n.conns[c].ending is .None { n.conns[c].ending = .Some(.Remote) }
+            n.conns[c].drain_by = 0
+            wake(mut n, c)
+        }
+    }
+}
+
+/// Whether the peer may open a stream for a restart here, of which it gets as many as for calls. `run_restarts` does the rest.
+priv fn may_restart(mut n: Node, c: u64, s: u64) -> bool {
+    let .Some(peer) = n.conns[c].peer.clone() else { return false }
+    if n.conns[c].via is .None || n.down || !n.connections(peer).any({ id => is_call(n, id.raw & SLOT_MASK) }) { return false }
+    let until: u64 = n.now.saturating_add(RESTART_ANSWER_NS)
+    n.restarts.push(Restart { conn: ConnId { raw: 0 }, stream: .Some(stream_id(n, c, s)), answering: true, begun: false, at: until, until })
+    true
+}
+
+priv fn restart_stream(n: Node, conn: ConnId) -> Option<StreamId> {
+    for r in n.restarts { if r.conn == conn && r.begun { return r.stream } }
+    .None
+}
+
+priv fn restarts_due(n: Node) -> u64 {
+    let due: u64 = std.u64.MAX
+    for r in n.restarts { if !r.begun { due = std.num.min(due, r.at) } }
+    due
+}
+
+priv fn run_restarts(mut n: Node) needs { SockCalls, Quic } {
+    let left: Vec<Restart> = []
+    for one in std.mem.replace(mut n.restarts, []) {
+        let r: Restart = one
+        let before: bool = r.begun
+        if !restart_step(mut n, mut r) { continue }
+        if r.answering && r.begun && !before {
+            // The peer's takes the place of what else there was for this call.
+            for x in left { if x.conn == r.conn && x.stream is .Some(id) { drop_stream(mut n, id) } }
+            left.retain { x => x.conn != r.conn }
+        } else if left.any({ x => x.conn == r.conn && x.answering && x.begun }) {
+            if r.stream is .Some(id) { drop_stream(mut n, id) }
+            continue
+        }
+        left.push(r)
+    }
+    n.restarts = left
+}
+
+/// Does what can be done now. False if there is no more to do.
+priv fn restart_step(mut n: Node, mut r: Restart) -> bool needs { SockCalls, Quic } {
+    if r.conn.raw != 0 && conn_slot(n, r.conn) is .None {
+        if r.stream is .Some(id) { drop_stream(mut n, id) }
+        return false
+    }
+    let .Some(id) = r.stream else {
+        if n.now >= r.until { return false }
+        if n.now >= r.at { restart_open(mut n, mut r) }
+        return true
+    }
+    let .Some((c, s)) = stream_at(n, id) else {
+        if r.begun && conn_slot(n, r.conn) is .Some(x) && n.conns[x].quic is .Some(q) { Quic.signal_ended(q.engine, q.conn, n.now) }
+        restart_later(mut r, n.now)
+        return !r.answering
+    }
+    if r.begun { return true }
+    if n.conns[c].streams[s].agreed && (!r.answering || restart_named(mut n, c, s, mut r)) {
+        if restart_begin(mut n, c, s, mut r) { return true }
+    } else if n.now < r.at && !n.conns[c].streams[s].io.ended {
+        return true
+    } else if !r.answering && !n.conns[c].streams[s].agreed {
+        // Not even the relay says anything.
+        n.conns[c].ending = .Some(.Remote)
+    }
+    drop_stream(mut n, id)
+    restart_later(mut r, n.now)
+    !r.answering
+}
+
+priv fn restart_later(mut r: Restart, now: u64) {
+    r.stream = .None
+    r.begun = false
+    r.at = now.saturating_add(RESTART_AGAIN_NS)
+}
+
+/// Opens a signaling stream on a relayed connection to the peer, or gets one if we know how.
+priv fn restart_open(mut n: Node, mut r: Restart) {
+    let x: u64 = r.conn.raw & SLOT_MASK
+    let .Some(peer) = n.conns[x].peer.clone() else { return }
+    r.at = n.now.saturating_add(RESTART_LOOK_NS)
+    for id in n.connections(peer) {
+        let c: u64 = id.raw & SLOT_MASK
+        if n.conns[c].via is .None || n.conns[c].ending is .Some(_) { continue }
+        if start_stream(mut n, c, [RESTART_PROTOCOL], .Signaling(ConnId { raw: 0 })) is .Some(s) {
+            r.stream = .Some(stream_id(n, c, s))
+            r.at = n.now.saturating_add(RESTART_ANSWER_NS)
+        }
+        return
+    }
+    if n.conns[x].side is .Listener || n.dials.any({ d => d.peer == .Some(peer.clone()) }) { return }
+    if (try start_dial(mut n, .Some(peer), [relayed_addr(n.conns[x].addr)], Named { until: r.until })) is .Ok(_) {
+        // Nobody has asked for it, so nobody is told if it fails.
+        let d: u64 = n.dials.len() - 1
+        n.dials[d].quiet = true
+    }
+}
+
+/// Takes the first message, which says which call the peer means. True once we know.
+priv fn restart_named(mut n: Node, c: u64, s: u64, mut r: Restart) -> bool needs { Quic } {
+    let said: Vec<u8> = match move (try p2p.multi.take_frame(mut n.conns[c].streams[s].io.rx, NAMES_MAX)) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => return false
+        .Err(_) => {
+            r.at = n.now
+            return false
+        }
+    }
+    let .Some(peer) = n.conns[c].peer.clone() else { return false }
+    for id in n.connections(peer) {
+        let x: u64 = id.raw & SLOT_MASK
+        if !is_call(n, x) { continue }
+        let .Some(q) = n.conns[x].quic else { continue }
+        // What is ours is the peer's there.
+        if Quic.web_names(q.engine, q.conn) is .Some((own, theirs)) && names_of(theirs, own) == said {
+            r.conn = id
+            return true
+        }
+    }
+    r.at = n.now
+    false
+}
+
+/// No name contains a colon (RFC 8839 §5.4).
+priv fn names_of(own: Vec<u8>, theirs: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = own.clone()
+    out.push(0x3a)
+    for x in theirs { out.push(x) }
+    out
+}
+
+/// Has the engine begin, with the socket that the call has.
+priv fn restart_begin(mut n: Node, c: u64, s: u64, mut r: Restart) -> bool needs { SockCalls, Quic } {
+    let x: u64 = r.conn.raw & SLOT_MASK
+    let .Some(q) = n.conns[x].quic else { return false }
+    let .Some(peer) = n.conns[c].peer.clone() else { return false }
+    let .Some(ips) = call_ips(n) else { return false }
+    let .Some(here) = socket_places(n, q.socket, ips) else { return false }
+    seen_places(n, c, q.socket, mut here)
+    let names: Option<(Vec<u8>, Vec<u8>)> = Quic.web_names(q.engine, q.conn)
+    if !Quic.web_restart(q.engine, q.conn, n.udp[q.socket].local, peer, here, r.answering, n.now) { return false }
+    if !r.answering && names is .Some((own, theirs)) { p2p.multi.put_frame(mut n.conns[c].streams[s].io.tx, names_of(own, theirs)) }
+    n.conns[c].streams[s].handler = .Signaling(r.conn)
+    r.begun = true
+    wake_stream(mut n, c, s)
+    true
+}
+
+/// The engine is done with a restart of call `x`.
+priv fn restarted(mut n: Node, x: u64, ok: bool) {
+    let (id, now): (ConnId, u64) = (conn_id(n, x), n.now)
+    if ok && n.conns[x].peer.clone() is .Some(peer) { n.events.push_back(.CallRestarted { peer, conn: id }) }
+    for i in 0..n.restarts.len() {
+        if n.restarts[i].conn != id { continue }
+        if n.restarts[i].stream is .Some(on) && stream_at(n, on) is .Some((c, s)) {
+            if ok {
+                // Our last candidates still go out.
+                abandon(mut n, c, s)
+                wake_stream(mut n, c, s)
+            } else {
+                drop_stream(mut n, on)
+            }
+        }
+        if ok || n.restarts[i].answering { let _ = try n.restarts.remove(i) } else { restart_later(mut n.restarts[i], now) }
+        return
+    }
+}

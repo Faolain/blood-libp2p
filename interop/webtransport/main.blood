@@ -1,0 +1,472 @@
+/// A peer that listens or dials over WebTransport, with four protocols:
+/// /ipfs/ping/1.0.0; /wt/echo/1.0.0, which sends everything back; /wt/reset/1.0.0, which resets the
+/// stream with code 77 at the first byte; and /wt/hold/1.0.0, which reads nothing.
+///   webpeer listen IP:PORT SEED SECONDS
+///   webpeer dial MULTIADDR SEED PINGS ECHO_BYTES
+/// SEED is one byte. The dialer pings, echoes, sees a reset and resets a stream itself. Then, with
+/// pile=N, it resets N streams that are full of unsent data, and with many=N it runs N small echoes at once.
+/// More options, each as NAME=NUMBER:
+///   time    the dialer's seconds            every   milliseconds between pings
+///   atonce  how many of those at a time (go-libp2p allows 64 of a protocol)
+///   window, swindow, streams                QUIC's limits: connection, stream, count
+///   strict  limits hold on loopback too     rotate  seconds until the certificate changes
+///   datagrams  how many bytes of them may wait: they are taken and forgotten
+///   local=IP  where the dialer sends from
+namespace p2p.webpeer
+
+priv const PING: str = "/ipfs/ping/1.0.0"
+priv const ECHO: str = "/wt/echo/1.0.0"
+priv const RESET: str = "/wt/reset/1.0.0"
+priv const HOLD: str = "/wt/hold/1.0.0"
+/// How much the dialer puts on a stream that it's going to reset
+priv const PILE: u64 = 300_000
+priv const DAY_S: u64 = 86_400
+priv const SECOND: u64 = 1_000_000_000
+/// How many bytes may wait to go back before we read no more
+priv const HIGH: u64 = 262_144
+
+pub struct Halt { why: str }
+
+priv enum Side { Dial(p2p.mss.Dialer), Listen(p2p.mss.Listener) }
+
+priv struct Talk {
+    conn: u64
+    id: u64
+    mine: bool
+    dialer: p2p.mss.Dialer
+    listener: p2p.mss.Listener
+    protocol: str = ""
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    got: u64 = 0
+    wrong: u64 = 0
+    /// The peer's end came, and ours is asked for, or done
+    ended: bool = false
+    finish: bool = false
+    finished: bool = false
+    /// Left unread because too much waits to go back
+    stalled: bool = false
+}
+
+priv struct App {
+    listening: bool
+    pings: u64
+    echo: u64
+    /// Which of the dialer's tasks is on
+    stage: u64 = 0
+    talks: Vec<Talk> = []
+    ping_at: u64 = 0
+    rtts: Vec<u64> = []
+    conn: Option<u64> = .None
+    done: bool = false
+    /// The next ping waits until then.
+    every: u64 = 0
+    ping_due: Option<u64> = .None
+    pile: u64 = 0
+    /// When the stream of a pile is to be reset
+    pile_due: Option<u64> = .None
+    many: u64 = 0
+    at_once: u64 = 0
+    /// A stream to open once the peer allows it
+    wanted: Option<str> = .None
+    started: u64 = 0
+    finished: u64 = 0
+    echo_at: u64 = 0
+}
+
+/// The value of the option NAME=VALUE
+priv fn option(args: Vec<str>, name: str) -> Option<str> {
+    for a in args { if a.starts_with("$name=") { return .Some(a[name.len() + 1..a.len()].clone()) } }
+    .None
+}
+
+priv fn setting(args: Vec<str>, name: str, usual: u64) -> u64 fails { Halt } {
+    if option(args, name) is .Some(v) { number(v)? } else { usual }
+}
+
+/// The limits of QUIC by the options
+priv fn limits(args: Vec<str>) -> p2p.quic.Config fails { Halt } {
+    let c = p2p.quic.Config.default()
+    c.connection_window = setting(args, "window", c.connection_window)?
+    c.stream_window = setting(args, "swindow", c.stream_window)?
+    if option(args, "window") is .Some(_) { c.max_connection_window = c.connection_window }
+    if option(args, "swindow") is .Some(_) { c.max_stream_window = c.stream_window }
+    c.max_streams = setting(args, "streams", c.max_streams)?
+    c.datagrams = setting(args, "datagrams", 0)?
+    c.limit_loopback = option(args, "strict") is .Some(_)
+    c
+}
+
+/// A secret whose certificate changed in the last hour, and when it did. The one before is then still valid.
+priv fn fresh_secret(from: u64, unix_s: u64) -> ([u8; 32], u64) {
+    let n = from
+    loop {
+        let changed = p2p.webtransport.Certificates.new(seed32(n), unix_s).until() - (14 * DAY_S - 7200)
+        if changed + 3000 > unix_s && changed + 600 < unix_s { return (seed32(n), changed) }
+        n += 1
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+priv fn stop(why: str) -> Halt { Halt { why: why.clone() } }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    provide { p2p.quic.Native } {
+        try { run(std.os.args())?; 0 } catch { Halt { why } => { say("error $why"); 1 } }
+    }
+}
+
+priv fn seed32(n: u64) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str("webpeer $n")) }
+
+priv fn number(text: str) -> u64 fails { Halt } { std.num.parse_u64(text) catch { _ => fail stop("not a number: $text") } }
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64() }
+
+priv fn pattern(at: u64) -> u8 { ((at * 7 + at / 251) % 256).to_u8() }
+
+priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, p2p.quic.Native } fails { Halt } {
+    if args.len() < 4 { fail stop("see the head of main.blood") }
+    let listening = args[0] == "listen"
+    let key = p2p.peer.Keypair.ed25519(seed32(number(args[2])?))
+    let fresh: [u8; 32] = [0; 32]
+    let raw = std.sys.Random.bytes(32) catch { _ => fail stop("no randomness") }
+    for i in 0..32u64 { fresh[i] = raw[i] }
+    let rng = p2p.multi.Prng.new(fresh)
+    let target: Option<p2p.webtransport.Target> = .None
+    let expect: Option<p2p.peer.PeerId> = .None
+    let from = option(args, "local") ?? "127.0.0.1"
+    let bind = std.sys.SocketAddr.parse("$from:0") catch { _ => fail stop("bad address") }
+    if listening {
+        bind = std.sys.SocketAddr.parse(args[1]) catch { _ => fail stop("bad address") }
+    } else {
+        let a = p2p.multi.Multiaddr.parse(args[1]) catch { _ => fail stop("bad multiaddr") }
+        if a.value_of(p2p.multi.P_P2P) is .Some(id) { expect = .Some(p2p.peer.PeerId.from_bytes(id) catch { _ => fail stop("bad peer ID") }) }
+        target = p2p.webtransport.dial_target(a)
+        if target is .None { fail stop("no WebTransport address") }
+    }
+    let sock = std.sys.bind_udp(bind) catch { _ => fail stop("can't bind") }
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true) catch { _ => fail stop("no socket") }
+    let port = std.sys.Net.local_port(sock) catch { _ => fail stop("no socket") }
+    let local = bind.with_port(port)
+
+    let now = std.sys.Clock.now()
+    let config = limits(args)?
+    let e = p2p.quic.Endpoint.new(key, config, rng.next_seed(), now, unix_now()) catch { why => fail stop("$why") }
+    defer e.destroy()
+    let hub = Hub.new(key, rng.next_seed())
+    let app = App { listening, pings: 0, echo: 0 }
+    let end = now + setting(args, "time", 60)? * SECOND
+    // With `rotate` the hub first lives before the change of its certificate, and then now.
+    let back: u64 = 0
+    let rotate = setting(args, "rotate", 0)? * SECOND
+    if listening {
+        end = now + number(args[3])? * SECOND
+        let secret = seed32(number(args[2])? + 1000)
+        if rotate > 0 {
+            let (found, changed) = fresh_secret(number(args[2])? + 1000, unix_now())
+            secret = found
+            back = unix_now() - changed + 60
+        }
+        hub.listen(mut e, secret, unix_now() - back) catch { _ => fail stop("no certificate") }
+        let a = p2p.webtransport.listen_address(local, hub.certhashes()) catch { _ => fail stop("bad address") }
+        say("listening ${a.to_text()}/p2p/${key.peer_id().to_text()}")
+    } else {
+        app.pings = number(args[3])?
+        app.echo = if args.len() > 4 && !args[4].contains("=") { number(args[4])? } else { 0 }
+        app.every = setting(args, "every", 0)? * 1_000_000
+        app.pile = setting(args, "pile", 0)?
+        app.many = setting(args, "many", 0)?
+        app.at_once = setting(args, "atonce", 50)?
+        let .Some(t) = target else { fail stop("no target") }
+        let conn = hub.dial(mut e, local, t, expect, now) catch { why => fail stop("$why") }
+        app.conn = .Some(conn)
+    }
+
+    while std.sys.Clock.now() < end && !app.done {
+        let quiet = !receive(mut e, sock, local)
+        let at = std.sys.Clock.now()
+        if (e.deadline() ?? std.u64.MAX) <= at { e.tick(at) }
+        if rotate > 0 && at > now + rotate { back = 0 }
+        if hub.tick(mut e, at, unix_now() - back) catch { _ => fail stop("no certificate") } {
+            let a = p2p.webtransport.listen_address(local, hub.certhashes()) catch { _ => fail stop("bad address") }
+            say("rotated ${a.to_text()}/p2p/${key.peer_id().to_text()}")
+        }
+        while hub.poll(mut e, at, unix_now() - back) is .Some(event) { quiet = false; app.on(mut hub, mut e, event)? }
+        app.tick(mut hub, mut e, at)?
+        send(mut e, sock)
+        if quiet { std.sys.Clock.sleep(std.time.Duration { ns: 200_000 }) }
+    }
+    if app.conn is .Some(conn) {
+        hub.close(mut e, conn, std.sys.Clock.now())
+        let from = std.sys.Clock.now()
+        while hub.is_closing() {
+            send(mut e, sock)
+            let _ = receive(mut e, sock, local)
+            let at = std.sys.Clock.now()
+            if (e.deadline() ?? std.u64.MAX) <= at { e.tick(at) }
+            while hub.poll(mut e, at, unix_now()) is .Some(_) {}
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+        }
+        send(mut e, sock)
+        say("close took_ms=${(std.sys.Clock.now() - from) / 1_000_000}")
+    }
+    if !listening && !app.done { fail stop("time is up at stage ${app.stage}") }
+}
+
+priv fn send(mut e: p2p.quic.Endpoint, sock: std.os.Fd) needs { p2p.quic.Native, std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    while e.transmit(mut out, std.sys.Clock.now()) is .Some(path) { let _ = try std.sys.Net.send_to(sock, path.remote, out) }
+}
+
+priv fn receive(mut e: p2p.quic.Endpoint, sock: std.os.Fd, local: std.sys.SocketAddr) -> bool needs { p2p.quic.Native, std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let any = false
+    for _ in 0..64 {
+        buf.clear()
+        match (try std.sys.Net.recv_from(sock, mut buf, 2048)) {
+            .Ok(info) => { any = true; e.receive(buf.view_of()[0..info.len], p2p.quic.Path { local, remote: info.addr }, std.sys.Clock.now()) }
+            .Err(_) => break
+        }
+    }
+    any
+}
+
+priv fn App.on(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, event: HubEvent) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    match event {
+        .Connected { conn, peer, inbound } => {
+            say("connected ${peer.to_text()} inbound=$inbound")
+            if !inbound { a.next(mut hub, mut e, conn)? }
+        }
+        .Closed { reason, .. } => {
+            say("closed $reason")
+            if !a.listening { fail stop("connection lost") }
+            let left: Vec<Talk> = []
+            if event is .Closed { conn, .. } { for t in a.talks { if t.conn != conn { left.push(t.clone()) } } }
+            a.talks = move left
+        }
+        .Other { event: other } => say("quic $other")
+        .Datagram { .. } | .DatagramLost { .. } => ()
+        .Stream { conn, event: on } => a.on_stream(mut hub, mut e, conn, on)?
+    }
+}
+
+/// Starts the dialer's next task.
+priv fn App.next(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, conn: u64) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    a.stage += 1
+    if a.stage == 2 && a.echo == 0 { a.stage = 3 }
+    a.echo_at = std.sys.Clock.now()
+    let protocol = match a.stage {
+        1 => PING
+        2 => ECHO
+        3 => RESET
+        4 => ECHO
+        5 => {
+            if a.pile == 0 { a.next(mut hub, mut e, conn)?; return }
+            a.pile -= 1
+            HOLD
+        }
+        6 => return
+        _ => { a.done = true; say("done"); return }
+    }
+    a.wanted = .Some(protocol.clone())
+}
+
+priv fn App.start(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, conn: u64, protocol: str) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    let id = hub.open(mut e, conn) catch { why => fail stop("open: $why") }
+    let t = Talk { conn, id, mine: true, dialer: p2p.mss.Dialer.new([protocol.clone()]), listener: p2p.mss.Listener.new([]) }
+    t.dialer.start(mut t.tx)
+    a.talks.push(move t)
+    a.flush(mut hub, mut e, a.talks.len() - 1)?
+}
+
+/// What is due by the clock
+priv fn App.tick(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, now: u64) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    let .Some(conn) = a.conn else { return }
+    if a.ping_due is .Some(at) && now >= at && a.talks.len() > 0 {
+        a.ping_due = .None
+        a.ping(0)
+        a.flush(mut hub, mut e, 0)?
+    }
+    if a.pile_due is .Some(at) && now >= at {
+        a.pile_due = .None
+        let t = a.talks.remove(0) catch { _ => fail stop("no talk") }
+        say("pile unwritten=${t.tx.len()} held=${e.stream_held(conn, t.id)}")
+        hub.reset(mut e, conn, t.id, 0) catch { why => fail stop("reset: $why") }
+        // Stay at this stage until there are no more piles.
+        a.stage = 4
+        a.next(mut hub, mut e, conn)?
+    }
+    if (e.streams_left(conn) ?? 0) > 0 && a.wanted.clone() is .Some(protocol) {
+        a.wanted = .None
+        a.start(mut hub, mut e, conn, protocol)?
+    }
+    if a.stage != 6 { return }
+    while a.started < a.many && a.started - a.finished < a.at_once && (e.streams_left(conn) ?? 0) > 0 {
+        a.started += 1
+        a.start(mut hub, mut e, conn, ECHO)?
+    }
+    if a.finished == a.many {
+        if a.many > 0 { say("many count=${a.many}") }
+        a.next(mut hub, mut e, conn)?
+    }
+}
+
+priv fn App.on_stream(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, conn: u64, on: p2p.quic.StreamEvent) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    if on is .Opened(id) {
+        let t = Talk { conn, id, mine: false, dialer: p2p.mss.Dialer.new([]), listener: p2p.mss.Listener.new([PING, ECHO, RESET, HOLD]) }
+        t.listener.start(mut t.tx)
+        a.talks.push(move t)
+        return
+    }
+    let id = match on {
+        .Opened(id) | .Readable(id) | .Writable(id) | .RemoteClosed(id) => id
+        .Reset { id, .. } | .Stopped { id, .. } => id
+    }
+    let .Some(i) = a.talks.find_index({ t => t.conn == conn && t.id == id }) else { return }
+    match on {
+        .Readable(_) => { a.read(mut hub, mut e, i)?; return }
+        .RemoteClosed(_) => { a.talks[i].ended = true; a.talks[i].finish = true }
+        .Reset { code, .. } => {
+            let t = a.talks.remove(i) catch { _ => fail stop("no talk") }
+            say("reset code=$code protocol=${t.protocol}")
+            if t.mine {
+                // go-libp2p always sends 0 here.
+                if t.protocol != RESET || code != 77 && code != 0 { fail stop("an unexpected reset") }
+                a.next(mut hub, mut e, conn)?
+            }
+            return
+        }
+        _ => if a.talks[i].stalled && !a.talks[i].tx.is_empty() {
+            a.flush(mut hub, mut e, i)?
+            a.read(mut hub, mut e, i)?
+            return
+        }
+    }
+    a.flush(mut hub, mut e, i)?
+}
+
+priv fn App.read(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, i: u64) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    let (conn, id) = (a.talks[i].conn, a.talks[i].id)
+    a.talks[i].stalled = a.talks[i].tx.len() >= HIGH
+    if a.talks[i].stalled || a.talks[i].protocol == HOLD { return }
+    if (try e.read(conn, id, mut a.talks[i].rx, 65_536)) is .Err(_) { return }
+    if a.talks[i].protocol.is_empty() {
+        let agreed: Result<Option<str>, p2p.mss.Error> = if a.talks[i].mine {
+            try a.talks[i].dialer.step(mut a.talks[i].rx, mut a.talks[i].tx)
+        } else {
+            try a.talks[i].listener.step(mut a.talks[i].rx, mut a.talks[i].tx)
+        }
+        match agreed {
+            .Ok(.Some(name)) => a.talks[i].protocol = name
+            .Ok(.None) => { a.flush(mut hub, mut e, i)?; return }
+            .Err(why) => {
+                if a.talks[i].mine { fail stop("negotiation: $why") }
+                hub.reset(mut e, conn, id, 0) ?? ()
+                let _ = a.talks.remove(i) ?? return
+                return
+            }
+        }
+        if a.talks[i].mine {
+            match a.stage {
+                1 => a.ping(i)
+                3 => a.talks[i].tx.push_byte(1)
+                5 => {
+                    a.talks[i].tx.push_bytes(std.bytes.Bytes.zeroed(PILE))
+                    a.pile_due = .Some(std.sys.Clock.now() + 100_000_000)
+                }
+                6 => {
+                    for k in 0..2000u64 { a.talks[i].tx.push_byte(pattern(k)) }
+                    a.talks[i].sent = 2000
+                    a.talks[i].finish = true
+                }
+                4 => {
+                    hub.reset(mut e, conn, id, 78) catch { why => fail stop("reset: $why") }
+                    let _ = a.talks.remove(i) catch { _ => fail stop("no talk") }
+                    // One more ping's time for the reset to arrive
+                    a.next(mut hub, mut e, conn)?
+                    return
+                }
+                _ => ()
+            }
+        }
+    }
+    a.consume(mut hub, mut e, i)?
+}
+
+priv fn App.ping(mut a: App, i: u64) needs { std.sys.Clock } {
+    a.ping_at = std.sys.Clock.now()
+    for k in 0..32u64 { a.talks[i].tx.push_byte(pattern(a.rtts.len() * 32 + k)) }
+}
+
+/// What came after the negotiation
+priv fn App.consume(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, i: u64) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    if !a.talks[i].mine {
+        if a.talks[i].rx.len() == 0 { a.flush(mut hub, mut e, i)?; return }
+        if a.talks[i].protocol == RESET {
+            hub.reset(mut e, a.talks[i].conn, a.talks[i].id, 77) ?? ()
+            let _ = a.talks.remove(i) catch { _ => fail stop("no talk") }
+            return
+        }
+        let back = std.mem.take(mut a.talks[i].rx)
+        a.talks[i].got += back.len()
+        a.talks[i].tx.push_bytes(back)
+        a.flush(mut hub, mut e, i)?
+        return
+    }
+    if a.stage == 1 {
+        while a.talks[i].rx.len() >= 32 {
+            for k in 0..32u64 { if a.talks[i].rx.view_of()[k] != pattern(a.rtts.len() * 32 + k) { fail stop("a wrong pong") } }
+            a.talks[i].rx.consume(32)
+            a.rtts.push(std.sys.Clock.now() - a.ping_at)
+            if a.rtts.len() < a.pings {
+                if a.every > 0 { a.ping_due = .Some(std.sys.Clock.now() + a.every) } else { a.ping(i) }
+            } else { a.talks[i].finish = true }
+        }
+    } else {
+        for b in a.talks[i].rx.view_of() {
+            if b != pattern(a.talks[i].got) { a.talks[i].wrong += 1 }
+            a.talks[i].got += 1
+        }
+        a.talks[i].rx.clear()
+    }
+    a.flush(mut hub, mut e, i)?
+}
+
+/// Writes what there is, and ends our side once there will be no more.
+priv fn App.flush(mut a: App, mut hub: Hub, mut e: p2p.quic.Endpoint, i: u64) needs { p2p.quic.Native, std.sys.Stdio, std.sys.Clock } fails { Halt } {
+    let (conn, id) = (a.talks[i].conn, a.talks[i].id)
+    let filling = a.talks[i].mine && a.stage == 2 && a.talks[i].protocol == ECHO
+    loop {
+        if filling {
+            while a.talks[i].tx.len() < 32_768 && a.talks[i].sent < a.echo {
+                a.talks[i].tx.push_byte(pattern(a.talks[i].sent))
+                a.talks[i].sent += 1
+            }
+            if a.talks[i].sent == a.echo { a.talks[i].finish = true }
+        }
+        if a.talks[i].tx.is_empty() { break }
+        let n = e.write( conn, id, a.talks[i].tx.view_of()) catch { _ => { a.talks[i].tx.clear(); 0 } }
+        a.talks[i].tx.consume(n)
+        if n == 0 { break }
+    }
+    if a.talks[i].tx.is_empty() && a.talks[i].finish && !a.talks[i].finished {
+        e.close_write(conn, id) ?? ()
+        a.talks[i].finished = true
+    }
+    if !(a.talks[i].ended && a.talks[i].finished) { return }
+    let t = a.talks.remove(i) catch { _ => fail stop("no talk") }
+    if !t.mine { if t.protocol == ECHO { say("echoed ${t.got}") }; return }
+    if a.stage == 1 {
+        let sorted = a.rtts.clone()
+        sorted.sort()
+        say("ping count=${sorted.len()} median_us=${sorted[sorted.len() / 2] / 1000}")
+    } else {
+        if a.stage != 6 { say("echo sent=${t.sent} got=${t.got} wrong=${t.wrong} ms=${(std.sys.Clock.now() - a.echo_at) / 1_000_000}") }
+        if t.sent != t.got || t.wrong != 0 { fail stop("the echo differs") }
+    }
+    if a.stage == 6 { a.finished += 1; return }
+    a.next(mut hub, mut e, conn)?
+}

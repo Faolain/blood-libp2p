@@ -1,0 +1,48 @@
+/// What ACME signs and how (RFC 7515, 7517, 7518, 7638): ES256 over a request in JSON, in the flattened form.
+namespace p2p.autotls
+
+priv fn b64(d: [u8]) -> str { std.enc.base64_str(d, .UrlNoPad) }
+
+/// The public half of a P-256 key, with its members in the order that RFC 7638 hashes them in.
+priv fn jwk(key: p2p.peer.PublicKey) -> str {
+    // The point is the end of the SubjectPublicKeyInfo.
+    let spki: [u8] = key.data()
+    let at: u64 = spki.len() - 64
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${b64(spki[at..at + 32])}\",\"y\":\"${b64(spki[at + 32..])}\"}"
+}
+
+/// What goes into the DNS for a challenge (RFC 8555 §8.1 and §8.4).
+priv fn dns_answer(key: p2p.peer.PublicKey, token: str) -> str {
+    let print: str = b64(std.crypto.sha256(std.bytes.of_str(jwk(key))))
+    b64(std.crypto.sha256(std.bytes.of_str("$token.$print")))
+}
+
+/// What a signed request is for. Without an `account` yet, the key goes along.
+priv struct Purpose { url: str, nonce: str, account: str = "" }
+
+priv fn signed(key: p2p.peer.Keypair, what: Purpose, payload: str) -> str fails { p2p.peer.KeyError } {
+    let who: str = if what.account.is_empty() { "\"jwk\":${jwk(key.public_key())}" } else { "\"kid\":${std.json.encode(what.account)}" }
+    let head: str = b64(std.bytes.of_str("{\"alg\":\"ES256\",$who,\"nonce\":${std.json.encode(what.nonce)},\"url\":${std.json.encode(what.url)}}"))
+    let body: str = b64(std.bytes.of_str(payload))
+    let der: Vec<u8> = key.sign(std.bytes.of_str("$head.$body"))?
+    let .Some(raw) = plain_signature(der) else { fail .SignFailed }
+    "{\"protected\":\"$head\",\"payload\":\"$body\",\"signature\":\"${b64(raw)}\"}"
+}
+
+/// `r` and `s` with 32 bytes each, out of the DER of X.509.
+priv fn plain_signature(der: [u8]) -> Option<[u8; 64]> {
+    let top = tls.DerReader.new(der)
+    let seq = (try top.expect(der, 0x30)).ok()?
+    let r = (try top.enter(seq)).ok()?
+    let out: [u8; 64] = [0; 64]
+    for half in 1u64..3 {
+        let body: std.bytes.Span = (try r.expect(der, 0x02)).ok()?.body
+        let number: [u8] = der[body.off.to_u64()..body.off.to_u64() + body.len.to_u64()]
+        let zeros: u64 = 0
+        while zeros < number.len() && number[zeros] == 0 { zeros += 1 }
+        let size: u64 = number.len() - zeros
+        if size > 32 { return .None }
+        for i in 0..size { out[half * 32 - size + i] = number[zeros + i] }
+    }
+    .Some(out)
+}

@@ -1,0 +1,248 @@
+/// DATAGRAM frames (RFC 9221)
+namespace p2p.quic
+
+priv fn dgram_cfg() -> Config { Config { datagrams: 262_144 } }
+
+/// Everything one side has, which also asks for the next `Datagrams`.
+priv fn take_all(mut e: Endpoint, conn: u64) -> Vec<Vec<u8>> needs { Native } {
+    let out: Vec<Vec<u8>> = []
+    while e.take_datagram(conn) is .Some(d) { out.push(d) }
+    out
+}
+
+priv fn bytes_of(len: u64) -> Vec<u8> { std.bytes.Bytes.zeroed(len).into_vec() }
+
+/// A datagram that says its own number and length
+priv fn numbered(i: u64, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(i)
+    for k in 8..len { out.push_byte(((i + k) & 0xff).to_u8()) }
+    out.into_vec()
+}
+
+test "datagrams of every size up to the limit arrive whole" {
+    provide { Native } {
+        for web in [false, true] {
+            let w = if web { web_world_with(dgram_cfg(), Weather {}, 1)? } else { world_new(dgram_cfg(), dgram_cfg(), Weather {}, 1)? }
+            defer world_end(move w)
+            let (_, _, hash) = web_cert(1)?
+            let (ours, theirs) = if web { web_connect(mut w, [hash])? } else { world_connect(mut w)? }
+            // A packet of 1200 bytes less its header, an ID of 16, a number of 4, a tag of 16 and the frame's 3.
+            assert w.a.datagram_room(ours) >= 1160
+            world_run(mut w, 2000)
+            // Path MTU discovery is over.
+            let room = w.a.datagram_room(ours)
+            assert room == 1404 && w.b.datagram_room(theirs) == room
+            w.a_events.clear()
+            w.b_events.clear()
+            let sizes = [0u64, 1, 62, 63, 64, 65, 1100, room - 1, room]
+            for i in 0..sizes.len() {
+                let data = bytes_of(sizes[i])
+                assert w.a.send_datagram(ours, data)? == i
+                assert next_b(mut w, 1000) is .Some(.Datagrams { conn }) && conn == theirs
+                assert w.b.take_datagram(theirs) == .Some(data.clone())
+                assert w.b.take_datagram(theirs) is .None
+                let _ = w.b.send_datagram(theirs, data)?
+                assert next_a(mut w, 1000) is .Some(.Datagrams { .. })
+                assert take_all(mut w.a, ours) == [data]
+            }
+            assert failed_with(try w.a.send_datagram(ours, bytes_of(room + 1)), .TooLarge)
+            assert w.largest <= 1452
+            // Nothing was lost, so nobody hears of a loss.
+            world_run(mut w, 2000)
+            assert w.a_events.is_empty() && w.b_events.is_empty()
+        }
+    }
+}
+
+test "without the setting there are no datagrams" {
+    provide { Native } {
+        for (ours_on, theirs_on) in [(false, false), (true, false), (false, true)] {
+            let w = world_new(if ours_on { dgram_cfg() } else { Config {} }, if theirs_on { dgram_cfg() } else { Config {} }, Weather {}, 2)?
+            defer world_end(move w)
+            let (ours, theirs) = world_connect(mut w)?
+            assert w.a.datagram_room(ours) == 0 && w.b.datagram_room(theirs) == 0
+            assert failed_with(try w.a.send_datagram(ours, b"x"), .NoDatagrams)
+            assert failed_with(try w.b.send_datagram(theirs, b"x"), .NoDatagrams)
+            assert w.a.take_datagram(ours) is .None
+        }
+        // WebTransport has to announce them all the same. What comes is dropped.
+        let (_, _, hash) = web_cert(1)?
+        let w = web_world_of(dgram_cfg(), Config {}, Weather {}, 3)?
+        defer world_end(move w)
+        let (ours, theirs) = web_connect(mut w, [hash])?
+        for _ in 0..100 { let _ = w.a.send_datagram(ours, b"nobody reads this")? }
+        world_run(mut w, 1000)
+        assert w.b_events.is_empty() && w.b.take_datagram(theirs) is .None && w.b.datagram_room(theirs) == 0
+        let id = w.a.open(ours)?
+        assert w.a.write(ours, id, b"still here")? == 10
+        assert await_b(mut w, .Opened(id))
+    }
+}
+
+test "before the handshake and after the end there are no datagrams" {
+    provide { Native } {
+        let w = world_new(dgram_cfg(), dgram_cfg(), Weather {}, 4)?
+        defer world_end(move w)
+        let early = w.a.dial(a_to_b(), .None, w.now)?
+        assert failed_with(try w.a.send_datagram(early, b"x"), .NotReady) && w.a.datagram_room(early) == 0
+        assert next_a(mut w, 1000) is .Some(.Connected { .. })
+        let _ = w.a.send_datagram(early, b"x")?
+        w.a.close(early, 0, w.now)?
+        assert failed_with(try w.a.send_datagram(early, b"x"), .NoConnection)
+        assert w.a.take_datagram(early) is .None && w.a.datagrams_dropped(early) == 0
+        assert failed_with(try w.a.send_datagram(77, b"x"), .NoConnection)
+        assert no_endpoint(try Endpoint.new(test_key(9), Config { datagrams: (1 << 32) + 1 }, test_seed(9), T0, UNIX0), .BadConfig)
+    }
+}
+
+/// Whether making an endpoint failed so. It would have to be destroyed otherwise.
+priv fn no_endpoint(move r: Result<Endpoint, Error>, want: Error) -> bool needs { Native } {
+    match move r {
+        .Ok(e) => { e.destroy(); false }
+        .Err(e) => e == want
+    }
+}
+
+test "a lost datagram is told, and what arrives comes once" {
+    provide { Native } {
+        for seed in [1u64, 2, 3] {
+            let w = world_new(dgram_cfg(), dgram_cfg(), Weather { loss: 10, twice: 10, jitter_ms: 3 }, seed)?
+            defer world_end(move w)
+            let (ours, theirs) = world_connect(mut w)?
+            let count: u64 = 2000
+            let got: Vec<bool> = [false for _ in 0..count]
+            let lost: Vec<bool> = [false for _ in 0..count]
+            let sent: u64 = 0
+            while sent < count {
+                for _ in 0..std.num.min(5, count - sent) {
+                    let took: Result<u64, Error> = try w.a.send_datagram(ours, numbered(sent, 8 + sent % 1000))
+                    // The window is narrow with this much loss.
+                    if took is .Err(.Full) { break }
+                    assert took == .Ok(sent)
+                    sent += 1
+                }
+                world_run(mut w, 5)
+                for d in take_all(mut w.b, theirs) {
+                    let i = std.bytes.load_u64_be(d, 0)
+                    assert !got[i] && d == numbered(i, 8 + i % 1000)
+                    got[i] = true
+                }
+            }
+            // The last ones are found lost only by what comes after them.
+            world_run(mut w, 3000)
+            for d in take_all(mut w.b, theirs) { got[std.bytes.load_u64_be(d, 0)] = true }
+            while w.a_events.pop_front() is .Some(ev) {
+                if ev is .DatagramLost { id, .. } { assert !lost[id]; lost[id] = true }
+            }
+            let (arrived, told, wrong): (u64, u64, u64) = (0, 0, 0)
+            for i in 0..count {
+                if got[i] { arrived += 1 }
+                if lost[i] { told += 1 }
+                if got[i] && lost[i] { wrong += 1 }
+                assert got[i] || lost[i]
+            }
+            assert arrived > count * 80 / 100 && arrived < count * 97 / 100
+            // Packets overtake each other here, and one that does so by three counts as lost. In 40 runs that made 79 to
+            // 185 wrong ones, 125 on average.
+            assert told >= count - arrived && wrong < count * 15 / 100
+        }
+    }
+}
+
+test "both queues are bounded" {
+    provide { Native } {
+        let small = Config { datagrams: 20_000 }
+        let w = world_new(small, small, Weather {}, 5)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        world_run(mut w, 1000)
+        let before = w.a.held(ours)
+        let taken: u64 = 0
+        while (try w.a.send_datagram(ours, numbered(taken, 1000))) is .Ok(_) { taken += 1 }
+        // A quarter for those to be sent
+        assert taken == 4 && failed_with(try w.a.send_datagram(ours, numbered(0, 1000)), .Full)
+        assert w.a.held(ours) >= before + 4000 && w.a.held(ours) <= before + 5000
+        // Empty ones take room too.
+        while (try w.a.send_datagram(ours, b"")) is .Ok(_) { taken += 1 }
+        assert taken < 4 + 50
+        world_run(mut w, 1000)
+        assert take_all(mut w.b, theirs).len() == taken
+
+        // Nobody takes these.
+        for i in 0..50 {
+            let _ = w.a.send_datagram(ours, numbered(i, 1000))?
+            world_run(mut w, 20)
+        }
+        assert w.b.datagrams_dropped(theirs) == 31
+        let left = take_all(mut w.b, theirs)
+        assert left.len() == 19 && left[0] == numbered(0, 1000) && left[18] == numbered(18, 1000)
+        w.b_events.clear()
+        let _ = w.a.send_datagram(ours, b"after")?
+        assert next_b(mut w, 1000) is .Some(.Datagrams { .. })
+        assert take_all(mut w.b, theirs) == [std.bytes.of_str("after")]
+    }
+}
+
+test "streams and datagrams share a full link" {
+    provide { Native } {
+        for size in [30u64, 700, 1300] {
+            let w = world_new(dgram_cfg(), Config { datagrams: 4_194_304 }, Weather { loss: 2 }, 6)?
+            defer world_end(move w)
+            let (ours, theirs) = world_connect(mut w)?
+            world_run(mut w, 1000)
+            let id = w.a.open(ours)?
+            let bulk = bytes_of(65_536)
+            let (streamed, datagrams, n): (u64, u64, u64) = (0, 0, 0)
+            let into = std.bytes.Bytes.new()
+            let packets = w.sent
+            while w.sent < packets + 4000 {
+                // As much of both as is taken, so that neither ever runs dry
+                while w.a.write(ours, id, bulk)? > 0 {}
+                while (try w.a.send_datagram(ours, numbered(n, size))) is .Ok(_) { n += 1 }
+                world_run(mut w, 1)
+                into.clear()
+                streamed += w.b.read(theirs, id, mut into, 100_000_000) ?? 0
+                for d in take_all(mut w.b, theirs) { datagrams += d.len() }
+            }
+            let sum = streamed + datagrams
+            assert streamed > sum * 35 / 100 && datagrams > sum * 25 / 100
+            assert sum / (w.sent - packets) > 600
+        }
+    }
+}
+
+test "datagrams between the packets of a stream leave trains whole" {
+    provide { Native } {
+        let w = world_new(dgram_cfg(), dgram_cfg(), Weather {}, 7)?
+        defer world_end(move w)
+        let (ours, theirs) = world_connect(mut w)?
+        let id = w.a.open(ours)?
+        let bulk = bytes_of(1_000_000)
+        let into = std.bytes.Bytes.new()
+        for _ in 0..100 {
+            let _ = w.a.write(ours, id, bulk)?
+            world_run(mut w, 20)
+            into.clear()
+            let _ = w.b.read(theirs, id, mut into, 100_000_000) ?? 0
+        }
+        // The window is wide by now.
+        let _ = w.a.write(ours, id, bulk)?
+        for i in 0..20 { let _ = w.a.send_datagram(ours, numbered(i, 50 + 60 * i))? }
+        let out = std.bytes.Bytes.new()
+        let (packets, trains): (u64, u64) = (0, 0)
+        while packets < 60 {
+            let .Some(t) = w.a.transmit_train(mut out, 64, 64_000, w.now) else { w.now += 100_000; w.a.tick(w.now); continue }
+            packets += (t.len + t.size - 1) / t.size
+            trains += 1
+            let at: u64 = 0
+            while at < t.len {
+                world_launch(mut w, false, t.path, out.view_of()[at..std.num.min(at + t.size, t.len)])
+                at += t.size
+            }
+        }
+        assert trains <= 12
+        world_run(mut w, 100)
+        assert take_all(mut w.b, theirs).len() == 20
+    }
+}

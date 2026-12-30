@@ -1,0 +1,39 @@
+/// The 256-bit Kademlia key space: SHA-256 of the key's bytes, ordered by XOR distance.
+namespace p2p.kad
+
+/// Bits in a key, and the number of k-buckets.
+pub const KEY_BITS: u64 = 256
+
+/// A point in the key space.
+@derive(Copy, Eq, Show)
+pub struct Key { pub hash: [u8; 32] }
+
+/// The point for `raw`: a record key, a content multihash or the bytes of a peer ID.
+pub fn Key.of(raw: [u8]) -> Key { Key { hash: std.crypto.sha256(raw) } }
+
+/// Leading bits `a` and `b` have in common; 256 when they are equal.
+pub fn Key.common_prefix(a: Key, b: Key) -> u64 {
+    for i in 0..32 {
+        let x: u8 = a.hash[i] ^ b.hash[i]
+        if x != 0 {
+            let bits: u64 = i * 8
+            let mask: u8 = 0x80
+            while x & mask == 0 {
+                bits += 1
+                mask >>= 1
+            }
+            return bits
+        }
+    }
+    KEY_BITS
+}
+
+/// Orders `a` and `b` by their distance to `target`, nearest first.
+pub fn Key.nearer(target: Key, a: Key, b: Key) -> Ordering {
+    for i in 0..32 {
+        let x: u8 = a.hash[i] ^ target.hash[i]
+        let y: u8 = b.hash[i] ^ target.hash[i]
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    .Equal
+}

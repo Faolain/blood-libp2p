@@ -1,0 +1,62 @@
+/// What should survive a restart: the account at the authority and the certificate, with both keys.
+namespace p2p.autotls
+
+/// The form of [[Saved.to_bytes]]
+priv const SAVED_VERSION: u8 = 1
+/// Chains have 2 to 8 KB.
+priv const MAX_CHAIN: u64 = 65_536
+
+/// Keep it where only this node can read it, and give it to [[Config.saved]] next time. It is never shown. Without it a node gets a new
+/// certificate at every start, and authorities allow only a few a week.
+pub struct Saved {
+    /// The directory of the authority that all this belongs to
+    priv ca: str
+    /// What it calls our account
+    priv account: str
+    priv account_key: [u8; 32]
+    priv certificate: Option<Certificate>
+}
+
+/// This holds the keys.
+pub fn Saved.to_bytes(s: Saved) -> Vec<u8> {
+    // With room for everything, so that no copy of a key stays behind when it grows
+    let out = std.bytes.Bytes.with_capacity(s.ca.len() + s.account.len() + MAX_CHAIN + 256)
+    out.push_byte(SAVED_VERSION)
+    p2p.multi.put_frame(mut out, std.bytes.of_str(s.ca))
+    p2p.multi.put_frame(mut out, std.bytes.of_str(s.account))
+    p2p.multi.put_frame(mut out, s.account_key)
+    if s.certificate is .Some(c) {
+        p2p.multi.put_frame(mut out, c.chain)
+        p2p.multi.put_frame(mut out, c.key)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `.None` if that isn't what [[Saved.to_bytes]] made. A certificate that isn't for this node, or has run out, is
+/// dropped only later.
+pub fn Saved.from_bytes(src: [u8]) -> Option<Saved> {
+    if src.is_empty() || src[0] != SAVED_VERSION { return .None }
+    let at: u64 = 1
+    let ca: str = (try std.text.from_utf8_slice(saved_part(src, mut at, MAX_URL)?)).ok()?
+    let account: str = (try std.text.from_utf8_slice(saved_part(src, mut at, MAX_URL)?)).ok()?
+    let account_key: [u8; 32] = saved_key(src, mut at)?
+    if at == src.len() { return .Some(Saved { ca, account, account_key, certificate: .None }) }
+    let chain: Vec<u8> = saved_part(src, mut at, MAX_CHAIN)?.to_vec()
+    let key: [u8; 32] = saved_key(src, mut at)?
+    if at != src.len() { return .None }
+    .Some(Saved { ca, account, account_key, certificate: .Some(Certificate { chain, key, from: 0, until: 0 }) })
+}
+
+priv fn saved_part(src: [u8], mut at: u64, most: u64) -> Option<[u8]> from { src } {
+    let .Ok(.Some(f)) = try p2p.multi.peek_frame(src, at, most) else { return .None }
+    at = f.to
+    .Some(src[f.from..f.to])
+}
+
+priv fn saved_key(src: [u8], mut at: u64) -> Option<[u8; 32]> {
+    let raw: [u8] = saved_part(src, mut at, 32)?
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 { out[i] = raw[i] }
+    .Some(out)
+}

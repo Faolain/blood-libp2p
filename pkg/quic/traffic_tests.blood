@@ -1,0 +1,24 @@
+namespace p2p.quic
+
+test "packets, losses and round trips are counted, and stay when a connection goes" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { delay_ms: 20 }, 90)?
+        defer world_end(move w)
+        let (conn, _) = world_connect(mut w)?
+        let id = w.a.open(conn)?
+        w.weather.loss = 10
+        for _ in 0..40 {
+            let _ = w.a.write(conn, id, std.bytes.Bytes.zeroed(20_000)) ?? 0
+            world_run(mut w, 50)
+        }
+        w.weather.loss = 0
+        world_run(mut w, 2000)
+        let (a, b) = (w.a.traffic(), w.b.traffic())
+        assert a.packets_lost > 0 && a.bytes_lost > 0 && a.packets_lost < a.packets_sent
+        assert b.packets_received > 0 && b.packets_received < a.packets_sent && a.bytes_sent > b.bytes_received
+        assert a.rtts.len() == 1 && a.rtts[0] >= 39 * MS && a.rtts[0] < 200 * MS
+        w.a.close(conn, 0, w.now)?
+        let after = w.a.traffic()
+        assert after.rtts.is_empty() && after.packets_sent >= a.packets_sent && after.packets_lost == a.packets_lost
+    }
+}

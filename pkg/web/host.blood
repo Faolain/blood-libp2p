@@ -1,0 +1,161 @@
+namespace p2p.web
+
+priv shareable extern service Host {
+    fn setting(key: u32) -> u32 = "web_setting";
+    fn upgrade(id: u64, stage: u32, addr: [u8], peer: [u8]) -> i32 = "web_upgrade";
+    fn sign(id: u64, text: [u8], mut out: [u8]) -> i32 = "web_sign";
+    fn check(id: u64, key: [u8], text: [u8], signature: [u8]) -> i32 = "web_check";
+    fn unask(id: u64) = "web_unask";
+    fn proven(fd: i32, peer: [u8]) = "web_proven";
+    fn bring_rare_keys() -> i32 = "web_keys";
+    fn gate(id: u64, addr: [u8], peer: [u8]) -> i32 = "web_gate";
+    fn wait(status: i32) -> u32 = "web_wait";
+    fn id() -> u32 = "web_id";
+    fn input(mut data: [u8]) -> u32 = "web_input";
+    fn now() -> u64 = "web_now";
+    fn wall() -> i64 = "web_wall";
+    fn random(mut out: [u8]) -> i32 = "web_random";
+    fn open(addr: [u8]) -> i32 = "web_open";
+    fn ready(fd: i32) -> i32 = "web_ready";
+    fn send(fd: i32, data: [u8]) -> i32 = "web_send";
+    fn recv(fd: i32, mut out: [u8]) -> i32 = "web_recv";
+    fn close(fd: i32) = "web_close";
+    fn result(data: [u8]) = "web_result";
+}
+
+priv layer Time: std.sys.Clock needs { Host } {
+    fn now() -> u64 { Host.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Host.wall() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer Random: std.sys.Random needs { Host } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let data: Vec<u8> = [0 for _ in 0..n]
+        if Host.random(mut data.items.slice_mut(0, n)) != 1 { fail std.os.Errno { code: std.os.EIO } }
+        data
+    }
+}
+
+// Browsers cannot inspect the address selected by DNS. WSS authenticates
+// the name. Literal IPs still have to pass the public address policy.
+priv fn denied(addr: p2p.multi.Multiaddr) -> bool {
+    addr.transport() is .Ws || private_host(addr)
+}
+
+priv fn private_host(addr: p2p.multi.Multiaddr) -> bool {
+    if addr.host() is .Some(.Name { name, .. }) { return name == "localhost" }
+    if addr.ip() is .Some(ip) {
+        if !p2p.proto.addr.is_public_ip(ip) { return true }
+        // Additional special-purpose ranges in @libp2p/utils.
+        if ip is .V4(x) {
+            let b = x.octets()
+            return b[0] == 192 && ((b[1] == 31 && b[2] == 196) || (b[1] == 52 && b[2] == 193) || (b[1] == 175 && b[2] == 48))
+        }
+        if ip is .V6(x) {
+            let b = x.octets()
+            return (b[0] == 32 && b[1] == 2) || (b[0] == 0 && b[1] == 100 && b[2] == 255 && b[3] == 155) ||
+                (b[0] == 32 && b[1] == 1 && b[2] == 0 && b[3] & 240 == 32)
+        }
+    }
+    false
+}
+
+priv layer Sockets: p2p.swarm.SockCalls needs { Host } {
+    fn upgrade_gate(id: u64, stage: u32, addr: p2p.multi.Multiaddr, peer: Option<p2p.peer.PeerId>) -> i32 {
+        if Host.setting(5) == 0 { return 1 }
+        let name = if peer is .Some(p) { p.to_text() } else { "" }
+        Host.upgrade(id, stage, std.bytes.of_str(addr.to_text()), std.bytes.of_str(name))
+    }
+    fn sign(id: u64, text: [u8], mut out: [u8]) -> i32 { Host.sign(id, text, mut out) }
+    fn check(id: u64, key: [u8], text: [u8], signature: [u8]) -> i32 { Host.check(id, key, text, signature) }
+    fn unask(id: u64) { Host.unask(id) }
+    fn proven(fd: i32, peer: p2p.peer.PeerId) { Host.proven(fd, peer.view_bytes()) }
+    fn bring_rare_keys() -> i32 { Host.bring_rare_keys() }
+    fn dial_gate(id: u64, addr: p2p.multi.Multiaddr, peer: Option<p2p.peer.PeerId>) -> i32 {
+        if Host.setting(4) == 0 { return 1 }
+        let name = if peer is .Some(p) { p.to_text() } else { "" }
+        Host.gate(id, std.bytes.of_str(addr.to_text()), std.bytes.of_str(name))
+    }
+    fn websocket(addr: p2p.multi.Multiaddr, public: bool) -> Option<i32> {
+        if public && denied(addr) { return .Some(-1) }
+        .Some(Host.open(std.bytes.of_str(addr.to_text())))
+    }
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+}
+
+// Poll.Test owns the actual registrations. Readiness is level-triggered.
+priv layer Poll: std.sys.Poll needs { std.sys.Poll, Host } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let fd: i32 = 1
+        let top = Host.setting(8).to_i32()
+        while fd <= top {
+            if std.sys.test_poll_registered(p, fd) {
+                let bits = Host.ready(fd)
+                let ready = std.sys.ReadySet.empty()
+                if bits & 1 != 0 { ready = ready.with(.Readable) }
+                if bits & 2 != 0 { ready = ready.with(.Writable) }
+                if bits & 4 != 0 { ready = ready.with(.Hangup) }
+                std.sys.test_poll_ready(mut p, fd, ready)?
+            }
+            fd += 1
+        }
+        std.sys.Poll.wait(mut p, mut out, .Some(0))?
+    }
+    ..
+}
+
+priv fn count(n: i32) -> u64 fails { std.sys.IoError } {
+    if n == -1 { fail std.sys.io_of(std.os.EAGAIN, "") }
+    if n < 0 { fail std.sys.io_of(std.os.EIO, "") }
+    n.to_u64()
+}
+
+// Only the async WebSocket descriptor operations below are available. Even an
+// unused Net.Live fallback would import POSIX functions in Blood 0.0.22.
+priv fn unavailable() -> std.sys.IoError { std.sys.io_of(std.os.ENOSYS, "") }
+
+priv layer Net: std.sys.Net needs { Host, Sessions } {
+    fn socket(_family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if !(kind is .Datagram) { fail unavailable() }
+        // A virtual descriptor holds a Quic engine registration, never a UDP socket.
+        let fd = Sessions.descriptor()
+        if fd < 0 { fail unavailable() }
+        std.os.from_raw(fd)
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unavailable() }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unavailable() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unavailable() }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail unavailable() }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail unavailable() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) {}
+    fn local_port(fd: std.os.Fd) -> u16 { fd.borrow().raw_fd().to_u16() }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail unavailable() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail unavailable() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unavailable() }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail unavailable() }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail unavailable() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unavailable() }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        if Host.ready(fd.borrow().raw_fd()) & 4 != 0 { fail std.sys.io_of(std.os.EIO, "") }
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        count(Host.send(fd.borrow().raw_fd(), tx.view_of()[from..tx.len()]))?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let buf: [u8; 16384] = [0; 16384]
+        let n = count(Host.recv(fd.borrow().raw_fd(), mut buf[0..std.num.min(max_bytes, 16384)]))?
+        into.push_bytes(buf[0..n])
+        n
+    }
+    fn close(move fd: std.os.Fd) { Host.close(std.os.into_raw(move fd)) }
+}
+
+priv layer Browser = { Host, Time, Random, Sockets, Net, std.sys.Poll.Test, Poll, p2p.swarm.NoQuic, Sessions, Transport }

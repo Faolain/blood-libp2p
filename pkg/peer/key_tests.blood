@@ -1,0 +1,250 @@
+namespace p2p.peer
+
+/// go-libp2p core/crypto/fixture_test.go, `message`.
+priv const GO_MESSAGE: str = "Libp2p is the _best_!"
+
+/// Imports a private key, and checks both halves against their exact encodings.
+priv fn check_pair(private: str, public: str) -> Keypair fails { KeyError } {
+    let pair = Keypair.from_proto(hex(private))?
+    assert to_hex(pair.to_proto()) == private
+    assert to_hex(pair.public_key().to_proto()) == public
+    let key = PublicKey.from_proto(hex(public))?
+    assert key == pair.public_key()
+    assert key.peer_id() == pair.peer_id()
+    pair
+}
+
+/// A signature by `pair` verifies, and stops verifying when a bit of anything changes.
+priv fn check_signs(pair: Keypair) fails { KeyError } {
+    let key = pair.public_key()
+    let message: Vec<u8> = b"some message"
+    let sig = pair.sign(message)?
+    assert key.verify(message, sig)
+    assert sig == pair.sign(message)?
+    assert !key.verify(b"some messagf", sig)
+    assert !key.verify([], sig)
+    assert !key.verify(message, [])
+    assert !key.verify(message, sig[0..sig.len() - 1])
+    let long = sig.clone()
+    long.push(0)
+    assert !key.verify(message, long)
+    let i: u64 = 0
+    while i < sig.len() {
+        let bad = sig.clone()
+        bad[i] = bad[i] ^ 1
+        assert !key.verify(message, bad)
+        i += sig.len() / 6
+    }
+}
+
+test "spec vectors: every private key gives its public key, and both re-encode exactly" {
+    let _ = check_pair(SPEC_ED_PRIV, SPEC_ED_PUB)?
+    let _ = check_pair(SPEC_SECP_PRIV, SPEC_SECP_PUB)?
+    let _ = check_pair(SPEC_ECDSA_PRIV, SPEC_ECDSA_PUB)?
+}
+
+test "spec vectors: the 4096-bit RSA key signs, and holds the public key given" {
+    // Without the primality check of a full import, which the next test runs.
+    let der = hex(SPEC_RSA_PRIV)[5..].to_vec()
+    let at = rsa_private_read(der) catch { tls.BadDer { .. } => { fail KeyError.BadKey } }
+    let data = rsa_public_write(der_span(der, at.n), der_span(der, at.e))
+    let key = PublicKey.from_data(.Rsa, data)?
+    assert to_hex(key.to_proto()) == SPEC_RSA_PUB
+    let .Some(sig) = rsa_sign(der, std.crypto.sha256(b"x")) else { fail KeyError.SignFailed }
+    assert sig.len() == 512 && key.verify(b"x", sig)
+}
+
+test "spec vectors: the 4096-bit RSA key imports" {
+    assert check_pair(SPEC_RSA_PRIV, SPEC_RSA_PUB)?.key_type() is .Rsa
+}
+
+test "go-libp2p RSA fixture: same encodings and the same signature" {
+    let pair = check_pair(GO_RSA_PRIV, GO_RSA_PUB)?
+    assert pair.public_key().verify(GO_MESSAGE, hex(GO_RSA_SIG))
+    assert to_hex(pair.sign(GO_MESSAGE)?) == GO_RSA_SIG
+    check_signs(pair)?
+}
+
+test "go-libp2p secp256k1 fixture: same encodings and the same signature" {
+    let pair = check_pair(GO_SECP_PRIV, GO_SECP_PUB)?
+    assert pair.public_key().verify(GO_MESSAGE, hex(GO_SECP_SIG))
+    assert to_hex(pair.sign(GO_MESSAGE)?) == GO_SECP_SIG
+    check_signs(pair)?
+}
+
+test "go-libp2p ECDSA fixture: same encodings, and its randomised signature verifies" {
+    let pair = check_pair(GO_ECDSA_PRIV, GO_ECDSA_PUB)?
+    assert pair.public_key().verify(GO_MESSAGE, hex(GO_ECDSA_SIG))
+    check_signs(pair)?
+}
+
+test "js-libp2p Ed25519 fixtures from go, one in the old 96-byte form" {
+    let pair = check_pair(JS_ED_PRIV, JS_ED_PUB)?
+    assert pair.public_key().verify(hex(JS_ED_MSG), hex(JS_ED_SIG))
+    assert to_hex(pair.sign(hex(JS_ED_MSG))?) == JS_ED_SIG
+    check_signs(pair)?
+
+    let old = Keypair.from_proto(hex(JS_ED_OLD_PRIV))?
+    assert to_hex(old.public_key().to_proto()) == JS_ED_OLD_PUB
+    assert to_hex(old.sign(hex(JS_ED_OLD_MSG))?) == JS_ED_OLD_SIG
+    // It is written back in the preferred 64-byte form.
+    assert old.to_data().len() == 64
+    let bad = hex(JS_ED_OLD_PRIV)
+    let last = bad.len() - 1
+    bad[last] = bad[last] ^ 1
+    assert (try Keypair.from_proto(bad)) is .Err(KeyError.Mismatch)
+}
+
+test "js-libp2p secp256k1 fixtures from go" {
+    let pair = check_pair(JS_SECP_PRIV, JS_SECP_PUB)?
+    let message = "hello! and welcome to some awesome crypto primitives"
+    assert pair.public_key().verify(message, hex(JS_SECP_SIG))
+    assert to_hex(pair.sign(message)?) == JS_SECP_SIG
+    let _ = check_pair(JS_SECP2_PRIV, JS_SECP2_PUB)?
+}
+
+test "js-libp2p RSA fixture from go verifies, and a 512-bit key is refused" {
+    let key = PublicKey.from_proto(hex(JS_RSA_PUB))?
+    assert key.verify(hex(JS_RSA_MSG), hex(JS_RSA_SIG))
+    assert !key.verify(hex(JS_RSA_MSG)[1..], hex(JS_RSA_SIG))
+    assert (try PublicKey.from_proto(hex(JS_RSA_512_PUB))) is .Err(KeyError.BadKey)
+}
+
+test "key messages are refused unless deterministic" {
+    let good = hex(SPEC_ED_PUB)
+    for n in 0..good.len() { assert (try PublicKey.from_proto(good[0..n])) is .Err(_) }
+    // A field order, a padded varint, an unknown field and an unknown type.
+    let body = SPEC_ED_PUB[8..]
+    assert (try PublicKey.from_proto(hex("1220${body}0801"))) is .Err(KeyError.Malformed)
+    assert (try PublicKey.from_proto(hex("0881001220$body"))) is .Err(KeyError.Malformed)
+    assert (try PublicKey.from_proto(hex("080112a000$body"))) is .Err(KeyError.Malformed)
+    assert (try PublicKey.from_proto(hex("08011220${body}1801"))) is .Err(KeyError.Malformed)
+    assert (try PublicKey.from_proto(hex("08041220$body"))) is .Err(KeyError.UnknownType)
+    // A length far past the end.
+    assert (try PublicKey.from_proto(hex("080112ffffffffffffffff7f"))) is .Err(KeyError.Malformed)
+    // The wrong type for the data.
+    assert (try PublicKey.from_proto(hex("08021220$body"))) is .Err(KeyError.BadKey)
+}
+
+test "no truncation of any key traps or is accepted" {
+    for text in [SPEC_ECDSA_PUB, SPEC_SECP_PUB, GO_RSA_PUB] {
+        let raw = hex(text)
+        for n in 0..raw.len() { assert (try PublicKey.from_proto(raw[0..n])) is .Err(_) }
+    }
+    for text in [SPEC_ECDSA_PRIV, SPEC_SECP_PRIV, SPEC_ED_PRIV, GO_RSA_PRIV] {
+        let raw = hex(text)
+        for n in 0..raw.len() { assert (try Keypair.from_proto(raw[0..n])) is .Err(_) }
+    }
+}
+
+test "truncated and altered key data is refused by type, not only by length" {
+    // Shorten the data itself, keeping the message around it well formed.
+    let spki = PublicKey.from_proto(hex(GO_RSA_PUB))?.data().to_vec()
+    for n in 0..spki.len() { assert (try PublicKey.from_data(.Rsa, spki[0..n])) is .Err(KeyError.BadKey) }
+    let sec1 = Keypair.from_proto(hex(SPEC_ECDSA_PRIV))?.to_data()
+    for n in 0..sec1.len() { assert (try Keypair.from_data(.Ecdsa, sec1[0..n])) is .Err(KeyError.BadKey) }
+    // The first 32 bytes are the headers and the algorithm; the 33rd is the sign octet of n.
+    for i in 0u64..32 {
+        let bad = spki.clone()
+        bad[i] = bad[i] ^ 0x04
+        assert (try PublicKey.from_data(.Rsa, bad)) is .Err(KeyError.BadKey)
+    }
+}
+
+test "an even modulus, a small exponent and an oversized modulus are refused" {
+    let n: Vec<u8> = Vec.with_capacity(1025)
+    for _ in 0u64..256 { n.push(0xff) }
+    let e: [u8; 3] = [1, 0, 1]
+    assert rsa_public_ok(rsa_public_write(n, e))
+    assert !rsa_public_ok(rsa_public_write(n, [3]))
+    assert !rsa_public_ok(rsa_public_write(n[1..], e))
+    let even = n.clone()
+    even[255] = 0xfe
+    assert !rsa_public_ok(rsa_public_write(even, e))
+    for _ in 256u64..1024 { n.push(0xff) }
+    assert rsa_public_ok(rsa_public_write(n, e))
+    n.push(0xff)
+    assert !rsa_public_ok(rsa_public_write(n, e))
+}
+
+test "an RSA private key with one wrong value is refused" {
+    let raw = Keypair.from_proto(hex(GO_RSA_PRIV))?.to_data()
+    let at = rsa_private_read(raw) catch { tls.BadDer { .. } => { fail KeyError.BadKey } }
+    for span in [at.n, at.d, at.p, at.q, at.dp, at.dq, at.qi] {
+        let bad = raw.clone()
+        let mid = (span.off + span.len / 2).to_u64()
+        bad[mid] = bad[mid] ^ 0x10
+        assert (try Keypair.rsa(bad)) is .Err(KeyError.BadKey)
+    }
+}
+
+test "an ECPrivateKey may leave its public key out, but not lie about it" {
+    let pair = Keypair.from_proto(hex(SPEC_ECDSA_PRIV))?
+    let full = pair.to_data()
+    // SEQUENCE { version, key, parameters } without the last 70 bytes.
+    let short = full[0..full.len() - 70].to_vec()
+    short[1] = (short.len() - 2).to_u8()
+    assert Keypair.from_data(.Ecdsa, short)?.public_key() == pair.public_key()
+    let bad = full.clone()
+    let last = bad.len() - 1
+    bad[last] = bad[last] ^ 1
+    assert (try Keypair.from_data(.Ecdsa, bad)) is .Err(KeyError.Mismatch)
+}
+
+test "elliptic-curve scalars outside 1..n are refused" {
+    let zero: [u8; 32] = [0; 32]
+    let ones: [u8; 32] = [0xff; 32]
+    assert (try Keypair.secp256k1(zero)) is .Err(KeyError.BadKey) && (try Keypair.secp256k1(ones)) is .Err(KeyError.BadKey)
+    assert (try Keypair.ecdsa(zero)) is .Err(KeyError.BadKey) && (try Keypair.ecdsa(ones)) is .Err(KeyError.BadKey)
+    let n: [u8; 32] = [0; 32]
+    limbs_store(SECP_N, mut n)
+    assert (try Keypair.secp256k1(n)) is .Err(KeyError.BadKey)
+    n[31] -= 1
+    let top = Keypair.secp256k1(n)?
+    // (n - 1) G = -G: the generator's x with an odd y.
+    assert to_hex(top.public_key().data()) == "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    check_signs(top)?
+}
+
+test "private keys never reach Show, and zeroize clears them" {
+    let pair = Keypair.from_proto(hex(SPEC_SECP_PRIV))?
+    let shown = "$pair"
+    assert shown == "Keypair(${pair.peer_id()})"
+    assert !shown.contains("53dadf") && !shown.contains("83, 218")
+    for text in [SPEC_ED_PRIV, SPEC_SECP_PRIV, SPEC_ECDSA_PRIV, GO_RSA_PRIV] {
+        let gone = Keypair.from_proto(hex(text))?
+        let id = gone.peer_id()
+        gone.zeroize()
+        assert gone.to_data().is_empty() && gone.peer_id() == id
+        assert (try gone.sign(b"m")) is .Err(KeyError.SignFailed)
+    }
+}
+
+test "a public key of X25519 is the same with the table and without" {
+    let base: [u8; 32] = [0; 32]
+    base[0] = 9
+    for n in 0u8..8 {
+        let secret: [u8; 32] = [n * 31 + 1; 32]
+        assert x25519_public(secret) == std.crypto.x25519(secret, base)
+    }
+}
+
+test "a key whose numbers the caller vouches for reads the same, whole, and signs" {
+    for pair in [Keypair.generate_rsa(2048, [7; 32])?, Keypair.ecdsa([5; 32])?, Keypair.secp256k1([5; 32])?, Keypair.ed25519([5; 32])] {
+        let (data, proto): (Vec<u8>, Vec<u8>) = (pair.to_data(), pair.to_proto())
+        for k in [Keypair.vouched_data(pair.key_type(), data)?, Keypair.vouched_proto(proto)?] {
+            assert k.public_key() == pair.public_key() && k.to_data() == data
+            assert pair.public_key().verify(b"text", k.sign(b"text")?)
+        }
+        for n in 0..data.len() { assert (try Keypair.vouched_data(pair.key_type(), data.view_of()[0..n])).is_err() }
+    }
+}
+
+test "without its public half an ECDSA key can't be vouched for" {
+    let short: Vec<u8> = [0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20]
+    for _ in 0..32 { short.push(1) }
+    for b in P256_PARAMS { short.push(b) }
+    short[1] = (short.len() - 2).to_u8()
+    assert Keypair.from_data(.Ecdsa, short)?.key_type() is .Ecdsa
+    assert (try Keypair.vouched_data(.Ecdsa, short)) is .Err(KeyError.BadKey)
+}

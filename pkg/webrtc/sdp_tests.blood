@@ -1,0 +1,106 @@
+/// Descriptions and candidates as real implementations write them, and what isn't taken.
+namespace p2p.webrtc
+
+/// From Chromium 161, Firefox 162 and node-datachannel 0.33 (js-libp2p in Node), recorded from
+/// `createOffer` and `createAnswer` with one data channel. WebKit's are like Chromium's.
+priv const CHROMIUM: str = "v=0\r\no=- 1609641884748730682 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:v6Uc\r\na=ice-pwd:ittaAnlCp8wXVe85MUJXBAVq\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:DB:00:F4:A6:FD:F3:F4:46:63:9A:07:4E:2E:9C:4D:D7:79:DE:F6:89:8E:D6:77:1A:82:F9:B7:F3:14:8F:FF\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+priv const FIREFOX: str = "v=0\r\no=mozilla...THIS_IS_SDPARTA-99.0 6916628660243679807 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 B9:48:A6:E4:8E:DE:DB:40:46:D2:D2:DF:37:32:F3:A3:24:0B:19:37:D5:D6:BB:9F:71:13:A2:37:B2:84:17:2B\r\na=group:BUNDLE 0\r\na=ice-options:trickle\r\na=msid-semantic:WMS *\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=sendrecv\r\na=ice-pwd:afe1a3bda35ff044cf160ea90afd960b\r\na=ice-ufrag:95839206\r\na=mid:0\r\na=setup:actpass\r\na=sctp-port:5000\r\na=max-message-size:1073741823\r\n"
+priv const DATACHANNEL: str = "v=0\r\no=rtc 2583046180 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=msid-semantic:WMS *\r\na=ice-options:ice2 trickle\r\na=fingerprint:sha-256 CE:2D:3D:31:13:70:7D:1F:37:1A:1A:CD:E9:22:F6:43:DB:C4:93:12:F1:36:1E:DD:3C:9F:86:B0:81:D4:9A:18\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sendrecv\r\na=sctp-port:5000\r\na=max-message-size:262144\r\na=setup:active\r\na=ice-ufrag:rkrD\r\na=ice-pwd:gB7LnNiZIxAvhOEX5Zriil\r\n"
+
+/// The hash of a certificate that nobody has.
+priv fn someone() -> str {
+    let out = "AA"
+    for _ in 0u64..31 { out.push(":AA") }
+    out
+}
+
+priv fn described(text: str) -> Description { sdp_read(text) ?? Description { ufrag: "", pwd: "", setup: .Either } }
+
+test "descriptions of browsers and of js-libp2p in Node are read" {
+    let c = described(CHROMIUM)
+    assert c.ufrag == "v6Uc" && c.pwd == "ittaAnlCp8wXVe85MUJXBAVq" && c.setup == .Either && c.mid == "0" && c.bundled && !c.lite
+    assert c.certs.len() == 1 && c.certs[0][0] == 0x3b && c.certs[0][31] == 0xff
+    let f = described(FIREFOX)
+    assert f.ufrag == "95839206" && f.setup == .Either && f.certs.len() == 1 && f.certs[0][31] == 0x2b
+    let d = described(DATACHANNEL)
+    assert d.setup == .Client && d.certs.len() == 1 && d.pwd.len() == 22
+}
+
+test "what we write is read back" {
+    let hash = std.crypto.sha256(b"certificate")
+    for setup in [Setup.Either, Setup.Client, Setup.Server] {
+        for bundled in [true, false] {
+            let d = Description { ufrag: "abcd", pwd: "0123456789012345678901", certs: [hash], setup, mid: "data", bundled }
+            assert sdp_read(sdp_write(d, 7, 3)) == .Some(d.clone())
+            d.credit = .Some(262_144)
+            let text = sdp_write(d, 7, 3)
+            let (own, other) = if setup == Setup.Either { ("offer", "answer") } else { ("answer", "offer") }
+            assert text.ends_with("\r\na=blood-libp2p-credit-$own:262144\r\n") && sdp_read(text) == .Some(d)
+            // js-libp2p in Node copies the caller's line into its answer.
+            assert described(text.replace("credit-$own", "credit-$other")).credit is .None
+        }
+    }
+}
+
+test "a section's own certificate replaces that of the session, and other kinds don't count" {
+    let own = CHROMIUM.replace("v=0\r\n", "v=0\r\na=fingerprint:sha-256 ${someone()}\r\n")
+    assert described(own).certs == described(CHROMIUM).certs
+    assert sdp_read(CHROMIUM.replace("sha-256", "sha-1")) is .None
+    assert described(CHROMIUM.replace("a=setup", "a=fingerprint:sha-512 AB:CD\r\na=setup")).certs.len() == 1
+}
+
+test "descriptions of anything but one section with data channels are refused" {
+    let section = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel"
+    for change in [
+        ("v=0", "x=0"), ("a=setup:actpass", "a=setup:holdconn"), ("a=setup:actpass\r\n", ""), ("a=mid:0\r\n", ""), ("a=mid:0", "a=mid:0 1"), ("5000", "5001"),
+        (section.clone(), "m=audio 9 UDP/TLS/RTP/SAVPF 111"), (section.clone(), "m=application 0 UDP/DTLS/SCTP webrtc-datachannel"), (section.clone(), "$section\r\n$section"),
+        (section.clone(), ""), ("3B:DB", "3B:GB"), ("3B:DB", "3BADB"), (":FF\r\n", "\r\n"),
+    ] { assert CHROMIUM.contains(change.0) && sdp_read(CHROMIUM.replace(change.0, change.1)) is .None }
+    let long = CHROMIUM.clone()
+    while long.len() <= SIGNAL_MAX { long.push("a=x:y\r\n") }
+    assert sdp_read(long) is .None && sdp_read("") is .None
+}
+
+test "candidates come as browsers and Node write them" {
+    let node = b"{\"candidate\":\"a=candidate:1 1 UDP 2114977791 192.168.122.41 57265 typ host\",\"sdpMLineIndex\":null,\"sdpMid\":\"0\",\"usernameFragment\":null}"
+    let .Some(c) = candidate_read(node) else { fail Error.NoStream }
+    assert c.addr.text() == "192.168.122.41:57265" && c.ufrag.is_empty() && c.priority == 2114977791
+    let named = b"{\"candidate\":\"candidate:0 1 UDP 2122187007 1.2.3.4 60184 typ host\",\"sdpMLineIndex\":0,\"sdpMid\":\"0\",\"usernameFragment\":\"95839206\"}"
+    let .Some(f) = candidate_read(named) else { fail Error.NoStream }
+    assert f.ufrag == "95839206"
+    let again = candidate_json(f, "0")
+    assert candidate_read(std.bytes.of_str(again)) == .Some(f)
+    // Hidden, over TCP, the end, and nonsense
+    for line in ["{\"candidate\":\"candidate:0 1 UDP 2122187007 1c3370c2-d925-4033-aed8-bdbc797c34ad.local 60184 typ host\"}",
+        "{\"candidate\":\"candidate:2 1 TCP 2105458943 1.2.3.4 9 typ host tcptype active\"}", "{\"candidate\":\"\"}", "{}", "null", "\"\"", "", "{", "[1]", "{\"candidate\":5}"] {
+        assert candidate_read(std.bytes.of_str(line)) is .None
+    }
+}
+
+test "damaged descriptions, candidates and messages never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let texts = [CHROMIUM, FIREFOX, DATACHANNEL, "{\"candidate\":\"candidate:0 1 UDP 2122187007 1.2.3.4 60184 typ host\",\"usernameFragment\":\"95839206\"}"]
+    for _ in 0u64..300 {
+        let raw: Vec<u8> = std.bytes.of_str(texts[rng.below(4)])
+        for _ in 0u64..1 + rng.below(4) { raw[rng.below(raw.len())] = rng.below(256).to_u8() }
+        let cut = raw[..rng.below(raw.len() + 1)]
+        let _ = sdp_read(std.text.from_utf8_lossy(raw))
+        let _ = sdp_read(std.text.from_utf8_lossy(cut))
+        let _ = candidate_read(raw)
+        let _ = candidate_read(cut)
+    }
+}
+
+test "addresses for calls are taken apart and put together" {
+    let relay = "/ip4/1.2.3.4/tcp/4001/p2p/${key_of(1).peer_id().to_text()}/p2p-circuit"
+    let peer = key_of(2).peer_id()
+    let whole = "$relay/webrtc/p2p/${peer.to_text()}"
+    let .Some(t) = call_target(p2p.multi.Multiaddr.parse(whole)?) else { fail Error.NoAddress }
+    assert t.peer == peer && t.relayed.to_text() == "$relay/p2p/${peer.to_text()}"
+    let .Some(back) = call_address(t.relayed) else { fail Error.NoAddress }
+    assert back.to_text() == whole
+    let .Some(bare) = call_address(p2p.multi.Multiaddr.parse(relay)?) else { fail Error.NoAddress }
+    assert bare.to_text() == "$relay/webrtc"
+    for bad in ["$relay/webrtc", "$relay/p2p/${peer.to_text()}", "/ip4/1.2.3.4/udp/1/webrtc-direct"] { assert call_target(p2p.multi.Multiaddr.parse(bad)?) is .None }
+    assert call_address(p2p.multi.Multiaddr.parse("/ip4/1.2.3.4/tcp/1")?) is .None && call_address(back) is .None
+}

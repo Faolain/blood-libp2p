@@ -1,0 +1,245 @@
+/// Circuit relay v2 on the wire: the hop and stop messages, and reservation vouchers.
+/// Spec: `relay/circuit-v2.md`, `RFC/0002-signed-envelopes.md`.
+namespace p2p.proto.relay
+
+/// Spoken to a relay: reserve a slot, or connect to a peer that has one.
+pub const HOP_PROTOCOL: str = "/libp2p/circuit/relay/0.2.0/hop"
+/// Spoken by a relay to a peer with a slot: someone connects to you.
+pub const STOP_PROTOCOL: str = "/libp2p/circuit/relay/0.2.0/stop"
+
+/// The largest hop or stop message, as in go-libp2p and rust-libp2p.
+pub const MAX_MESSAGE: u64 = 4_096
+/// Addresses kept from one message.
+priv const MAX_ADDRS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ok
+    ReservationRefused
+    ResourceLimitExceeded
+    PermissionDenied
+    ConnectionFailed
+    NoReservation
+    MalformedMessage
+    UnexpectedMessage
+    /// Missing, or not in the specification
+    Other(i32)
+}
+
+pub fn Status.code(s: Status) -> i32 {
+    match s {
+        .Ok => 100
+        .ReservationRefused => 200
+        .ResourceLimitExceeded => 201
+        .PermissionDenied => 202
+        .ConnectionFailed => 203
+        .NoReservation => 204
+        .MalformedMessage => 400
+        .UnexpectedMessage => 401
+        .Other(n) => n
+    }
+}
+
+pub fn Status.from_code(n: i32) -> Status {
+    match n {
+        100 => .Ok
+        200 => .ReservationRefused
+        201 => .ResourceLimitExceeded
+        202 => .PermissionDenied
+        203 => .ConnectionFailed
+        204 => .NoReservation
+        400 => .MalformedMessage
+        401 => .UnexpectedMessage
+        _ => .Other(n)
+    }
+}
+
+/// What a relay allows one relayed connection. Zero means no limit.
+@derive(Copy, Eq, Show)
+pub struct Limit {
+    pub duration_s: u32 = 0
+    /// Bytes in each direction.
+    pub data: u64 = 0
+}
+
+@derive(Eq)
+pub struct ReservationInfo {
+    pub expire_s: u64 = 0
+    pub addrs: Vec<Vec<u8>> = []
+    pub voucher: Option<Vec<u8>> = .None
+}
+
+pub const HOP_RESERVE: i32 = 0
+pub const HOP_CONNECT: i32 = 1
+pub const HOP_STATUS: i32 = 2
+pub const STOP_CONNECT: i32 = 0
+pub const STOP_STATUS: i32 = 1
+
+/// `HopMessage` and `StopMessage`. They differ in field numbers and in what `kind` means.
+@derive(Eq)
+pub struct Message {
+    /// Missing reads as 0, the protobuf default.
+    pub kind: i32 = 0
+    /// The ID in the `Peer` message.
+    pub peer: Option<Vec<u8>> = .None
+    pub reservation: Option<ReservationInfo> = .None
+    pub limit: Option<Limit> = .None
+    pub status: Option<i32> = .None
+}
+
+pub fn Message.encode_hop(m: Message) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_enum_i32(1, m.kind)
+    if m.peer is .Some(id) { w.message(2, peer_body(id)) }
+    if m.reservation is .Some(r) {
+        let body = proto.Writer.new()
+        body.present_uint64(1, r.expire_s)
+        for a in r.addrs { body.present_bytes(2, a) }
+        if r.voucher is .Some(v) { body.present_bytes(3, v) }
+        w.message(3, body.view_of())
+    }
+    if m.limit is .Some(l) { w.message(4, limit_body(l)) }
+    if m.status is .Some(s) { w.present_enum_i32(5, s) }
+    w.finish()
+}
+
+pub fn Message.encode_stop(m: Message) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_enum_i32(1, m.kind)
+    if m.peer is .Some(id) { w.message(2, peer_body(id)) }
+    if m.limit is .Some(l) { w.message(3, limit_body(l)) }
+    if m.status is .Some(s) { w.present_enum_i32(4, s) }
+    w.finish()
+}
+
+priv fn peer_body(id: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_bytes(1, id)
+    w.finish()
+}
+
+priv fn limit_body(l: Limit) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_uint32(1, l.duration_s)
+    w.present_uint64(2, l.data)
+    w.finish()
+}
+
+pub fn Message.decode_hop(data: [u8]) -> Message fails { p2p.proto.Error } {
+    decode_message(data, true) catch { proto.Error { .. } => fail .BadMessage }
+}
+
+pub fn Message.decode_stop(data: [u8]) -> Message fails { p2p.proto.Error } {
+    decode_message(data, false) catch { proto.Error { .. } => fail .BadMessage }
+}
+
+priv fn decode_message(data: [u8], hop: bool) -> Message fails { proto.Error } {
+    let m: Message = Message {}
+    let r = proto.Reader.new(data, p2p.proto.wire_options(MAX_MESSAGE))?
+    while r.next(data)? is .Some(f) {
+        // The stop message has no reservation, so its later fields come one number earlier.
+        let field: u32 = if !hop && f.number() >= 3 { f.number().saturating_add(1) } else { f.number() }
+        match field {
+            1 => m.kind = r.enum_i32(data, f)?
+            2 => {
+                let sub = r.child(data, f)?
+                let id: Vec<u8> = []
+                while sub.next(data)? is .Some(g) {
+                    if g.number() == 1 { id = sub.bytes(data, g)? }
+                }
+                m.peer = .Some(id)
+            }
+            3 => {
+                let sub = r.child(data, f)?
+                let got: ReservationInfo = ReservationInfo {}
+                while sub.next(data)? is .Some(g) {
+                    match g.number() {
+                        1 => got.expire_s = sub.uint64(data, g)?
+                        2 => {
+                            let a: Vec<u8> = sub.bytes(data, g)?
+                            if got.addrs.len() < MAX_ADDRS { got.addrs.push(a) }
+                        }
+                        3 => got.voucher = .Some(sub.bytes(data, g)?)
+                        _ => {}
+                    }
+                }
+                m.reservation = .Some(got)
+            }
+            4 => {
+                let sub = r.child(data, f)?
+                let got: Limit = Limit {}
+                while sub.next(data)? is .Some(g) {
+                    match g.number() {
+                        1 => got.duration_s = sub.uint32(data, g)?
+                        2 => got.data = sub.uint64(data, g)?
+                        _ => {}
+                    }
+                }
+                m.limit = .Some(got)
+            }
+            5 => m.status = .Some(r.enum_i32(data, f)?)
+            _ => {}
+        }
+    }
+    m
+}
+
+/// The peer ID in a CONNECT message.
+priv fn peer_of(m: Message) -> p2p.peer.PeerId fails { p2p.proto.Error } {
+    let .Some(id) = m.peer else { fail .BadMessage }
+    p2p.peer.PeerId.from_bytes(id) catch { _ => fail .BadMessage }
+}
+
+/// The signed envelope's domain, and its payload type: the code 0x0302 as two plain bytes, which is
+/// what go-libp2p and js-libp2p send, rather than as a uvarint.
+pub const VOUCHER_DOMAIN: str = "libp2p-relay-rsvp"
+pub const VOUCHER_TYPE: [u8; 2] = [0x03, 0x02]
+
+/// A relay's signed word that it serves `peer` until `expire_s`.
+@derive(Eq)
+pub struct Voucher {
+    pub relay: p2p.peer.PeerId
+    pub peer: p2p.peer.PeerId
+    pub expire_s: u64
+}
+
+/// The canonical payload: fields in order, none left out.
+pub fn Voucher.payload(v: Voucher) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_bytes(1, v.relay.view_bytes())
+    w.present_bytes(2, v.peer.view_bytes())
+    w.present_uint64(3, v.expire_s)
+    w.finish()
+}
+
+/// Signs with the relay's key.
+pub fn Voucher.seal(v: Voucher, key: p2p.peer.Keypair) -> Vec<u8> fails { p2p.peer.EnvelopeError } {
+    p2p.peer.SignedEnvelope.seal(key, VOUCHER_DOMAIN, VOUCHER_TYPE, v.payload())?.to_bytes()
+}
+
+/// Reads a sealed voucher. Fails unless the relay it names is the one that signed it.
+pub fn Voucher.open(sealed: [u8]) -> Voucher fails { p2p.proto.Error } {
+    let env = p2p.peer.SignedEnvelope.open(sealed, VOUCHER_DOMAIN, VOUCHER_TYPE) catch { _ => fail .BadMessage }
+    let v: Voucher = read_voucher(env.payload) catch {
+        proto.Error { .. } => fail .BadMessage
+        _ => fail .BadMessage
+    }
+    if env.key.peer_id() != v.relay { fail .BadMessage }
+    v
+}
+
+priv fn read_voucher(data: [u8]) -> Voucher fails { proto.Error, p2p.peer.KeyError } {
+    let relay: Vec<u8> = []
+    let peer: Vec<u8> = []
+    let expire_s: u64 = 0
+    let r = proto.Reader.new(data, p2p.proto.wire_options(MAX_MESSAGE))?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => relay = r.bytes(data, f)?
+            2 => peer = r.bytes(data, f)?
+            3 => expire_s = r.uint64(data, f)?
+            _ => {}
+        }
+    }
+    Voucher { relay: p2p.peer.PeerId.from_bytes(relay)?, peer: p2p.peer.PeerId.from_bytes(peer)?, expire_s }
+}

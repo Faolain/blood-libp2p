@@ -1,0 +1,91 @@
+/// The message framing of libp2p streams on data channels (specs/webrtc/README.md, "Multiplexing"): a
+/// protobuf with an optional flag and optional bytes, behind its length.
+namespace p2p.webrtc
+
+priv const FLAG_FIN: u64 = 0
+priv const FLAG_STOP_SENDING: u64 = 1
+priv const FLAG_RESET: u64 = 2
+priv const FLAG_FIN_ACK: u64 = 3
+
+/// The most bytes a frame we send carries, so that it and its length are 4 KiB: 2 for the length, 1 for
+/// the field and 2 for the length of the bytes. The spec allows 16 KiB. But go-libp2p 0.55 reads into a
+/// buffer of 4 KiB and gives the stream up over a longer SCTP message. It and js get by because they send
+/// a frame's length as a message of its own.
+priv const PAYLOAD_MAX: u64 = 4096 - 5
+/// The longest frame taken, without its length. The spec's limit counts that in; be lenient.
+priv const FRAME_MAX: u64 = 16_384
+
+/// A frame's flag, and where its bytes lie.
+@derive(Copy, Eq)
+priv struct Frame {
+    flag: Option<u64>
+    from: u64
+    to: u64
+    /// See [[credit_frame]].
+    credit: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum FrameFault { Malformed }
+
+priv fn data_frame(data: [u8]) -> Vec<u8> requires data.len() <= PAYLOAD_MAX {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 6)
+    p2p.multi.put_uvarint(mut out, 1 + p2p.multi.uvarint_len(data.len()) + data.len())
+    out.push_byte(0x12)
+    p2p.multi.put_frame(mut out, data)
+    out.into_vec()
+}
+
+/// Our own field, in place of the flow control that libp2p's streams on data channels lack: how many bytes of
+/// contents the peer may have sent on this stream in all. It goes only to peers that have asked for it, and gives
+/// them more as the application reads. Its number is that of the Noise extension with which they ask.
+priv const CREDIT: u64 = 45325
+
+priv fn credit_frame(total: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    p2p.multi.put_uvarint(mut body, CREDIT << 3)
+    p2p.multi.put_uvarint(mut body, total)
+    let out = std.bytes.Bytes.new()
+    p2p.multi.put_frame(mut out, body)
+    out.into_vec()
+}
+
+priv fn flag_frame(flag: u64) -> Vec<u8> requires flag < 128 { [2, 0x08, flag.to_u8()] }
+
+/// Reads a frame's body. Unknown fields are skipped, and the last of a repeated one counts, as protobuf
+/// has it.
+priv fn frame_read(b: [u8]) -> Frame fails { FrameFault } {
+    let f = Frame { flag: .None, from: 0, to: 0 }
+    let at: u64 = 0
+    while at < b.len() {
+        let key = number(b, at)?
+        at = key.next
+        let field = key.value >> 3
+        match key.value & 7 {
+            0 => {
+                let v = number(b, at)?
+                at = v.next
+                if field == 1 { f.flag = .Some(v.value) }
+                if field == CREDIT { f.credit = .Some(v.value) }
+            }
+            1 => { at += 8 }
+            2 => {
+                let len = number(b, at)?
+                if len.value > b.len() - len.next { fail .Malformed }
+                at = len.next + len.value
+                if field == 2 {
+                    f.from = len.next
+                    f.to = at
+                }
+            }
+            5 => { at += 4 }
+            _ => { fail .Malformed }
+        }
+        if at > b.len() || field == 0 { fail .Malformed }
+    }
+    f
+}
+
+priv fn number(b: [u8], at: u64) -> p2p.multi.Uvarint fails { FrameFault } {
+    p2p.multi.read_uvarint(b, at) catch { _ => fail FrameFault.Malformed }
+}

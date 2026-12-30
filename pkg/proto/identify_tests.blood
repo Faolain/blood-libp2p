@@ -1,0 +1,242 @@
+namespace p2p.proto.identify
+
+priv fn at(text: str) -> p2p.multi.Multiaddr { (try p2p.multi.Multiaddr.parse(text)).ok() ?? p2p.multi.Multiaddr.empty() }
+
+priv fn key(n: u8) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([n; 32]) }
+
+priv fn record(n: u8, seq: u64, addrs: Vec<p2p.multi.Multiaddr>) -> Vec<u8> {
+    let r = p2p.peer.PeerRecord { peer: key(n).peer_id(), seq, addrs: addrs.clone() }
+    match try r.seal(key(n)) {
+        .Ok(e) => e.to_bytes()
+        .Err(_) => []
+    }
+}
+
+priv fn local(n: u8) -> Local {
+    let addrs: Vec<p2p.multi.Multiaddr> = [at("/ip4/1.2.3.4/tcp/4001"), at("/ip4/127.0.0.1/tcp/4001")]
+    Local {
+        public_key: key(n).public_key()
+        protocol_version: "ipfs/0.1.0"
+        agent_version: "blood-libp2p/0.1.0"
+        listen_addrs: addrs.clone()
+        protocols: ["/ipfs/id/1.0.0", "/ipfs/ping/1.0.0"]
+        signed_peer_record: .Some(record(n, 5, [addrs[0].clone()]))
+    }
+}
+
+priv fn hear(m: Message, from: p2p.peer.PeerId) -> Option<Event> {
+    let wire = std.bytes.Bytes.new()
+    write_split(m, mut wire)
+    let r = Receiver.new(from, 0, TIMEOUT_NS)
+    let none = std.bytes.Bytes.new()
+    r.receive(mut wire, mut none, 1)
+    r.remote_closed()
+    r.poll()
+}
+
+// Field numbers from identify/README.md, written out by hand.
+test "the message on the wire" {
+    let m = Message {
+        public_key: .Some([1, 2])
+        listen_addrs: [[3]]
+        protocols: ["/a"]
+        observed_addr: .Some([4])
+        protocol_version: .Some("p")
+        agent_version: .Some("g")
+        signed_peer_record: .Some([5])
+    }
+    let want: Vec<u8> = [0x0a, 2, 1, 2, 0x12, 1, 3, 0x1a, 2, 0x2f, 0x61, 0x22, 1, 4, 0x2a, 1, 0x70, 0x32, 1, 0x67, 0x42, 1, 5]
+    assert m.encode() == want
+    let back = Message {}
+    assert (try back.merge(want)) is .Ok(_)
+    assert back == m
+}
+
+test "a peer's answer arrives checked, through any split" {
+    let m = local(1).answer(at("/ip4/5.6.7.8/tcp/999"))
+    // Loopback stays home.
+    assert m.listen_addrs.len() == 1
+    let wire = std.bytes.Bytes.new()
+    let s = Sender.start(m, mut wire, 0, TIMEOUT_NS)
+    assert s.next() is .Done
+    for cut in 0..=wire.len() {
+        let r = Receiver.new(key(1).peer_id(), 0, TIMEOUT_NS)
+        let none = std.bytes.Bytes.new()
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(wire.view_range(0, cut))
+        r.receive(mut rx, mut none, 1)
+        rx.push_bytes(wire.view_range(cut, wire.len()))
+        r.receive(mut rx, mut none, 1)
+        assert r.poll() is .None
+        r.remote_closed()
+        let .Some(.Received(info)) = r.poll() else { fail p2p.proto.Error.BadMessage }
+        assert info.peer == key(1).peer_id() && info.public_key == .Some(key(1).public_key())
+        assert info.certified && info.seq == 5 && info.listen_addrs == [at("/ip4/1.2.3.4/tcp/4001")]
+        assert info.observed_addr == .Some(at("/ip4/5.6.7.8/tcp/999"))
+        assert info.agent_version == .Some("blood-libp2p/0.1.0") && info.protocols.len() == 2
+        assert r.next() is .Done
+    }
+    assert local(1).answer(at("/ip4/127.0.0.1/tcp/999")).listen_addrs.len() == 2
+}
+
+test "an answer that ends early fails" {
+    let wire = std.bytes.Bytes.new()
+    write_split(local(1).answer(at("/ip4/5.6.7.8/tcp/999")), mut wire)
+    for cut in 0..wire.len() {
+        let r = Receiver.new(key(1).peer_id(), 0, TIMEOUT_NS)
+        let none = std.bytes.Bytes.new()
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(wire.view_range(0, cut))
+        r.receive(mut rx, mut none, 1)
+        r.remote_closed()
+        assert r.poll() is .Some(.Failed(.Closed)) && r.next() is .Reset
+    }
+}
+
+test "the public key must be the connection's" {
+    let m = local(1).answer(at("/ip4/5.6.7.8/tcp/999"))
+    assert hear(m, key(2).peer_id()) is .Some(.Failed(.BadMessage))
+    m.public_key = .Some([1, 2, 3])
+    assert hear(m, key(1).peer_id()) is .Some(.Failed(.BadMessage))
+    m.public_key = .None
+    assert hear(m, key(1).peer_id()) is .Some(.Received(_))
+}
+
+test "a signed record that is broken or someone else's is ignored" {
+    let m = local(1).answer(at("/ip4/5.6.7.8/tcp/999"))
+    let good: Vec<u8> = record(1, 5, [at("/ip4/9.9.9.9/tcp/1")])
+    let bad: Vec<u8> = good.clone()
+    let end: u64 = bad.len() - 1
+    bad[end] = bad[end] ^ 1
+    let others: Vec<Vec<u8>> = [bad, record(2, 5, [at("/ip4/9.9.9.9/tcp/1")]), [1, 2, 3]]
+    for r in others {
+        m.signed_peer_record = .Some(r.clone())
+        let .Some(.Received(info)) = hear(m, key(1).peer_id()) else { fail p2p.proto.Error.BadMessage }
+        assert !info.certified && info.signed_peer_record.is_none() && info.listen_addrs == [at("/ip4/1.2.3.4/tcp/4001")]
+    }
+}
+
+test "addresses that don't decode, or lead to another peer, are skipped" {
+    let foreign = at("/ip4/1.1.1.1/tcp/2/p2p/${key(2).peer_id().to_text()}")
+    let m = Message { listen_addrs: [[0xff], [], at("/ip4/1.1.1.1/tcp/1").to_bytes(), foreign.to_bytes()] }
+    let .Some(.Received(info)) = hear(m, key(1).peer_id()) else { fail p2p.proto.Error.BadMessage }
+    assert info.listen_addrs == [at("/ip4/1.1.1.1/tcp/1")]
+}
+
+// rust-libp2p reads one message of at most 4096 bytes; go-libp2p reads at most nine.
+test "a long answer is split, with the important fields first" {
+    let m = local(1).answer(at("/ip4/5.6.7.8/tcp/999"))
+    m.protocols = ["/protocol/number/${i}/1.0.0" for i in 0..300]
+    let wire = std.bytes.Bytes.new()
+    let sent: u64 = write_split(m, mut wire)
+    assert sent > 2 && sent <= 9
+    let whole = Message {}
+    let first: bool = true
+    while (try p2p.multi.take_frame(mut wire, MAX_SEND)) is .Ok(.Some(body)) {
+        assert (try whole.merge(body)) is .Ok(_)
+        if first { assert whole.public_key.is_some() && whole.listen_addrs.len() == 1 && whole.observed_addr.is_some() }
+        first = false
+    }
+    assert wire.is_empty() && whole == m
+    m.protocols = ["/protocol/number/${i}/1.0.0" for i in 0..5_000]
+    assert write_split(m, mut wire) == 9
+}
+
+test "too many messages, or one too long, fail" {
+    let rx = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    for _ in 0..11 { p2p.multi.put_frame(mut rx, [0x1a, 1, 0x61]) }
+    let r = Receiver.new(key(1).peer_id(), 0, TIMEOUT_NS)
+    r.receive(mut rx, mut none, 1)
+    assert r.poll() is .Some(.Failed(.TooLarge))
+    let long = std.bytes.Bytes.new()
+    p2p.multi.put_uvarint(mut long, MAX_RECEIVE + 1)
+    let q = Receiver.new(key(1).peer_id(), 0, TIMEOUT_NS)
+    q.receive(mut long, mut none, 1)
+    assert q.poll() is .Some(.Failed(.TooLarge))
+    assert q.poll() is .None
+}
+
+test "a silent peer times out" {
+    let r = Receiver.new(key(1).peer_id(), 100, 50)
+    assert r.deadline() == 150 && !r.expired(149) && r.expired(150) && !r.expired(151)
+    assert r.poll() is .Some(.Failed(.TimedOut))
+    let tx = std.bytes.Bytes.new()
+    let s = Sender.start(Message {}, mut tx, 100, 50)
+    assert !s.expired(149) && s.expired(150) && s.next() is .Reset
+}
+
+test "a push changes only what it holds, and an old record changes no address" {
+    let .Some(.Received(info)) = hear(local(1).answer(at("/ip4/5.6.7.8/tcp/999")), key(1).peer_id()) else { fail p2p.proto.Error.BadMessage }
+    let .Some(.Received(push)) = hear(Message { protocols: ["/new"] }, key(1).peer_id()) else { fail p2p.proto.Error.BadMessage }
+    info.update(push)
+    assert info.protocols == ["/new"] && info.listen_addrs.len() == 1 && info.agent_version.is_some() && info.certified
+    let older = Message { signed_peer_record: .Some(record(1, 4, [at("/ip4/9.9.9.9/tcp/1")])) }
+    let .Some(.Received(old)) = hear(older, key(1).peer_id()) else { fail p2p.proto.Error.BadMessage }
+    info.update(old)
+    assert info.seq == 5 && info.listen_addrs == [at("/ip4/1.2.3.4/tcp/4001")]
+    let newer = Message { signed_peer_record: .Some(record(1, 6, [at("/ip4/9.9.9.9/tcp/1")])) }
+    let .Some(.Received(new)) = hear(newer, key(1).peer_id()) else { fail p2p.proto.Error.BadMessage }
+    info.update(new)
+    assert info.seq == 6 && info.listen_addrs == [at("/ip4/9.9.9.9/tcp/1")]
+}
+
+test "damaged messages never trap" {
+    let good: Vec<u8> = local(1).answer(at("/ip4/5.6.7.8/tcp/999")).encode()
+    let rng = p2p.multi.Prng.new([3; 32])
+    let refused: u64 = 0
+    for _ in 0..400 {
+        let raw: Vec<u8> = good.clone()
+        for _ in 0..3 { raw[rng.below(good.len())] = rng.below(256).to_u8() }
+        raw.truncate(rng.below(good.len() + 1))
+        let m = Message {}
+        if (try m.merge(raw)) is .Err(_) {
+            refused += 1
+            continue
+        }
+        if (try m.check(key(1).peer_id())) is .Err(_) { refused += 1 }
+    }
+    assert refused > 0
+}
+
+test "somebody else checks the signature of the record" {
+    for good in [true, false] {
+        let r = Receiver.new(key(1).peer_id(), 0, TIMEOUT_NS)
+        r.outside = true
+        let wire = std.bytes.Bytes.new()
+        let none = std.bytes.Bytes.new()
+        write_split(local(1).answer(at("/ip4/5.6.7.8/tcp/999")), mut wire)
+        r.receive(mut wire, mut none, 1)
+        r.remote_closed()
+        assert r.poll().is_none()
+        let .Some(q) = r.question() else { assert false; return }
+        assert std.bytes.eq(q.key, key(1).public_key().data()) && key(1).public_key().verify(q.text, q.signature)
+        r.answer(good)
+        let .Some(.Received(info)) = r.poll() else { assert false; return }
+        assert info.certified == good && info.signed_peer_record.is_some() == good && info.listen_addrs.len() == 1
+        assert r.question().is_none() && r.next() is .Done
+    }
+}
+
+test "nobody is asked about a record of another peer, or a signature that isn't one" {
+    let records: Vec<Vec<u8>> = [record(2, 5, [at("/ip4/9.9.9.9/tcp/1")])]
+    for n in [0u64, 1, 63, 65, 128] {
+        let e = p2p.peer.SignedEnvelope.from_bytes(record(1, 5, [at("/ip4/9.9.9.9/tcp/1")])) catch { _ => { assert false; return } }
+        e.signature = [7 for _ in 0..n]
+        records.push(e.to_bytes())
+    }
+    for sealed in records {
+        let m = local(1).answer(at("/ip4/5.6.7.8/tcp/999"))
+        m.signed_peer_record = .Some(sealed.clone())
+        let r = Receiver.new(key(1).peer_id(), 0, TIMEOUT_NS)
+        r.outside = true
+        let wire = std.bytes.Bytes.new()
+        let none = std.bytes.Bytes.new()
+        write_split(m, mut wire)
+        r.receive(mut wire, mut none, 1)
+        r.remote_closed()
+        assert r.question().is_none()
+        let .Some(.Received(info)) = r.poll() else { assert false; return }
+        assert !info.certified && info.signed_peer_record.is_none()
+    }
+}

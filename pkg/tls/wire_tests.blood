@@ -1,0 +1,80 @@
+/// The key schedule against RFC 8448, and message readers against damaged input.
+namespace p2p.tls
+
+fn t_hex_of(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in b { out.push_hex(x.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+test "the key schedule gives the secrets of RFC 8448 §3" {
+    let h = tls.HashAlg.Sha256
+    let hs = handshake_secret(h, t_hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"))
+    let hello = t_hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    assert t_hex_of(derive(h, hs, "c hs traffic", hello)) == "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
+    assert t_hex_of(derive(h, hs, "s hs traffic", hello)) == "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
+    let master = master_secret(h, hs)
+    let finished = t_hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+    assert t_hex_of(derive(h, master, "c ap traffic", finished)) == "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"
+    assert t_hex_of(derive(h, master, "s ap traffic", finished)) == "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"
+}
+
+fn t_hello() -> Vec<u8> { write_client_hello(t_seed(1), t_seed(2), X25519, t_seed(3), ["/yamux/1.0.0", "libp2p"], "") }
+
+test "a ClientHello reads back as written, with no server name (specs/tls/tls.md)" {
+    let hello = t_hello()
+    let c = read_client_hello(hello[4..])?
+    assert c.random.view_of().eq(t_seed(1)) && c.session_id.view_of().eq(t_seed(2))
+    assert c.suites == [0x1301, 0x1302, 0x1303]
+    assert c.groups == [X25519, P256]
+    assert c.shares.len() == 1 && c.shares[0].group == X25519
+    assert (c.alpn ?? []).len() == 2
+    // The extension block: 2 + 32 + 33 + 8 + 2 bytes in, then its length.
+    for e in read_block(hello[4 + 79..])? { assert e.kind != EXT_SERVER_NAME }
+}
+
+test "message readers refuse every truncation and survive every changed byte" {
+    let hello = t_hello()
+    let body = hello[4..]
+    let short: u64 = 0
+    for i in 0..body.len() { if (try { let _ = read_client_hello(body[0..i])? }).is_err() { short += 1 } }
+    assert short == body.len()
+    let server = write_server_hello(t_seed(1), t_seed(2), .Aes128GcmSha256, X25519, t_seed(3))
+    let cut: u64 = 0
+    for i in 0..server.len() - 4 { if (try { let _ = read_server_hello(server[4..4 + i])? }).is_err() { cut += 1 } }
+    assert cut == server.len() - 4
+    let request = write_certificate_request()
+    let certificate = write_certificate([1, 2, 3])
+    let masks: [u8; 3] = [1, 0x80, 0xff]
+    for mask in masks {
+        for i in 4..hello.len() {
+            let bad = hello.clone()
+            bad[i] = bad[i] ^ mask
+            let _ = try { let _ = read_client_hello(bad[4..])? }
+        }
+        for i in 4..server.len() {
+            let bad = server.clone()
+            bad[i] = bad[i] ^ mask
+            let _ = try { let _ = read_server_hello(bad[4..])? }
+        }
+        for i in 4..request.len() {
+            let bad = request.clone()
+            bad[i] = bad[i] ^ mask
+            let _ = try { let _ = read_certificate_request(bad[4..])? }
+        }
+        for i in 4..certificate.len() {
+            let bad = certificate.clone()
+            bad[i] = bad[i] ^ mask
+            let _ = try { let _ = read_certificate(bad[4..])? }
+        }
+    }
+}
+
+test "only TLS 1.3 is spoken" {
+    let hello = t_hello()
+    // supported_versions follows the block's length: 43, length 3, then 2 bytes of versions.
+    let at: u64 = 4 + 79 + 5
+    assert hello[at] == 3 && hello[at + 1] == 4
+    hello[at + 1] = 3
+    assert (try { let _ = read_client_hello(hello[4..])? }) is .Err(Error.Protocol { rule: tls.Rule.VersionDowngrade })
+}

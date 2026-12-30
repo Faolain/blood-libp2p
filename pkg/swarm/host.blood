@@ -1,0 +1,175 @@
+/// This machine's own addresses. A listener on `0.0.0.0` or `::` is reached at each of them, and that is
+/// what others are told.
+namespace p2p.swarm
+
+/// Whether this is a program with sockets. A browser has none and only dials, so its build leaves out all that listens, asks a
+/// router or a DNS server, or brings TLS of its own.
+priv fn has_sockets() -> bool { !(std.os.target() is .Wasm) }
+
+/// Whether this program has more ways to a peer than TCP and WebSockets: QUIC, WebTransport, WebRTC, relays and hole punching.
+/// Always, but in a browser: web/link takes that code out of the main module and has this say whether the page has loaded it.
+@inline(never)
+pub fn has_transports() -> bool { true.black_box() }
+
+/// The same for GossipSub, and for AutoNAT. Whatever calls into one of these asks here first, and the build for browsers makes sure of it.
+@inline(never)
+pub fn has_gossipsub() -> bool { true.black_box() }
+
+@inline(never)
+pub fn has_autonat() -> bool { true.black_box() }
+
+// What no page can turn on yet. As long as that is so, these are false in a browser, and what they guard isn't in its build at all.
+
+/// The DHT of the node. A page has one of its own, in [[p2p.web]].
+@inline(never)
+priv fn has_kad() -> bool { true.black_box() }
+
+@inline(never)
+priv fn has_http() -> bool { true.black_box() }
+
+@inline(never)
+priv fn has_rendezvous() -> bool { true.black_box() }
+
+@inline(never)
+priv fn has_perf() -> bool { true.black_box() }
+
+/// Hole punching by the node. A page does it by itself.
+@inline(never)
+priv fn has_punching() -> bool { true.black_box() }
+
+/// Restarting WebRTC calls
+@inline(never)
+priv fn has_restarting() -> bool { true.black_box() }
+
+/// Being a relay
+@inline(never)
+priv fn has_relaying() -> bool { true.black_box() }
+
+priv fn is_punching(n: Node) -> bool { n.cfg.hole_punching && has_punching() }
+
+priv fn is_restarting(n: Node) -> bool { n.cfg.webrtc_restart && has_restarting() }
+
+/// One address of a network interface that is up.
+@derive(Copy, Eq, Show)
+pub struct HostAddr {
+    pub ip: std.sys.IpAddr
+    /// The bits of `ip` that everyone on the same network shares
+    pub prefix: u8
+    /// The system's number for the interface
+    pub interface: u32
+}
+
+/// How often to look whether the addresses have changed, while something depends on them.
+priv const LOOK_EVERY_NS: u64 = 5_000_000_000
+/// The same while there are calls that can be restarted
+priv const LOOK_OFTEN_NS: u64 = 1_000_000_000
+/// The most addresses one listener is announced at. A machine that runs containers can have hundreds.
+priv const MAX_HERE: u64 = 16
+/// Interfaces looked at. The list comes from the system, but it has to end.
+priv const MAX_LISTED: u64 = 4096
+
+/// `struct ifaddrs` as it begins on 64-bit Linux and macOS, with C's pointers as plain numbers
+@derive(Copy)
+@repr(C)
+pub struct IfAddr {
+    priv next: u64
+    priv name: u64
+    priv flags: u32
+    priv addr: u64
+    priv mask: u64
+}
+
+/// Where C puts a pointer
+@derive(Copy)
+@repr(C)
+pub struct IfHead { priv at: u64 }
+
+priv const IFF_UP: u32 = 1
+
+/// The addresses that others may be able to use, those they are likeliest to first: public ones, private
+/// ones, then loopback. Link-local IPv6 addresses mean nothing without the name of an interface, which
+/// only this machine knows, so they aren't among them.
+priv fn usable(all: Vec<HostAddr>) -> Vec<HostAddr> {
+    let out: Vec<HostAddr> = []
+    for rank in 0..3 {
+        for h in all {
+            if rank_of(h.ip) != rank || out.any({ x => x.ip == h.ip }) || out.len() >= MAX_HERE { continue }
+            out.push(h)
+        }
+    }
+    out
+}
+
+priv fn rank_of(ip: std.sys.IpAddr) -> u64 {
+    if is_loopback(ip) { return 2 }
+    if is_link_local(ip) || ip == std.sys.SocketAddr.unspecified(0).ip() || ip == std.sys.SocketAddr.unspecified_v6(0).ip() { return 3 }
+    if p2p.proto.addr.is_public(p2p.multi.Multiaddr.from_ip(ip)) { 0 } else { 1 }
+}
+
+/// `fe80::/10`. IPv4's 169.254.0.0/16 is usable as it stands.
+priv fn is_link_local(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(_) => false
+        .V6(a) => a.octets()[0] == 0xfe && a.octets()[1] & 0xc0 == 0x80
+    }
+}
+
+/// `0.0.0.0` and `::` are for listening only.
+priv fn is_anywhere(a: p2p.multi.Multiaddr) -> bool {
+    let .Some(at) = a.socket_addr() else { return false }
+    at.with_port(0) == wildcard(at)
+}
+
+/// Where others reach a listener on `a`.
+priv fn places_of(n: Node, a: p2p.multi.Multiaddr) -> Vec<p2p.multi.Multiaddr> {
+    if !is_anywhere(a) { return [a.clone()] }
+    let six: bool = a.ip() is .Some(.V6(_))
+    [at_ip(a, h.ip) for h in n.here if (h.ip is .V6(_)) == six]
+}
+
+/// `a` with another IP address
+priv fn at_ip(a: p2p.multi.Multiaddr, ip: std.sys.IpAddr) -> p2p.multi.Multiaddr {
+    let out: p2p.multi.Multiaddr = p2p.multi.Multiaddr.from_ip(ip)
+    let parts: Vec<p2p.multi.Part> = after_name(a)
+    if (try p2p.multi.Multiaddr.from_parts(parts)) is .Ok(tail) { out.encapsulate(tail) } else { out }
+}
+
+/// `a` with another port
+priv fn at_port(a: p2p.multi.Multiaddr, port: u16) -> p2p.multi.Multiaddr {
+    let parts: Vec<p2p.multi.Part> = a.parts()
+    if parts.len() < 2 { return a.clone() }
+    parts[1].value = [(port >> 8).to_u8(), (port & 255).to_u8()]
+    (try p2p.multi.Multiaddr.from_parts(parts)).ok() ?? a.clone()
+}
+
+/// Whether anything depends on this machine's addresses.
+priv fn needs_here(n: Node) -> bool {
+    !n.mdns.is_empty() || n.cfg.port_mapping is .Some(_) || listens_anywhere(n) || has_restarts(n) || !n.kad.is_empty() && n.kad[0].lan || has_two(n)
+}
+
+priv fn listens_anywhere(n: Node) -> bool {
+    n.listeners.any({ l => is_anywhere(l.addr) }) || n.udp.any({ s => bound_at(s).any({ a => is_anywhere(a) }) })
+}
+
+/// Looks at the interfaces when it's time, and tells everyone if they have changed.
+priv fn look_around(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if n.now < n.look_at { return }
+    if n.down || !needs_here(n) {
+        n.look_at = std.u64.MAX
+        return
+    }
+    n.look_at = n.now.saturating_add(if has_restarts(n) { LOOK_OFTEN_NS } else { LOOK_EVERY_NS })
+    // Not knowing is no reason to withdraw what we have said.
+    let .Some(all) = SockCalls.addresses() else { return }
+    mdns_look(mut n, all)
+    portmap_look(mut n, all)
+    let fresh: Vec<HostAddr> = usable(all)
+    let old: Vec<HostAddr> = n.here.clone()
+    if fresh.len() == old.len() && fresh.all({ h => old.contains(h) }) { return }
+    n.here = fresh
+    if is_restarting(n) { moved_away(mut n, [h.ip for h in old if !n.here.any({ x => x.ip == h.ip })]) }
+    if !listens_anywhere(n) { return }
+    changed(mut n)
+    // Whoever has just called `listen` needs no event for it.
+    if !old.is_empty() { n.events.push_back(.AddressesChanged) }
+}

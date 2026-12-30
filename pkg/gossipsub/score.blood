@@ -1,0 +1,441 @@
+/// The peer score of gossipsub 1.1: P1 to P7, per topic and global, with decay and retention.
+/// Peers are the router's handles; times are nanoseconds.
+namespace p2p.gossipsub
+
+/// How long, and for how many messages, deliveries are remembered.
+priv const DELIVERY_TTL: u64 = 120 * SECOND
+priv const MAX_DELIVERIES: u64 = 65_536
+/// Addresses kept for one peer, the latest. An IPv6 address takes two.
+priv const MAX_PEER_IPS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub struct TopicStats {
+    /// Whether anything has been recorded for the topic.
+    pub used: bool = false
+    pub in_mesh: bool = false
+    pub graft_time: u64 = 0
+    pub mesh_time: u64 = 0
+    pub first_deliveries: f64 = 0.0
+    /// In the mesh for long enough for P3 to count.
+    pub mesh_active: bool = false
+    pub mesh_deliveries: f64 = 0.0
+    pub mesh_failure: f64 = 0.0
+    pub invalid: f64 = 0.0
+}
+
+/// What the score of one peer is made of: [[Router.score_stats]].
+pub struct PeerScoreStats {
+    pub peer: p2p.peer.PeerId
+    pub connected: bool
+    /// The time of this, as `graft_time` counts it
+    pub at_ns: u64
+    /// Nanoseconds until a peer that is gone is forgotten
+    pub expires_in: u64
+    pub topics: Vec<(str, TopicStats)>
+    /// 4 or 16 bytes each
+    pub ips: Vec<Vec<u8>>
+    pub penalty: f64
+    pub app: f64
+    /// What it all comes to
+    pub score: f64
+}
+
+priv struct PeerStats {
+    connected: bool = true
+    /// When a disconnected peer is forgotten.
+    expires: u64 = 0
+    /// By topic index.
+    topics: Vec<TopicStats> = []
+    ips: Vec<Vec<u8>> = []
+    penalty: f64 = 0.0
+    app: f64 = 0.0
+    slow: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+priv enum Delivery {
+    Unknown
+    Valid
+    Invalid
+    Ignored
+}
+
+priv struct DeliveryRecord {
+    state: Delivery = .Unknown
+    validated: u64 = 0
+    /// Peers that sent it while it was being validated or after it was accepted.
+    peers: Vec<u64> = []
+}
+
+@derive(Copy, Eq)
+priv enum Reject {
+    /// The validator refused it: every peer that sent it is penalised.
+    Failed
+    /// The validator, or a full queue, dropped it without blame.
+    Ignored
+}
+
+priv struct Score {
+    config: ScoreConfig
+    topic_index: Map<str, u64>
+    topics: Vec<TopicScore>
+    peers: Table<PeerStats>
+    ips: std.SecureMap<Vec<u8>, u64>
+    deliveries: TimeCache<DeliveryRecord>
+    next_decay: u64
+}
+
+priv fn score_new(move config: ScoreConfig, key: std.crypto.SipKey, now: u64) -> Score {
+    let index: Map<str, u64> = Map.new()
+    let topics: Vec<TopicScore> = []
+    for name in config.topics.keys_view() {
+        if config.topics.get_cloned(name) is .Some(t) {
+            index.insert(name.clone(), topics.len())
+            topics.push(t)
+        }
+    }
+    Score {
+        next_decay: add_time(now, config.decay_interval)
+        config
+        topic_index: index
+        topics
+        peers: table_new()
+        ips: std.SecureMap.with_key(key)
+        deliveries: cache_new(key, DELIVERY_TTL, MAX_DELIVERIES)
+    }
+}
+
+/// The index of a scored topic, or `NONE`.
+priv fn score_topic(s: Score, topic: str) -> u64 { s.topic_index.get_cloned(topic) ?? NONE }
+
+/// Scores a topic by these from now on. Counters above a cap that is now lower are cut to it.
+priv fn score_set_topic(mut s: Score, topic: str, p: TopicScore) {
+    let t: u64 = score_topic(s, topic)
+    if t == NONE {
+        s.topic_index.insert(topic.clone(), s.topics.len())
+        s.topics.push(p)
+        return
+    }
+    s.topics[t] = p
+    for x in mut s.peers.rows {
+        if t >= x.topics.len() { continue }
+        x.topics[t].first_deliveries = std.num.min(x.topics[t].first_deliveries, p.first_message_deliveries_cap)
+        x.topics[t].mesh_deliveries = std.num.min(x.topics[t].mesh_deliveries, p.mesh_message_deliveries_cap)
+    }
+}
+
+/// Runs `f` on one peer's stats for a scored topic; nothing happens if either is unknown.
+priv fn with_stats(mut s: Score, peer: u64, topic: str, f: (mut TopicStats, TopicScore) -> ()) {
+    let t: u64 = score_topic(s, topic)
+    let i: u64 = table_find(s.peers, peer)
+    if t == NONE || i == NONE { return }
+    while s.peers.rows[i].topics.len() <= t { s.peers.rows[i].topics.push(TopicStats {}) }
+    s.peers.rows[i].topics[t].used = true
+    let params: TopicScore = s.topics[t]
+    f(mut s.peers.rows[i].topics[t], params)
+}
+
+priv fn topic_score(t: TopicStats, p: TopicScore) -> f64 {
+    let sum: f64 = 0.0
+    if t.in_mesh {
+        let p1: f64 = (t.mesh_time / p.time_in_mesh_quantum).to_f64()
+        sum += std.num.min(p1, p.time_in_mesh_cap) * p.time_in_mesh_weight
+    }
+    sum += std.num.min(t.first_deliveries, p.first_message_deliveries_cap) * p.first_message_deliveries_weight
+    if t.mesh_active && t.mesh_deliveries < p.mesh_message_deliveries_threshold {
+        let deficit: f64 = p.mesh_message_deliveries_threshold - t.mesh_deliveries
+        sum += deficit * deficit * p.mesh_message_deliveries_weight
+    }
+    sum += t.mesh_failure * p.mesh_failure_penalty_weight
+    sum += t.invalid * t.invalid * p.invalid_message_deliveries_weight
+    sum * p.topic_weight
+}
+
+/// 0 for a peer it does not know.
+priv fn score_of(s: Score, peer: u64) -> f64 {
+    let i: u64 = table_find(s.peers, peer)
+    if i == NONE { return 0.0 }
+    let score: f64 = 0.0
+    for t in 0..s.peers.rows[i].topics.len() {
+        if s.peers.rows[i].topics[t].used { score += topic_score(s.peers.rows[i].topics[t], s.topics[t]) }
+    }
+    if s.config.topic_score_cap > 0.0 && score > s.config.topic_score_cap { score = s.config.topic_score_cap }
+    score += s.peers.rows[i].app * s.config.app_specific_weight
+    for ip in s.peers.rows[i].ips {
+        if s.config.ip_colocation_whitelist.contains(ip) { continue }
+        let surplus: f64 = (s.ips.get_cloned(ip) ?? 0).to_f64() - s.config.ip_colocation_factor_threshold
+        if surplus > 0.0 && !s.config.ip_colocation_subnets.any({ x => subnet_has(x, ip) }) { score += surplus * surplus * s.config.ip_colocation_factor_weight }
+    }
+    let excess: f64 = s.peers.rows[i].penalty - s.config.behaviour_penalty_threshold
+    if excess > 0.0 { score += excess * excess * s.config.behaviour_penalty_weight }
+    let slow: f64 = s.peers.rows[i].slow - s.config.slow_peer_threshold
+    if slow > 0.0 { score += slow * s.config.slow_peer_weight }
+    score
+}
+
+/// The addresses P6 counts for `ip`: an IPv6 address also stands for its /64, as in Go.
+priv fn score_ips(ip: [u8]) -> Vec<Vec<u8>> {
+    if ip.len() == 4 { return [ip.to_vec()] }
+    if ip.len() != 16 { return [] }
+    let mapped: bool = ip[10] == 255 && ip[11] == 255
+    for i in 0..10 { if ip[i] != 0 { mapped = false } }
+    if mapped { return [ip[12..16].to_vec()] }
+    [ip.to_vec(), ip[0..8].to_vec()]
+}
+
+priv fn forget_ips(mut s: Score, i: u64) {
+    let old: Vec<Vec<u8>> = std.mem.take(mut s.peers.rows[i].ips)
+    for ip in old { release_ip(mut s, ip) }
+}
+
+priv fn release_ip(mut s: Score, ip: Vec<u8>) {
+    let left: u64 = s.ips.get_cloned(ip) ?? 0
+    if left <= 1 { let _ = s.ips.remove(ip) } else { s.ips.insert(ip.clone(), left - 1) }
+}
+
+priv fn score_add_ip(mut s: Score, peer: u64, ip: [u8]) {
+    let i: u64 = table_find(s.peers, peer)
+    if i == NONE { return }
+    for key in score_ips(ip) {
+        if s.peers.rows[i].ips.contains(key) { continue }
+        let n: u64 = s.ips.get_cloned(key) ?? 0
+        s.ips.insert(key.clone(), n + 1)
+        s.peers.rows[i].ips.push(key.clone())
+        if s.peers.rows[i].ips.len() > MAX_PEER_IPS && s.peers.rows[i].ips.try_remove(0) is .Some(old) { release_ip(mut s, old) }
+    }
+}
+
+/// Starts or resumes scoring a connected peer.
+priv fn score_add_peer(mut s: Score, peer: u64, ip: [u8]) {
+    let i: u64 = table_find(s.peers, peer)
+    if i == NONE {
+        let _ = table_add(mut s.peers, peer, PeerStats {})
+    } else if !s.peers.rows[i].connected {
+        s.peers.rows[i].connected = true
+        forget_ips(mut s, i)
+    }
+    score_add_ip(mut s, peer, ip)
+}
+
+priv fn is_blank(p: PeerStats) -> bool {
+    for t in p.topics { if t.used { return false } }
+    p.penalty == 0.0 && p.app == 0.0 && p.slow == 0.0
+}
+
+priv fn score_drop(mut s: Score, i: u64) {
+    forget_ips(mut s, i)
+    let peer: u64 = s.peers.keys[i]
+    table_remove(mut s.peers, peer)
+}
+
+/// Keeps a score that is not positive, so that reconnecting does not clear it.
+priv fn score_remove_peer(mut s: Score, peer: u64, now: u64) {
+    let i: u64 = table_find(s.peers, peer)
+    if i == NONE { return }
+    if is_blank(s.peers.rows[i]) || score_of(s, peer) > 0.0 || s.config.max_retained == 0 {
+        score_drop(mut s, i)
+        return
+    }
+    for t in 0..s.peers.rows[i].topics.len() {
+        let params: TopicScore = s.topics[t]
+        leave_mesh(mut s.peers.rows[i].topics[t], params)
+        s.peers.rows[i].topics[t].first_deliveries = 0.0
+    }
+    s.peers.rows[i].connected = false
+    s.peers.rows[i].expires = add_time(now, s.config.retain_score)
+    let retained: u64 = 0
+    let oldest: u64 = i
+    for k in 0..s.peers.rows.len() {
+        if s.peers.rows[k].connected { continue }
+        retained += 1
+        if s.peers.rows[k].expires < s.peers.rows[oldest].expires { oldest = k }
+    }
+    if retained > s.config.max_retained { score_drop(mut s, oldest) }
+}
+
+priv fn score_stats_of(s: Score, i: u64, peer: p2p.peer.PeerId, now: u64) -> PeerScoreStats {
+    let p: view PeerStats = s.peers.rows[i]
+    let topics: Vec<(str, TopicStats)> = []
+    for name in s.topic_index.keys_view() {
+        let t: u64 = score_topic(s, name)
+        if t < p.topics.len() && p.topics[t].used { topics.push((name.clone(), p.topics[t])) }
+    }
+    PeerScoreStats {
+        peer: peer.clone(), connected: p.connected, at_ns: now, topics, penalty: p.penalty, app: p.app, score: score_of(s, s.peers.keys[i])
+        expires_in: if p.connected { 0 } else { p.expires.saturating_sub(now) }
+        // The networks of IPv6 addresses are among them.
+        ips: [ip.clone() for ip in p.ips if ip.len() != 8]
+    }
+}
+
+priv fn score_knows(s: Score, peer: u64) -> bool { table_find(s.peers, peer) != NONE }
+
+priv fn score_graft(mut s: Score, peer: u64, topic: str, now: u64) {
+    with_stats(mut s, peer, topic) { t, _ =>
+        t.in_mesh = true
+        t.graft_time = now
+        t.mesh_time = 0
+        t.mesh_active = false
+    }
+}
+
+/// Turns a delivery deficit into the sticky P3b penalty.
+priv fn leave_mesh(mut t: TopicStats, p: TopicScore) {
+    if t.in_mesh && t.mesh_active && t.mesh_deliveries < p.mesh_message_deliveries_threshold {
+        let deficit: f64 = p.mesh_message_deliveries_threshold - t.mesh_deliveries
+        t.mesh_failure += deficit * deficit
+    }
+    t.in_mesh = false
+    t.mesh_active = false
+}
+
+priv fn score_prune(mut s: Score, peer: u64, topic: str) {
+    with_stats(mut s, peer, topic) { t, p => leave_mesh(mut t, p) }
+}
+
+priv fn score_penalty(mut s: Score, peer: u64, count: u64) {
+    let i: u64 = table_find(s.peers, peer)
+    if i != NONE { s.peers.rows[i].penalty += count.to_f64() }
+}
+
+priv fn score_slow(mut s: Score, peer: u64, count: u64) {
+    let i: u64 = table_find(s.peers, peer)
+    if i != NONE { s.peers.rows[i].slow += count.to_f64() }
+}
+
+/// False when the peer is unknown.
+priv fn score_set_app(mut s: Score, peer: u64, value: f64) -> bool {
+    let i: u64 = table_find(s.peers, peer)
+    if i == NONE { return false }
+    s.peers.rows[i].app = value
+    true
+}
+
+/// A message arrived for the first time and its validation starts.
+priv fn score_validate(mut s: Score, id: [u8], now: u64) {
+    let _ = cache_add(mut s.deliveries, id, DeliveryRecord {}, now)
+}
+
+priv fn record_state(s: Score, id: [u8]) -> Delivery {
+    let .Some(i) = s.deliveries.map.index_of_slice_opt(id) else { return .Unknown }
+    s.deliveries.map.values_view()[i].value.state
+}
+
+priv fn mesh_delivery(mut t: TopicStats, p: TopicScore) {
+    if t.in_mesh { t.mesh_deliveries = std.num.min(t.mesh_deliveries + 1.0, p.mesh_message_deliveries_cap) }
+}
+
+priv fn mark_invalid(mut s: Score, peer: u64, topic: str) {
+    with_stats(mut s, peer, topic) { t, _ => t.invalid += 1.0 }
+}
+
+/// Settles a record and hands back the peers that sent the message meanwhile.
+priv fn settle(mut s: Score, id: [u8], state: Delivery, now: u64) -> Vec<u64> {
+    let peers: Vec<u64> = []
+    let .Some(i) = s.deliveries.map.index_of_slice_opt(id) else { return peers }
+    s.deliveries.map.with_value_mut(i) { r =>
+        r.value.state = state
+        r.value.validated = now
+        peers = r.value.peers.clone()
+        if state != .Valid { r.value.peers.clear() }
+    }
+    peers
+}
+
+/// The message `from` sent first was accepted.
+priv fn score_deliver(mut s: Score, from: u64, id: [u8], topic: str, now: u64) {
+    score_parts(mut s, from, topic)
+    score_validate(mut s, id, now)
+    if record_state(s, id) != .Unknown { return }
+    for peer in settle(mut s, id, .Valid, now) {
+        if peer != from { with_stats(mut s, peer, topic) { t, p => mesh_delivery(mut t, p) } }
+    }
+}
+
+/// A peer was the first with something we could use: a message, or parts of one.
+priv fn score_parts(mut s: Score, from: u64, topic: str) {
+    with_stats(mut s, from, topic) { t, p =>
+        t.first_deliveries = std.num.min(t.first_deliveries + 1.0, p.first_message_deliveries_cap)
+        mesh_delivery(mut t, p)
+    }
+}
+
+/// The message is not acceptable whatever its ID: a bad signature, or our own sent back.
+priv fn score_reject_bare(mut s: Score, from: u64, topic: str) { mark_invalid(mut s, from, topic) }
+
+priv fn score_reject(mut s: Score, from: u64, id: [u8], topic: str, why: Reject, now: u64) {
+    score_validate(mut s, id, now)
+    if record_state(s, id) != .Unknown { return }
+    if why == .Ignored {
+        let _ = settle(mut s, id, .Ignored, now)
+        return
+    }
+    mark_invalid(mut s, from, topic)
+    for peer in settle(mut s, id, .Invalid, now) {
+        if peer != from { mark_invalid(mut s, peer, topic) }
+    }
+}
+
+priv fn score_duplicate(mut s: Score, from: u64, id: [u8], topic: str, now: u64) {
+    score_validate(mut s, id, now)
+    let .Some(i) = s.deliveries.map.index_of_slice_opt(id) else { return }
+    let known: bool = false
+    let state: Delivery = .Unknown
+    let validated: u64 = 0
+    s.deliveries.map.with_value_mut(i) { r =>
+        known = r.value.peers.contains(from)
+        state = r.value.state
+        validated = r.value.validated
+        if !known && (state == .Unknown || state == .Valid) { r.value.peers.push(from) }
+    }
+    if known { return }
+    if state == .Invalid { mark_invalid(mut s, from, topic) }
+    if state == .Valid {
+        with_stats(mut s, from, topic) { t, p =>
+            if now <= add_time(validated, p.mesh_message_deliveries_window) { mesh_delivery(mut t, p) }
+        }
+    }
+}
+
+priv fn decay(x: f64, factor: f64, zero: f64) -> f64 {
+    let y: f64 = x * factor
+    if y < zero { 0.0 } else { y }
+}
+
+/// Decays every connected peer's counters and forgets the retained scores that ran out.
+priv fn score_refresh(mut s: Score, now: u64) {
+    let zero: f64 = s.config.decay_to_zero
+    let i: u64 = 0
+    while i < s.peers.rows.len() {
+        if !s.peers.rows[i].connected {
+            // A retained score does not decay, so waiting out a bad one takes the whole period.
+            if now > s.peers.rows[i].expires { score_drop(mut s, i) } else { i += 1 }
+            continue
+        }
+        for k in 0..s.peers.rows[i].topics.len() {
+            let p: TopicScore = s.topics[k]
+            let t: TopicStats = s.peers.rows[i].topics[k]
+            if !t.used { continue }
+            t.first_deliveries = decay(t.first_deliveries, p.first_message_deliveries_decay, zero)
+            t.mesh_deliveries = decay(t.mesh_deliveries, p.mesh_message_deliveries_decay, zero)
+            t.mesh_failure = decay(t.mesh_failure, p.mesh_failure_penalty_decay, zero)
+            t.invalid = decay(t.invalid, p.invalid_message_deliveries_decay, zero)
+            if t.in_mesh {
+                t.mesh_time = now - std.num.min(now, t.graft_time)
+                if t.mesh_time > p.mesh_message_deliveries_activation { t.mesh_active = true }
+            }
+            s.peers.rows[i].topics[k] = t
+        }
+        s.peers.rows[i].penalty = decay(s.peers.rows[i].penalty, s.config.behaviour_penalty_decay, zero)
+        s.peers.rows[i].slow = decay(s.peers.rows[i].slow, s.config.slow_peer_decay, zero)
+        i += 1
+    }
+    cache_expire(mut s.deliveries, now)
+}
+
+/// Refreshes when a decay interval has passed.
+priv fn score_tick(mut s: Score, now: u64) {
+    if now < s.next_decay { return }
+    s.next_decay = add_time(now, s.config.decay_interval)
+    score_refresh(mut s, now)
+}

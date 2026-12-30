@@ -1,0 +1,356 @@
+namespace p2p.webtransport
+
+struct Unread { stream: u64, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), fin: bool = false }
+
+/// One end of a pretend QUIC connection
+struct End {
+    s: Session
+    inbox: Vec<Unread> = []
+    log: Vec<Event> = []
+    resets: Vec<(u64, u64)> = []
+}
+
+fn key(n: u8) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519(seed(n)) }
+
+fn client(expect: Option<p2p.peer.PeerId>, certhashes: Vec<Vec<u8>>) -> End {
+    let cfg = Config { key: key(1), expect: expect.clone(), certhashes: certhashes.clone() }
+    End { s: Session.dial(move cfg, Streams { control: 2, request: 0, handshake: 4 }, "a:1", seed(11)) }
+}
+
+fn server(certhashes: Vec<Vec<u8>>) -> End {
+    let cfg = Config { key: key(2), expect: .None, certhashes: certhashes.clone() }
+    End { s: Session.listen(move cfg, 3, seed(12)) }
+}
+
+fn End.place(mut e: End, stream: u64) -> u64 {
+    for i in 0..e.inbox.len() { if e.inbox[i].stream == stream { return i } }
+    e.inbox.push(Unread { stream })
+    if stream % 2 == (if e.s.dialer { 1 } else { 0 }) { e.s.opened(stream) }
+    e.inbox.len() - 1
+}
+
+fn End.arrive(mut e: End, stream: u64, bytes: [u8], fin: bool) {
+    let i = e.place(stream)
+    e.inbox[i].bytes.push_bytes(bytes)
+    if fin { e.inbox[i].fin = true }
+    e.read(stream)
+}
+
+fn End.read(mut e: End, stream: u64) {
+    let i = e.place(stream)
+    while e.s.owns(stream) {
+        let n = std.num.min(e.s.want(stream), e.inbox[i].bytes.len())
+        if n == 0 { break }
+        let part = std.slice.to_vec(e.inbox[i].bytes.view_of()[0..n])
+        e.inbox[i].bytes.consume(n)
+        e.s.receive(stream, part)
+    }
+    if e.s.owns(stream) && e.inbox[i].bytes.is_empty() && e.inbox[i].fin {
+        e.inbox[i].fin = false
+        e.s.receive_end(stream)
+    }
+}
+
+fn End.drain(mut e: End) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while e.s.poll() is .Some(ev) {
+        match ev {
+            .Read { stream } => e.read(stream)
+            .Write { .. } => out.push(ev)
+            .Reset { stream, code } => { e.resets.push((stream, code)); out.push(ev) }
+            _ => e.log.push(ev)
+        }
+    }
+    out
+}
+
+fn carry(events: Vec<Event>, mut to: End) {
+    for ev in events {
+        match ev {
+            .Write { stream, bytes, fin } => to.arrive(stream, bytes, fin)
+            .Reset { stream, .. } => if to.s.owns(stream) { to.s.receive_reset(stream) }
+            _ => ()
+        }
+    }
+}
+
+fn settle(mut a: End, mut b: End) {
+    loop {
+        let x = a.drain()
+        let y = b.drain()
+        if x.is_empty() && y.is_empty() { break }
+        carry(x, mut b)
+        carry(y, mut a)
+    }
+}
+
+fn hashes() -> Vec<Vec<u8>> { Certificates.new(seed(5), NOW).valid() }
+
+/// Why it ended
+fn ending(e: End) -> Option<Reason> {
+    for ev in e.log { if ev is .Closed { reason, .. } { return .Some(reason.clone()) } }
+    .None
+}
+
+fn noise_error(e: End) -> Option<p2p.noise.Error> {
+    if ending(e) is .Some(.Noise { error }) { .Some(error) } else { .None }
+}
+
+test "a session: both learn who the other is, and streams go both ways" {
+    let c = client(.Some(key(2).peer_id()), [hashes()[1].clone(), hashes()[2].clone()])
+    let s = server(hashes())
+    settle(mut c, mut s)
+    assert c.s.is_open() && s.s.is_open()
+    assert c.log[0] is .Connected { peer, .. } && peer == key(2).peer_id()
+    assert s.log[0] is .Connected { peer, .. } && peer == key(1).peer_id()
+    assert c.resets.is_empty() && s.resets.is_empty()
+    // All that is left are the request and the control streams.
+    assert c.s.shake is .None && s.s.shake is .None
+
+    let head = c.s.stream_head()?
+    head.push_bytes(b"hello")
+    s.arrive(8, head, true)
+    let _ = s.drain()
+    assert s.log[1] == Event.Opened { stream: 8, ended: false }
+    assert !s.s.owns(8) && s.inbox[s.place(8)].bytes.view_of() == b"hello"
+    c.arrive(1, s.s.stream_head()?, false)
+    let _ = c.drain()
+    assert c.log[1] == Event.Opened { stream: 1, ended: false }
+
+    c.s.close(9, "enough")
+    settle(mut c, mut s)
+    assert ending(s) is .Some(.Remote { code: 9, reason }) && reason == "enough"
+    assert !c.s.is_open() && !s.s.is_open()
+}
+
+test "the server must name every hash of the address, and be the right peer" {
+    let c = client(.None, [hashes()[0].clone(), certificate_from(seed(9), NOW).certhash()])
+    let s = server(hashes())
+    settle(mut c, mut s)
+    assert noise_error(c) is .Some(.MissingCerthash)
+    assert !s.s.is_open()
+    let d = client(.None, hashes())
+    let t = server([])
+    settle(mut d, mut t)
+    assert noise_error(d) is .Some(.MissingCerthash)
+    let e = client(.Some(key(3).peer_id()), hashes())
+    let u = server(hashes())
+    settle(mut e, mut u)
+    assert noise_error(e) is .Some(.PeerMismatch)
+}
+
+test "streams that overtake the end of the handshake wait for it" {
+    let c = client(.None, hashes())
+    let s = server(hashes())
+    carry(c.drain(), mut s)
+    carry(s.drain(), mut c)
+    carry(c.drain(), mut s)
+    carry(s.drain(), mut c)
+    // The client is done, and its last message is still under way.
+    let last = c.drain()
+    assert c.s.is_open() && !s.s.is_open()
+    let head = c.s.stream_head()?
+    s.arrive(8, head, false)
+    s.arrive(12, head, true)
+    for k in 4..40u64 { s.arrive(4 * k, head, false) }
+    assert s.drain().len() == 36 + 2 - MAX_EARLY
+    assert s.log.is_empty() && s.s.owns(8) && s.s.want(8) == 0
+    s.s.receive_reset(16)
+    // What a stream brought still counts when its sender wants no answer.
+    s.s.receive_stopped(20)
+    carry(last, mut s)
+    let _ = s.drain()
+    assert s.log.len() == 1 + MAX_EARLY - 1
+    assert s.log[1] == Event.Opened { stream: 8, ended: false }
+    assert !s.s.owns(8)
+}
+
+test "a session ends when the handshake does not get through" {
+    let s = server(hashes())
+    let c = client(.None, hashes())
+    carry(c.drain(), mut s)
+    carry(s.drain(), mut c)
+    // The request, and a first stream with a message that is too long
+    for ev in c.drain() { if ev is .Write { stream: 0, bytes, .. } { s.arrive(0, bytes, false) } }
+    let _ = s.drain()
+    let head = c.s.http.stream_head()?
+    s.arrive(4, head, false)
+    s.arrive(4, [0xff, 0xff], false)
+    let _ = s.drain()
+    assert noise_error(s) is .Some(.MessageTooLarge)
+    // Afterwards everything is ignored.
+    s.arrive(4, [0u8; 100], true)
+    s.s.receive_reset(4)
+    assert s.drain().is_empty() && s.log.len() == 1
+    let r: Result<Vec<u8>, Error> = try s.s.stream_head()
+    assert r.err() is .Some(.BadState)
+}
+
+test "the path of the request must be right" {
+    assert path_status("/.well-known/libp2p-webtransport?type=noise") == 200
+    assert path_status("/.well-known/libp2p-webtransport?a=b&type=noise") == 200
+    assert path_status("/.well-known/libp2p-webtransport") == 400
+    assert path_status("/.well-known/libp2p-webtransport?type=tls") == 400
+    assert path_status("/.well-known/libp2p-webtransport?type=noise&type=noise") == 400
+    assert path_status("/.well-known/libp2p-webtransport/?type=noise") == 404
+    assert path_status("/") == 404
+}
+
+test "a client that does not announce WebTransport may still ask for it" {
+    let c = client(.None, hashes())
+    let s = server(hashes())
+    carry(s.drain(), mut c)
+    // The stream type, and SETTINGS with nothing in it
+    s.arrive(2, [0, 4, 0], false)
+    for ev in c.drain() { if ev is .Write { stream, bytes, fin } && stream != 2 { s.arrive(stream, bytes, fin) } }
+    settle(mut c, mut s)
+    assert c.s.is_open() && s.s.is_open()
+}
+
+test "a server that refuses, and one without WebTransport" {
+    let c = client(.None, hashes())
+    c.arrive(3, [0, 4, 0], false)
+    let _ = c.drain()
+    assert ending(c) is .Some(.Unsupported)
+    let d = client(.None, hashes())
+    let http = p2p.h3.Conn.new(true, 3)
+    while http.poll() is .Some(ev) { if ev is .Write { stream, bytes, .. } { d.arrive(stream, bytes, false) } }
+    let _ = d.drain()
+    // A HEADERS frame with status 404, number 27 of the static table
+    d.arrive(0, [1, 3, 0, 0, 0xc0 | 27], true)
+    let _ = d.drain()
+    assert ending(d) is .Some(.Refused { status: 404 })
+}
+
+test "reset codes" {
+    assert app_code(wire_code(0)) == 0 && app_code(wire_code(77)) == 77
+    assert app_code(wire_code(std.u64.MAX)) == 0xffff_ffff
+    assert app_code(p2p.h3.WT_SESSION_GONE) == 0
+}
+
+test "damaged messages never trap" {
+    let rng = p2p.multi.Prng.new(seed(42))
+    let opened: u64 = 0
+    for _ in 0..400u64 {
+        let c = client(.None, hashes())
+        let s = server(hashes())
+        let turn: u64 = 0
+        loop {
+            let x = c.drain()
+            let y = s.drain()
+            if x.is_empty() && y.is_empty() { break }
+            for (events, to_server) in [(x, true), (y, false)] {
+                for ev in events {
+                    let .Write { stream, bytes, fin } = ev else { continue }
+                    let b = bytes.clone()
+                    if rng.below(4) == 0 && b.len() > 0 {
+                        let at = rng.below(b.len())
+                        b[at] = b[at] ^ (1 + rng.below(255)).to_u8()
+                    }
+                    if to_server { s.arrive(stream, b, fin) } else { c.arrive(stream, b, fin) }
+                }
+            }
+            turn += 1
+            assert turn < 50
+        }
+        if c.s.is_open() && s.s.is_open() { opened += 1 }
+    }
+    assert opened > 20 && opened < 380
+}
+
+test "a dialer owns its streams from the start" {
+    // Before the server's settings are there, HTTP/3 doesn't know the request's stream.
+    let c = client(.None, hashes())
+    assert c.s.owns(0) && c.s.owns(2) && c.s.owns(4) && !c.s.owns(8)
+}
+
+test "a server that speaks on the handshake's stream before its settings ends the dial" {
+    let cases: Vec<Vec<u8>> = [[0, 0], [0, 1, 9], [255, 255]]
+    for first in cases {
+        let c = client(.None, hashes())
+        c.arrive(4, first, false)
+        let _ = c.drain()
+        assert ending(c) is .Some(.Noise { .. }) && !c.s.is_open()
+    }
+}
+
+test "a dialer knows the peer before the answer to its request, but is settled only after it" {
+    for refused in [false, true] {
+        let c = client(.None, hashes())
+        let s = server(hashes())
+        // All that the server writes on the request's stream is kept back.
+        let late: Vec<Event> = []
+        for _ in 0..6 {
+            carry(c.drain(), mut s)
+            let now: Vec<Event> = []
+            for ev in s.drain() { if ev is .Write { stream: 0, .. } { late.push(ev.clone()) } else { now.push(ev.clone()) } }
+            carry(now, mut c)
+        }
+        assert s.s.is_settled() && c.s.is_open() && !c.s.is_settled() && c.log.len() == 1
+        // A stream of the server's waits as well.
+        c.arrive(1, [0x40u8, 0x41, 0], false)
+        let _ = c.drain()
+        assert c.s.owns(1) && c.log.len() == 1
+        if refused {
+            c.s.close(0, "")
+            assert c.drain() == [
+                Event.Reset { stream: 0, code: p2p.h3.REQUEST_CANCELLED }, Event.Reset { stream: 1, code: p2p.h3.WT_STREAM_REJECTED },
+            ]
+        } else {
+            carry(late, mut c)
+            let _ = c.drain()
+            assert c.s.is_settled() && c.log[1] == Event.Opened { stream: 1, ended: false }
+        }
+    }
+}
+
+fn datagrams(e: End) -> Vec<Vec<u8>> { [bytes.clone() for ev in e.log if ev is .Datagram { bytes }] }
+
+test "datagrams go both ways once the peer is known, and the early ones wait, but not many" {
+    let c = client(.None, hashes())
+    let s = server(hashes())
+    assert (try c.s.datagram_head()) == .Err(Error.BadState)
+    carry(c.drain(), mut s)
+    // Even before the request
+    for k in 0..40u8 { s.s.receive_datagram([0, k]) }
+    carry(s.drain(), mut c)
+    carry(c.drain(), mut s)
+    for k in 40..80u8 { s.s.receive_datagram([0, k]) }
+    carry(s.drain(), mut c)
+    let last = c.drain()
+    assert c.s.is_open() && !s.s.is_open()
+    s.s.receive_datagram([0, 99])
+    let _ = s.drain()
+    assert datagrams(s).is_empty() && s.s.early_datagrams.len() == MAX_EARLY_DATAGRAMS
+    // Nobody knows yet who sent them.
+    assert (try s.s.datagram_head()) == .Err(Error.BadState)
+    carry(last, mut s)
+    let _ = s.drain()
+    let early = datagrams(s)
+    assert s.log[0] is .Connected { .. } && early.len() == MAX_EARLY_DATAGRAMS && early[0] == [0] && s.s.early_datagrams.is_empty()
+
+    let theirs = c.s.datagram_head()?
+    theirs.push_bytes(b"hello")
+    s.s.receive_datagram(theirs)
+    let _ = s.drain()
+    assert datagrams(s)[MAX_EARLY_DATAGRAMS] == std.bytes.of_str("hello")
+    settle(mut c, mut s)
+    let ours = s.s.datagram_head()?
+    c.s.receive_datagram(ours)
+    let _ = c.drain()
+    let empty: Vec<u8> = []
+    assert datagrams(c) == [empty]
+    // Of no session here
+    c.s.receive_datagram([5])
+    let _ = c.drain()
+    assert datagrams(c).len() == 1 && c.s.is_open()
+
+    s.s.receive_datagram([])
+    let _ = s.drain()
+    assert ending(s) is .Some(.Http { code: p2p.h3.DATAGRAM_ERROR, .. })
+    s.s.receive_datagram(theirs)
+    let _ = s.drain()
+    assert datagrams(s).len() == MAX_EARLY_DATAGRAMS + 1
+    c.s.close(0, "")
+    assert (try c.s.datagram_head()) == .Err(Error.BadState)
+}

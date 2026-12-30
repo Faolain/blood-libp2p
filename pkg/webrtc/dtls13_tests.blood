@@ -1,0 +1,376 @@
+/// DTLS 1.3 beside 1.2: who speaks what, and what a stranger can do before and after its address is proven.
+namespace p2p.webrtc
+
+/// What a dial in a world sends first: the check, the answer to b's check, and the hello in pieces. b has seen the
+/// check only.
+priv struct Opening { check: Vec<u8>, proof: Vec<u8>, hello: Vec<Vec<u8>> }
+
+priv fn from_a() -> Path { Path { local: addr_b(), remote: addr_a() } }
+
+priv fn opening(mut w: World) -> Opening needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let _ = dial(mut w, 2)?
+    let o = Opening { check: [], proof: [], hello: [] }
+    while w.a.transmit(mut out) is .Some(_) { o.check = out.view_of().to_vec() }
+    w.b.receive(o.check, from_a(), w.now)
+    while w.b.transmit(mut out) is .Some(_) { w.a.receive(out, to_b(), w.now) }
+    while w.a.transmit(mut out) is .Some(_) { if out.byte(0) == 22 { o.hello.push(out.view_of().to_vec()) } else { o.proof = out.view_of().to_vec() } }
+    assert o.hello.len() == 2 && !o.proof.is_empty() && w.b.proven.is_empty()
+    o
+}
+
+/// How many datagrams an endpoint has to send, and their bytes. They are lost.
+priv fn drain(mut e: Endpoint) -> (u64, u64) {
+    let out = std.bytes.Bytes.new()
+    let (n, all): (u64, u64) = (0, 0)
+    while e.transmit(mut out) is .Some(_) {
+        n += 1
+        all += out.len()
+    }
+    (n, all)
+}
+
+test "two that have DTLS 1.3 use it with the hybrid key exchange, and others get 1.2" {
+    provide { Native, std.sys.Clock.Live } {
+        for (a13, b13) in [(true, true), (true, false), (false, true), (false, false)] {
+            let w = world_of(Config {}, 1, Weather {}, a13, b13)?
+            defer world_end(move w)
+            let (x, y) = meet(mut w)?
+            let want = if a13 && b13 { Dtls { v13: true, group: "X25519MLKEM768" } } else { Dtls { v13: false, group: "x25519" } }
+            assert w.a.dtls(x) == .Some(want.clone()) && w.b.dtls(y) == .Some(want)
+            let id = w.a.open(x, w.now)?
+            let _ = w.a.write(x, id, b"hello", w.now)?
+            pass(mut w, 100)
+            w.a.close(x, w.now)?
+            pass(mut w, 100)
+            assert w.b.connection_count() == 0 && w.b.half_open == 0
+        }
+    }
+}
+
+test "both versions get through bad weather" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        for (a13, b13) in [(true, true), (true, false), (false, true)] {
+            let w = world_of(brisk(), seed, Weather { loss: 15, twice: 15, jitter: 15 }, a13, b13)?
+            defer world_end(move w)
+            let (x, y) = meet(mut w)?
+            w.weather.damage = 5
+            let id = w.a.open(x, w.now)?
+            let words = std.rand.stream_bytes(seed, 30_000)
+            assert w.a.write(x, id, words, w.now)? == words.len()
+            let got = std.bytes.Bytes.new()
+            for _ in 0u64..2000 {
+                pass(mut w, 20)
+                let _ = try w.b.read(y, id, mut got, 100_000, w.now)
+                if got.len() == words.len() { break }
+            }
+            assert got.view_of() == words
+        }
+    }
+}
+
+test "strangers with DTLS 1.3 leave nothing behind before their address is proven" {
+    provide { Native } {
+        let w = world(Config {}, 1, Weather {})?
+        defer world_end(move w)
+        let o = opening(mut w)?
+        for i in 0u64..3000 {
+            let path = Path { local: addr_b(), remote: addr((i % 250).to_u8(), (i + 5000).to_u16()) }
+            w.b.receive(o.check, path, w.now)
+            let (n, bytes) = drain(mut w.b)
+            assert n == 2 && bytes <= 3 * o.check.len()
+            // A proof is of one address only.
+            w.b.receive(o.proof, path, w.now)
+            assert drain(mut w.b) == (0, 0)
+            // Another check in answer to the front, much smaller than that.
+            w.b.receive(o.hello[0], path, w.now)
+            let (again, small) = drain(mut w.b)
+            assert again == 1 && small * 4 < o.hello[0].len()
+            w.b.receive(o.hello[1], path, w.now)
+            assert drain(mut w.b) == (0, 0)
+        }
+        // Without a check before it, a hello gets nothing at all.
+        for h in o.hello { w.b.receive(h, Path { local: addr_b(), remote: addr(251, 1) }, w.now) }
+        assert drain(mut w.b) == (0, 0)
+        assert w.b.proven.is_empty() && w.b.partials.is_empty() && w.b.connection_count() == 0 && w.b.recent.len() <= MAX_RECENT && w.b.events.is_empty()
+    }
+}
+
+test "a proof is good for a minute, and worthless after two" {
+    provide { Native } {
+        for (wait, good) in [(0u64, true), (59, true), (61, true), (121, false), (10_000, false)] {
+            let w = world(Config {}, 1, Weather {})?
+            defer world_end(move w)
+            let o = opening(mut w)?
+            w.now += wait * 1000 * MS
+            w.b.receive(o.proof, from_a(), w.now)
+            assert w.b.proven.len() == (if good { 1 } else { 0 })
+            for h in o.hello { w.b.receive(h, from_a(), w.now) }
+            assert w.b.connection_count() == (if good { 1 } else { 0 })
+            // One proof, one handshake.
+            assert w.b.proven.is_empty()
+        }
+    }
+}
+
+test "what is proven is soon forgotten, and limited per host and in all" {
+    provide { Native } {
+        let w = world(Config { pending_per_host: 5 }, 1, Weather {})?
+        defer world_end(move w)
+        for i in 0u64..2000 {
+            let (host, port) = if i < 100 { (9u64, i) } else { (i % 250, i) }
+            let from = addr(host.to_u8(), 5000 + port.to_u16())
+            on_proof(mut w.b, proof_for(w.b.secret, address_key(from)), from, w.now)
+            assert is_proven(w.b, address_key(from))
+            if i < 100 { assert w.b.proven.len() <= 5 }
+            assert w.b.proven.len() <= MAX_PROVEN
+        }
+        assert w.b.proven.len() == MAX_PROVEN
+        w.now += PROVEN_LIFE
+        w.b.tick(w.now)
+        assert w.b.proven.is_empty()
+    }
+}
+
+test "another server is no client: it doesn't prove the address that somebody forged" {
+    provide { Native } {
+        for version in [Version.V1, Version.V2] {
+            let w = world(Config { version }, 1, Weather {})?
+            defer world_end(move w)
+            let out = std.bytes.Bytes.new()
+            let _ = dial(mut w, 2)?
+            let _ = w.a.transmit(mut out)
+            // The check seems to come from another server's address, and ours goes there.
+            let victim = Endpoint.new(key_of(3), Certificate.generate(UNIX0)?, Config {}, seed_of(50), w.now)?
+            defer victim.destroy()
+            w.b.receive(out, Path { local: addr_b(), remote: addr(9, 9) }, w.now)
+            while w.b.transmit(mut out) is .Some(_) { victim.receive(out, Path { local: addr(9, 9), remote: addr_b() }, w.now) }
+            assert drain(mut victim) == (0, 0)
+        }
+    }
+}
+
+test "a hello for DTLS 1.3 in pieces connects, in any order and with repeats" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let rng = std.rand.seeded(seed)
+        let w = world(Config {}, seed, Weather {})?
+        defer world_end(move w)
+        let o = opening(mut w)?
+        w.b.receive(o.proof, from_a(), w.now)
+        let whole = partial_new([], addr_a(), hello_parts(o.hello[0])[0], 0)
+        for d in o.hello { partial_add(mut whole, hello_parts(d)[0], d) }
+        assert whole.missing == 0 && offers_13(whole.body)
+        let parts = cut(whole_hello(whole.first, whole.body), 100 + rng.below(1000))
+        let last = rng.below(parts.len())
+        for _ in 0u64..60 {
+            let i = rng.below(parts.len())
+            if i != last { w.b.receive(parts[i], from_a(), w.now) }
+        }
+        for i in 0..parts.len() { if i != last { w.b.receive(parts[i], from_a(), w.now) } }
+        assert w.b.partials.len() == 1 && w.b.connection_count() == 0
+        w.b.receive(parts[last], from_a(), w.now)
+        assert w.b.partials.is_empty() && w.b.connection_count() == 1
+        // Late copies change nothing, before it is connected or after.
+        for p in parts { w.b.receive(p, from_a(), w.now) }
+        pass(mut w, 500)
+        let .Some(.Connected { conn, .. }) = w.b_events.pop_front() else { fail Error.NoConnection }
+        assert w.a_events.pop_front() is .Some(.Connected { .. }) && w.b.dtls(conn) == .Some(Dtls { v13: true, group: "X25519MLKEM768" })
+        for p in parts { w.b.receive(p, from_a(), w.now) }
+        pass(mut w, 500)
+        assert w.b.connection_count() == 1 && w.b.partials.is_empty() && w.b_events.is_empty() && w.a_events.is_empty()
+    }
+}
+
+test "unfinished handshakes with DTLS 1.3 are limited, and don't stay" {
+    provide { Native, std.sys.Clock.Live } {
+        for (all, host, want) in [(100u64, 3u64, 3u64), (2, 50, 2)] {
+            for pieces in [1u64, 2] {
+                let w = world(Config { max_pending: all, pending_per_host: host }, 1, Weather {})?
+                defer world_end(move w)
+                let o = opening(mut w)?
+                for port in 0u16..6 {
+                    let from = addr(9, 5000 + port)
+                    on_proof(mut w.b, proof_for(w.b.secret, address_key(from)), from, w.now)
+                    for i in 0..pieces { w.b.receive(o.hello[1 - i], Path { local: addr_b(), remote: from }, w.now) }
+                }
+                assert w.b.partials.len() + w.b.connection_count() == want
+                pass(mut w, 16_000)
+                assert w.b.partials.is_empty() && w.b.connection_count() == 0 && w.b.half_open == 0
+            }
+        }
+    }
+}
+
+test "changed hellos from a proven address never trap, and leave nothing" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let rng = std.rand.seeded(seed)
+        let w = world(Config {}, seed, Weather {})?
+        defer world_end(move w)
+        let o = opening(mut w)?
+        for i in 0u64..400 {
+            let from = addr((i % 250).to_u8(), 5000 + i.to_u16())
+            on_proof(mut w.b, proof_for(w.b.secret, address_key(from)), from, w.now)
+            for h in o.hello {
+                let d = h.clone()
+                for _ in 0..rng.below(4) { d[rng.below(d.len())] = rng.below(256).to_u8() }
+                if rng.below(20) == 0 { d.truncate(rng.below(d.len()) + 1) }
+                w.b.receive(d, Path { local: addr_b(), remote: from }, w.now)
+            }
+            // And then nonsense that looks like the rest of a handshake.
+            let more = std.rand.stream_bytes(rng.next(), 5 + rng.below(200))
+            more[0] = [22u8, 21, 26, 0x2e, 0x2f, 0x3f][rng.below(6)]
+            w.b.receive(more, Path { local: addr_b(), remote: from }, w.now)
+            let _ = drain(mut w.b)
+            while w.b.poll() is .Some(_) {}
+        }
+        w.now += 16_000 * MS
+        w.b.tick(w.now)
+        assert w.b.connection_count() == 0 && w.b.partials.is_empty() && w.b.routes.is_empty() && w.b.half_open == 0
+    }
+}
+
+test "whoever takes DTLS 1.3 out of a hello is found out" {
+    provide { Native } {
+        // The server of a client without it says that it has it, at the end of its random number (RFC 8446 §4.1.3).
+        for b13 in [true, false] {
+            let w = world_of(Config {}, 1, Weather {}, false, b13)?
+            defer world_end(move w)
+            w.b.receive(hello_with_cookie(mut w)?, from_a(), w.now)
+            let out = std.bytes.Bytes.new()
+            assert w.b.transmit(mut out).is_some() && out.byte(13) == 2
+            // After the headers and a version, 24 bytes in.
+            assert std.bytes.eq(out.view_range(51, 59), b"DOWNGRD\x01") == b13
+        }
+        // A hello that offers it, and brings a cookie all the same, is no honest one.
+        let w = world(Config {}, 1, Weather {})?
+        defer world_end(move w)
+        let o = opening(mut w)?
+        w.b.receive(o.proof, from_a(), w.now)
+        let part = hello_parts(o.hello[0])[0]
+        let body = o.hello[0][part.at..].to_vec()
+        let forged = body[..36 + body[34].to_u64()].to_vec()
+        forged[forged.len() - 1] = 32
+        forged.push_bytes(cookie_for(w.b.secret, address_key(addr_a())))
+        forged.push_bytes(body[forged.len() - 32..])
+        assert offers_13(forged)
+        w.b.receive(whole_hello(part, forged), from_a(), w.now)
+        assert w.b.connection_count() == 0 && w.b.partials.is_empty() && drain(mut w.b) == (0, 0)
+    }
+}
+
+test "only a signed answer proves an address: a plain STUN server is no witness" {
+    provide { Native } {
+        for version in [Version.V1, Version.V2] {
+            let w = world(Config { version }, 1, Weather {})?
+            defer world_end(move w)
+            let out = std.bytes.Bytes.new()
+            let _ = dial(mut w, 2)?
+            let _ = w.a.transmit(mut out)
+            let check = out.view_of().to_vec()
+            let there = Path { local: addr_b(), remote: addr(9, 3478) }
+            w.b.receive(check, there, w.now)
+            let ids: Vec<[u8; 12]> = []
+            while w.b.transmit(mut out) is .Some(_) {
+                let .Some(m) = p2p.ice.stun_read(out) else { continue }
+                if m.kind == p2p.ice.STUN_REQUEST { ids.push(p2p.ice.stun_id(out)) }
+            }
+            assert ids.len() == 1
+            w.b.receive(p2p.ice.stun_located(ids[0], addr_b()), there, w.now)
+            w.b.receive(p2p.ice.stun_answer(ids[0], addr_b(), b"some other password"), there, w.now)
+            assert w.b.proven.is_empty()
+            // The same without a client that we remember.
+            w.b.recent.clear()
+            w.b.receive(p2p.ice.stun_located(ids[0], addr_b()), there, w.now)
+            assert w.b.proven.is_empty()
+        }
+    }
+}
+
+test "plaintext from a forger doesn't end a connection" {
+    provide { Native, std.sys.Clock.Live } {
+        for v13 in [true, false] {
+            let w = world_of(Config {}, 1, Weather {}, v13, v13)?
+            defer world_end(move w)
+            let (x, y) = meet(mut w)?
+            pass(mut w, 300)
+            let forged: Vec<Vec<u8>> = []
+            for epoch in [0u8, 1, 2, 3] {
+                for no in [0u8, 1, 7, 200] {
+                    let head = [0u8, epoch, 0, 0, 0, 0, 0, no]
+                    for (kind, body) in [
+                        (21u8, [2u8, 40].to_vec()), (21, [1u8, 0].to_vec()), (20, [1u8].to_vec()), (26, [0u8, 0].to_vec()), (26, Vec.zeroed_u8(18))
+                        (23, Vec.zeroed_u8(40)), (22, Vec.zeroed_u8(12)), (22, [3u8, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0xfe, 0xff, 0].to_vec())
+                    ] {
+                        let d: Vec<u8> = [kind, 0xfe, 0xfd]
+                        d.push_bytes(head)
+                        d.push_u16_be(body.len().to_u16())
+                        d.push_bytes(body)
+                        forged.push(d)
+                    }
+                }
+            }
+            for d in forged {
+                w.b.receive(d, from_a(), w.now)
+                w.a.receive(d, to_b(), w.now)
+            }
+            pass(mut w, 300)
+            assert w.a.connection_count() == 1 && w.b.connection_count() == 1
+            let id = w.a.open(x, w.now)?
+            let _ = w.a.write(x, id, b"hello", w.now)?
+            pass(mut w, 300)
+            let got = std.bytes.Bytes.new()
+            let _ = w.b.read(y, id, mut got, 100, w.now)?
+            assert got.view_of() == b"hello"
+        }
+    }
+}
+
+/// Takes DTLS 1.3 out of a piece of a hello: its cipher suites and its version.
+priv fn strip(mut d: Vec<u8>) {
+    if d[0] != 22 || d.len() < 60 || d[13] != 1 { return }
+    for i in 25..d.len() - 1 {
+        if d[i] == 0x13 && d[i + 1] >= 1 && d[i + 1] <= 3 && i < 200 {
+            d[i] = 0x5a
+            d[i + 1] = 0x5a
+        }
+        if d[i] == 0xfe && d[i + 1] == 0xfc { d[i + 1] = 0xfb }
+    }
+}
+
+test "a client notices that somebody on the way took DTLS 1.3 out" {
+    provide { Native, std.sys.Clock.Live } {
+        let w = world(Config {}, 1, Weather {})?
+        defer world_end(move w)
+        let _ = dial(mut w, 2)?
+        let out = std.bytes.Bytes.new()
+        let sentinel = false
+        for _ in 0u64..12 {
+            while w.a.transmit(mut out) is .Some(_) {
+                let d = out.view_of().to_vec()
+                strip(mut d)
+                w.b.receive(d, from_a(), w.now)
+            }
+            while w.b.transmit(mut out) is .Some(_) {
+                if out.len() > 59 && out.byte(0) == 22 && out.byte(13) == 2 { sentinel = std.bytes.eq(out.view_range(51, 59), b"DOWNGRD\x01") }
+                w.a.receive(out, to_b(), w.now)
+            }
+            w.now += 10 * MS
+        }
+        while w.a.poll() is .Some(e) {
+            assert e is .Closed { reason: .Dtls, .. }
+        }
+        assert sentinel && w.a.connection_count() == 0
+    }
+}
+
+test "a hello that has to be repeated for another key" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        for weather in [Weather {}, Weather { loss: 10, twice: 10, jitter: 20 }] {
+            let w = world(brisk(), seed % 100_000, weather)?
+            defer world_end(move w)
+            let (x, y) = meet(mut w)?
+            assert w.b.dtls(y) is .Some(_)
+            echo(mut w, x, y, 20_000)?
+        }
+    }
+}

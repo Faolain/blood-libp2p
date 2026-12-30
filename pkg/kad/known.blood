@@ -1,0 +1,169 @@
+/// What recent searches have shown of the network: who is where, and which parts of the key space are known in full.
+///
+/// A search that finds the `k` nearest peers to its target has found all peers out to the last of them. If the space
+/// around some other key is known like that out to the `k`-th nearest peer, that key needs no search of its own.
+///
+/// Places are XORed with this node's own, as in the store, which changes no distance. Of a distance only the first 64
+/// bits count.
+namespace p2p.kad
+
+priv struct Met {
+    at: Spot
+    contact: Contact
+    until_ns: u64
+    /// Which keys it is still to be told of, by their place in `Announcer.flights`
+    parcel: Vec<u64> = []
+}
+
+/// From one place to another, both included
+@derive(Copy, Eq, Show)
+priv struct Span { from: u64, to: u64, until_ns: u64 = 0 }
+
+/// Both lists are in the order of the key space, and no span overlaps another.
+priv struct Known {
+    peers: Vec<Met> = []
+    spans: Vec<Span> = []
+}
+
+/// What is known around a key
+priv enum Sight {
+    /// All of its nearest peers, by their index in `Known.peers`, nearest first
+    Clear(Vec<u64>)
+    /// Here there may be others.
+    Gap(Span)
+    /// Too few peers
+    Dark
+}
+
+/// Bits of a distance that count towards what is covered. More would only make more and smaller spans.
+priv const FINE_BITS: u64 = 12
+
+/// The first peer between `lo` and `hi` that isn't in front of `place`
+priv fn peer_from(w: Known, from: u64, end: u64, place: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (from, end)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if w.peers[mid].at.a < place { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where a peer is in the list, or would be
+priv fn met_at(w: Known, at: Spot) -> (u64, bool) {
+    let i = peer_from(w, 0, w.peers.len(), at.a)
+    while i < w.peers.len() && w.peers[i].at < at { i += 1 }
+    (i, i < w.peers.len() && w.peers[i].at == at)
+}
+
+priv fn note_met(mut w: Known, at: Spot, c: Contact, until_ns: u64) {
+    let (i, known) = met_at(w, at)
+    if known {
+        w.peers[i].contact = c.clone()
+        w.peers[i].until_ns = until_ns
+    } else {
+        w.peers.insert(i, Met { at, contact: c.clone(), until_ns }) catch { NotFound => {} }
+    }
+}
+
+/// The `n` nearest known peers, nearest first
+priv fn nearest_met(w: Known, to: u64, n: u64) -> Vec<u64> {
+    let (lo, hi): (u64, u64) = (0, w.peers.len())
+    // Halves the block of the key space around the key for as long as there are enough in it.
+    let half: u64 = 1 << 63
+    while half > 0 {
+        let middle = to / half * half | half
+        let mid = peer_from(w, lo, hi, middle)
+        let (a, b): (u64, u64) = if to & half != 0 { (mid, hi) } else { (lo, mid) }
+        if b - a < n { break }
+        lo = a
+        hi = b
+        half >>= 1
+    }
+    let out: Vec<u64> = []
+    for i in lo..hi { out.insert_top_k(i, n, { x, y => (w.peers[x].at.a ^ to) < (w.peers[y].at.a ^ to) }) }
+    out
+}
+
+/// The places nearer to `centre` than `limit`. As distances are XORed these are blocks of the key space, one for each bit
+/// set in the limit.
+priv fn blocks(centre: u64, limit: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for b in 0u64..64 {
+        let size = 1u64 << (63 - b)
+        if limit & size == 0 { continue }
+        let from = (centre ^ (limit / size * size ^ size)) / size * size
+        out.push(Span { from, to: from + (size - 1) })
+    }
+    out
+}
+
+priv fn everything() -> Vec<Span> { [Span { from: 0, to: std.u64.MAX }] }
+
+/// Notes that all peers out to the distance `radius` are known.
+priv fn cover(mut w: Known, centre: u64, radius: u64, until_ns: u64) {
+    if radius == std.u64.MAX { return add_span(mut w, Span { from: 0, to: radius, until_ns }) }
+    let limit = radius + 1
+    let bits = 64 - limit.leading_zeros()
+    if bits > FINE_BITS { limit = limit >> (bits - FINE_BITS) << (bits - FINE_BITS) }
+    for s in blocks(centre, limit) { add_span(mut w, Span { until_ns, ..s }) }
+}
+
+/// The first span that ends at `place` or behind it
+priv fn span_from(w: Known, place: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, w.spans.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if w.spans[mid].to < place { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Puts a span in the place of what it overlaps.
+priv fn add_span(mut w: Known, s: Span) {
+    let i = span_from(w, s.from)
+    let next: Vec<Span> = []
+    let end = i
+    while end < w.spans.len() && w.spans[end].from <= s.to {
+        let old = w.spans[end]
+        if old.from < s.from { next.push(Span { to: s.from - 1, ..old }) }
+        end += 1
+    }
+    next.push(s)
+    if end > i && w.spans[end - 1].to > s.to { next.push(Span { from: s.to + 1, ..w.spans[end - 1] }) }
+    let rest: Vec<Span> = w.spans[end..].to_vec()
+    w.spans.truncate(i)
+    w.spans.append_copy(next)
+    w.spans.append_copy(rest)
+}
+
+/// The longest stretch of these that isn't covered
+priv fn gap_in(w: Known, blocks: [Span]) -> Option<Span> {
+    let best: Option<Span> = .None
+    for s in blocks {
+        let (at, i): (u64, u64) = (s.from, span_from(w, s.from))
+        loop {
+            let covered = i < w.spans.len() && w.spans[i].from <= at
+            let end = if covered { w.spans[i].to } else if i < w.spans.len() { w.spans[i].from - 1 } else { std.u64.MAX }
+            if end > s.to { end = s.to }
+            if covered { i += 1 } else if best is .Some(b) && b.to - b.from >= end - at { } else { best = .Some(Span { from: at, to: end }) }
+            if end == s.to { break }
+            at = end + 1
+        }
+    }
+    best
+}
+
+/// Looks for the `k` nearest peers to a key.
+priv fn look(w: Known, to: u64, k: u64) -> Sight {
+    let near = nearest_met(w, to, k)
+    if near.len() < k { return if gap_in(w, everything()) is .None { .Clear(near) } else { .Dark } }
+    let radius = w.peers[near[k - 1]].at.a ^ to
+    let around = if radius == std.u64.MAX { everything() } else { blocks(to, radius + 1) }
+    if gap_in(w, around) is .Some(g) { .Gap(g) } else { .Clear(near) }
+}
+
+/// Forgets what is out of date. Peers that are still to be told something stay.
+priv fn expire_known(mut w: Known, now_ns: u64) {
+    w.peers.retain { p => now_ns < p.until_ns || !p.parcel.is_empty() }
+    w.spans.retain { s => now_ns < s.until_ns }
+}

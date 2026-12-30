@@ -1,0 +1,134 @@
+/// STUN against published vectors, candidate lines, and which addresses are checked.
+namespace p2p.ice
+
+priv fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s) ?? 0
+    out
+}
+
+/// RFC 5769 §2.1, §2.2 and §2.3, all signed with the same short-term password.
+priv const REQUEST: str = "000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf"
+priv const ANSWER_V4: str = "0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96"
+priv const ANSWER_V6: str = "010100482112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000140002a1470113a9faa5d3f179bc25f4b5bed2b9d900080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c"
+priv const PASSWORD: str = "VOkJxbRl1RmTxUk/WvJxBt"
+
+priv fn read_hex(s: str) -> Stun { stun_read(hex(s)) ?? Stun { kind: 0 } }
+
+test "the sample request of RFC 5769 is read, checked and verified" {
+    let b = hex(REQUEST)
+    let m = read_hex(REQUEST)
+    assert m.kind == STUN_REQUEST && std.bytes.eq(b[m.user_from..m.user_to], b"evtj:h6vY")
+    assert m.priority == .Some(0x6e00_01ff) && m.controlled == .Some(0x932f_f9b1_5126_3b36) && m.controlling is .None && !m.use_candidate
+    assert stun_signed(b, m, std.bytes.of_str(PASSWORD)) && !stun_signed(b, m, b"VOkJxbRl1RmTxUk/WvJxBu")
+    for i in 0..b.len() {
+        let bad = b.clone()
+        bad[i] = bad[i] ^ 4
+        // With another type the checksum is just an attribute we don't know.
+        let unchecked = i == b.len() - 8 || i == b.len() - 7
+        assert stun_read(bad).is_some() == unchecked
+    }
+    for n in 0..b.len() { assert stun_read(b[..n]) is .None }
+}
+
+test "the sample answers of RFC 5769 say where the request came from" {
+    let v4 = read_hex(ANSWER_V4)
+    assert v4.kind == STUN_SUCCESS && stun_signed(hex(ANSWER_V4), v4, std.bytes.of_str(PASSWORD))
+    assert v4.mapped == .Some(std.sys.SocketAddr.parse("192.0.2.1:32853")?)
+    let v6 = read_hex(ANSWER_V6)
+    assert stun_signed(hex(ANSWER_V6), v6, std.bytes.of_str(PASSWORD))
+    assert v6.mapped == .Some(std.sys.SocketAddr.parse("[2001:db8:1234:5678:11:2233:4455:6677]:32853")?)
+}
+
+test "our own messages pass our reading" {
+    let id: [u8; 12] = [9; 12]
+    for controlling in [true, false] {
+        let b = stun_check(id, b"them:us", b"key", Claim { controlling, tiebreak: 77, priority: 5, use_candidate: controlling })
+        let m = stun_read(b) ?? Stun { kind: 0 }
+        assert m.kind == STUN_REQUEST && stun_signed(b, m, b"key") && stun_id(b) == id && std.bytes.eq(b[m.user_from..m.user_to], b"them:us")
+        assert m.priority == .Some(5) && m.use_candidate == controlling
+        assert m.controlling == (if controlling { Option.Some(77u64) } else { .None }) && m.controlled == (if controlling { Option.None } else { .Some(77u64) })
+    }
+    for at in ["192.0.2.7:9", "[2001:db8::1]:65535"] {
+        let addr = std.sys.SocketAddr.parse(at)?
+        let b = stun_answer(id, addr, b"key")
+        let m = stun_read(b) ?? Stun { kind: 0 }
+        assert m.kind == STUN_SUCCESS && m.mapped == .Some(addr) && stun_signed(b, m, b"key") && stun_id(b) == id
+    }
+    let b = stun_conflict(id, b"key")
+    let m = stun_read(b) ?? Stun { kind: 0 }
+    assert m.kind == STUN_FAILURE && m.error == 487 && stun_signed(b, m, b"key")
+    assert stun_read(stun_question(id)) == .Some(Stun { kind: STUN_REQUEST })
+}
+
+test "random STUN never traps" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..500 {
+        let b = hex(if rng.below(2) == 0 { REQUEST } else { ANSWER_V6 })
+        for _ in 0u64..1 + rng.below(3) { b[rng.below(b.len())] = rng.below(256).to_u8() }
+        // Mends the checksum so that the attributes get read.
+        let sum = stun_checksum(b[..b.len() - 8])
+        b.put_u32_be(b.len() - 4, sum)
+        let m = stun_read(b) ?? Stun { kind: 0 }
+        assert m.user_from <= m.user_to && m.user_to <= b.len() && !stun_signed(b, m, b"key")
+    }
+}
+
+test "candidates are read and written as SDP has them" {
+    for line in [
+        "candidate:1 1 udp 2130706431 10.0.0.1 5000 typ host",
+        "candidate:abc/+ 1 udp 1694498815 203.0.113.7 40000 typ srflx raddr 10.0.0.1 rport 5000",
+        "candidate:5 1 udp 16777215 2001:db8::1 3478 typ relay raddr 10.0.0.1 rport 9 ufrag AbCd",
+    ] {
+        for before in ["", "a="] {
+            let .Some(c) = Candidate.parse("$before$line") else { fail std.Malformed { at: 0 } }
+            assert c.text() == line
+        }
+    }
+    // RFC 8839 §5.1, Chrome, and Firefox.
+    for line in [
+        "candidate:2 1 UDP 1694498815 192.0.2.3 45664 typ srflx raddr 203.0.113.141 rport 8998",
+        "candidate:842163049 1 udp 1677729535 198.51.100.7 60769 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag 7JZR network-cost 999",
+        "candidate:1 1 UDP 2122187007 192.168.1.5 51234 typ host",
+    ] { assert Candidate.parse(line).is_some() }
+    // A name in `raddr` is no reason to refuse the rest.
+    let .Some(c) = Candidate.parse("candidate:9 1 udp 99 1.2.3.4 7 typ srflx raddr abc.local rport 0") else { fail std.Malformed { at: 0 } }
+    assert c.related is .None && c.addr == std.sys.SocketAddr.parse("1.2.3.4:7")?
+    let .Some(m) = Candidate.parse("candidate:9 1 udp 99 ::ffff:10.0.0.1 7 typ host") else { fail std.Malformed { at: 0 } }
+    assert m.addr == std.sys.SocketAddr.parse("10.0.0.1:7")?
+}
+
+test "candidates that are no use, or nonsense, are refused" {
+    for line in [
+        "", "candidate:", "candidate:1 1 udp 1 1.2.3.4 5", "candidate:1 1 udp 1 1.2.3.4 5 typ boat", "candidate:1 2 udp 1 1.2.3.4 5 typ host",
+        "candidate:1 1 tcp 1518280447 1.2.3.4 9 typ host tcptype active", "candidate:1 1 udp 4294967296 1.2.3.4 5 typ host",
+        "candidate:1 1 udp 1 1.2.3.4 65536 typ host", "candidate:1 1 udp -1 1.2.3.4 5 typ host", "candidate:1 1 udp 1 a1b2.local 5 typ host",
+        "candidate:1 1 udp 1 example.com 5 typ host", "candidate:1 1 udp 1 fe80::1%eth0 5 typ host", "candidate: 1 udp 1 1.2.3.4 5 typ host",
+    ] { assert Candidate.parse(line) is .None }
+    let long = "candidate:1 1 udp 1 1.2.3.4 5 typ host"
+    for _ in 0u64..600 { long.push(" x") }
+    assert Candidate.parse(long) is .None
+}
+
+test "random lines never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words = ["candidate:1", "1", "udp", "2130706431", "10.0.0.1", "::1", "5000", "typ", "host", "raddr", "rport", "ufrag", "", "99999999999", "\u{e9}", "a="]
+    for _ in 0u64..300 {
+        let line = "candidate:1 1 udp"
+        for _ in 0u64..rng.below(12) {
+            line.push(" ")
+            line.push(words[rng.below(words.len())])
+        }
+        let _ = Candidate.parse(line)
+    }
+}
+
+test "only public addresses are checked unless told otherwise, and never groups or low ports" {
+    for a in ["8.8.8.8:4001", "1.1.1.1:443", "1.1.1.1:80", "[2606:4700::1]:4001"] { assert may_check(std.sys.SocketAddr.parse(a)?, false) }
+    for a in ["10.0.0.1:4001", "127.0.0.1:4001", "192.168.0.1:4001", "169.254.169.254:8080", "[::1]:4001", "[fd00::1]:4001", "[fe80::1]:4001", "[::ffff:10.0.0.1]:4001", "100.64.0.1:4001"] {
+        assert !may_check(std.sys.SocketAddr.parse(a)?, false) && may_check(std.sys.SocketAddr.parse(a)?, true)
+    }
+    for a in ["8.8.8.8:53", "8.8.8.8:0", "10.0.0.1:22", "224.0.0.251:5353", "255.255.255.255:4001", "0.0.0.0:4001", "[::]:4001", "[ff02::fb]:5353"] {
+        assert !may_check(std.sys.SocketAddr.parse(a)?, true)
+    }
+}

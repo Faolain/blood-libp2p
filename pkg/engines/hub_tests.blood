@@ -1,0 +1,658 @@
+/// Two hubs joined in memory, on a clock of the test's own
+namespace p2p.engines
+
+const START: u64 = 1_000_000_000
+const UNIX: u64 = 1_800_000_000
+const DAY: u64 = 86_400
+
+struct HubNode { hub: Hub, heard: Vec<HubEvent> = [] }
+
+linear struct HubPair { a: p2p.quic.Endpoint, b: p2p.quic.Endpoint, na: HubNode, nb: HubNode, now: u64, unix_s: u64, deaf: bool, cut: bool }
+
+fn at_a() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1) }
+fn at_b() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]), 2) }
+
+fn hub_pair() -> HubPair needs { p2p.quic.Native } fails { p2p.quic.Error, p2p.webtransport.Error } { hub_pair_with(p2p.quic.Config.default())? }
+
+fn hub_pair_with(cfg: p2p.quic.Config) -> HubPair needs { p2p.quic.Native } fails { p2p.quic.Error, p2p.webtransport.Error } {
+    let ka = p2p.peer.Keypair.ed25519(seed32(1))
+    let kb = p2p.peer.Keypair.ed25519(seed32(2))
+    let a = p2p.quic.Endpoint.new(ka, cfg, seed32(3), START, UNIX)?
+    errdefer a.destroy()
+    let b = p2p.quic.Endpoint.new(kb, cfg, seed32(4), START, UNIX)?
+    errdefer b.destroy()
+    let na = HubNode { hub: Hub.new(ka, seed32(5)) }
+    let nb = HubNode { hub: Hub.new(kb, seed32(6)) }
+    nb.hub.listen(mut b, seed32(7), UNIX)?
+    HubPair { a, b, na, nb, now: START, unix_s: UNIX, deaf: false, cut: false }
+}
+
+fn hub_finish(move p: HubPair) needs { p2p.quic.Native } {
+    let HubPair { a, b, .. } = move p
+    a.destroy()
+    b.destroy()
+}
+
+/// Lets `ms` pass, in steps of 5. With `deaf`, `a` hears of nothing itself, as a client that stalls. With
+/// `cut`, nothing that it sends arrives.
+fn hub_pass(mut p: HubPair, ms: u64) needs { p2p.quic.Native } fails { p2p.quic.Error, p2p.webtransport.Error } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..ms / 5 {
+        p.now += 5_000_000
+        while p.a.transmit(mut out, p.now) is .Some(_) { if !p.cut { p.b.receive(out, p2p.quic.Path { local: at_b(), remote: at_a() }, p.now) } }
+        while p.b.transmit(mut out, p.now) is .Some(_) { p.a.receive(out, p2p.quic.Path { local: at_a(), remote: at_b() }, p.now) }
+        p.a.tick(p.now)
+        p.b.tick(p.now)
+        let _ = p.nb.hub.tick(mut p.b, p.now, p.unix_s)?
+        assert hub_ahead(p.nb.hub.deadline(), p.now)
+        while p.nb.hub.poll(mut p.b, p.now, p.unix_s) is .Some(e) { p.nb.heard.push(e) }
+        if p.deaf { continue }
+        while p.na.hub.poll(mut p.a, p.now, p.unix_s) is .Some(e) { p.na.heard.push(e) }
+    }
+}
+
+/// Whether a deadline is still to come. One that stays in the past after a tick would keep its caller busy.
+fn hub_ahead(deadline: Option<u64>, now: u64) -> bool { if deadline is .Some(at) { at > now } else { true } }
+
+/// Has both sides do all that is due and say all they have to. After that neither may want to go on at once.
+fn hub_send_all(mut p: HubPair) needs { p2p.quic.Native } {
+    let out = std.bytes.Bytes.new()
+    let to_b: Vec<Vec<u8>> = []
+    let to_a: Vec<Vec<u8>> = []
+    // ngtcp2 sometimes needs a second turn for a timer that is due, but never a third.
+    for _ in 0u64..2 {
+        p.a.tick(p.now)
+        p.b.tick(p.now)
+        while p.a.transmit(mut out, p.now) is .Some(_) { to_b.push(std.slice.to_vec(out.view_of())) }
+        while p.b.transmit(mut out, p.now) is .Some(_) { to_a.push(std.slice.to_vec(out.view_of())) }
+    }
+    assert hub_ahead(p.a.deadline(), p.now) && hub_ahead(p.b.deadline(), p.now)
+    for x in to_b { p.b.receive(x, p2p.quic.Path { local: at_b(), remote: at_a() }, p.now) }
+    for x in to_a { p.a.receive(x, p2p.quic.Path { local: at_a(), remote: at_b() }, p.now) }
+}
+
+fn hub_target(p: HubPair) -> p2p.webtransport.Target fails { p2p.webtransport.Error } {
+    let a = p2p.webtransport.listen_address(at_b(), p.nb.hub.certhashes()) catch { _ => fail p2p.webtransport.Error.BadState }
+    p2p.webtransport.dial_target(a) ?? fail p2p.webtransport.Error.BadState
+}
+
+/// Why the last connection of this side ended
+fn hub_why(n: HubNode) -> str {
+    for e in n.heard { if e is .Closed { reason, .. } { return "$reason" } }
+    ""
+}
+
+fn hub_connected(n: HubNode) -> bool {
+    for e in n.heard { if e is .Connected { .. } { return true } }
+    false
+}
+
+test "hubs connect, and an address works on after a change of certificates" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let old = hub_target(p)?
+        for _ in 0..2 {
+            p.na.heard.clear()
+            let _ = p.na.hub.dial(mut p.a, at_a(), old, .Some(p2p.peer.Keypair.ed25519(seed32(2)).peer_id()), p.now)?
+            hub_pass(mut p, 500)?
+            assert hub_connected(p.na) && hub_connected(p.nb) && hub_why(p.na) == ""
+            assert p.b.connection_count() >= 1
+            // On to the next certificate, which the old address names as well
+            while p.nb.hub.certhashes()[0] == old.certhashes[0] { p.unix_s += DAY / 2; hub_pass(mut p, 5)? }
+        }
+        // After one more change the address is dead.
+        let second = p.nb.hub.certhashes()[0].clone()
+        while p.nb.hub.certhashes()[0] == second { p.unix_s += DAY / 2; hub_pass(mut p, 5)? }
+        p.na.heard.clear()
+        let _ = p.na.hub.dial(mut p.a, at_a(), old, .None, p.now)?
+        hub_pass(mut p, 500)?
+        assert hub_why(p.na) == "HubReason.Quic { reason: Reason.CertHash }"
+    }
+}
+
+test "the wrong peer, and a hash that the server does not name" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .Some(p2p.peer.Keypair.ed25519(seed32(9)).peer_id()), p.now)?
+        hub_pass(mut p, 500)?
+        assert !hub_connected(p.na) && !hub_connected(p.nb) && hub_why(p.na).contains("PeerMismatch")
+        p.na.heard.clear()
+        let strange: Vec<u8> = [0x12, 32]
+        strange.push_bytes(seed32(1))
+        t.certhashes.push(move strange)
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        hub_pass(mut p, 500)?
+        assert !hub_connected(p.na) && !hub_connected(p.nb) && hub_why(p.na).contains("MissingCerthash")
+        assert p.b.connection_count() == 0
+    }
+}
+
+test "a client that stalls after the QUIC handshake is dropped in time" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        p.deaf = true
+        let t = hub_target(p)?
+        let _ = p.a.web_dial(p2p.quic.Path { local: at_a(), remote: at_b() }, "", t.hashes, p.now)?
+        hub_pass(mut p, 9000)?
+        assert p.nb.heard.is_empty() && p.nb.hub.deadline() is .Some(_) && p.b.connection_count() == 1
+        hub_pass(mut p, 2000)?
+        assert hub_why(p.nb) == "HubReason.Late"
+        assert p.nb.hub.deadline() is .None && p.b.connection_count() == 0
+    }
+}
+
+test "the engine of a node drops a client that never proves itself, and asks to be woken for it" {
+    provide { p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let limits = p2p.swarm.QuicLimits { inbound: 1, per_host: 8, limit_loopback: false, streams: 8, conn_memory: 1_000_000, handshake_timeout_ns: 10_000_000_000 }
+        let .Some(engine) = p2p.swarm.Quic.start(p2p.peer.Keypair.ed25519(seed32(2)), limits, seed32(4), START, UNIX) else { assert false }
+        let place = p2p.webtransport.listen_address(at_b(), p2p.swarm.Quic.session_listen(engine, seed32(7), UNIX))?
+        let .Some(target) = p2p.webtransport.dial_target(place) else { assert false }
+        let out = std.bytes.Bytes.new()
+        // There is room for one client. The second finds it only if the first has gone.
+        for round in 0u64..2 {
+            let now = START + round * 60_000_000_000
+            let c = p2p.quic.Endpoint.new(p2p.peer.Keypair.ed25519(seed32(1)), p2p.quic.Config.default(), seed32(3 + round), now, UNIX)?
+            defer c.destroy()
+            let _ = c.web_dial(p2p.quic.Path { local: at_a(), remote: at_b() }, "", target.hashes, now)?
+            let (met, ended): (bool, u64) = (false, 0)
+            for _ in 0u64..6000 {
+                now += 5_000_000
+                while c.transmit(mut out, now) is .Some(_) { p2p.swarm.Quic.receive(engine, out, out.len(), at_b(), at_a(), now) }
+                if p2p.swarm.Quic.deadline(engine) <= now { p2p.swarm.Quic.tick(engine, now, UNIX) }
+                while p2p.swarm.Quic.transmit(engine, mut out, now) is .Some(_) { c.receive(out, p2p.quic.Path { local: at_a(), remote: at_b() }, now) }
+                // The node hears of nobody.
+                while p2p.swarm.Quic.poll(engine, now, UNIX) is .Some(e) { assert !(e is .Connected { .. }) }
+                c.tick(now)
+                while c.poll() is .Some(e) {
+                    if e is .WebConnected { .. } { met = true }
+                    if e is .Closed { .. } && ended == 0 { ended = now - START - round * 60_000_000_000 }
+                }
+            }
+            assert met && ended > 9_000_000_000 && ended < 11_500_000_000
+        }
+        p2p.swarm.Quic.stop(engine)
+    }
+}
+
+/// The number of the first connection of this side
+fn first(n: HubNode) -> u64 {
+    for e in n.heard { if e is .Connected { conn, .. } { return conn } }
+    0
+}
+
+test "a close reaches the peer, and the connection goes once it is acknowledged" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        for listener in [false, true] {
+            p.na.heard.clear()
+            p.nb.heard.clear()
+            let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+            hub_pass(mut p, 500)?
+            let (ours, theirs) = (first(p.na), first(p.nb))
+            assert ours > 0 && theirs > 0
+            // Data that nobody reads any more must not hold the close up.
+            let id = p.nb.hub.open(mut p.b, theirs)?
+            let _ = p.b.write(theirs, id, b"unread")?
+            hub_pass(mut p, 100)?
+            p.na.heard.clear()
+            p.nb.heard.clear()
+            if listener {
+                p.nb.hub.close(mut p.b, theirs, p.now)
+                p.nb.hub.close(mut p.b, theirs, p.now)
+                assert p.nb.hub.is_closing()
+            } else {
+                p.na.hub.close(mut p.a, ours, p.now)
+                assert p.na.hub.is_closing() && p.na.hub.deadline() is .Some(_)
+            }
+            hub_pass(mut p, 100)?
+            assert !p.na.hub.is_closing() && !p.nb.hub.is_closing()
+            // One side hears why, and the other one nothing.
+            let (closer, other) = if listener { (p.nb.heard.len(), hub_why(p.na)) } else { (p.na.heard.len(), hub_why(p.nb)) }
+            assert closer == 0 && other == "HubReason.Session { reason: Reason.Remote { code: 0, reason:  } }"
+            assert p.a.connection_count() == 0 && p.b.connection_count() == 0
+        }
+    }
+}
+
+test "a close does not wait for a peer that is gone" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        hub_pass(mut p, 500)?
+        p.cut = true
+        p.na.hub.close(mut p.a, first(p.na), p.now)
+        hub_pass(mut p, 400)?
+        assert p.na.hub.is_closing()
+        hub_pass(mut p, 200)?
+        assert !p.na.hub.is_closing() && p.a.connection_count() == 0
+        // A dial that hasn't got anywhere is dropped at once.
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        p.na.hub.close(mut p.a, conn, p.now)
+        assert !p.na.hub.is_closing() && p.a.connection_count() == 0
+    }
+}
+
+test "open connections go on over any number of changes of the certificate" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        hub_pass(mut p, 500)?
+        let conn = first(p.na)
+        for _ in 0..3 {
+            let before = p.nb.hub.certhashes()
+            while p.nb.hub.certhashes() == before { p.unix_s += DAY / 2; hub_pass(mut p, 5)? }
+            p.nb.heard.clear()
+            let id = p.na.hub.open(mut p.a, conn)?
+            assert p.a.write(conn, id, b"still here")? == 10
+            hub_pass(mut p, 100)?
+            assert p.nb.heard.len() > 0 && p.nb.heard[0] is .Stream { event: .Opened(_), .. }
+        }
+        assert hub_why(p.na) == "" && hub_why(p.nb) == ""
+    }
+}
+
+// ---- against a peer that does as it likes ----
+
+/// Of each randomized test
+const ROUNDS: u64 = 300
+
+fn stream_of(on: p2p.quic.StreamEvent) -> u64 {
+    match on {
+        .Opened(id) | .Readable(id) | .Writable(id) | .RemoteClosed(id) => id
+        .Reset { id, .. } | .Stopped { id, .. } => id
+    }
+}
+
+/// The other side: an endpoint without a hub. `s` drives an honest session, once there is one, whose
+/// writes go through `keep_back` and the dice.
+struct Rogue {
+    conn: u64 = 0
+    s: Option<p2p.webtransport.Session> = .None
+    server: bool
+    n: u64
+    /// Percent of the writes to damage
+    damage: u64 = 0
+    /// Writes on this stream are kept back.
+    mute: Option<u64> = .None
+    held: Vec<(u64, Vec<u8>, bool)> = []
+    done: bool = false
+    lost: bool = false
+}
+
+fn foe_begin(mut f: Rogue, mut e: p2p.quic.Endpoint, conn: u64, hashes: Vec<Vec<u8>>) needs { p2p.quic.Native } {
+    f.conn = conn
+    let control = e.open_uni(conn) ?? return
+    let key = p2p.peer.Keypair.ed25519(seed32(if f.server { 2 } else { 40 }))
+    let config = p2p.webtransport.Config { key, expect: .None, certhashes: hashes.clone() }
+    if f.server {
+        f.s = .Some(p2p.webtransport.Session.listen(move config, control, seed32(f.n + 100)))
+        return
+    }
+    let request = e.open(conn) ?? return
+    let handshake = e.open(conn) ?? return
+    let streams = p2p.webtransport.Streams { control, request, handshake }
+    f.s = .Some(p2p.webtransport.Session.dial(move config, streams, "x:1", seed32(f.n + 100)))
+}
+
+fn foe_heard(mut s: p2p.webtransport.Session, mut e: p2p.quic.Endpoint, conn: u64, on: p2p.quic.StreamEvent) needs { p2p.quic.Native } {
+    match on {
+        .Opened(id) => s.opened(id)
+        .Readable(id) => if s.owns(id) { pull(mut s, mut e, conn, id) } else { let _ = e.read(conn, id, mut std.bytes.Bytes.new(), 100_000) ?? 0 }
+        .RemoteClosed(id) => if s.owns(id) { s.receive_end(id) }
+        .Reset { id, .. } => if s.owns(id) { s.receive_reset(id) }
+        .Stopped { id, .. } => if s.owns(id) { s.receive_stopped(id) }
+        _ => ()
+    }
+}
+
+fn spoil(mut rng: p2p.multi.Prng, bytes: Vec<u8>) -> Vec<u8> {
+    let b = bytes.clone()
+    for _ in 0..1 + rng.below(3) {
+        let at = rng.below(b.len() + 1)
+        match rng.below(5) {
+            0 | 1 => if at < b.len() { b[at] = rng.below(256).to_u8() }
+            2 => if at < b.len() { let _ = b.remove(at) catch { std.NotFound { .. } => 0 } }
+            3 => b.push(rng.below(256).to_u8())
+            _ => while b.len() > at { let _ = b.pop() ?? break }
+        }
+    }
+    b
+}
+
+/// Serves the foe's side once.
+fn foe_serve(mut f: Rogue, mut e: p2p.quic.Endpoint, mut rng: p2p.multi.Prng, hashes: Vec<Vec<u8>>, now: u64) needs { p2p.quic.Native } {
+    while e.poll() is .Some(event) {
+        match event {
+            .WebConnected { conn, .. } => foe_begin(mut f, mut e, conn, hashes)
+            .Stream { conn, event: on } if conn == f.conn => {
+                let .Some(s) = std.mem.take(mut f.s) else { continue }
+                foe_heard(mut s, mut e, conn, on)
+                f.s = .Some(move s)
+            }
+            .Closed { conn, .. } if conn == f.conn => f.lost = true
+            _ => ()
+        }
+    }
+    let .Some(s) = std.mem.take(mut f.s) else { return }
+    let conn = f.conn
+    while s.poll() is .Some(event) {
+        match event {
+            .Write { stream, bytes, fin } => {
+                if f.mute is .Some(m) && m == stream { f.held.push((stream, bytes.clone(), fin)); continue }
+                let sent = bytes.clone()
+                let to = stream
+                let end = fin
+                if rng.below(100) < f.damage {
+                    match rng.below(8) {
+                        0 => continue
+                        1 => { let _ = e.write(conn, to, sent) ?? 0 }
+                        2 => to = rng.below(6) * 4 + rng.below(4)
+                        3 => end = !end
+                        4 => { e.reset(conn, to, rng.below(1 << 40)) ?? (); continue }
+                        _ => sent = spoil(mut rng, sent)
+                    }
+                }
+                let _ = e.write(conn, to, sent) ?? 0
+                if end { e.close_write(conn, to) ?? () }
+            }
+            .Reset { stream, code } => e.reset(conn, stream, code) ?? ()
+            .Read { stream } => pull(mut s, mut e, conn, stream)
+            .Connected { .. } => f.done = true
+            .Closed { code, .. } => if rng.below(3) == 0 { e.close(conn, code, now) ?? () }
+            _ => ()
+        }
+    }
+    if f.damage > 0 { mischief(mut f, mut s, mut e, mut rng) }
+    f.s = .Some(move s)
+}
+
+/// Streams that nobody asked for, more on those there are, and resets
+fn mischief(mut f: Rogue, mut s: p2p.webtransport.Session, mut e: p2p.quic.Endpoint, mut rng: p2p.multi.Prng) needs { p2p.quic.Native } {
+    if rng.below(100) >= f.damage { return }
+    let conn = f.conn
+    let some = rng.below(12) * 4 + rng.below(4)
+    let id = match rng.below(6) {
+        0 => { e.reset(conn, some, rng.below(1 << 50)) ?? (); return }
+        1 => { e.close_write(conn, some) ?? (); return }
+        2 => some
+        3 => e.open_uni(conn) ?? return
+        _ => e.open(conn) ?? return
+    }
+    // The head of a stream of the session, a grease frame, a capsule that closes, or a ping
+    let b: Vec<u8> = match rng.below(6) {
+        0 | 1 => [0x40, 0x41, 0, 'h', 'i']
+        2 => [0x21, 2, 1, 2]
+        3 => [0, 0]
+        4 => [0, 7, 0x68, 0x43, 4, 0, 0, 0, 9]
+        _ => [0x40, 0x41, 4]
+    }
+    if rng.below(4) == 0 { b = spoil(mut rng, b) }
+    let _ = e.write(conn, id, b) ?? 0
+    if rng.below(3) == 0 { e.close_write(conn, id) ?? () }
+}
+
+/// As `pass`, but one side is the foe: `a` if it dialed, `b` if it's the server.
+fn duel(mut p: HubPair, mut f: Rogue, mut rng: p2p.multi.Prng, ms: u64) needs { p2p.quic.Native } fails { p2p.quic.Error, p2p.webtransport.Error } {
+    let hashes = if f.server { p.nb.hub.certhashes() } else { let none: Vec<Vec<u8>> = []; none }
+    for _ in 0..ms / 5 {
+        p.now += 5_000_000
+        hub_send_all(mut p)
+        if f.server {
+            foe_serve(mut f, mut p.b, mut rng, hashes, p.now)
+            let _ = p.na.hub.tick(mut p.a, p.now, p.unix_s)?
+            assert hub_ahead(p.na.hub.deadline(), p.now)
+            while p.na.hub.poll(mut p.a, p.now, p.unix_s) is .Some(e) { p.na.heard.push(e) }
+        } else {
+            foe_serve(mut f, mut p.a, mut rng, hashes, p.now)
+            let _ = p.nb.hub.tick(mut p.b, p.now, p.unix_s)?
+            assert hub_ahead(p.nb.hub.deadline(), p.now)
+            while p.nb.hub.poll(mut p.b, p.now, p.unix_s) is .Some(e) { p.nb.heard.push(e) }
+        }
+    }
+}
+
+/// What this side told its application out of its time: of streams before it told of a peer or of the stream
+/// itself, or anything after the end
+fn untimely(n: HubNode) -> Vec<str> {
+    let known: Vec<u64> = []
+    let over: Vec<u64> = []
+    let bad: Vec<str> = []
+    let streams: Set<u64> = Set.new()
+    for e in n.heard {
+        match e {
+            .Connected { conn, .. } => { if known.contains(conn) || over.contains(conn) { bad.push("connected twice") }; known.push(conn) }
+            .Stream { conn, event } => if over.contains(conn) { bad.push("after the end") } else if !known.contains(conn) {
+                bad.push("too early: $event")
+            } else if event is .Opened(id) {
+                if !streams.insert(id) { bad.push("opened twice") }
+            } else if !streams.contains(stream_of(event)) {
+                bad.push("no such stream: $event")
+            }
+            .Closed { conn, .. } => { if over.contains(conn) { bad.push("closed twice") }; over.push(conn) }
+            _ => ()
+        }
+    }
+    bad
+}
+
+test "a stream of nobody known, or of no use, is not shown" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        // A client that opens a stream of an unknown type, as RFC 9114 §6.2.3 asks clients to do at random, and
+        // then falls silent. It never says who it is.
+        let conn = p.a.web_dial(p2p.quic.Path { local: at_a(), remote: at_b() }, "", t.hashes, p.now)?
+        p.deaf = true
+        hub_pass(mut p, 100)?
+        let id = p.a.open_uni(conn)?
+        let _ = p.a.write(conn, id, [0x21u8, 1, 2, 3])?
+        hub_pass(mut p, 200)?
+        assert p.nb.heard.is_empty()
+        // Of a session that stands the application hears nothing of such a stream either.
+        p.deaf = false
+        p.na.heard.clear()
+        let ours = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        hub_pass(mut p, 200)?
+        p.nb.heard.clear()
+        let more = p.a.open_uni(ours)?
+        let _ = p.a.write(ours, more, [0x21u8, 1, 2, 3])?
+        hub_pass(mut p, 200)?
+        assert p.nb.heard.is_empty()
+    }
+}
+
+test "a server that never answers the request is given up in time, and can be closed before" {
+    provide { p2p.quic.Native } {
+        for closed in [false, true] {
+            let p = hub_pair()?
+            defer hub_finish(move p)
+            let t = hub_target(p)?
+            let rng = p2p.multi.Prng.new(seed32(1))
+            // The server does all of Noise, and keeps its answer on stream 0 back.
+            let f = Rogue { server: true, n: 1, mute: .Some(0) }
+            let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+            duel(mut p, mut f, mut rng, 1000)?
+            assert hub_connected(p.na) && f.held.len() == 1 && p.na.hub.deadline() is .Some(_)
+            // A stream of the server's, which waits for the answer
+            let id = p.b.open(f.conn)?
+            let _ = p.b.write(f.conn, id, [0x40u8, 0x41, 0, 'h', 'i'])?
+            if closed { p.na.hub.close(mut p.a, conn, p.now) }
+            duel(mut p, mut f, mut rng, if closed { 100 } else { 10_000 })?
+            assert p.na.heard.len() == (if closed { 1 } else { 2 }) && f.lost
+            if !closed { assert hub_why(p.na) == "HubReason.NoAnswer" }
+            assert p.na.hub.deadline() is .None && p.a.connection_count() == 0
+        }
+    }
+}
+
+test "no event follows a close" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        // The QUIC handshake ends, and the application gives the dial up before it polls again.
+        p.deaf = true
+        hub_pass(mut p, 100)?
+        p.na.hub.close(mut p.a, conn, p.now)
+        p.deaf = false
+        hub_pass(mut p, 100)?
+        assert p.na.heard.is_empty()
+    }
+}
+
+test "strangers cannot fill our memory, and somebody known gets the whole window" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        let conns: Vec<u64> = []
+        for _ in 0..8 { conns.push(p.a.web_dial(p2p.quic.Path { local: at_a(), remote: at_b() }, "", t.hashes, p.now)?) }
+        p.deaf = true
+        hub_pass(mut p, 100)?
+        let big = std.bytes.Bytes.zeroed(400_000)
+        for conn in conns {
+            for _ in 0..2 {
+                let id = p.a.open(conn)?
+                let _ = p.a.write(conn, id, [0x40u8, 0x41, 0])?
+                let _ = p.a.write(conn, id, big)?
+            }
+        }
+        hub_pass(mut p, 3000)?
+        let held: u64 = 0
+        for c in 1..40u64 { held += p.b.held(c) }
+        // 64 KiB of data each, and what ngtcp2 needs for a connection
+        assert !hub_connected(p.nb) && held <= 8 * (65_536 + 40_000)
+        p.deaf = false
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        hub_pass(mut p, 500)?
+        assert hub_connected(p.nb)
+        for _ in 0..2 { let id = p.na.hub.open(mut p.a, conn)?; let _ = p.a.write(conn, id, big)? }
+        hub_pass(mut p, 500)?
+        assert p.b.held(first(p.nb)) > 700_000
+    }
+}
+
+test "a stream that is stopped before the session shows it is told of after it" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        let rng = p2p.multi.Prng.new(seed32(1))
+        let f = Rogue { server: true, n: 1, mute: .Some(0) }
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        duel(mut p, mut f, mut rng, 1000)?
+        let id = p.b.open(f.conn)?
+        let _ = p.b.write(f.conn, id, [0x40u8, 0x41, 0, 'h', 'i'])?
+        duel(mut p, mut f, mut rng, 100)?
+        assert p.na.heard.len() == 1
+        // QUIC lets nobody stop a stream without resetting it here, so the hub hears of it from the test.
+        on_stream(mut p.na.hub, mut p.a, conn, p2p.quic.StreamEvent.Stopped { id, code: p2p.webtransport.wire_code(7) })
+        for (stream, bytes, _) in f.held { let _ = p.b.write(f.conn, stream, bytes)? }
+        duel(mut p, mut f, mut rng, 100)?
+        let of: Vec<p2p.quic.StreamEvent> = []
+        for e in p.na.heard { if e is .Stream { event, .. } { of.push(event) } }
+        assert of == [p2p.quic.StreamEvent.Opened(id), p2p.quic.StreamEvent.Readable(id), p2p.quic.StreamEvent.Stopped { id, code: 7 }]
+        assert p.na.hub.webs[0].stopped.is_empty()
+    }
+}
+
+test "the streams of a long session are forgotten once they are over" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let t = hub_target(p)?
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        hub_pass(mut p, 500)?
+        let theirs = first(p.nb)
+        // One that stays
+        let kept = p.na.hub.open(mut p.a, conn)?
+        let sink = std.bytes.Bytes.new()
+        for n in 0u64..600 {
+            let id = p.na.hub.open(mut p.a, conn)?
+            let _ = p.a.write(conn, id, b"hi")?
+            p.a.close_write(conn, id)?
+            p.nb.heard.clear()
+            hub_pass(mut p, 10)?
+            assert p.nb.heard.len() >= 2 && p.nb.heard[0] is .Stream { event: .Opened(_), .. }
+            let _ = p.b.read(theirs, id, mut sink, 100)?
+            if n % 3 == 0 { p.nb.hub.reset(mut p.b, theirs, id, 0)? } else { p.b.close_write(theirs, id)? }
+            hub_pass(mut p, 10)?
+            if n % 3 == 0 { p.a.reset(conn, id, 0) ?? () } else { let _ = p.a.read(conn, id, mut sink, 100) ?? 0 }
+            assert p.na.hub.webs[0].streams.len() <= 70 && p.nb.hub.webs[0].streams.len() <= 70
+        }
+        // It is still the application's.
+        let _ = p.a.write(conn, kept, b"hi")?
+        p.nb.heard.clear()
+        hub_pass(mut p, 100)?
+        assert p.nb.heard.len() == 1 && p.nb.heard[0] is .Stream { event: .Readable(_), .. }
+    }
+}
+
+test "damaged traffic from a client" {
+    provide { p2p.quic.Native } {
+        let opened: u64 = 0
+        let bad: Vec<str> = []
+        for round in 0..ROUNDS {
+            let p = hub_pair()?
+            defer hub_finish(move p)
+            let rng = p2p.multi.Prng.new(seed32(10_000 + round))
+            let t = hub_target(p)?
+            let f = Rogue { server: false, n: round, damage: [3u64, 15, 40][round % 3] }
+            let _ = p.a.web_dial(p2p.quic.Path { local: at_a(), remote: at_b() }, "", t.hashes, p.now)?
+            duel(mut p, mut f, mut rng, 2000)?
+            if hub_connected(p.nb) { opened += 1 }
+            assert p.nb.hub.webs.len() <= 1 && p.nb.hub.events.is_empty() && p.nb.hub.gone.is_empty()
+            for w in p.nb.hub.webs { assert (p.b.stream_count(w.conn) ?? 0) <= 600 && p.b.held(w.conn) <= 2_000_000 }
+            f.damage = 0
+            duel(mut p, mut f, mut rng, 10_000)?
+            // Either the peer is known, or there's nothing left of it.
+            for w in p.nb.hub.webs { assert w.session.is_settled() && w.stopped.is_empty() && w.streams.len() <= 200 }
+            assert p.nb.hub.deadline() is .None && p.b.connection_count() == p.nb.hub.webs.len()
+            for x in untimely(p.nb) { bad.push(x.clone()) }
+            for e in p.nb.heard { if e is .Connected { peer, .. } { assert peer == p2p.peer.Keypair.ed25519(seed32(40)).peer_id() } }
+        }
+        assert opened > 15 && opened < ROUNDS
+        assert bad.is_empty()
+    }
+}
+
+test "damaged traffic from a server" {
+    provide { p2p.quic.Native } {
+        let opened: u64 = 0
+        let bad: Vec<str> = []
+        for round in 0..ROUNDS {
+            let p = hub_pair()?
+            defer hub_finish(move p)
+            let rng = p2p.multi.Prng.new(seed32(20_000 + round))
+            let t = hub_target(p)?
+            let f = Rogue { server: true, n: round, damage: [3u64, 15, 40][round % 3] }
+            let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+            duel(mut p, mut f, mut rng, 2000)?
+            if hub_connected(p.na) { opened += 1 }
+            assert p.na.hub.webs.len() <= 1 && p.na.hub.events.is_empty() && p.na.hub.gone.is_empty()
+            for w in p.na.hub.webs { assert (p.a.stream_count(w.conn) ?? 0) <= 600 && p.a.held(w.conn) <= 2_000_000 }
+            f.damage = 0
+            duel(mut p, mut f, mut rng, 10_000)?
+            for w in p.na.hub.webs { assert w.session.is_settled() && w.stopped.is_empty() && w.streams.len() <= 200 }
+            assert p.na.hub.deadline() is .None
+            for x in untimely(p.na) { bad.push(x.clone()) }
+            for e in p.na.heard { if e is .Connected { peer, .. } { assert peer == p2p.peer.Keypair.ed25519(seed32(2)).peer_id() } }
+        }
+        assert opened > 15 && opened < ROUNDS
+        assert bad.is_empty()
+    }
+}
+
+fn seed32(n: u64) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str("webpeer $n")) }

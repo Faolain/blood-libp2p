@@ -1,0 +1,555 @@
+/// A `Link` takes one ordered byte pipe through the libp2p upgrade and then multiplexes streams
+/// over it: multistream-select for security, the handshake, the muxer (settled early in the
+/// handshake or by multistream-select), then yamux. Specs: `connections/README.md`,
+/// `connections/inlined-muxer-negotiation.md`.
+///
+/// Sans I/O. The owner appends what arrives to `rx`, calls [[Link.advance]], and sends `tx`. The
+/// pipe can be a TCP socket or a stream of another connection, as with a relay. Over a WebSocket or in
+/// a private network the owner uses `outer_rx` and `outer_tx` instead, and the other two are on the
+/// inside.
+namespace p2p.swarm
+
+@derive(Copy, Eq, Show)
+pub enum Side { Dialer, Listener }
+
+/// How far the upgrade has come. Every stage before `Open` has a time limit.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// The HTTP request and answer of a WebSocket
+    WebSocket
+    /// Agreeing on a security protocol
+    Security
+    Handshake
+    /// Agreeing on a muxer, when the handshake didn't
+    Muxer
+    Open
+    Failed
+}
+
+/// Why a link failed. No later call does anything.
+@derive(Copy, Eq, Show)
+pub enum LinkError {
+    WebSocket(p2p.ws.Error)
+    PrivateNetwork(p2p.pnet.Error)
+    /// Negotiating the security protocol failed.
+    Security(p2p.mss.Error)
+    Noise(p2p.noise.Error)
+    Tls(p2p.tls.Error)
+    /// Negotiating the muxer failed.
+    Muxer(p2p.mss.Error)
+    Yamux(p2p.yamux.Error)
+    /// The peer broke the rules of mplex.
+    Mplex
+    /// Only with [[Config]]`.insecure`
+    Plaintext(p2p.plaintext.Error)
+    /// The handshake finished without proving who the peer is.
+    NoIdentity
+    /// The peer took too long over this stage.
+    TimedOut(Stage)
+}
+
+pub struct LinkConfig {
+    pub key: p2p.peer.Keypair
+    /// The peer we mean to reach. The handshake fails if someone else answers.
+    pub expect: Option<p2p.peer.PeerId> = .None
+    /// Somebody else signs and checks signatures. See [[p2p.noise.Options]].
+    pub outside: bool = false
+    /// Security protocols, best first.
+    pub security: Vec<str>
+    /// The certificate for TLS. Without it TLS fails.
+    pub identity: Option<p2p.tls.Identity> = .None
+    /// The time allowed for each stage of the upgrade.
+    pub stage_timeout_ns: u64 = 10_000_000_000
+    pub yamux: p2p.yamux.Config = p2p.yamux.Config {}
+    pub muxers: Vec<str> = [p2p.yamux.PROTOCOL]
+    pub mplex: p2p.mplex.Config = p2p.mplex.Config {}
+    /// Instead of `security`: no encryption, and a peer that is who it says.
+    pub insecure: Option<p2p.plaintext.Insecure> = .None
+    /// The pipe leads through a relay. It is not trusted, so `insecure` won't do there.
+    pub relayed: bool = false
+    pub noise: p2p.noise.Options = p2p.noise.Options {}
+    /// Speak WebSocket below everything else. Only a dialer needs its fields.
+    pub ws: Option<p2p.ws.Config> = .None
+    /// Encrypt everything above the WebSocket, or the socket, with the key of a private network.
+    pub psk: Option<p2p.pnet.Psk> = .None
+}
+
+/// Bytes waiting to go out: those before `from` are sent already.
+pub struct Outbox {
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub from: u64 = 0
+}
+
+pub fn Outbox.pending(o: Outbox) -> u64 { o.data.len() - o.from }
+
+/// Marks `n` more bytes as sent.
+pub fn Outbox.sent(mut o: Outbox, n: u64) {
+    o.from += n
+    if o.from == o.data.len() {
+        // One burst shouldn't pin its memory for the life of the connection.
+        if o.data.cap() > KEEP_CAPACITY { o.data = std.bytes.Bytes.new() } else { o.data.clear() }
+        o.from = 0
+    } else if o.from >= KEEP_CAPACITY {
+        o.data.consume(o.from)
+        o.from = 0
+    }
+}
+
+/// An empty buffer that has grown past this gives its storage back. One that has begun with a few bytes has this much once it holds
+/// a full piece of a stream, and to get that from the system again for every piece costs a sixth of a download.
+priv const KEEP_CAPACITY: u64 = 131_072
+/// Where there are many connections, this much: see [[holds_much]].
+priv const KEEP_LITTLE: u64 = 65_536
+
+pub struct Link {
+    pub rx: std.bytes.Bytes
+    pub tx: Outbox
+    priv side: Side
+    pub outer_rx: std.bytes.Bytes
+    pub outer_tx: Outbox
+    /// Empty unless the link runs over a WebSocket
+    priv ws: Vec<p2p.ws.Channel>
+    /// Empty unless it belongs to a private network, and what is on its way between that and `ws`
+    priv net: Vec<p2p.pnet.Channel>
+    priv mid_rx: std.bytes.Bytes
+    priv mid_tx: std.bytes.Bytes
+    priv cfg: LinkConfig
+    priv seed: [u8; 32]
+    priv stage: Stage
+    priv deadline: u64
+    priv dialer: p2p.mss.Dialer
+    priv listener: p2p.mss.Listener
+    priv secure: Secure
+    /// In a `Vec` for the reason given at [[Secure]]
+    priv mux: Vec<p2p.yamux.Session>
+    /// Has the session instead of `mux` if mplex was agreed on: see plex.blood
+    priv plex: Vec<p2p.mplex.Session>
+    /// Decrypted bytes the next layer hasn't taken, and bytes still to encrypt.
+    priv plain_rx: std.bytes.Bytes
+    priv plain_tx: std.bytes.Bytes
+    priv peer: Option<p2p.peer.PeerId>
+    priv security: str
+    priv early: bool
+    priv why: Option<LinkError>
+}
+
+/// `seed` must be fresh random bytes for every link.
+pub fn Link.new(side: Side, move config: LinkConfig, seed: [u8; 32], now_ns: u64) -> Link {
+    if has_sockets() && config.insecure is .Some(i) { config.security = [i.name()] }
+    let ws: Vec<p2p.ws.Channel> = []
+    let net: Vec<p2p.pnet.Channel> = []
+    let secret: [u8; 32] = seed
+    if config.ws.is_some() || config.psk.is_some() {
+        // Seeds of their own for masks and nonces, which are no secret.
+        let rng = p2p.multi.Prng.new(seed)
+        if has_sockets() && config.ws is .Some(web) { ws.push(p2p.ws.Channel.new(if side is .Dialer { .Dialer } else { .Listener }, web.clone(), rng.next_seed())) }
+        if std.mem.take(mut config.psk) is .Some(psk) { net.push(p2p.pnet.Channel.new(move psk, rng.next_seed())) }
+        secret = rng.next_seed()
+    }
+    let l: Link = Link {
+        rx: std.bytes.Bytes.new()
+        tx: Outbox {}
+        outer_rx: std.bytes.Bytes.new()
+        outer_tx: Outbox {}
+        ws
+        net
+        mid_rx: std.bytes.Bytes.new()
+        mid_tx: std.bytes.Bytes.new()
+        side
+        seed: secret
+        stage: if config.ws is .None { .Security } else { .WebSocket }
+        deadline: now_ns.saturating_add(config.stage_timeout_ns)
+        dialer: p2p.mss.Dialer.new(config.security)
+        listener: p2p.mss.Listener.new(config.security)
+        cfg: config
+        secure: Secure {}
+        mux: []
+        plex: []
+        plain_rx: std.bytes.Bytes.new()
+        plain_tx: std.bytes.Bytes.new()
+        peer: .None
+        security: ""
+        early: false
+        why: .None
+    }
+    if has_sockets() && l.cfg.insecure is .Some(_) && (l.cfg.relayed || !l.net.is_empty()) {
+        give_up(mut l, .Plaintext(if l.cfg.relayed { .Relayed } else { .PrivateNetwork }))
+        return l
+    }
+    if side is .Dialer { l.dialer.start(mut l.tx.data) } else { l.listener.start(mut l.tx.data) }
+    if !l.net.is_empty() && !l.has_ws() {
+        l.net[0].start(mut l.outer_tx.data) catch { e => give_up(mut l, .PrivateNetwork(e)) }
+    } else if !l.net.is_empty() {
+        l.net[0].start(mut l.mid_tx) catch { e => give_up(mut l, .PrivateNetwork(e)) }
+    }
+    if l.has_ws() {
+        // An address that can't go into a request is refused before it gets here.
+        l.ws[0].start(mut l.outer_tx.data) catch { e => give_up(mut l, .WebSocket(e)) }
+    }
+    l
+}
+
+/// A link that does nothing, to put in the place of one
+priv fn blank_link() -> Link {
+    let l = Link.new(.Dialer, LinkConfig { key: p2p.peer.Keypair.ed25519([0; 32]), security: [] }, [0; 32], 0)
+    l.clear()
+    l
+}
+
+pub fn Link.stage(l: Link) -> Stage { l.stage }
+
+/// The time for this stage begins now: it has been held up on our side.
+pub fn Link.go_on(mut l: Link, now_ns: u64) { if l.stage != .Open { l.deadline = now_ns.saturating_add(l.cfg.stage_timeout_ns) } }
+
+pub fn Link.is_open(l: Link) -> bool { l.stage is .Open }
+
+pub fn Link.error(l: Link) -> Option<LinkError> { l.why }
+
+/// Who is at the other end. Known, and proven, once the link is open.
+pub fn Link.peer(l: Link) -> Option<p2p.peer.PeerId> { l.peer.clone() }
+
+pub fn Link.security(l: Link) -> str { l.security.clone() }
+
+pub fn Link.muxer(l: Link) -> str { if has_plex(l) { p2p.mplex.PROTOCOL } else { p2p.yamux.PROTOCOL } }
+
+/// Whether the handshake settled the muxer.
+pub fn Link.early_muxer(l: Link) -> bool { l.early }
+
+/// When [[Link.advance]] must run again even if nothing arrives.
+pub fn Link.deadline(l: Link) -> u64 {
+    if l.stage is .Failed { return std.u64.MAX }
+    if !(l.stage is .Open) { return l.deadline }
+    if has_plex(l) { l.plex[0].deadline() ?? std.u64.MAX } else { l.mux[0].deadline() ?? std.u64.MAX }
+}
+
+/// Does everything `rx` and the clock allow. False once the link has failed; what is in `tx` is
+/// then a last word to the peer, worth one try at sending.
+pub fn Link.advance(mut l: Link, now_ns: u64, unix_s: u64) -> bool {
+    if l.stage is .Failed { return false }
+    let done: Result<(), LinkError> = try run(mut l, now_ns, unix_s)
+    if done.is_ok() { done = try wrap(mut l) }
+    if done is .Err(why) {
+        // Best effort: yamux leaves a go-away here.
+        seal(mut l) ?? ()
+        wrap(mut l) ?? ()
+        give_up(mut l, why)
+        return false
+    }
+    true
+}
+
+/// Encrypts whatever the muxer has written since. Call it after using the streams.
+pub fn Link.flush(mut l: Link) -> bool {
+    if l.stage is .Failed { return false }
+    if (try seal(mut l)) is .Err(why) {
+        give_up(mut l, why)
+        return false
+    }
+    if (try wrap(mut l)) is .Err(why) {
+        give_up(mut l, why)
+        return false
+    }
+    true
+}
+
+priv fn give_up(mut l: Link, why: LinkError) {
+    l.why = .Some(why)
+    Link.wipe(mut l)
+}
+
+/// Clears the keys. The link is over.
+pub fn Link.wipe(mut l: Link) {
+    l.stage = .Failed
+    forget_keys(mut l)
+    l.secure.wipe()
+    if !l.net.is_empty() { l.net[0].close() }
+    l.plain_rx = std.bytes.Bytes.new()
+    l.plain_tx = std.bytes.Bytes.new()
+}
+
+/// Clears the keys and gives all memory back: unread data too, which the muxer has until somebody takes it. For a
+/// link that nobody will ask anything any more.
+pub fn Link.clear(mut l: Link) {
+    l.wipe()
+    l.secure = Secure {}
+    l.mux = []
+    l.plex = []
+    l.ws = []
+    l.net = []
+    l.rx = std.bytes.Bytes.new()
+    l.tx = Outbox {}
+    l.outer_rx = std.bytes.Bytes.new()
+    l.outer_tx = Outbox {}
+    l.mid_rx = std.bytes.Bytes.new()
+    l.mid_tx = std.bytes.Bytes.new()
+}
+
+priv fn run(mut l: Link, now_ns: u64, unix_s: u64) fails { LinkError } {
+    if !(l.stage is .Open) && now_ns >= l.deadline { fail .TimedOut(l.stage) }
+    let limit: u64 = now_ns.saturating_add(l.cfg.stage_timeout_ns)
+    if has_sockets() && l.stage is .WebSocket {
+        let done: bool = l.ws[0].handshake(mut l.outer_rx, mut l.outer_tx.data) catch { e => fail LinkError.WebSocket(e) }
+        if !done { return }
+        l.stage = .Security
+        l.deadline = limit
+    }
+    unwrap(mut l)?
+    if l.stage is .Security {
+        let agreed = select(mut l.dialer, mut l.listener, l.side, mut l.rx, mut l.tx.data) catch { e => fail LinkError.Security(e) }
+        let .Some(name) = agreed else { return }
+        start_channel(mut l, name, unix_s)?
+        l.stage = .Handshake
+        l.deadline = limit
+    }
+    if l.stage is .Handshake {
+        if !handshake(mut l)? { return }
+        l.stage = .Muxer
+        l.deadline = limit
+        if l.early { open_mux(mut l, l.secure.muxer() ?? "") } else { start_muxer(mut l) }
+    }
+    unseal(mut l)?
+    if l.stage is .Muxer {
+        let agreed = select(mut l.dialer, mut l.listener, l.side, mut l.plain_rx, mut l.plain_tx) catch { e => fail LinkError.Muxer(e) }
+        if agreed is .Some(name) { open_mux(mut l, name) }
+    }
+    if has_plex(l) {
+        plex_run(mut l, now_ns)?
+    } else if l.stage is .Open {
+        l.mux[0].tick(now_ns, mut l.plain_tx) catch { e => fail LinkError.Yamux(e) }
+        l.mux[0].receive(mut l.plain_rx, mut l.plain_tx) catch { e => fail LinkError.Yamux(e) }
+    }
+    seal(mut l)?
+}
+
+priv fn select(
+    mut dialer: p2p.mss.Dialer, mut listener: p2p.mss.Listener, side: Side, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+) -> Option<str> fails { p2p.mss.Error } {
+    if side is .Dialer { dialer.step(mut rx, mut tx)? } else { listener.step(mut rx, mut tx)? }
+}
+
+priv fn start_channel(mut l: Link, name: str, unix_s: u64) fails { LinkError } {
+    l.security = name.clone()
+    l.secure.start(name, l.side, l.cfg, l.seed, unix_s, mut l.tx.data)?
+    forget_keys(mut l)
+}
+
+/// Clears what only the handshake needed, now that the channel has its own copy.
+priv fn forget_keys(mut l: Link) {
+    l.cfg.key.zeroize()
+    std.mem.volatile_zero(mut l.seed)
+    if std.mem.take(mut l.cfg.identity) is .Some(id) { wipe_identity(move id) }
+}
+
+priv fn wipe_identity(move id: p2p.tls.Identity) { id.wipe() }
+
+priv fn handshake(mut l: Link) -> bool fails { LinkError } {
+    if !l.secure.handshake(mut l.rx, mut l.tx.data)? { return false }
+    l.peer = l.secure.remote_peer()
+    l.early = l.secure.muxer().is_some()
+    if l.peer is .None { fail .NoIdentity }
+    true
+}
+
+/// What the owner has to sign or check before [[Link.advance]] gets any further
+pub fn Link.question(l: Link) -> Option<p2p.noise.Question> { if l.stage is .Handshake { l.secure.question() } else { .None } }
+
+/// Answers the question: with our signature, or with nothing if the peer's is good.
+pub fn Link.answer(mut l: Link, signature: [u8]) {
+    if (try l.secure.answer(signature)) is .Err(e) { give_up(mut l, e) }
+}
+
+/// Ends a link whose peer couldn't prove who it is.
+pub fn Link.unproven(mut l: Link) { give_up(mut l, .Noise(.BadSignature)) }
+
+priv fn start_muxer(mut l: Link) {
+    let muxers: Vec<str> = muxers_of(l.cfg)
+    if l.side is .Dialer {
+        l.dialer = p2p.mss.Dialer.new(muxers)
+        l.dialer.start(mut l.plain_tx)
+    } else {
+        l.listener = p2p.mss.Listener.new(muxers)
+        l.listener.start(mut l.plain_tx)
+    }
+}
+
+priv fn open_mux(mut l: Link, name: str) {
+    if has_sockets() && name == p2p.mplex.PROTOCOL {
+        l.plex.push(p2p.mplex.Session.new(l.cfg.mplex))
+        l.stage = .Open
+        return
+    }
+    let role: p2p.yamux.Role = if l.side is .Dialer { .Dialer } else { .Listener }
+    l.mux.push(p2p.yamux.Session.new(role, l.cfg.yamux))
+    l.stage = .Open
+}
+
+priv fn unseal(mut l: Link) fails { LinkError } {
+    l.secure.open(mut l.rx, mut l.plain_rx, mut l.tx.data)?
+}
+
+priv fn seal(mut l: Link) fails { LinkError } {
+    if l.plain_tx.is_empty() || l.secure.is_none() { return }
+    l.secure.seal(l.plain_tx, mut l.tx.data)?
+    if l.plain_tx.cap() > KEEP_CAPACITY { l.plain_tx = std.bytes.Bytes.new() } else { l.plain_tx.clear() }
+}
+
+/// Whether we frame messages of a WebSocket ourselves. A browser does that for us.
+priv fn Link.has_ws(l: Link) -> bool { has_sockets() && !l.ws.is_empty() }
+
+/// Takes what has arrived out of the layers below the upgrade.
+priv fn unwrap(mut l: Link) fails { LinkError } {
+    if l.net.is_empty() {
+        if l.has_ws() { l.ws[0].open(mut l.outer_rx, mut l.outer_tx.data, mut l.rx) catch { e => fail LinkError.WebSocket(e) } }
+        return
+    }
+    if !l.has_ws() {
+        decrypt(mut l.net[0], mut l.outer_rx, mut l.rx)?
+    } else {
+        l.ws[0].open(mut l.outer_rx, mut l.outer_tx.data, mut l.mid_rx) catch { e => fail LinkError.WebSocket(e) }
+        decrypt(mut l.net[0], mut l.mid_rx, mut l.rx)?
+    }
+}
+
+priv fn decrypt(mut net: p2p.pnet.Channel, mut from: std.bytes.Bytes, mut into: std.bytes.Bytes) fails { LinkError } {
+    try { if net.handshake(mut from)? { net.open(mut from, mut into)? } } catch { e => fail LinkError.PrivateNetwork(e) }
+}
+
+/// Puts what is ready into those layers. A WebSocket takes it once its handshake is done.
+priv fn wrap(mut l: Link) fails { LinkError } {
+    if !l.is_wrapped() { return }
+    let count: u64 = l.tx.pending()
+    if !l.net.is_empty() && count > 0 {
+        let ready: [u8] = l.tx.data.view_range(l.tx.from, l.tx.data.len())
+        if !l.has_ws() {
+            l.net[0].seal(ready, mut l.outer_tx.data) catch { e => fail LinkError.PrivateNetwork(e) }
+        } else {
+            l.net[0].seal(ready, mut l.mid_tx) catch { e => fail LinkError.PrivateNetwork(e) }
+        }
+        l.tx.sent(count)
+    }
+    if !l.has_ws() || l.stage is .WebSocket { return }
+    let from: u64 = if l.net.is_empty() { l.tx.from } else { 0 }
+    let ready: [u8] = if l.net.is_empty() { l.tx.data.view_range(from, l.tx.data.len()) } else { l.mid_tx.view_of() }
+    if !ready.is_empty() && !l.ws[0].is_closed() {
+        l.ws[0].seal(ready, mut l.outer_tx.data) catch { e => fail LinkError.WebSocket(e) }
+    }
+    if l.net.is_empty() { l.tx.sent(l.tx.pending()) } else { l.mid_tx.clear() }
+}
+
+// Streams. Each call needs an open link; on any other it fails `Dead`.
+
+priv fn need_open(l: Link) fails { p2p.yamux.Error } {
+    if !(l.stage is .Open) { fail .Dead }
+}
+
+pub fn Link.poll(mut l: Link) -> Option<p2p.yamux.Event> {
+    if has_plex(l) { return plex_poll(mut l) }
+    if l.mux.is_empty() { .None } else { l.mux[0].poll() }
+}
+
+pub fn Link.open(mut l: Link) -> u32 fails { p2p.yamux.Error } {
+    need_open(l)?
+    if has_plex(l) { return plex_open(mut l)? }
+    l.mux[0].open(mut l.plain_tx)?
+}
+
+/// Whether [[Link.open]] would work now.
+pub fn Link.can_open(l: Link) -> bool { l.stage is .Open && if has_plex(l) { l.plex[0].can_open() } else { l.mux[0].can_open() } }
+
+/// How many streams the peer allows at once, when it is known to allow more than rust-yamux.
+pub fn Link.set_peer_streams(mut l: Link, limit: u64) {
+    if has_plex(l) {
+        l.plex[0].set_peer_max_streams(limit)
+    } else if l.stage is .Open {
+        l.mux[0].set_peer_max_streams(limit)
+    }
+}
+
+/// Bytes received on a stream and not read yet.
+pub fn Link.unread(l: Link, id: u32) -> u64 { if has_plex(l) { l.plex[0].readable(id) } else if l.stage is .Open { l.mux[0].readable(id) } else { 0 } }
+
+/// Bytes in the link's own buffers, both ways.
+pub fn Link.held(l: Link) -> u64 { l.rx.len() + l.plain_rx.len() + l.tx.data.len() + l.plain_tx.len() + l.outer_rx.len() + l.outer_tx.data.len() + l.mid_rx.len() + l.mid_tx.len() }
+
+/// What all buffers of the link take, full or not, the muxer's included.
+pub fn Link.room(l: Link) -> u64 {
+    let sum: u64 = if has_plex(l) { l.plex[0].room() } else if l.mux.is_empty() { 0 } else { l.mux[0].room() }
+    for b in [l.rx.cap(), l.plain_rx.cap(), l.tx.data.cap(), l.plain_tx.cap(), l.outer_rx.cap(), l.outer_tx.data.cap(), l.mid_rx.cap(), l.mid_tx.cap()] { sum += b }
+    sum
+}
+
+/// Gives back the storage of empty buffers that take more than `keep` bytes.
+pub fn Link.slim(mut l: Link, keep: u64) {
+    slim(mut l.rx, keep)
+    slim(mut l.plain_rx, keep)
+    slim(mut l.tx.data, keep)
+    slim(mut l.plain_tx, keep)
+    slim(mut l.outer_rx, keep)
+    slim(mut l.outer_tx.data, keep)
+    slim(mut l.mid_rx, keep)
+    slim(mut l.mid_tx, keep)
+    if !l.mux.is_empty() { l.mux[0].slim(keep) }
+    if has_plex(l) { l.plex[0].slim(keep) }
+}
+
+/// The same for the buffers of what goes out, where there are many links
+pub fn Link.slim_out(mut l: Link) {
+    slim(mut l.plain_tx, KEEP_LITTLE)
+    slim(mut l.tx.data, KEEP_LITTLE)
+    slim(mut l.outer_tx.data, KEEP_LITTLE)
+}
+
+pub fn Link.write(mut l: Link, id: u32, data: [u8]) -> u64 fails { p2p.yamux.Error } {
+    need_open(l)?
+    if has_plex(l) { return plex_write(mut l, id, data)? }
+    l.mux[0].write(id, data, mut l.plain_tx)?
+}
+
+pub fn Link.read(mut l: Link, id: u32, mut into: std.bytes.Bytes, max: u64) -> u64 fails { p2p.yamux.Error } {
+    need_open(l)?
+    if has_plex(l) { return plex_read(mut l, id, mut into, max)? }
+    l.mux[0].read(id, mut into, max, mut l.plain_tx)?
+}
+
+pub fn Link.close_write(mut l: Link, id: u32) fails { p2p.yamux.Error } {
+    need_open(l)?
+    if has_plex(l) { return plex_close_write(mut l, id)? }
+    l.mux[0].close_write(id, mut l.plain_tx)?
+}
+
+pub fn Link.reset(mut l: Link, id: u32) fails { p2p.yamux.Error } {
+    need_open(l)?
+    if has_plex(l) { return plex_reset(mut l, id)? }
+    l.mux[0].reset(id, mut l.plain_tx)?
+}
+
+/// Tells the peer that we take no more streams and are leaving.
+pub fn Link.go_away(mut l: Link) {
+    if has_plex(l) {
+        l.plex[0].go_away()
+    } else if l.stage is .Open {
+        l.mux[0].go_away(0, mut l.plain_tx)
+    }
+}
+
+/// Whether the peer has said that it sends nothing more.
+pub fn Link.is_peer_closed(l: Link) -> bool { l.secure.is_peer_closed() || (l.has_ws() && l.ws[0].is_closed()) }
+
+/// The last thing to send on a link that ends in order.
+pub fn Link.say_goodbye(mut l: Link) {
+    if !(l.stage is .Open) || !l.flush() { return }
+    l.secure.close(mut l.tx.data)
+    wrap(mut l) ?? ()
+    if !l.has_ws() { return }
+    l.ws[0].close(mut l.outer_tx.data)
+}
+
+/// Bytes on their way out, encrypted or not. The owner stops writing to streams while there are many,
+/// and stops reading while there are many more.
+pub fn Link.backlog(l: Link) -> u64 { l.tx.pending() + l.plain_tx.len() + l.outer_tx.pending() + l.mid_tx.len() }
+
+/// Bytes ready for the socket.
+pub fn Link.outgoing(l: Link) -> u64 { if l.is_wrapped() { l.outer_tx.pending() } else { l.tx.pending() } }
+
+/// Whether the socket's side is `outer_rx` and `outer_tx`.
+pub fn Link.is_wrapped(l: Link) -> bool { l.has_ws() || !l.net.is_empty() }

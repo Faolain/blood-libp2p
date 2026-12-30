@@ -1,0 +1,344 @@
+/// Rendezvous between whole nodes over the simulated network. Everybody is on loopback, so most tests allow private addresses.
+namespace p2p.swarm
+
+/// Nodes, of which the first is a rendezvous point
+priv fn meeting(count: u64, move config: p2p.proto.rendezvous.Config) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = plain_crowd(count)?
+    w.nodes[0].serve_rendezvous(config)
+    w
+}
+
+pub fn Crowd.sign_up(mut w: Crowd, i: u64, ns: str) fails { Error } {
+    w.nodes[i].register_at(w.nodes[0].peer_id(), [w.at[0].clone()], RegisterConfig { ns: ns.clone(), private_addrs: true })?
+}
+
+pub fn Crowd.look(mut w: Crowd, i: u64, move config: SearchConfig) -> u64 fails { Error } {
+    config.private_addrs = true
+    w.nodes[i].search_at(w.nodes[0].peer_id(), [w.at[0].clone()], config)?
+}
+
+/// Like `Crowd.run`, slower: `step_ms` between the turns
+pub fn Crowd.pass(mut w: Crowd, ms: u64, step_ms: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    for _ in 0..ms / step_ms {
+        for _ in 0..3 { for i in 0..w.nodes.len() { spin(mut w.nodes[i], mut w.seen[i])? } }
+        std.sim.Env.advance_ns(step_ms * MS)
+    }
+}
+
+priv fn starting(w: Crowd, i: u64, with: str) -> u64 { [l.clone() for l in w.seen[i].log if l.starts_with(with)].len() }
+
+test "peers register, find each other and connect" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = meeting(4, p2p.proto.rendezvous.Config {})?
+        for i in 1..4 { w.sign_up(i, "chess")? }
+        w.sign_up(1, "go")?
+        w.run(1000)?
+        for i in 1..4 { assert w.count(i, "registered chess 7200") == 1 }
+        assert w.count(1, "registered go 7200") == 1 && w.nodes[0].registrations() == 4
+        // One question, one answer
+        w.look(1, SearchConfig { ns: "chess" })?
+        w.look(2, SearchConfig { ns: "nothing here" })?
+        w.run(1000)?
+        assert w.count(1, "found peers 3") == 1 && w.count(2, "found peers 0") == 1
+        assert w.nodes[1].errands.len() == 2 && w.nodes[2].errands.len() == 1
+        // One that goes on, and connects to the others
+        let search: u64 = w.look(3, SearchConfig { ns: "chess", every_ns: 10_000 * MS, dial: 2 })?
+        w.run(3000)?
+        for i in 1..3 { assert w.nodes[3].connections(w.nodes[i].peer_id()).len() == 1 }
+        assert starting(w, 3, "found peers") == 1
+        // Only what is new is told.
+        w.run(12_000)?
+        assert starting(w, 3, "found peers") == 1
+        w.sign_up(0 + 1, "chess")?
+        w.run(12_000)?
+        assert w.count(3, "found peers 1") == 1
+        w.nodes[3].stop_searching(search)
+        w.nodes[3].unregister_at(w.nodes[0].peer_id(), "chess")
+        w.run(500)?
+        assert w.nodes[3].errands.is_empty() && w.nodes[0].registrations() == 3
+        for i in 0..4 { for conn in w.nodes[i].conns { assert conn.live == 0 } }
+    }
+}
+
+test "what can't be asked for is refused at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = meeting(2, p2p.proto.rendezvous.Config {})?
+        let (point, me): (p2p.peer.PeerId, p2p.peer.PeerId) = (w.nodes[0].peer_id(), w.nodes[1].peer_id())
+        for ns in ["", "x".repeat(256)] {
+            assert (try w.nodes[1].register_at(point, [w.at[0].clone()], RegisterConfig { ns: ns.clone() })) is .Err(.BadNamespace)
+        }
+        assert (try w.nodes[1].search_at(point, [], SearchConfig { ns: "x".repeat(256) })) is .Err(.BadNamespace)
+        assert (try w.nodes[1].search_at(point, [], SearchConfig {})) is .Err(.NotConnected)
+        assert (try w.nodes[1].search_at(me, [w.at[1].clone()], SearchConfig {})) is .Err(.BadAddress)
+        // The address of somebody else
+        assert (try w.nodes[1].search_at(point, [w.at[1].with_peer(me.to_bytes())?], SearchConfig {})) is .Err(.BadAddress)
+        assert w.nodes[1].errands.is_empty()
+        // A time that the point doesn't give ends the errand.
+        w.nodes[1].register_at(point, [w.at[0].clone()], RegisterConfig { ns: "a", ttl_s: .Some(60), private_addrs: true })?
+        w.run(500)?
+        assert w.count(1, "not registered a RendezvousFault.Refused { 0: Status.InvalidTtl } false") == 1 && w.nodes[1].errands.is_empty()
+    }
+}
+
+test "only addresses that others can use are registered, and new ones as soon as there are any" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = meeting(3, p2p.proto.rendezvous.Config {})?
+        let point: p2p.peer.PeerId = w.nodes[0].peer_id()
+        w.nodes[1].register_at(point, [w.at[0].clone()], RegisterConfig { ns: "a" })?
+        w.run(1000)?
+        assert w.count(1, "not registered a RendezvousFault.NoAddress false") == 1 && w.nodes[0].registrations() == 0
+        for (round, text) in [(1u64, "/ip4/198.51.100.7/tcp/1"), (2, "/ip4/8.8.8.8/tcp/1"), (3, "/dns4/example.com/tcp/2"), (4, "/ip4/10.1.2.3/tcp/1")] {
+            w.nodes[1].add_external(p2p.multi.Multiaddr.parse(text)?)
+            w.run(12_000)?
+            if round == 1 { assert w.nodes[0].registrations() == 0 }
+        }
+        assert w.count(1, "registered a 7200") == 1
+        w.nodes[2].search_at(point, [w.at[0].clone()], SearchConfig { ns: "a", private_addrs: true })?
+        w.run(500)?
+        let got: Vec<str> = []
+        w.nodes[2].search_at(point, [w.at[0].clone()], SearchConfig { ns: "a", private_addrs: true })?
+        for _ in 0..50 {
+            for i in 0..2 { spin(mut w.nodes[i], mut w.seen[i])? }
+            while w.nodes[2].poll(.Some(0))? is .Some(e) {
+                if e is .RendezvousFound { peers, .. } { for p in peers { for a in p.addrs { got.push(a.to_text()) } } }
+            }
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        assert got == ["/ip4/8.8.8.8/tcp/1", "/dns4/example.com/tcp/2"]
+    }
+}
+
+test "private addresses of strangers are neither told nor dialed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = meeting(3, p2p.proto.rendezvous.Config {})?
+        w.sign_up(1, "a")?
+        w.run(500)?
+        w.nodes[2].search_at(w.nodes[0].peer_id(), [w.at[0].clone()], SearchConfig { ns: "a", every_ns: 5000 * MS, dial: 5 })?
+        w.run(20_000)?
+        assert w.count(2, "found peers 1") == 1 && w.nodes[2].connections(w.nodes[1].peer_id()).is_empty()
+        assert w.nodes[2].errands[0].known.is_empty() && starting(w, 2, "dial failed") == 0
+    }
+}
+
+test "a registration is renewed for as long as it is wanted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(5)
+        let w: Crowd = meeting(2, p2p.proto.rendezvous.Config { min_ttl_s: 60 })?
+        w.nodes[1].register_at(w.nodes[0].peer_id(), [w.at[0].clone()], RegisterConfig { ns: "a", ttl_s: .Some(60), private_addrs: true })?
+        w.run(500)?
+        for _ in 0..100 {
+            w.pass(5000, 1000)?
+            assert w.nodes[0].registrations() == 1
+        }
+        assert w.count(1, "registered a 60") == 1 && starting(w, 1, "not registered") == 0
+        // Without the node it runs out.
+        w.nodes[1].kill()
+        w.nodes.try_pop()
+        w.pass(75_000, 1000)?
+        assert w.nodes[0].registrations() == 0
+    }
+}
+
+/// Puts a new node with nothing in memory in the place of the first.
+priv fn restart_point(mut w: Crowd, move config: p2p.proto.rendezvous.Config) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error } {
+    let n: Node = sim_node(1, Limits {})?
+    n.serve_rendezvous(config)
+    w.at[0] = n.listen(w.at[0])?
+    w.nodes[0] = move n
+}
+
+test "a point that restarts gets everybody back, and one that is gone is asked less and less" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(6)
+        let w: Crowd = meeting(3, p2p.proto.rendezvous.Config {})?
+        w.sign_up(1, "a")?
+        w.look(2, SearchConfig { ns: "a", every_ns: 5000 * MS })?
+        w.run(8000)?
+        assert w.nodes[0].registrations() == 1 && w.count(2, "found peers 1") == 1 && !w.nodes[2].errands[0].cookie.is_empty()
+        w.nodes[0].kill()
+        restart_point(mut w, p2p.proto.rendezvous.Config {})?
+        assert w.nodes[0].registrations() == 0
+        // Everybody comes back without being told, and the search hears of it although the point has forgotten its cookie.
+        w.pass(30_000, 100)?
+        assert w.nodes[0].registrations() == 1 && starting(w, 1, "not registered") == 0
+        assert w.count(2, "found peers 1") == 2
+        w.nodes[0].kill()
+        let port: p2p.multi.Multiaddr = w.at[0].clone()
+        let down: Node = sim_node(9, Limits {})?
+        w.nodes[0] = move down
+        w.pass(1_200_000, 1000)?
+        // 10 s, 20 s, 40 s and so on
+        let tries: u64 = starting(w, 1, "not registered a RendezvousFault.Unreachable true")
+        assert tries >= 5 && tries <= 9
+        assert starting(w, 2, "search failed RendezvousFault.Unreachable true") <= 9
+        w.at[0] = port
+        restart_point(mut w, p2p.proto.rendezvous.Config {})?
+        w.pass(700_000, 1000)?
+        assert w.nodes[0].registrations() == 1 && starting(w, 1, "registered a") == 2 && w.count(2, "found peers 1") >= 3
+    }
+}
+
+test "a point that doesn't answer, or doesn't know the protocol, is given up on" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(7)
+        let w: Crowd = plain_crowd(2)?
+        w.sign_up(1, "a")?
+        w.look(1, SearchConfig {})?
+        w.run(1000)?
+        assert starting(w, 1, "not registered a RendezvousFault.Unsupported true") == 1
+        // The search was there before identify had told what the point speaks.
+        assert starting(w, 1, "search failed") == 1 && w.nodes[1].errands.len() == 1
+        w.nodes[1].unregister_at(w.nodes[0].peer_id(), "a")
+        w.run(1000)?
+        w.nodes[0].handle(p2p.proto.rendezvous.PROTOCOL)?
+        w.sign_up(1, "b")?
+        w.look(1, SearchConfig {})?
+        w.pass(12_000, 100)?
+        assert starting(w, 1, "not registered b RendezvousFault.Failed { 0: Error.TimedOut } true") == 1
+        assert starting(w, 1, "search failed RendezvousFault.Failed { 0: Error.TimedOut } false") == 1
+        // Taking back what nobody ever acknowledges leaves nothing behind either.
+        w.nodes[1].unregister_at(w.nodes[0].peer_id(), "b")
+        w.pass(45_000, 100)?
+        assert w.nodes[1].errands.is_empty() && w.nodes[1].conns[0].live == 0
+    }
+}
+
+test "a full point turns peers away until somebody leaves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(8)
+        let w: Crowd = meeting(4, p2p.proto.rendezvous.Config { max_total: 2 })?
+        w.sign_up(1, "a")?
+        w.sign_up(2, "a")?
+        w.run(500)?
+        w.sign_up(3, "a")?
+        w.run(500)?
+        assert starting(w, 3, "not registered a RendezvousFault.Refused { 0: Status.Unavailable } true") == 1 && w.nodes[0].registrations() == 2
+        w.nodes[1].unregister_at(w.nodes[0].peer_id(), "a")
+        w.pass(12_000, 100)?
+        assert starting(w, 3, "registered a") == 1 && w.nodes[0].registrations() == 2
+        // A point that stops says no to everybody.
+        w.nodes[0].stop_rendezvous()
+        w.look(1, SearchConfig {})?
+        w.run(500)?
+        assert starting(w, 1, "search failed") == 1 && w.nodes[0].registrations() == 0
+    }
+}
+
+test "many peers register, and a search pages through all of them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(9)
+        let w: Crowd = meeting(42, p2p.proto.rendezvous.Config {})?
+        for i in 1..41 { w.sign_up(i, "all")? }
+        w.pass(3000, 50)?
+        assert w.nodes[0].registrations() == 40
+        w.look(41, SearchConfig { ns: "all", limit: 15, every_ns: 60_000 * MS, dial: 10 })?
+        w.pass(6000, 50)?
+        assert w.count(41, "found peers 15") == 2 && w.count(41, "found peers 10") == 1
+        // The point and those it looked for, no more than it wanted
+        assert w.nodes[41].connection_count() == 11
+        // Some of them leave, and others take their place.
+        for i in 1..41 { if !w.nodes[i].connections(w.nodes[41].peer_id()).is_empty() && i % 2 == 0 { w.nodes[i].disconnect(w.nodes[i].connections(w.nodes[41].peer_id())[0])? } }
+        w.pass(40_000, 100)?
+        assert w.nodes[41].connection_count() == 11
+    }
+}
+
+test "a point that reads only go's kind of record gets that" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(10)
+        let w: Crowd = plain_crowd(3)?
+        w.nodes[0].handle(p2p.proto.rendezvous.PROTOCOL)?
+        // Node 1 hears why, and node 2 only sees the stream end.
+        for i in 1..3 { w.sign_up(i, "a")? }
+        for _ in 0..200 {
+            for i in 1..3 { spin(mut w.nodes[i], mut w.seen[i])? }
+            while w.nodes[0].poll(.Some(0))? is .Some(e) {
+                if e is .Readable(s) {
+                    let raw = std.bytes.Bytes.new()
+                    w.nodes[0].read(s, mut raw, 10_000)?
+                    let .Some(peer) = w.nodes[0].peer_of(s.conn) else { continue }
+                    let .Some(body) = p2p.proto.take_message(mut raw, 10_000)? else { continue }
+                    let .Register(r) = p2p.proto.rendezvous.Message.decode(body, 10_000)? else { continue }
+                    let common: bool = (try p2p.peer.PeerRecord.open_rfc(r.record)).is_err() && (try p2p.peer.PeerRecord.open(r.record)).is_ok()
+                    let out = std.bytes.Bytes.new()
+                    if common || peer == w.nodes[1].peer_id() {
+                        let answer: p2p.proto.rendezvous.Message = .Registered { status: if common { 0 } else { p2p.proto.rendezvous.Status.InvalidRecord.code() }, ttl_s: 7200 }
+                        p2p.multi.put_frame(mut out, answer.encode())
+                        w.nodes[0].write(s, out)?
+                    }
+                    w.nodes[0].close(s)?
+                }
+            }
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        for i in 1..3 { assert w.count(i, "registered a 7200") == 1 && starting(w, i, "not registered") == 0 && w.nodes[i].errands[0].common }
+    }
+}
+
+test "a stranger's junk, and many streams, cost a point nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(11)
+        let w: Crowd = meeting(2, p2p.proto.rendezvous.Config {})?
+        w.join(1, 0)?
+        w.run(500)?
+        let point: p2p.peer.PeerId = w.nodes[0].peer_id()
+        let rng = p2p.multi.Prng.new(test_seed(78))
+        let good = std.bytes.Bytes.new()
+        for ns in ["a", "b"] {
+            let m: p2p.proto.rendezvous.Message = .Discover { ns: ns.clone(), limit: 10, cookie: [] }
+            p2p.multi.put_frame(mut good, m.encode())
+        }
+        for round in 0u64..60 {
+            let raw: Vec<u8> = good.view_of().to_vec()
+            for _ in 0..round % 4 { raw[rng.below(raw.len())] = rng.below(256).to_u8() }
+            if round % 5 == 0 { raw.truncate(rng.below(raw.len())) }
+            if round % 7 == 0 { raw = [rng.below(256).to_u8() for _ in 0..rng.below(30_000)] }
+            let s: StreamId = w.nodes[1].open_stream(point, [p2p.proto.rendezvous.PROTOCOL])?
+            let _ = w.nodes[1].write(s, raw)?
+            if round % 2 == 0 { w.nodes[1].close_write(s)? }
+            w.run(50)?
+        }
+        assert w.nodes[0].registrations() == 0
+        for _ in 0..2 { for c in w.nodes[1].connections(point) { w.nodes[1].disconnect(c)? } }
+        w.run(500)?
+        assert w.nodes[0].connection_count() == 0
+        w.join(1, 0)?
+        w.run(500)?
+        for _ in 0..50 { w.nodes[1].open_stream(point, [p2p.proto.rendezvous.PROTOCOL])? }
+        w.run(500)?
+        assert [st.gen for st in w.nodes[0].conns[0].streams if st.live && st.protocol == p2p.proto.rendezvous.PROTOCOL].len() == MAX_MEET
+        // Idle ones end by themselves.
+        w.pass(95_000, 500)?
+        assert w.nodes[0].conns[0].live == 0
+    }
+}
+
+test "over a network that breaks connections, registrations and searches come through in the end" {
+    for seed in [21u64, 22, 23, 24] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+            std.sim.Env.seed(seed)
+            std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 10, reset_one_in: 60, max_jitter_ns: 3 * MS })
+            let w: Crowd = meeting(5, p2p.proto.rendezvous.Config {})?
+            w.nodes[0].serve_fetch(FetchConfig { prefixes: [""] })
+            for i in 1..5 {
+                w.sign_up(i, "a")?
+                w.look(i, SearchConfig { ns: "a", every_ns: 7000 * MS, dial: 3 })?
+            }
+            for round in 0u64..12 {
+                w.pass(5000, 50)?
+                for i in 1..5 { let _ = try w.nodes[i].fetch(w.nodes[0].peer_id(), b"k", 100) }
+                if round % 4 == 1 { w.nodes[1].unregister_at(w.nodes[0].peer_id(), "a") }
+                if round % 4 == 2 { w.sign_up(1, "a")? }
+            }
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            // The longest pause after so many failures
+            w.pass(700_000, 1000)?
+            assert w.nodes[0].registrations() == 4
+            for i in 1..5 { assert w.nodes[i].errands.len() == 2 && starting(w, i, "found peers") > 0 && w.nodes[i].connection_count() >= 3 }
+        }
+    }
+}

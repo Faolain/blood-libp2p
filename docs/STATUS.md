@@ -1,0 +1,53 @@
+# What was tested, and what wasn't
+
+As of 29 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 and js-libp2p 3.6.2, the newest at that time.
+
+## Tested
+
+| What | Result |
+|---|---|
+| The tests of all packages, on Linux x86-64 | all pass |
+| Every pair of go, rust, js and Blood over QUIC, TCP with Noise, TCP with TLS, and WebSocket with Noise | all 173 supported cases on each |
+| Gossip through a hub of mixed peers, private networks, rendezvous with rust | all pass, no message lost or doubled |
+| gossipsub 1.0 to 1.3, every pair of implementation and version, and partial messages with go and rust | all pass |
+| Provider records in the DHT, in every pair | 297 of 300; the three went from rust to js |
+| The DHT next to go, with 1950 go servers and 50 of ours | all of the 20 nearest peers found; with 30% of the peers gone 3.8 s for a lookup, go 10.0 s |
+| WebRTC Direct with go, js, rust, Chrome, Firefox and WebKit | all but one case with rust |
+| WebTransport with go, Chrome, Firefox and Safari | all pass |
+| Calls over a relay, through 16 pairs of simulated routers, over TURN by UDP, TCP and TLS | pass where the routers allow it: [the table](../interop/webrtc/README.md) |
+| Port mapping (PCP, NAT-PMP, UPnP) behind a simulated router | all pass |
+| AutoTLS against a test authority, and with Let's Encrypt and `libp2p.direct` | certificates obtained and renewed, all dials right |
+| HTTP on streams and over HTTPS with go, js, node and curl | all pass with Blood as the client; `known()` in `interop/http/trials.py` names cases that fail elsewhere |
+| 24 hours with 345,589 peers that came and went | no crash, and memory levelled off at 17 to 39 MB |
+
+### On real devices
+
+- **Home router to a cloud host:** hole punches worked 72 of 72 times, over QUIC, TCP and WebRTC.
+- **An Android phone with Chrome:** calls over a relay on Wi-Fi and mobile data, WebTransport and WebRTC Direct over IPv4 and, on mobile data, IPv6. After a change between the two networks
+  a call is back after 10 to 21 s.
+- **Safari 26 on a Mac:** WebTransport, WebRTC Direct and calls.
+
+### Browsers
+
+`web/test/verify.sh` runs 52 groups of tests in Chrome, Firefox and WebKit, among them js-libp2p's own tests. All pass, with the differences that [`known.mjs`](../web/test/known.mjs) lists.
+[The comparison](BROWSER-API.md) goes through js-libp2p's API member by member. Two of js-libp2p's examples and Helia run on it by changing imports.
+
+## Not tested
+
+- **Production.** Nobody has used it in an application for real yet.
+- **macOS since 27 December.** Two tests that counted on Linux failed there then. They were changed, and haven't run on a Mac again.
+- **More than 24 hours** without a stop.
+- **Two home networks**, with a hole punch between them.
+- **A router that really opens ports.** The one we asked offers none of the protocols.
+- **An iPhone.**
+- **Real network cards at full speed**, and long distances.
+- **ICE restarts with other implementations.** libp2p has no protocol for them, so ours works only between two nodes of ours, and is off by default.
+- **AutoTLS over months**, at the usual time of a renewal.
+
+## Missing
+
+- WebTransport servers with a certificate from an authority, as an alternative to libp2p's own
+- Hole punching through IPv6 firewalls
+- TURN over TLS 1.2
+- Resuming TLS sessions ([why](SPEED.md#opening-connections))
+- In a browser: ICE restarts, and what the [comparison](BROWSER-API.md) marks as different or missing

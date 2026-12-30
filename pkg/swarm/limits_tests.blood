@@ -1,0 +1,401 @@
+/// Places and memory: who gets them, and who pays when they run out.
+namespace p2p.swarm
+
+/// A node whose application accepts streams and never reads, one peer that floods it over `conns`
+/// connections, and one that keeps a little data waiting on a stream of its own.
+priv fn flood(seed: u64, limits: Limits, floods: u64) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(seed)
+    let g: Siege = Siege.new(limits)?
+    g.node.handle("/any/1")?
+    let quiet: StreamId = g.honest.open_stream(g.node.peer_id(), ["/any/1"])?
+    assert g.honest.write(quiet, [7u8; 10_000])? == 10_000
+    for _ in 0..5 { g.turn(MS)? }
+    assert g.wn.streams.len() == 1
+    let kept: StreamId = g.wn.streams[0]
+    let bad: Vec<Node> = []
+    let watches: Vec<Watch> = []
+    for i in 0..floods {
+        let b: Node = sim_node((10 + i).to_u8(), Limits {})?
+        b.dial_peer(g.node.peer_id(), [g.at.clone()])?
+        bad.push(move b)
+        watches.push(new_watch())
+    }
+    let most: u64 = 0
+    let part: Vec<u8> = [1u8 for _ in 0..60_000]
+    let open: Vec<Vec<StreamId>> = [[] for _ in 0..floods]
+    for round in 0..150 {
+        for i in 0..floods {
+            spin(mut bad[i], mut watches[i])?
+            if bad[i].connections(g.node.peer_id()).is_empty() { continue }
+            if open[i].len() < 60 { open[i].push(bad[i].open_stream(g.node.peer_id(), ["/any/1"])?) }
+            for id in open[i] { let _ = (try bad[i].write(id, part)).is_ok() }
+        }
+        // `spin` checks both limits after every event.
+        g.turn(MS)?
+        most = std.num.max(most, g.node.used)
+    }
+    // The flood came close to a limit, so it was the limit that held it.
+    assert most * 2 > std.num.min(limits.memory, limits.conn_memory * floods)
+    assert g.wn.log.contains("reset")
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert g.node.read(kept, mut got, 20_000)? == 10_000
+    assert g.alive()?
+    // All of it is given back with the connections.
+    for i in 0..floods { bad[i].kill() }
+    for _ in 0..10 { g.turn(MS)? }
+    for c in 0..g.node.conns.len() { account(mut g.node, c) }
+    assert g.node.connection_count() == 1 && g.node.used < 1000
+    assert left_behind(g.node) == 0
+}
+
+/// Buffers that places without a connection still have. Nobody counts them, so a peer that fills one connection
+/// after another and leaves could get past every limit.
+priv fn left_behind(n: Node) -> u64 {
+    let sum: u64 = 0
+    for conn in n.conns {
+        if !(conn.state is .Free) { continue }
+        sum += conn.link.room() + conn.wire_rx.cap() + conn.wire_tx.data.cap()
+        for st in conn.streams { sum += st.io.rx.cap() + st.io.tx.cap() }
+    }
+    sum
+}
+
+test "an application that never reads costs one flooding peer its streams, not the node its memory" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        flood(1, Limits { conn_memory: 2_000_000 }, 1)?
+    }
+}
+
+test "the total holds against several flooding peers, and the small one is spared" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        flood(2, Limits { conn_memory: 3_000_000, memory: 5_000_000 }, 4)?
+    }
+}
+
+/// Real sockets: 127.0.0.1 and ::1 stand for two hosts.
+test "a host that takes all its places leaves room for another" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let limits: Limits = Limits { upgrading: 10, upgrading_per_ip: 4, limit_loopback: true }
+        let node: Node = sim_node(1, limits)?
+        let honest: Node = sim_node(2, Limits {})?
+        let (wn, wh): (Watch, Watch) = (new_watch(), new_watch())
+        let four: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let six: p2p.multi.Multiaddr = node.listen(p2p.multi.Multiaddr.parse("/ip6/::1/tcp/0")?)?
+        let silent: Vec<Rogue> = []
+        for i in 0..30 { silent.push(Rogue.dial(four, .Stall(0), i + 1)?) }
+        for _ in 0..100 {
+            if node.poll(.Some(MS))? is .Some(e) { note(mut wn.log, e) }
+        }
+        assert sound(node) == "ok" && node.upgrading == 4
+        // Another host still gets in, and the first one doesn't.
+        honest.dial_peer(node.peer_id(), [six])?
+        for _ in 0..3000 {
+            if !wh.conns.is_empty() { break }
+            spin(mut node, mut wn)?
+            spin(mut honest, mut wh)?
+        }
+        assert wh.conns.len() == 1
+        for i in 0..silent.len() { silent[i].shut() }
+        node.kill()
+        honest.kill()
+    }
+}
+
+test "finished connections of one host are limited as well" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let node: Node = sim_node(1, Limits { per_ip: 3, limit_loopback: true })?
+        let w: Watch = new_watch()
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let others: Vec<Node> = []
+        for i in 0..6 {
+            let o: Node = sim_node((10 + i).to_u8(), Limits {})?
+            o.dial_peer(node.peer_id(), [at.clone()])?
+            others.push(move o)
+        }
+        for _ in 0..300 {
+            if node.poll(.Some(MS))? is .Some(e) { note(mut w.log, e) }
+            for i in 0..others.len() { let _ = others[i].poll(.Some(0))? }
+        }
+        assert sound(node) == "ok" && node.connection_count() == 3
+        node.kill()
+        for i in 0..others.len() { others[i].kill() }
+    }
+}
+
+test "a listener that has to rest takes up its queue again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let g: Siege = Siege.new(Limits {})?
+        rest(mut g.node, 0)
+        let r: Rogue = Rogue.dial(g.at, .Honest, 1)?
+        for _ in 0..19 {
+            r.run()
+            g.turn(10 * MS)?
+        }
+        assert g.node.connection_count() == 1
+        for _ in 0..20 {
+            r.run()
+            g.turn(10 * MS)?
+        }
+        assert g.node.connection_count() == 2 && r.link.is_open()
+        // Shutting down while a listener rests is fine too.
+        rest(mut g.node, 0)
+        g.node.shutdown()
+        for _ in 0..20 { g.turn(MS)? }
+        assert g.node.connection_count() == 0
+    }
+}
+
+test "dials keep to their limits and give up in time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        // Connecting takes a minute here, longer than anyone waits.
+        let node: Node = sim_node(1, Limits { dials: 5, attempts: 3 })?
+        let w: Watch = new_watch()
+        let far: Node = sim_node(2, Limits {})?
+        let at: p2p.multi.Multiaddr = far.listen(loopback()?)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 60_000 * MS })
+        for _ in 0..5 { node.dial(at)? }
+        assert (try node.dial(at)) is .Err(Error.Limit)
+        let start: u64 = std.sim.Env.now_ns()
+        let most: u64 = 0
+        while !node.dials.is_empty() {
+            spin(mut node, mut w)?
+            most = std.num.max(most, node.attempts.len())
+            std.sim.Env.advance_ns(100 * MS)
+            assert std.sim.Env.now_ns() - start < 100_000 * MS
+        }
+        assert most == 3
+        // Three in the first five seconds, and the two that waited in the next five.
+        assert std.sim.Env.now_ns() - start < 11_000 * MS
+        assert [l.clone() for l in w.log if l == "dial failed 1 Reason.ConnectTimedOut"].len() == 5
+        assert node.attempts.is_empty() && node.connection_count() == 0
+        // Many addresses, each slow: the dial as a whole ends after a minute.
+        let slow: Vec<p2p.multi.Multiaddr> = []
+        for i in 0..60 { slow.push(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/${9000 + i}")?) }
+        let since: u64 = std.sim.Env.now_ns()
+        node.dial_peer(far.peer_id(), slow)?
+        while !node.dials.is_empty() {
+            spin(mut node, mut w)?
+            std.sim.Env.advance_ns(100 * MS)
+        }
+        let took: u64 = std.sim.Env.now_ns() - since
+        assert took >= 59_000 * MS && took <= 61_000 * MS
+        assert node.attempts.is_empty() && node.connection_count() == 0
+    }
+}
+
+test "a dial waits for a place when the node is full" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(5)
+        let a: Node = sim_node(1, Limits { connections: 1 })?
+        let b: Node = sim_node(2, Limits {})?
+        let c: Node = sim_node(3, Limits {})?
+        let (wa, wb, wc): (Watch, Watch, Watch) = (new_watch(), new_watch(), new_watch())
+        let to_b: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        let to_c: p2p.multi.Multiaddr = c.listen(loopback()?)?
+        a.dial_peer(b.peer_id(), [to_b])?
+        for _ in 0..20 {
+            spin(mut a, mut wa)?
+            spin(mut b, mut wb)?
+            std.sim.Env.advance_ns(MS)
+        }
+        assert wa.conns.len() == 1
+        a.dial_peer(c.peer_id(), [to_c])?
+        for _ in 0..100 {
+            spin(mut a, mut wa)?
+            spin(mut c, mut wc)?
+            std.sim.Env.advance_ns(MS)
+        }
+        assert wa.conns.len() == 1 && a.dials.len() == 1
+        a.disconnect(wa.conns[0])?
+        for _ in 0..100 {
+            spin(mut a, mut wa)?
+            spin(mut b, mut wb)?
+            spin(mut c, mut wc)?
+            std.sim.Env.advance_ns(MS)
+        }
+        assert wa.conns.len() == 2 && a.dials.is_empty() && a.connections(c.peer_id()).len() == 1
+    }
+}
+
+test "a dial takes the place of the connection that has been idle longest" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        for never in [false, true] {
+            std.sim.Env.seed(5)
+            let w: Crowd = Crowd { nodes: [sim_node(1, Limits { connections: 3 })?], seen: [new_watch()], at: [loopback()?] }
+            w.nodes[0].cfg.idle_timeout_ns = if never { 0 } else { 60_000 * MS }
+            for i in 1u8..5 {
+                let n: Node = sim_node(i + 1, Limits {})?
+                n.handle("/any/1")?
+                w.at.push(n.listen(loopback()?)?)
+                w.nodes.push(move n)
+                w.seen.push(new_watch())
+            }
+            for i in 1u64..4 {
+                w.join(0, i)?
+                w.run(500)?
+            }
+            // The first is in use, so the second has been idle longest.
+            let _ = w.nodes[0].open_stream(w.nodes[1].peer_id(), ["/any/1"])?
+            w.run(1000)?
+            w.nodes[0].dial_peer(w.nodes[4].peer_id(), [w.at[4].clone()])?
+            w.run(500)?
+            assert w.nodes[0].dials.len() == 1 && w.nodes[0].connection_count() == 3
+            w.run(4000)?
+            let still: Vec<u64> = [i for i in 1u64..5 if !w.nodes[0].connections(w.nodes[i].peer_id()).is_empty()]
+            assert still == if never { [1u64, 2, 3] } else { [1u64, 3, 4] }
+        }
+    }
+}
+
+test "data the application has read since the last count costs nobody a stream" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(6)
+        let g: Siege = Siege.new(Limits { memory: 100_000 })?
+        g.node.handle("/any/1")?
+        let s: StreamId = g.honest.open_stream(g.node.peer_id(), ["/any/1"])?
+        assert g.honest.write(s, [7u8; 60_000])? == 60_000
+        for _ in 0..5 { g.turn(MS)? }
+        assert g.wn.streams.len() == 1 && g.node.used >= 60_000
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        while g.node.read(g.wn.streams[0], mut got, 60_000)? > 0 {}
+        assert got.len() == 60_000
+        // The books still show the old figure when the limit is enforced.
+        g.node.cfg.limits.memory = 50_000
+        enforce_memory(mut g.node)
+        assert g.node.used < 50_000 && !g.wn.log.contains("reset")
+        assert g.node.write(g.wn.streams[0], [1u8, 2, 3])? == 3
+    }
+}
+
+test "a count starts the tally of new data again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(7)
+        let g: Siege = Siege.new(Limits {})?
+        g.node.handle("/any/1")?
+        let s: StreamId = g.honest.open_stream(g.node.peer_id(), ["/any/1"])?
+        let part: Vec<u8> = [1u8 for _ in 0..60_000]
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        // Everything is read at once, so the books never stay far above one window.
+        for _ in 0..60 {
+            let _ = g.honest.write(s, part)?
+            g.turn(MS)?
+            if !g.wn.streams.is_empty() { let _ = g.node.read(g.wn.streams[0], mut got, 1_000_000)? }
+            assert g.node.used < 3 * RECOUNT
+        }
+        assert got.len() > 4 * RECOUNT
+        for c in g.node.conns { assert c.uncounted < RECOUNT }
+    }
+}
+
+test "streams whose yamux windows have grown leave room to open the rest" {
+    for l in [Limits {}, Limits { streams: 3 }, Limits { streams: std.u64.MAX }] {
+        let c: p2p.yamux.Config = yamux_config(Config { key: p2p.peer.Keypair.ed25519([1; 32]), limits: l.clone() })
+        // All but one of both sides' streams with the largest window, and one more to start.
+        let grown: u64 = (l.streams.saturating_mul(2) - 1).saturating_mul(c.max_window.to_u64())
+        assert c.max_total_window == std.u64.MAX || c.max_total_window - grown >= c.initial_window.to_u64()
+    }
+}
+
+test "what peers say of themselves counts as memory, and goes with them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, FarPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let node: Node = sim_node(1, Limits { memory: 300_000 })?
+        let seen: Watch = new_watch()
+        let at: p2p.multi.Multiaddr = node.listen(loopback()?)?
+        let others: Vec<Node> = []
+        let sights: Vec<Watch> = []
+        for i in 0..12 {
+            let n: Node = sim_node(10 + i.to_u8(), Limits {})?
+            // About 36 KB, all that identify sends
+            for k in 0..200 { n.handle("/$k/${std.text.repeat("x", 240)}")? }
+            n.dial_peer(node.peer_id(), [at.clone()])?
+            others.push(move n)
+            sights.push(new_watch())
+        }
+        let most: u64 = 0
+        for _ in 0..300 {
+            spin(mut node, mut seen)?
+            for i in 0..others.len() { spin(mut others[i], mut sights[i])? }
+            most = std.num.max(most, node.used)
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        assert most > 200_000 && node.used <= 300_000
+        let dropped: u64 = [l.clone() for l in seen.log if l == "disconnected Reason.Memory"].len()
+        assert dropped >= 3 && node.connection_count() == 12 - dropped
+        for i in 0..others.len() { others[i].kill() }
+        for _ in 0..100 {
+            spin(mut node, mut seen)?
+            std.sim.Env.advance_ns(10 * MS)
+        }
+        assert node.connection_count() == 0 && node.used == 0
+        node.kill()
+    }
+}
+
+/// An engine whose connections hold `held` bytes, `unsent` of them our own. It has no streams.
+priv layer Hoarder(held: u64, unsent: u64): Quic {
+    fn counts(_engine: u64) -> Vec<(str, u64)> { [] }
+    fn start(_key: p2p.peer.Keypair, _limits: QuicLimits, _seed: [u8; 32], _now: u64, _unix_s: u64) -> Option<u64> { .Some(1) }
+    fn stop(_engine: u64) {}
+    fn receive(_engine: u64, _data: [u8], _size: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _now: u64) {}
+    fn transmit(_engine: u64, mut _out: std.bytes.Bytes, _now: u64) -> Option<std.sys.SocketAddr> { .None }
+    fn deadline(_engine: u64) -> u64 { std.u64.MAX }
+    fn tick(_engine: u64, _now: u64, _unix_s: u64) {}
+    fn poll(_engine: u64, _now: u64, _unix_s: u64) -> Option<QuicEvent> { .None }
+    fn dial(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> { .None }
+    fn punch(_engine: u64, _local: std.sys.SocketAddr, _remote: std.sys.SocketAddr, _now: u64) {}
+    fn hang_up(_engine: u64, _conn: u64, _now: u64) {}
+    fn remote(_engine: u64, _conn: u64) -> Option<std.sys.SocketAddr> { .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([9, 9, 9, 9]), 9)) }
+    fn held(_engine: u64, _conn: u64) -> u64 { held }
+    fn stream_held(_engine: u64, _conn: u64, _id: u64) -> u64 { 0 }
+    fn unsent(_engine: u64, _conn: u64) -> u64 { unsent }
+    fn owed(_engine: u64, _conn: u64, _but: Vec<u64>) -> u64 { unsent }
+    fn room(_engine: u64, _conn: u64) -> u64 { 0 }
+    fn open(_engine: u64, _conn: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn write(_engine: u64, _conn: u64, _id: u64, _data: [u8], _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn close_write(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+    fn read(_engine: u64, _conn: u64, _id: u64, mut _into: std.bytes.Bytes, _max: u64, _now: u64) -> u64 fails { QuicError } { fail .Gone }
+    fn reset(_engine: u64, _conn: u64, _id: u64, _now: u64) fails { QuicError } { fail .Gone }
+}
+
+/// A node with one inbound connection of such an engine, a second later: whether it stands, and what is logged.
+priv fn hoard(shut: bool) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(1)
+    let n: Node = sim_node(1, Limits { conn_memory: 4_000_000 })?
+    n.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/udp/0/quic-v1")?)?
+    assert admit_quic(mut n, 0, 7)
+    on_quic(mut n, 0, .Connected { conn: 7, peer: p2p.peer.Keypair.ed25519(test_seed(9)).peer_id(), inbound: false })
+    let log: Vec<str> = []
+    for i in 0..20 {
+        while n.poll(.Some(0))? is .Some(e) { note(mut log, e) }
+        if shut && i == 5 { n.shutdown() }
+        std.sim.Env.advance_ns(50 * MS)
+    }
+    let stands: bool = n.connection_count() == 1
+    n.kill()
+    (stands, log)
+}
+
+test "a QUIC connection that holds too much without any stream to reset is closed, but not for what we send" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers } {
+        let limit: u64 = 4_000_000
+        for (held, unsent, stays) in [(limit, 0u64, true), (limit + 1_900_000, 0u64, true), (limit + 8_000_000, 8_388_608u64, true), (limit + 2_200_000, 0u64, false), (limit + 10_600_000, 8_388_608u64, false)] {
+            provide { Hoarder(held, unsent) } {
+                let (stands, log) = hoard(false)?
+                assert stands == stays && log.contains("disconnected Reason.Memory") != stays
+            }
+        }
+    }
+}
+
+test "a shutdown waits for what we have to say and for nothing else" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers } {
+        for unsent in [0u64, 10] {
+            provide { Hoarder(200_000, unsent) } { assert hoard(true)?.0 == (unsent > 0) }
+        }
+    }
+}

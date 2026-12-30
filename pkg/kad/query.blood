@@ -1,0 +1,484 @@
+/// Running queries: sending, answers, failures, time.
+namespace p2p.kad
+
+priv fn query_at(d: Dht, id: u64) -> Option<u64> { d.queries.find_index { q => q.id == id } }
+
+/// Best known addresses for a peer about to be asked: its own word first. None through a relay, because
+/// a peer has to be connected directly to be asked.
+priv fn addrs_for(d: Dht, c: Contact) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    if d.links.get_view(c.peer.to_bytes()) is .Some(l) { merge_addrs(mut out, l.contact.addrs, d.cfg.max_addrs) }
+    if d.table.get(c.peer) is .Some(t) { merge_addrs(mut out, t.addrs, d.cfg.max_addrs) }
+    merge_addrs(mut out, c.addrs, d.cfg.max_addrs)
+    out.retain { a => !p2p.proto.addr.is_relayed(a) }
+    out
+}
+
+/// Whether a peer that an answer names can be asked itself. Many can only be reached through relays.
+priv fn can_ask(d: Dht, c: Contact) -> bool {
+    d.links.get_view(c.peer.to_bytes()).is_some() || !addrs_for(d, c).is_empty()
+}
+
+priv fn send(mut d: Dht, i: u64, c: Contact) {
+    let reply = !(d.queries[i].goal is .Provide { .. } | .Tell(_) && d.queries[i].fan.is_some())
+    let addrs = addrs_for(d, c)
+    d.tally.sent[kind_place(asks(d, i))] += 1
+    d.events.push_back(.SendRequest {
+        query: d.queries[i].id,
+        peer: c.peer.clone(),
+        addrs,
+        bytes: d.queries[i].ask.clone(),
+        reply,
+    })
+}
+
+/// Sends whatever query `id` may send now, and moves it on when a stage is over.
+priv fn drive(mut d: Dht, id: u64) {
+    let now = d.now_ns
+    loop {
+        let .Some(i) = query_at(d, id) else { return }
+        if d.queries[i].fan.is_none() {
+            d.queries[i].lookup.patience_ns = patience(d.pace, d.cfg.request_timeout_ns)
+            if d.queries[i].goal is .Survey { widen(mut d, i) }
+            while d.queries[i].lookup.next(now) is .Some(c) { send(mut d, i, c) }
+            if !d.queries[i].lookup.finished() { return }
+            if !begin_fan(mut d, i) {
+                finish(mut d, i)
+                return
+            }
+        }
+        while next_in_fan(mut d, i) is .Some(c) { send(mut d, i, c) }
+        if fan_over(d, i) { finish(mut d, i) }
+        return
+    }
+}
+
+/// The peers of a record are written to all at once, as go-libp2p does: each gets one message, so `alpha` would
+/// only make it take longer. Signs of life may need as many dials.
+priv fn next_in_fan(mut d: Dht, i: u64) -> Option<Contact> {
+    let ping = d.queries[i].goal is .Ping
+    let most = if ping { d.cfg.pings } else { std.num.max(d.cfg.k, d.cfg.alpha) }
+    let .Some(f) = std.mem.replace(mut d.queries[i].fan, .None) else { return .None }
+    let out: Option<Contact> = .None
+    if f.waiting.len() < most && f.todo.try_pop() is .Some(c) {
+        f.waiting.push((c.clone(), d.now_ns.saturating_add(if ping { d.cfg.ping_timeout_ns } else { d.cfg.request_timeout_ns })))
+        out = .Some(c)
+    }
+    d.queries[i].fan = .Some(f)
+    out
+}
+
+priv fn fan_over(d: Dht, i: u64) -> bool {
+    if d.queries[i].fan is .Some(f) { f.todo.is_empty() && f.waiting.is_empty() } else { true }
+}
+
+/// Moves a query whose lookup is over to its writing stage. False if it has none.
+priv fn begin_fan(mut d: Dht, i: u64) -> bool {
+    let key = d.queries[i].key.clone()
+    let ask: Vec<u8> = match d.queries[i].goal {
+        .Put => put_request(key, d.queries[i].value ?? []),
+        .Provide { .. } => {
+            let own = wire_peer(Contact { peer: d.me.clone(), addrs: d.addrs.clone() }, .Connected)
+            Message { kind: .AddProvider, key, providers: [own] }.encode()
+        },
+        _ => { return false },
+    }
+    cancel_waiting(mut d, i)
+    d.queries[i].ask = ask
+    let todo = d.queries[i].lookup.result()
+    todo.reverse()
+    d.queries[i].fan = .Some(Fan { todo })
+    true
+}
+
+priv fn put_request(key: [u8], value: [u8]) -> Vec<u8> {
+    let record = Record { key: key.to_vec(), value: value.to_vec() }
+    Message { kind: .PutValue, key: key.to_vec(), record: .Some(record) }.encode()
+}
+
+/// Tells the caller that nobody waits for the lookup's open requests any more. A search is mostly over before the
+/// time of a silent peer is, so the table hears of the slow ones here: it would keep those that are gone.
+priv fn cancel_waiting(mut d: Dht, i: u64) {
+    let id = d.queries[i].id
+    for p in slow_ones(d.queries[i].lookup) { d.table.missed(p) }
+    for p in d.queries[i].lookup.waiting() { d.events.push_back(.Cancel { query: id, peer: p.clone() }) }
+}
+
+/// Cancels every open request of a query that is about to go.
+priv fn release(mut d: Dht, i: u64) {
+    let id = d.queries[i].id
+    if std.mem.replace(mut d.queries[i].fan, .None) is .Some(f) {
+        for w in f.waiting { d.events.push_back(.Cancel { query: id, peer: w.0.peer.clone() }) }
+        d.queries[i].fan = .Some(f)
+    } else {
+        cancel_waiting(mut d, i)
+    }
+}
+
+/// Reports a query's result and drops it.
+priv fn finish(mut d: Dht, i: u64) {
+    release(mut d, i)
+    let .Some(q) = d.queries.try_remove(i) else { return }
+    note_reach(mut d, q)
+    let told: Vec<p2p.peer.PeerId> = if q.fan is .Some(f) { f.done.clone() } else { [] }
+    match q.goal {
+        .Closest => {
+            let peers = q.lookup.result()
+            d.events.push_back(.Closest { query: q.id, key: q.key.clone(), peers })
+        },
+        .FindPeer(peer) => {
+            // Its own word first, if we have met it since.
+            let addrs: Vec<p2p.multi.Multiaddr> = []
+            if d.links.get_view(peer.to_bytes()) is .Some(l) { merge_addrs(mut addrs, l.contact.addrs, d.cfg.max_addrs) }
+            for c in found_contacts(q, d.cfg.max_addrs) { merge_addrs(mut addrs, c.addrs, d.cfg.max_addrs) }
+            d.events.push_back(.PeerFound { query: q.id, peer: peer.clone(), addrs })
+        },
+        .Get => {
+            d.events.push_back(.Value { query: q.id, key: q.key.clone(), value: q.value.clone(), seen: q.seen })
+            correct(mut d, q)
+        },
+        .Put => d.events.push_back(.Stored { query: q.id, key: q.key.clone(), peers: told }),
+        .Providers => d.events.push_back(.Providers { query: q.id, key: q.key.clone(), providers: found_contacts(q, d.cfg.max_addrs) }),
+        .Provide { quiet } => {
+            if !quiet { d.events.push_back(.Provided { query: q.id, key: q.key.clone(), peers: told }) }
+        },
+        .Refresh => continue_refresh(mut d, q.want == 1),
+        .Survey => if has_announcing() { searched(mut d, q.id, q.lookup.result()) },
+        .Hasty => if has_announcing() { tell_rest(mut d, q) },
+        .Tell(of) => if has_announcing() { told_some(mut d, of) },
+        .Ping => recalled(mut d, q.id),
+        .Correct => {},
+    }
+}
+
+/// Entry correction: sends the best record to the peers that gave a worse one, and to those of the
+/// `k` nearest that had none.
+priv fn correct(mut d: Dht, q: Query) {
+    let .Some(best) = q.value.clone() else { return }
+    let todo: Vec<Contact> = [c.clone() for c in q.worse]
+    let near = q.lookup.nearest()
+    for c in q.lacking {
+        if near.contains(c.peer) { todo.push(c.clone()) }
+    }
+    if held_record(d, q.key) is .Some(h) && h.0 != best {
+        // A full store is no reason not to correct the others.
+        let from = owner_of(d.store, q.key) ?? d.me.clone()
+        let _ = (try keep_record(mut d, from, q.key, best)).is_ok()
+    }
+    if todo.is_empty() || !d.cfg.correct_others { return }
+    let ask = put_request(q.key, best)
+    let fix = new_query(mut d, .Correct, q.key.clone(), move ask, [])
+    fix.value = .Some(best)
+    fix.fan = .Some(Fan { todo })
+    let _ = launch(mut d, move fix)
+}
+
+/// The answer to a `SendRequest`, without its length prefix.
+pub fn Dht.response(mut d: Dht, query: u64, peer: p2p.peer.PeerId, bytes: [u8]) {
+    let .Some(i) = query_at(d, query) else { return }
+    let m = Message.decode(bytes) catch { MessageError.Malformed | MessageError.UnknownKind(_) | MessageError.FieldTooLong => {
+        d.failed(query, peer)
+        return
+    } }
+    d.tally.answered += 1
+    if d.queries[i].fan.is_some() {
+        let ok = match d.queries[i].goal {
+            // The other implementations echo the record; a different value is a refusal.
+            .Put | .Correct => {
+                let sent = d.queries[i].value ?? []
+                m.kind == .PutValue && m.record is .Some(r) && r.value == sent
+            },
+            _ => true,
+        }
+        settle_fan(mut d, i, peer, ok, true)
+        drive(mut d, query)
+        return
+    }
+    let want: Kind = match d.queries[i].goal {
+        .Get => .GetValue,
+        .Providers => .GetProviders,
+        _ => .FindNode,
+    }
+    if m.kind != want {
+        d.failed(query, peer)
+        return
+    }
+    let .Some(asked) = d.queries[i].lookup.get(peer) else { return }
+    let closer = read_contacts(d, m.closer, d.cfg.k * 2)
+    if d.queries[i].goal is .FindPeer(sought) {
+        for c in closer {
+            if c.peer == sought && !c.addrs.is_empty() {
+                let one = c.clone()
+                let _ = add_found(mut d.queries[i], 0, [one], 1, d.cfg.max_addrs)
+            }
+        }
+    }
+    let useful: Vec<Contact> = [c.clone() for c in closer if can_ask(d, c)]
+    if silent_for(d.queries[i].lookup, peer, d.now_ns) is .Some(took) { note_pace(mut d.pace, took) }
+    if !d.queries[i].lookup.answered(peer, move useful) { return }
+    match want {
+        .GetValue => take_record(mut d, i, asked, m),
+        .GetProviders => take_providers(mut d, i, m),
+        _ => {},
+    }
+    note_answer(mut d, move asked)
+    if !d.hasty.is_empty() && has_announcing() { hurry(mut d, query) }
+    drive(mut d, query)
+}
+
+priv fn take_record(mut d: Dht, i: u64, from: Contact, m: Message) {
+    let key = d.queries[i].key.clone()
+    let value: Option<Vec<u8>> = .None
+    if m.record is .Some(r) {
+        // rust-libp2p and go-libp2p both set the key; a record for another key is worthless.
+        if r.key == key && r.value.len() > 0 && !is_outside(d, key) && record_ok(d, key, r.value) { value = .Some(r.value.clone()) }
+    }
+    let .Some(v) = value else {
+        d.queries[i].lacking.push(from.clone())
+        return
+    }
+    d.queries[i].seen += 1
+    let old = d.queries[i].value.clone()
+    if old is .Some(best) && best != v {
+        if record_better(d, key, best, v) {
+            let outdone = std.mem.replace(mut d.queries[i].holders, [])
+            d.queries[i].worse.append_move(move outdone)
+            d.queries[i].holders.push(from.clone())
+            d.queries[i].value = .Some(v)
+        } else {
+            d.queries[i].worse.push(from.clone())
+        }
+    } else {
+        d.queries[i].holders.push(from.clone())
+        d.queries[i].value = .Some(v)
+    }
+    if d.queries[i].want > 0 && d.queries[i].seen >= d.queries[i].want { d.queries[i].lookup.finish() }
+}
+
+priv fn take_providers(mut d: Dht, i: u64, m: Message) {
+    let got = read_contacts(d, m.providers, d.cfg.max_found)
+    d.queries[i].sources += 1
+    let source = d.queries[i].sources
+    let fresh = add_found(mut d.queries[i], source, got, d.cfg.max_found, d.cfg.max_addrs)
+    let after = d.queries[i].found.len()
+    if !fresh.is_empty() {
+        d.events.push_back(.ProvidersFound { query: d.queries[i].id, key: d.queries[i].key.clone(), providers: fresh })
+    }
+    if d.queries[i].want > 0 && after >= d.queries[i].want { d.queries[i].lookup.finish() }
+}
+
+/// Adds the peers that one answer named, or their addresses, and gives the new ones. When there are
+/// `most`, the source of the most peers makes room, so that no answer can keep out the others'.
+priv fn add_found(mut q: Query, source: u64, more: [Contact], most: u64, max_addrs: u64) -> Vec<Contact> {
+    let fresh: Vec<Contact> = []
+    // How many peers each source has, once that matters.
+    let shares: Map<u64, u64> = Map.new()
+    for c in more {
+        let id = c.peer.to_bytes()
+        if q.index.get_cloned(id) is .Some(at) {
+            name_addrs(mut q.found[at].addrs, c.addrs, max_addrs)
+            continue
+        }
+        let at = q.found.len()
+        if at >= most {
+            if shares.is_empty() {
+                for f in q.found { shares.insert(f.source, (shares.get_cloned(f.source) ?? 0) + 1) }
+            }
+            let (top, count): (u64, u64) = (0, 0)
+            for s in shares.keys_view() {
+                let n = shares.get_cloned(s) ?? 0
+                if n > count {
+                    top = s
+                    count = n
+                }
+            }
+            let own = shares.get_cloned(source) ?? 0
+            if count <= own + 1 { break }
+            // Its last one goes.
+            while at > 0 && q.found[at - 1].source != top { at -= 1 }
+            if at == 0 { break }
+            at -= 1
+            let _ = q.index.remove(q.found[at].peer.to_bytes())
+            shares.insert(top, count - 1)
+            shares.insert(source, own + 1)
+        }
+        let addrs: Vec<Named> = []
+        name_addrs(mut addrs, c.addrs, max_addrs)
+        let f = Found { peer: c.peer.clone(), addrs, source }
+        q.index.insert(id, at)
+        if at == q.found.len() { q.found.push(f) } else { q.found[at] = f }
+        fresh.push(c.clone())
+    }
+    fresh
+}
+
+priv fn found_contacts(q: Query, max_addrs: u64) -> Vec<Contact> {
+    [Contact { peer: f.peer.clone(), addrs: best_addrs(f.addrs, max_addrs) } for f in q.found]
+}
+
+/// Peers named in a message, cleaned: the first `most` with a valid ID, each once.
+priv fn read_contacts(d: Dht, peers: [WirePeer], most: u64) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    let had: std.SecureMap<Vec<u8>, ()> = std.SecureMap.with_key(d.map_key)
+    for p in peers {
+        if out.len() >= most { break }
+        if had.contains(p.id) { continue }
+        let .Some(peer) = (try p2p.peer.PeerId.from_bytes(p.id)).ok() else { continue }
+        had.insert(p.id.clone(), ())
+        out.push(Contact { peer, addrs: clean_addrs(p.addrs, p.id, d.scope, d.cfg.max_addrs) })
+    }
+    out
+}
+
+/// Call this when a request had to wait on this side before it could go out. The peer's time begins now, or it
+/// would count as silent before anybody has asked it.
+pub fn Dht.sent_late(mut d: Dht, query: u64, peer: p2p.peer.PeerId) {
+    let .Some(i) = query_at(d, query) else { return }
+    if std.mem.replace(mut d.queries[i].fan, .None) is .Some(f) {
+        let until = d.now_ns.saturating_add(d.cfg.request_timeout_ns)
+        if f.waiting.find_index({ w => w.0.peer == peer }) is .Some(at) { f.waiting[at].1 = until }
+        d.queries[i].fan = .Some(f)
+    } else {
+        let now = d.now_ns
+        restart_clock(mut d.queries[i].lookup, peer, now)
+    }
+}
+
+/// A request with `reply` unset was written and its stream closed.
+pub fn Dht.delivered(mut d: Dht, query: u64, peer: p2p.peer.PeerId) {
+    if parcel_over(mut d, query, true) { return }
+    let .Some(i) = query_at(d, query) else { return }
+    if d.queries[i].fan.is_none() || !(d.queries[i].goal is .Provide { .. } | .Tell(_)) { return }
+    settle_fan(mut d, i, peer, true, false)
+    if d.queries[i].goal is .Tell(of) && has_announcing() { told_one(mut d, of, peer) }
+    drive(mut d, query)
+}
+
+/// A request failed: no connection, a reset stream or an unreadable answer.
+pub fn Dht.failed(mut d: Dht, query: u64, peer: p2p.peer.PeerId) {
+    if parcel_over(mut d, query, false) { return }
+    let .Some(i) = query_at(d, query) else { return }
+    d.tally.failed += 1
+    if d.queries[i].fan.is_some() {
+        settle_fan(mut d, i, peer, false, false)
+    } else {
+        if !d.queries[i].lookup.failed(peer) { return }
+        d.table.missed(peer)
+    }
+    drive(mut d, query)
+}
+
+/// Ends one request of a query's writing stage. `alive` says that the peer answered.
+priv fn settle_fan(mut d: Dht, i: u64, peer: p2p.peer.PeerId, ok: bool, alive: bool) {
+    let .Some(f) = std.mem.replace(mut d.queries[i].fan, .None) else { return }
+    let at = f.waiting.find_index { w => w.0.peer == peer }
+    let who: Option<Contact> = .None
+    if at is .Some(n) && f.waiting.try_remove(n) is .Some(w) {
+        who = .Some(w.0.clone())
+        if ok { f.done.push(peer.clone()) }
+    }
+    d.queries[i].fan = .Some(f)
+    let .Some(c) = who else { return }
+    if alive { note_answer(mut d, move c) } else if !ok { d.table.missed(peer) }
+}
+
+/// Moves time to `now_ns`: gives up on silent peers and overdue queries, drops expired entries, and
+/// starts refreshes and announcements that are due.
+pub fn Dht.tick(mut d: Dht, now_ns: u64) {
+    if now_ns > d.now_ns { d.now_ns = now_ns }
+    let now = d.now_ns
+    let ids: Vec<u64> = [q.id for q in d.queries]
+    for id in ids { tick_query(mut d, id) }
+    if now >= d.sweep_ns {
+        d.sweep_ns = now.saturating_add(d.store.limits.sweep_ns)
+        d.store.expire(now)
+    }
+    if d.cfg.bootstrap_interval_ns > 0 && now >= d.refresh_ns && d.refresh.is_none() && can_refresh(d) {
+        let _ = d.start_bootstrap()
+    }
+    if now >= d.keep.recall_ns && has_announcing() { recall(mut d) }
+    if d.cfg.provide_interval_ns > 0 && may_announce(d) && has_announcing() { announce_due(mut d) }
+    if announcer_due(d) { d.announcer.awake = true }
+}
+
+priv fn can_refresh(d: Dht) -> bool { d.table.len() > 0 || !d.seeds.is_empty() || !d.keep.old.is_empty() }
+
+priv fn tick_query(mut d: Dht, id: u64) {
+    let now = d.now_ns
+    let .Some(i) = query_at(d, id) else { return }
+    if now >= d.queries[i].until_ns {
+        // Out of time as a whole: finish with what there is.
+        if d.queries[i].fan.is_none() {
+            d.queries[i].lookup.finish()
+            d.queries[i].until_ns = now.saturating_add(d.cfg.query_timeout_ns)
+            drive(mut d, id)
+        } else {
+            finish(mut d, i)
+        }
+        return
+    }
+    let late: Vec<p2p.peer.PeerId> = []
+    let eased: bool = false
+    if std.mem.replace(mut d.queries[i].fan, .None) is .Some(f) {
+        for w in f.waiting { if now >= w.1 { late.push(w.0.peer.clone()) } }
+        f.waiting.retain { w => now < w.1 }
+        d.queries[i].fan = .Some(f)
+    } else {
+        late = d.queries[i].lookup.expire(now)
+        eased = d.queries[i].lookup.has_eased()
+    }
+    if late.is_empty() && !eased { return }
+    d.tally.late += late.len()
+    for p in late {
+        d.table.missed(p)
+        d.events.push_back(.Cancel { query: id, peer: p.clone() })
+    }
+    drive(mut d, id)
+}
+
+priv fn announce_due(mut d: Dht) {
+    let now = d.now_ns
+    // Announcements may fill half the slots, so that they don't lock out new queries.
+    let running: u64 = 0
+    for q in d.queries { if q.goal is .Provide { quiet: true } { running += 1 } }
+    while d.queries.len() * 2 < d.cfg.max_queries && running < d.cfg.provides {
+        running += 1
+        let .Some(i) = d.announced.find_index { a => now >= a.next_ns } else { return }
+        d.announced[i].next_ns = now.saturating_add(d.cfg.provide_interval_ns)
+        note_key(mut d.store, d.announced[i].key, d.announced[i].next_ns)
+        if d.addrs.is_empty() && !d.cfg.id_only_provider { continue }
+        let key = d.announced[i].key.clone()
+        let own = Contact { peer: d.me.clone(), addrs: d.addrs.clone() }
+        // With no room here the network still learns of it.
+        let _ = (try d.store.add_provider(key, own, now)).is_ok()
+        let q = start_lookup(mut d, .Provide { quiet: true }, key, .FindNode)
+        let _ = launch(mut d, move q)
+    }
+}
+
+/// The peers that have answered this query so far. `.None` if it is over.
+pub fn Dht.answered(d: Dht, query: u64) -> Option<Vec<p2p.peer.PeerId>> {
+    let q = d.queries[query_at(d, query)?]
+    let out: Vec<p2p.peer.PeerId> = [p.peer.clone() for p in q.lookup.peers if p.state == .Answered]
+    if q.fan is .Some(f) { for p in f.done { out.push(p.clone()) } }
+    .Some(out)
+}
+
+/// When `tick` is next needed.
+pub fn Dht.deadline(d: Dht) -> u64 {
+    let at = std.num.min(d.sweep_ns, d.announcer.due_ns)
+    for q in d.queries {
+        at = std.num.min(at, q.until_ns)
+        if q.fan is .Some(f) {
+            for w in f.waiting { at = std.num.min(at, w.1) }
+        } else if q.lookup.deadline() is .Some(t) {
+            at = std.num.min(at, t)
+        }
+    }
+    if d.cfg.bootstrap_interval_ns > 0 && d.refresh.is_none() && can_refresh(d) { at = std.num.min(at, d.refresh_ns) }
+    at = std.num.min(at, keep_due(d))
+    if d.cfg.provide_interval_ns > 0 && may_announce(d) {
+        for a in d.announced { at = std.num.min(at, a.next_ns) }
+    }
+    at
+}

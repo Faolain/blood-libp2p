@@ -1,0 +1,71 @@
+/// JSON lines on stdout, one per event.
+namespace p2p.peerd
+
+/// Fields of one line of output.
+pub struct Line { text: std.bytes.Bytes }
+
+pub fn Line.new(event: str) -> Line {
+    let l: Line = Line { text: std.bytes.Bytes.new() }
+    l.text.push_str("{\"event\":")
+    std.json.push_str(mut l.text, event)
+    l.text.push_str(",\"impl\":\"blood\"")
+    l
+}
+
+pub fn Line.key(mut l: Line, name: str) {
+    l.text.push_byte(',')
+    std.json.push_str(mut l.text, name)
+    l.text.push_byte(':')
+}
+
+pub fn Line.str(mut l: Line, name: str, v: str) {
+    l.key(name)
+    std.json.push_str(mut l.text, v)
+}
+
+pub fn Line.u64(mut l: Line, name: str, v: u64) {
+    l.key(name)
+    l.text.push_u64(v)
+}
+
+pub fn Line.bool(mut l: Line, name: str, v: bool) {
+    l.key(name)
+    l.text.push_str(if v { "true" } else { "false" })
+}
+
+pub fn Line.list(mut l: Line, name: str, v: Vec<str>) {
+    l.key(name)
+    l.text.push_byte('[')
+    for i in 0..v.len() {
+        if i > 0 { l.text.push_byte(',') }
+        std.json.push_str(mut l.text, v[i])
+    }
+    l.text.push_byte(']')
+}
+
+pub fn Line.print(mut l: Line) needs { std.sys.Stdio } {
+    l.text.push_str("}\n")
+    std.sys.Stdio.write_out(l.text) ?? ()
+}
+
+pub fn Line.latency(mut l: Line, mut ns: Vec<u64>) {
+    if ns.is_empty() { return }
+    ns.sort()
+    l.key("latency_us")
+    l.text.push_str("{\"min\":${ns[0] / 1000},\"median\":${ns[ns.len() / 2] / 1000},\"p99\":${ns[ns.len() * 99 / 100] / 1000}}")
+}
+
+/// Nanoseconds as a decimal number of seconds.
+pub fn Line.seconds(mut l: Line, name: str, ns: u64) {
+    l.key(name)
+    l.text.push_u64(ns / 1_000_000_000)
+    l.text.push_byte('.')
+    let place: u64 = 100_000_000
+    while place > 0 {
+        l.text.push_u64(ns / place % 10)
+        place /= 10
+    }
+}
+
+/// Prints a line that needs no more fields.
+pub fn Line.out(move l: Line) needs { std.sys.Stdio } { l.print() }

@@ -1,0 +1,337 @@
+/// The routing table: one bucket of up to `k` DHT servers per shared-prefix length.
+namespace p2p.kad
+
+/// A peer and where to reach it. Addresses have no trailing `/p2p/ID`.
+@derive(Eq, Show)
+pub struct Contact {
+    pub peer: p2p.peer.PeerId
+    pub addrs: Vec<p2p.multi.Multiaddr> = []
+}
+
+/// The peer's place in the key space.
+pub fn Contact.key(c: Contact) -> Key { Key.of(c.peer.to_bytes()) }
+
+/// Addresses that one owner is likely to hold together: an IPv4 /16, or an IPv6 /32 as providers get it
+@derive(Copy, Eq, Hash, Show)
+pub struct IpRange { v6: bool, net: u32 }
+
+pub fn IpRange.of(ip: std.sys.IpAddr) -> IpRange {
+    match ip {
+        .V4(a) => {
+            let raw: [u8; 4] = a.octets()
+            IpRange { v6: false, net: std.bytes.load_u32_be(raw, 0) >> 16 }
+        }
+        .V6(a) => {
+            let raw: [u8; 16] = a.octets()
+            // An IPv4 address, as a socket for both writes it
+            if std.bytes.load_u64_be(raw, 0) == 0 && std.bytes.load_u32_be(raw, 8) == 0xffff { return IpRange { v6: false, net: std.bytes.load_u32_be(raw, 12) >> 16 } }
+            IpRange { v6: true, net: std.bytes.load_u32_be(raw, 0) }
+        }
+    }
+}
+
+priv struct Node {
+    contact: Contact
+    key: Key
+    /// Where it is, if that counts towards the limits
+    range: Option<IpRange>
+    connected: bool
+    heard_ns: u64
+    /// Requests failed since it last answered.
+    misses: u64
+}
+
+/// `nodes` runs from least to most recently heard from.
+priv struct Bucket {
+    nodes: Vec<Node> = []
+    /// A newcomer that gets in if the peer in `checking` turns out to be dead.
+    waiting: Option<Node> = .None
+    checking: Option<p2p.peer.PeerId> = .None
+}
+
+/// What became of a peer offered to the table.
+@derive(Eq, Show)
+pub enum Offer {
+    /// It is in the table.
+    Kept
+    /// Its bucket is full of peers that are connected or were heard from lately, or there are enough of its
+    /// address range.
+    Full
+    /// Its bucket is full. Ask this quiet member for a sign of life, then report `heard` or
+    /// `missed`.
+    Check(Contact)
+}
+
+pub struct Table {
+    priv me: Key
+    priv k: u64
+    /// A member heard from within this time isn't checked to make room.
+    priv quiet_ns: u64
+    priv buckets: Vec<Bucket>
+    /// Members of one address range in a bucket, and in all
+    priv range_per_bucket: u64
+    priv range_per_table: u64
+    /// The last bucket, which also has all that is nearer
+    priv last: u64
+    /// Goes up whenever a peer comes or leaves.
+    priv version: u64 = 0
+}
+
+/// Failed requests in a row after which a peer is dropped.
+priv const MAX_MISSES: u64 = 2
+
+/// No range is limited until [[Table.limit_ranges]].
+pub fn Table.new(me: Key, k: u64, quiet_ns: u64) -> Table {
+    let buckets: Vec<Bucket> = []
+    for _ in 0..KEY_BITS { buckets.push(Bucket {}) }
+    Table { me, k, quiet_ns, buckets, range_per_bucket: std.u64.MAX, range_per_table: std.u64.MAX, last: KEY_BITS - 1 }
+}
+
+/// Puts all peers that share `bits` or more leading bits with this node into one bucket. Call this while the table is empty.
+pub fn Table.limit_depth(mut t: Table, bits: u64) { t.last = std.num.min(bits, KEY_BITS - 1) }
+
+/// The bucket for `key`, or `KEY_BITS` for this node's own.
+priv fn bucket_of(t: Table, key: Key) -> u64 {
+    let shared = t.me.common_prefix(key)
+    if shared == KEY_BITS { shared } else { std.num.min(shared, t.last) }
+}
+
+/// How many members of one address range a bucket and the whole table may have. IDs cost nothing, but
+/// addresses do, so this is what keeps one host from taking the table over.
+pub fn Table.limit_ranges(mut t: Table, per_bucket: u64, per_table: u64) {
+    t.range_per_bucket = per_bucket
+    t.range_per_table = per_table
+}
+
+/// Whether there is a place for a peer of some range.
+priv enum Room {
+    Free
+    None
+    /// If this one goes, which is farther from us and of the same range.
+    Instead(p2p.peer.PeerId)
+}
+
+/// Asks for bucket `at`, not counting `except`. When the table has enough of a range, the nearer peers keep
+/// the places: searches near us depend on those, and there are many others to ask far away. go-libp2p keeps
+/// whoever came first, and so may not know its own neighbours from ranges that have many peers.
+priv fn range_room(t: Table, at: u64, range: Option<IpRange>, except: p2p.peer.PeerId) -> Room {
+    if range is .None { return .Free }
+    let all: u64 = 0
+    let far: Option<p2p.peer.PeerId> = .None
+    for b in 0..t.buckets.len() {
+        let here: u64 = 0
+        for n in t.buckets[b].nodes {
+            if n.range != range || n.contact.peer == except { continue }
+            here += 1
+            if far is .None && b < at { far = .Some(n.contact.peer.clone()) }
+        }
+        if b == at && here >= t.range_per_bucket { return .None }
+        all += here
+    }
+    if all < t.range_per_table { return .Free }
+    if far is .Some(p) { .Instead(p) } else { .None }
+}
+
+priv fn node_at(b: Bucket, peer: p2p.peer.PeerId) -> Option<u64> {
+    for i in 0..b.nodes.len() {
+        if b.nodes[i].contact.peer == peer { return .Some(i) }
+    }
+    .None
+}
+
+/// Notes a sign of life from a member. False if it isn't one. Empty `addrs` leave known ones as they are.
+pub fn Table.again(mut t: Table, move c: Contact, connected: bool, now_ns: u64) -> bool {
+    let at = bucket_of(t, c.key())
+    if at == KEY_BITS { return false }
+    let .Some(i) = node_at(t.buckets[at], c.peer) else { return false }
+    if t.buckets[at].checking == .Some(c.peer.clone()) {
+        t.buckets[at].checking = .None
+        t.buckets[at].waiting = .None
+    }
+    let .Some(n) = t.buckets[at].nodes.try_remove(i) else { return false }
+    if !c.addrs.is_empty() { n.contact = c }
+    n.connected = connected
+    n.heard_ns = now_ns
+    n.misses = 0
+    t.buckets[at].nodes.push(n)
+    true
+}
+
+/// Notes a sign of life from a DHT server, adding it if there's room. `range` is where it is connected
+/// from, not what it says, or `.None` if that shall not count. A member that has moved to a range with
+/// enough others loses its place.
+pub fn Table.heard(mut t: Table, move c: Contact, range: Option<IpRange>, connected: bool, now_ns: u64) -> Offer {
+    let key = c.key()
+    let at = bucket_of(t, key)
+    if at == KEY_BITS { return .Full }
+    if node_at(t.buckets[at], c.peer) is .Some(i) {
+        if t.buckets[at].nodes[i].range != range {
+            let room: Room = range_room(t, at, range, c.peer)
+            if room is .None {
+                t.remove(c.peer)
+                return .Full
+            }
+            t.buckets[at].nodes[i].range = range
+            if room is .Instead(far) { t.remove(far) }
+        }
+        let _ = t.again(move c, connected, now_ns)
+        return .Kept
+    }
+    let room: Room = range_room(t, at, range, c.peer)
+    if room is .None { return .Full }
+    let node = Node { contact: c, key, range, connected, heard_ns: now_ns, misses: 0 }
+    if t.buckets[at].nodes.len() < t.k {
+        t.buckets[at].nodes.push(node)
+        t.version += 1
+        if room is .Instead(far) { t.remove(far) }
+        return .Kept
+    }
+    if t.buckets[at].checking.is_some() { return .Full }
+    for n in t.buckets[at].nodes {
+        if !n.connected && now_ns >= n.heard_ns.saturating_add(t.quiet_ns) {
+            let old = n.contact.clone()
+            t.buckets[at].checking = .Some(old.peer.clone())
+            t.buckets[at].waiting = .Some(node)
+            return .Check(old)
+        }
+    }
+    .Full
+}
+
+/// Notes a request the peer didn't answer. It leaves the table on the second in a row, or at once
+/// if a newcomer is waiting for its place.
+pub fn Table.missed(mut t: Table, peer: p2p.peer.PeerId) {
+    let at = bucket_of(t, Key.of(peer.to_bytes()))
+    if at == KEY_BITS { return }
+    let .Some(i) = node_at(t.buckets[at], peer) else { return }
+    t.buckets[at].nodes[i].misses += 1
+    if t.buckets[at].nodes[i].misses >= MAX_MISSES || t.buckets[at].checking == .Some(peer.clone()) {
+        t.remove(peer)
+    }
+}
+
+/// Drops a peer, for one that no longer serves the DHT. A waiting newcomer takes its place.
+pub fn Table.remove(mut t: Table, peer: p2p.peer.PeerId) {
+    let at = bucket_of(t, Key.of(peer.to_bytes()))
+    if at == KEY_BITS { return }
+    let .Some(i) = node_at(t.buckets[at], peer) else { return }
+    let _ = t.buckets[at].nodes.try_remove(i)
+    t.version += 1
+    t.buckets[at].checking = .None
+    // Others of its range may have come in the meantime.
+    let .Some(n) = std.mem.replace(mut t.buckets[at].waiting, .None) else { return }
+    let room: Room = range_room(t, at, n.range, n.contact.peer)
+    if room is .None { return }
+    t.buckets[at].nodes.push(n)
+    // It is in a bucket farther out, so this comes to an end.
+    if room is .Instead(far) { t.remove(far) }
+}
+
+pub fn Table.set_connected(mut t: Table, peer: p2p.peer.PeerId, connected: bool) {
+    let at = bucket_of(t, Key.of(peer.to_bytes()))
+    if at == KEY_BITS { return }
+    if node_at(t.buckets[at], peer) is .Some(i) { t.buckets[at].nodes[i].connected = connected }
+    let .Some(w) = std.mem.replace(mut t.buckets[at].waiting, .None) else { return }
+    if w.contact.peer == peer { w.connected = connected }
+    t.buckets[at].waiting = .Some(w)
+}
+
+pub fn Table.get(t: Table, peer: p2p.peer.PeerId) -> Option<Contact> {
+    let at = bucket_of(t, Key.of(peer.to_bytes()))
+    if at == KEY_BITS { return .None }
+    let i = node_at(t.buckets[at], peer)?
+    .Some(t.buckets[at].nodes[i].contact.clone())
+}
+
+pub fn Table.len(t: Table) -> u64 {
+    let n: u64 = 0
+    for b in t.buckets { n += b.nodes.len() }
+    n
+}
+
+/// All peers in it, and a number that stays the same for as long as they do.
+pub fn Table.members(t: Table) -> Vec<p2p.peer.PeerId> {
+    let out: Vec<p2p.peer.PeerId> = []
+    for b in t.buckets { for n in b.nodes { out.push(n.contact.peer.clone()) } }
+    out
+}
+
+pub fn Table.version(t: Table) -> u64 { t.version }
+
+/// Peers in the bucket for `prefix` shared bits.
+pub fn Table.bucket_len(t: Table, prefix: u64) -> u64 { t.buckets[prefix].nodes.len() }
+
+/// The longest prefix any known peer shares with this node.
+pub fn Table.deepest(t: Table) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..t.buckets.len() {
+        if !t.buckets[i].nodes.is_empty() { best = .Some(i) }
+    }
+    best
+}
+
+/// The `n` known peers nearest to `target`, nearest first, leaving out `except`. Those that failed their
+/// last request come after all others: after many have left at once, they would crowd out live ones.
+pub fn Table.closest(t: Table, target: Key, n: u64, except: Option<p2p.peer.PeerId>) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    let skip: Option<Key> = if except is .Some(p) { .Some(Key.of(p.to_bytes())) } else { .None }
+    add_nearest(t, target, n, skip, false, mut out)
+    if out.len() < n { add_nearest(t, target, n, skip, true, mut out) }
+    out
+}
+
+/// Every server is asked this for each question it gets, so it only sorts the buckets it needs. The members of
+/// the target's own bucket are the nearest to it. Then come those of all the buckets farther in, which are equally
+/// far in the first bit that differs, and then one bucket after the other towards the outside.
+priv fn add_nearest(t: Table, target: Key, n: u64, skip: Option<Key>, failed: bool, mut out: Vec<Contact>) {
+    let own = std.num.min(bucket_of(t, target), t.last)
+    let group: Vec<(Key, u64, u64)> = []
+    for step in 0..own + 2 {
+        if out.len() >= n { return }
+        group.clear()
+        if step == 1 {
+            for b in own + 1..KEY_BITS { gather(t, b, skip, failed, mut group) }
+        } else {
+            gather(t, if step == 0 { own } else { own + 1 - step }, skip, failed, mut group)
+        }
+        group.sort_by { x, y => target.nearer(x.0, y.0) }
+        for x in group {
+            if out.len() >= n { return }
+            out.push(t.buckets[x.1].nodes[x.2].contact.clone())
+        }
+    }
+}
+
+priv fn gather(t: Table, b: u64, skip: Option<Key>, failed: bool, mut group: Vec<(Key, u64, u64)>) {
+    for i in 0..t.buckets[b].nodes.len() {
+        if (t.buckets[b].nodes[i].misses > 0) != failed { continue }
+        if skip is .Some(k) && k == t.buckets[b].nodes[i].key { continue }
+        group.push((t.buckets[b].nodes[i].key, b, i))
+    }
+}
+
+/// Peers that failed their last request
+pub fn Table.suspects(t: Table) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    for b in t.buckets {
+        for n in b.nodes { if n.misses > 0 { out.push(n.contact.clone()) } }
+    }
+    out
+}
+
+/// Whether any peer was heard from after `at_ns`
+pub fn Table.any_since(t: Table, at_ns: u64) -> bool {
+    for b in t.buckets { if b.nodes.any({ n => n.heard_ns > at_ns }) { return true } }
+    false
+}
+
+/// Peers neither connected nor heard from in the last `age_ns`.
+pub fn Table.stale(t: Table, now_ns: u64, age_ns: u64) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    for b in t.buckets {
+        for n in b.nodes {
+            if !n.connected && now_ns >= n.heard_ns.saturating_add(age_ns) { out.push(n.contact.clone()) }
+        }
+    }
+    out
+}

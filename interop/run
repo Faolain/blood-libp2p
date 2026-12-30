@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Run libp2p peers against each other and write a pass/fail matrix to interop/out/.
+
+  interop/run                      every reference pair
+  interop/run --impls blood        every pair of the references and Blood
+  interop/run --impls blood --only blood --tests ping    a partial run while developing
+  interop/run check NAME           one focused check from checks/NAME; no name lists them
+
+Runs only inside the VM. Peers are peers/IMPL/peer.sh; interop/README.md has their contract.
+A failed case is repeated, and counts as flaky if any attempt passed; it never turns into a pass.
+Exit code 0 when nothing failed or flaked.
+"""
+import argparse, base64, concurrent.futures, itertools, json, os, pathlib, platform, queue, subprocess, sys, threading, time
+
+ROOT = pathlib.Path(__file__).resolve().parent
+OUT = ROOT / "out"
+SEEDS = {n: f"{i:02x}" * 32 for i, n in enumerate(["listener", "dialer", "second", "relay"], 1)}
+# Peer IDs of those seeds. A peer that derives another one has a key or encoding bug.
+IDS = {
+    "listener": "12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5",
+    "dialer": "12D3KooWJWoaqZhDaoEFshF7Rh1bpY9ohihFhzcW6d69Lr2NASuq",
+    "second": "12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba",
+    "relay": "12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw",
+}
+REFERENCES = ["go", "rust", "js"]
+STACKS = ["tcp/noise", "tcp/tls", "ws/noise", "quic/tls"]
+BASIC = ["ping", "identify", "wrong-peer"]
+FULL = ["gossipsub", "kad-record", "kad-provider", "relay", "rendezvous", "fetch"]  # on the first stack only, unless asked
+
+
+class Failure(Exception):
+    pass
+
+
+class Unsupported(Exception):
+    pass
+
+
+class Peer:
+    def __init__(self, impl, role, stack, limit, log, **args):
+        self.impl, self.role = impl, role
+        transport, security, *muxers = stack.split("/")
+        cmd = ["sh", str(ROOT / "peers" / impl / "peer.sh"), "--transport", transport, "--security", security,
+               "--muxer", ",".join(muxers) or "yamux", "--seed", SEEDS[role], "--timeout", str(limit)]
+        for k, v in args.items():
+            cmd += [f"--{k}", str(v)]
+        self.events, self.queue, self.log = [], queue.Queue(), log
+        self.stderr = open(f"{log}.{role}.{impl}.stderr", "w")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.stderr, text=True, errors="replace")
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        with open(f"{self.log}.{self.role}.{self.impl}.jsonl", "w") as f:
+            for line in self.proc.stdout:
+                f.write(line)
+                try:
+                    ev = json.loads(line)
+                    assert isinstance(ev, dict)
+                except Exception:
+                    ev = {"event": "bad-output", "line": line[:200]}
+                self.events.append(ev)
+                self.queue.put(ev)
+        self.queue.put(None)
+
+    def problem(self):
+        for e in self.events:
+            if e.get("event") == "error":
+                if e.get("stage") == "unsupported":
+                    raise Unsupported(f"{self.impl} {self.role}: {e.get('message')}")
+                return f"{e.get('stage')}: {e.get('message')}"
+        return "no error reported"
+
+    def wait_for(self, name, limit):
+        end = time.time() + limit
+        while True:
+            try:
+                ev = self.queue.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                raise Failure(f"{self.impl} {self.role}: no '{name}' within {limit}s ({self.problem()})")
+            if ev is None:
+                raise Failure(f"{self.impl} {self.role} exited before '{name}': {self.problem()}")
+            if ev.get("event") == name:
+                return ev
+
+    def finish(self, limit):
+        try:
+            code = self.proc.wait(limit + 5)
+        except subprocess.TimeoutExpired:
+            self.stop()
+            raise Failure(f"{self.impl} {self.role}: hung")
+        self.reader.join(5)
+        return code
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.reader.join(3)
+        self.stderr.close()
+
+    def all(self, name):
+        return [e for e in self.events if e.get("event") == name]
+
+
+def need(ok, why):
+    if not ok:
+        raise Failure(why)
+
+
+def run_case(case, limit):
+    test, stack, listener, dialer, relay = (case[k] for k in ("test", "stack", "listener", "dialer", "relay"))
+    log = OUT / "logs" / case["name"]
+    peers = []
+
+    def start(*a, **k):
+        p = Peer(*a, stack, limit, log, **k)
+        peers.append(p)
+        return p
+
+    def dial(role, addr, do, **k):
+        d = start(dialer, role, mode="dial", peer=addr, do=do, **k)
+        code = d.finish(limit)
+        if code != 0:
+            raise Failure(f"{dialer} {role} {do}: {d.problem()}")
+        need(d.all("done"), f"{dialer} {role}: exit 0 without 'done'")
+        return d
+
+    try:
+        do = {"kad-record": "kad", "kad-provider": "kad", "wrong-peer": "ping", "relay": "ping"}.get(test, test)
+        extra, key = {}, f"/interop/{case['name']}"
+        if test == "fetch":
+            extra = dict(key=key, value="stored-value", topic="/record/" + base64.urlsafe_b64encode(key.encode()).decode().rstrip("="))
+        if relay:
+            r = start(relay, "relay", mode="listen", do="relay")
+            extra["relay"] = r.wait_for("listening", 15)["addr"]
+        l = start(listener, "listener", mode="listen", do=do, message="from-listener", **extra)
+        ev = l.wait_for("listening", 15)
+        need(ev.get("peer") == IDS["listener"], f"{listener} derived peer ID {ev.get('peer')}")
+        addr = ev["addr"]
+        need(addr.endswith("/p2p/" + IDS["listener"]), f"listen address lacks the peer ID: {addr}")
+        if relay:
+            addr = l.wait_for("reservation", 15)["addr"]
+            need("/p2p-circuit/p2p/" + IDS["listener"] in addr, f"bad relayed address {addr}")
+
+        if test == "wrong-peer":
+            d = start(dialer, "dialer", mode="dial", do="ping", peer=addr.replace(IDS["listener"], IDS["second"]))
+            code = d.finish(limit)
+            need(code != 0 and not d.all("done"), f"{dialer} accepted a listener with the wrong identity")
+            need(not d.all("connected"), f"{dialer} reported a connection to the wrong identity")
+            why = d.problem()
+            need(why.startswith("dial"), f"{dialer} failed elsewhere: {why}")
+            return why
+        if test in ("kad-record", "kad-provider"):
+            put, get = ("kad-put", "kad-get") if test == "kad-record" else ("kad-provide", "kad-find")
+            dial("dialer", addr, put, key=key, value="stored-value")
+            g = dial("second", addr, get, key=key).all("kad")[0]
+            if test == "kad-record":
+                need(g.get("value") == "stored-value", f"got value {g.get('value')!r}")
+            else:
+                need(IDS["dialer"] in g.get("providers", []), f"providers {g.get('providers')}")
+            return ""
+        if test == "rendezvous":
+            dial("dialer", addr, "rendezvous-register", key=key)
+            f = dial("second", addr, "rendezvous-discover", key=key).all("rendezvous")[0]
+            need(f.get("peers") == [IDS["dialer"]], f"peers {f.get('peers')}")
+            need(any("/127.0.0.1/" in x for x in f.get("addrs", [])), f"addresses {f.get('addrs')}")
+            return ""
+        if test == "fetch":
+            got = dial("dialer", addr, "fetch-get", **extra).all("fetch")
+            need(got and got[0].get("value") == "stored-value", f"got {got}")
+            need(len(got) == (1 if dialer == "go" else 2) and not any(e.get("value") for e in got[1:]), f"got {got}")
+            return ""
+
+        d = dial("dialer", addr, do, message="from-dialer")
+        out = [e for e in d.all("connected") if e.get("peer") == IDS["listener"]]
+        need(out, "dialer never reported the connection")
+        time.sleep(0.3)
+        need(any(e.get("peer") == IDS["dialer"] for e in l.all("connected")), "listener never reported the connection")
+        if test in ("ping", "relay"):
+            pings = [e for e in d.all("ping") if e.get("peer") == IDS["listener"]]
+            need(len(pings) >= 3 and all(isinstance(e.get("rtt_us"), int) for e in pings), f"{len(pings)} pings")
+            need(not relay or any(e.get("relayed") for e in out), "the connection was not relayed")
+            return f"{min(e['rtt_us'] for e in pings)} us"
+        if test == "identify":
+            for side, other, who in ((d, listener, "listener"), (l, dialer, "dialer")):
+                got = [e for e in side.all("identify") if e.get("peer") == IDS[who]]
+                need(got, f"{side.impl} {side.role} got no identify from {other}")
+                need(got[0].get("agent_version") == f"interop-{other}", f"agent {got[0].get('agent_version')}")
+                missing = {"/ipfs/id/1.0.0", "/ipfs/ping/1.0.0"} - set(got[0].get("protocols", []))
+                need(not missing, f"{other} did not advertise {sorted(missing)}")
+        if test == "gossipsub":
+            for side, who in ((d, "listener"), (l, "dialer")):
+                need(any(e.get("from") == IDS[who] and e.get("data") == f"from-{who}" for e in side.all("message")),
+                     f"{side.impl} {side.role} did not get the {who}'s message")
+        return ""
+    finally:
+        for p in reversed(peers):
+            p.stop()
+
+
+def once(case, limit):
+    try:
+        case.update(result="pass", detail=run_case(case, limit))
+    except Unsupported as e:
+        case.update(result="unsupported", detail=str(e))
+    except Failure as e:
+        case.update(result="fail", detail=str(e))
+    except Exception as e:  # a rig bug must not look like a pass
+        case.update(result="fail", detail=f"runner: {type(e).__name__}: {e}")
+    return case["result"]
+
+
+def attempt(case, limit, repeats):
+    start, name = time.time(), case["name"]
+    if once(case, limit) == "fail":
+        # Keep the first failure as the detail, and every attempt's logs under NAME.try2, .try3...
+        first, tries = case["detail"], ["fail"]
+        for n in range(2, repeats + 2):
+            tries.append(once(case | {"name": f"{name}.try{n}"}, limit))
+        case.update(result="flaky" if "pass" in tries else "fail", detail=first, attempts=tries)
+        case["logs"] = sorted(str(p.relative_to(OUT)) for p in (OUT / "logs").glob(f"{name}.*") if p.name[len(name) + 1:].split(".")[0] in {"listener", "dialer", "second", "relay"} | {f"try{n}" for n in range(2, repeats + 2)})
+    case["seconds"] = round(time.time() - start, 2)
+    print(f"{case['result']:<11} {case['name']:<48} {case['detail'].splitlines()[0][:160] if case['detail'] else ''}", flush=True)
+    return case
+
+
+def table(cases):
+    mark = {"pass": "pass", "fail": "FAIL", "unsupported": "n/a", "flaky": "flaky"}
+    lines = []
+    for test, stack in dict.fromkeys((c["test"], c["stack"]) for c in cases):
+        group = [c for c in cases if (c["test"], c["stack"]) == (test, stack)]
+        for relay in dict.fromkeys(c["relay"] for c in group):
+            sub = {(c["dialer"], c["listener"]): c["result"] for c in group if c["relay"] == relay}
+            cols = list(dict.fromkeys(c["listener"] for c in group))
+            lines += ["", f"### {test}, {stack}" + (f", {relay} as relay" if relay else ""), "",
+                      "| dialer \\ listener | " + " | ".join(cols) + " |", "|" + "---|" * (len(cols) + 1)]
+            for d in dict.fromkeys(c["dialer"] for c in group):
+                lines.append(f"| {d} | " + " | ".join(mark.get(sub.get((d, l)), "-") for l in cols) + " |")
+    return lines
+
+
+def summary(count):
+    return f"{count['pass']} passed, {count['fail']} failed, {count['flaky']} flaky, {count['unsupported']} unsupported."
+
+
+def check(names):
+    """A check is an executable checks/NAME. It gets OUT_DIR, prints what it observed, and exits 0
+    when the behaviour matches its claim, 1 when it does not, 2 when it could not tell."""
+    found = {p.name: p for p in sorted((ROOT / "checks").glob("*")) if os.access(p, os.X_OK) and p.is_file()}
+    if not names:
+        for n, p in found.items():
+            print(f"{n:<28} {p.read_text().splitlines()[1].lstrip('# ')}")
+        return
+    worst = 0
+    for n in names:
+        if n not in found:
+            sys.exit(f"no checks/{n}")
+        d = OUT / "checks" / n
+        d.mkdir(parents=True, exist_ok=True)
+        p = subprocess.run([str(found[n])], capture_output=True, text=True, timeout=300, cwd=ROOT, env=os.environ | {"OUT_DIR": str(d)})
+        (d / "output.txt").write_text(p.stdout + (("\n--- stderr\n" + p.stderr) if p.stderr else ""))
+        print(p.stdout + f"== {n}: { {0: 'as claimed', 1: 'NOT as claimed'}.get(p.returncode, 'inconclusive')}, log in {d}", flush=True)
+        worst = max(worst, p.returncode)
+    sys.exit(worst)
+
+
+def main():
+    if sys.argv[1:2] == ["check"]:
+        return check(sys.argv[2:])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--impls", default="", help="implementations to add to go,rust,js")
+    ap.add_argument("--only", help="partial run: just the cases that involve this implementation")
+    ap.add_argument("--repeats", type=int, default=3, help="extra attempts for a failed case")
+    ap.add_argument("--tests", help="default: all")
+    ap.add_argument("--stacks", help="run every chosen test on these, such as tcp/tls or tcp/noise/yamux/mplex; default: basics on all, the rest on tcp/noise")
+    ap.add_argument("--jobs", type=int, default=3)
+    ap.add_argument("--timeout", type=int, default=30, help="seconds for each peer")
+    ap.add_argument("--name", default="latest", help="result file name")
+    a = ap.parse_args()
+    if platform.system() != "Linux":
+        sys.exit("the reference stacks run only in the VM: use interop/vm")
+    impls = REFERENCES + [i for i in a.impls.split(",") if i and i not in REFERENCES]
+    tests = a.tests.split(",") if a.tests else BASIC + FULL
+    unknown = set(tests) - set(BASIC + FULL)
+    if unknown:
+        sys.exit(f"unknown tests: {sorted(unknown)}")
+    cases = []
+    for test in tests:
+        stacks = a.stacks.split(",") if a.stacks else (STACKS if test in BASIC else STACKS[:1])
+        for stack in stacks:
+            for relay in impls if test == "relay" else [""]:
+                for d, l in itertools.product(impls, impls):
+                    if a.only and a.only not in (d, l, relay):
+                        continue
+                    name = f"{test}-{stack.replace('/', '-')}-{d}-{l}" + (f"-via-{relay}" if relay else "")
+                    cases.append(dict(name=name, test=test, stack=stack, dialer=d, listener=l, relay=relay))
+    if not cases:
+        sys.exit("no cases selected")
+    (OUT / "logs").mkdir(parents=True, exist_ok=True)
+    began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+        list(pool.map(lambda c: attempt(c, a.timeout, a.repeats), cases))
+    count = {r: sum(c["result"] == r for c in cases) for r in ("pass", "fail", "flaky", "unsupported")}
+    versions = json.loads((ROOT / "versions.json").read_text())
+    (OUT / f"{a.name}.json").write_text(json.dumps(dict(began=began, versions=versions, count=count, cases=cases), indent=1) + "\n")
+    for c in cases:
+        if c["result"] in ("fail", "flaky") and not set(REFERENCES) >= {c["dialer"], c["listener"], c["relay"]} - {""}:
+            # The same test on the same stack between references only, with the same reference taking part.
+            same = [r["name"] for r in cases if r["result"] in ("fail", "flaky") and r["test"] == c["test"] and r["stack"] == c["stack"]
+                    and set(REFERENCES) >= {r["dialer"], r["listener"], r["relay"]} - {""} and {r["dialer"], r["listener"], r["relay"]} & {c["dialer"], c["listener"], c["relay"]} - {""}]
+            c["also_fails_between_references"] = same
+    (OUT / f"{a.name}.json").write_text(json.dumps(dict(began=began, partial=bool(a.only), versions=versions, count=count, cases=cases), indent=1) + "\n")
+    bad = [f"- {c['result']} {c['name']}: {' '.join(c['detail'].split())[:400]}" + (f" (attempts: {', '.join(c['attempts'])})" if "attempts" in c else "")
+           + (f" (also between references: {', '.join(c['also_fails_between_references'])})" if c.get("also_fails_between_references") else "") for c in cases if c["result"] != "pass"]
+    (OUT / f"{a.name}.md").write_text("\n".join(
+        [f"# Interop matrix, {began}", "", summary(count) + (" Partial run." if a.only else "")]
+        + table(cases) + (["", "## Not passing", ""] + bad if bad else [])) + "\n")
+    print(f"\n{summary(count)} -> {OUT / (a.name + '.md')}")
+    sys.exit(1 if count["fail"] or count["flaky"] else 0)
+
+
+if __name__ == "__main__":
+    main()

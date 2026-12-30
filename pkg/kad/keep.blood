@@ -1,0 +1,542 @@
+/// What a node has to give out before it stops, and take back when it starts again: records and provider records, its own
+/// provided keys, and the peers of its table.
+///
+/// Everything is an entry of a key and a value, both bytes, for whatever storage there is. [[Dht.changes]] has the entries
+/// that are new since the last call, [[Dht.entries]] goes over all of them, and [[Dht.restore]] takes one back. Whoever writes
+/// the storage is a stranger like any other, so what comes back is judged as if a peer had sent it.
+///
+/// A key begins with the version and the kind of the entry. Times are in Unix seconds, for the monotonic clock begins anew.
+namespace p2p.kad
+
+/// Under `key` now stands `value`, or for `.None` nothing any more.
+@derive(Eq, Show)
+pub struct Change {
+    pub key: Vec<u8>
+    pub value: Option<Vec<u8>>
+}
+
+pub fn Change.len(c: Change) -> u64 { c.key.len() + (if c.value is .Some(v) { v.len() } else { 0 }) }
+
+pub struct Changes {
+    pub list: Vec<Change> = []
+    /// There is more than was asked for.
+    pub more: bool = false
+    /// So much has changed that this node lost track of it: go over all [[Dht.entries]] once more.
+    pub lost: bool = false
+}
+
+priv const VERSION: u8 = 1
+priv const RECORD: u8 = 'r'
+priv const PROVIDER: u8 = 'p'
+priv const PROVIDED: u8 = 'k'
+priv const PEER: u8 = 't'
+/// A key given to [[Dht.announce]]
+priv const ANNOUNCED: u8 = 'a'
+
+/// Changed entries of others that wait for somebody to ask. Beyond that they are lost track of.
+priv const MAX_MARKS: u64 = 65_536
+/// In place of the time of a provided key that isn't any more
+priv const STOPPED: u64 = std.u64.MAX
+
+/// How often the table is compared with what was given out of it, and when first
+priv const TABLE_NS: u64 = 300_000_000_000
+priv const TABLE_FIRST_NS: u64 = 60_000_000_000
+/// Peers taken back
+priv const MAX_OLD: u64 = 512
+/// How long to go on asking them
+priv const RECALL_NS: u64 = 300_000_000_000
+/// Overdue announcements wait this long for the table to fill.
+priv const HOLD_NS: u64 = 120_000_000_000
+
+/// The keys of entries that have changed. With each of our own keys goes the time of its next announcement, or of the last if many are
+/// announced together.
+priv struct Notes {
+    on: bool = false
+    marks: std.SecureMap<Vec<u8>, u64>
+    lost: bool = false
+}
+
+priv struct Keep {
+    /// Taken from the notes and not yet given out
+    taken: Vec<(Vec<u8>, u64)> = []
+    /// What was given out of the table, by the peers' IDs
+    saved: std.SecureMap<Vec<u8>, Vec<u8>>
+    table_ns: u64
+    /// Peers of an earlier run, to search from until the table has others
+    old: Vec<Contact> = []
+    recall_ns: u64 = std.u64.MAX
+    /// The query that asks them for a sign of life
+    recall: u64 = 0
+    /// Until then a table that isn't full holds up announcements.
+    hold_ns: u64 = 0
+    /// What entries of our own have taken when they came back. Others have limits already.
+    own_bytes: u64 = 0
+}
+
+/// Where a pass over all entries is
+pub struct Pass {
+    priv stage: u64 = 0
+    priv last: Option<Spot> = .None
+    priv left: u64 = std.u64.MAX
+}
+
+pub fn Pass.new() -> Pass { Pass {} }
+
+/// Whether the pass has been over everything.
+pub fn Pass.over(p: Pass) -> bool { p.stage > 4 }
+
+priv fn mark(mut s: Store, move key: Vec<u8>, next_ns: u64) {
+    if s.notes.marks.len() >= MAX_MARKS && key[1] != PROVIDED && key[1] != ANNOUNCED && !s.notes.marks.contains(key) {
+        s.notes.lost = true
+        return
+    }
+    s.notes.marks.insert(move key, next_ns)
+}
+
+/// A build for browsers leaves this out: a page has no storage of ours, and every byte of it is loaded.
+priv fn notes_on(s: Store) -> bool { !(std.os.target() is .Wasm) && s.notes.on }
+
+priv fn note_record(mut s: Store, at: Spot) {
+    if notes_on(s) { mark(mut s, record_entry(s, at), 0) }
+}
+
+/// Our own entries follow from the provided keys.
+priv fn note_provider(mut s: Store, at: Spot, peer: [u8]) {
+    if notes_on(s) && !std.bytes.eq(peer, s.me.view_bytes()) { mark(mut s, provider_entry(s, at, peer), 0) }
+}
+
+/// Notes when one of our own keys is next announced, or that it is `STOPPED`.
+priv fn note_key(mut s: Store, key: [u8], next_ns: u64) { note_own(mut s, PROVIDED, key, next_ns) }
+
+/// Notes when a key given to [[Dht.announce]] was last announced, or that it is `STOPPED`.
+priv fn note_announced(mut s: Store, key: [u8], told_unix_s: u64) { note_own(mut s, ANNOUNCED, key, told_unix_s) }
+
+priv fn note_own(mut s: Store, kind: u8, key: [u8], at: u64) {
+    if notes_on(s) { mark(mut s, own_entry(kind, key), at) }
+}
+
+priv fn own_entry(kind: u8, key: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [VERSION, kind]
+    out.push_bytes(key)
+    out
+}
+
+/// The hash of the key itself, not its distance from us, comes after the kind.
+priv fn placed(s: Store, kind: u8, at: Spot) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(80)
+    out.push_byte(VERSION)
+    out.push_byte(kind)
+    let words: [u64; 4] = [at.a, at.b, at.c, at.d]
+    for i in 0..32 { out.push_byte((words[i / 8] >> (56 - i % 8 * 8).to_u32() & 255).to_u8() ^ s.centre.hash[i]) }
+    out
+}
+
+priv fn record_entry(s: Store, at: Spot) -> Vec<u8> { placed(s, RECORD, at).into_vec() }
+
+priv fn provider_entry(s: Store, at: Spot, peer: [u8]) -> Vec<u8> {
+    let out = placed(s, PROVIDER, at)
+    out.push_bytes(peer)
+    out.into_vec()
+}
+
+/// The two clocks at one moment
+@derive(Copy)
+priv struct Clocks { now_ns: u64, unix_s: u64 }
+
+priv fn wall_of(c: Clocks, at_ns: u64) -> u64 { c.unix_s.saturating_add(at_ns.saturating_sub(c.now_ns) / SECOND) }
+
+/// The time by our clock, but no more than `most_ns` from now, as the wall clock may have been wrong. `.None` if it is over.
+priv fn mono_of(c: Clocks, unix_s: u64, most_ns: u64) -> Option<u64> {
+    if unix_s <= c.unix_s { return .None }
+    .Some(c.now_ns.saturating_add(std.num.min((unix_s - c.unix_s).saturating_mul(SECOND), most_ns)))
+}
+
+priv fn take_num(raw: [u8], mut at: u64) -> Option<u64> {
+    let v = (try p2p.multi.read_uvarint(raw, at)).ok()?
+    at = v.next
+    .Some(v.value)
+}
+
+priv fn take_part(raw: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let f = (p2p.multi.peek_frame(raw, at, raw.len()) ?? .None)?
+    at = f.to
+    .Some(raw[f.from..f.to].to_vec())
+}
+
+/// The addresses in the rest of `raw`, still to be cleaned. No more than a node ever has.
+priv fn take_rest(raw: [u8], from: u64) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    let at = from
+    while at < raw.len() {
+        if out.len() >= 256 { return .None }
+        out.push(take_part(raw, mut at)?)
+    }
+    .Some(out)
+}
+
+priv fn record_value(h: Held, c: Clocks) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(h.value.len() + h.key.len() + 80)
+    p2p.multi.put_frame(mut out, h.owner.view_bytes())
+    p2p.multi.put_uvarint(mut out, h.received_unix_s)
+    p2p.multi.put_uvarint(mut out, wall_of(c, h.until_ns))
+    p2p.multi.put_frame(mut out, h.key)
+    out.push_bytes(h.value)
+    out.into_vec()
+}
+
+priv fn provider_value(p: Provider, c: Clocks) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(p.packed.len() + 16)
+    p2p.multi.put_uvarint(mut out, wall_of(c, p.until_ns))
+    let fresh = c.now_ns < p.fresh_ns
+    p2p.multi.put_uvarint(mut out, if fresh { wall_of(c, p.fresh_ns) } else { 0 })
+    if fresh { out.push_bytes(p.packed[holder(p).len() + 1..]) }
+    out.into_vec()
+}
+
+priv fn number(v: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    p2p.multi.put_uvarint(mut out, v)
+    out.into_vec()
+}
+
+/// What stands under the key of a mark now
+priv fn value_now(d: Dht, key: [u8], next_ns: u64, c: Clocks) -> Option<Vec<u8>> {
+    if key[1] == PROVIDED { return if next_ns == STOPPED { .None } else { .Some(number(wall_of(c, next_ns))) } }
+    if key[1] == ANNOUNCED { return if next_ns == STOPPED { .None } else { .Some(number(next_ns)) } }
+    let at = spot_at(d.store, key[2..34])
+    if key[1] == RECORD {
+        let h = d.store.records.get_view(at)?
+        return if c.now_ns < h.until_ns && !is_outside(d, h.key) && !h.key.is_empty() { .Some(record_value(h, c)) } else { .None }
+    }
+    let list = d.store.providers.get_view(at)?
+    for p in list.view_of() {
+        if std.bytes.eq(holder(p), key[34..]) { return if c.now_ns < p.until_ns { .Some(provider_value(p, c)) } else { .None } }
+    }
+    .None
+}
+
+/// The entries that have changed since the last call, about `most` bytes of them, if [[Config.keep_changes]] is set. An entry that has
+/// changed often comes once, as it is now. `unix_s` is the wall time.
+pub fn Dht.changes(mut d: Dht, most: u64, unix_s: u64) -> Changes {
+    let out = Changes { lost: d.store.notes.lost }
+    if !d.store.notes.on { return out }
+    d.store.notes.lost = false
+    let c = Clocks { now_ns: d.now_ns, unix_s }
+    if d.now_ns >= d.keep.table_ns {
+        d.keep.table_ns = d.now_ns.saturating_add(TABLE_NS)
+        table_changes(mut d, mut out.list)
+    }
+    let size: u64 = 0
+    for x in out.list { size += x.len() }
+    while size < most {
+        if d.keep.taken.is_empty() {
+            if d.store.notes.marks.is_empty() { return out }
+            let fresh: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(d.map_key)
+            let had = std.mem.replace(mut d.store.notes.marks, move fresh)
+            for i in 0..had.len() { d.keep.taken.push((had.keys_view()[i].clone(), had.values_view()[i])) }
+            // The oldest goes first.
+            d.keep.taken.reverse()
+        }
+        let .Some(m) = d.keep.taken.try_pop() else { return out }
+        let one = Change { key: m.0.clone(), value: value_now(d, m.0, m.1, c) }
+        size += one.len()
+        out.list.push(one)
+    }
+    out.more = !d.keep.taken.is_empty() || !d.store.notes.marks.is_empty()
+    out
+}
+
+/// Has the next [[Dht.changes]] look at the table, however long ago that was. For a node that is about to stop.
+pub fn Dht.settle_table(mut d: Dht) { d.keep.table_ns = d.now_ns }
+
+/// The next entries of a pass over all, about `most` bytes of them, until [[Pass.over]]. What changes meanwhile is among the
+/// [[Dht.changes]]. So a storage that takes all of a pass, and every change since it began, has all.
+pub fn Dht.entries(d: Dht, mut p: Pass, most: u64, unix_s: u64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let c = Clocks { now_ns: d.now_ns, unix_s }
+    let size: u64 = 0
+    while size < most && !p.over() {
+        let had = out.len()
+        match p.stage {
+            0 => next_record(d, mut p, c, most, mut out)
+            1 => next_providers(d, mut p, c, most, mut out)
+            2 => next_provided(d, mut p, c, most, mut out)
+            3 => next_announced(d, mut p, most, mut out)
+            _ => all_peers(d, mut p, mut out)
+        }
+        for i in had..out.len() { size += out[i].len() }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Enough {}
+
+priv fn after(p: Pass) -> std.Bound<Spot> { if p.last is .Some(x) { .Excluded(x) } else { .Unbounded } }
+
+/// On to the next kind, unless there was more of this one.
+priv fn move_on(mut p: Pass, more: bool) {
+    if more { return }
+    p.stage += 1
+    p.last = .None
+}
+
+priv fn next_record(d: Dht, mut p: Pass, c: Clocks, most: u64, mut out: Vec<Change>) {
+    let size: u64 = 0
+    let last = p.last
+    let more = try {
+        d.store.records.for_each_range(after(p), .Unbounded) { at, h =>
+            if size >= most { fail Enough {} }
+            last = .Some(at)
+            if c.now_ns < h.until_ns && !h.key.is_empty() && !is_outside(d, h.key) {
+                let one = Change { key: record_entry(d.store, at), value: .Some(record_value(h, c)) }
+                size += one.len()
+                out.push(one)
+            }
+        }
+        false
+    } catch { Enough {} => true }
+    p.last = last
+    move_on(mut p, more)
+}
+
+priv fn next_providers(d: Dht, mut p: Pass, c: Clocks, most: u64, mut out: Vec<Change>) {
+    let size: u64 = 0
+    let last = p.last
+    let more = try {
+        d.store.providers.for_each_range(after(p), .Unbounded) { at, list =>
+            if size >= most { fail Enough {} }
+            last = .Some(at)
+            for x in list.view_of() {
+                if c.now_ns >= x.until_ns || is_from(x, d.me) { continue }
+                let one = Change { key: provider_entry(d.store, at, holder(x)), value: .Some(provider_value(x, c)) }
+                size += one.len()
+                out.push(one)
+            }
+        }
+        false
+    } catch { Enough {} => true }
+    p.last = last
+    move_on(mut p, more)
+}
+
+/// From the last to the first: if one goes meanwhile, those before it stay where they are.
+priv fn next_provided(d: Dht, mut p: Pass, c: Clocks, most: u64, mut out: Vec<Change>) {
+    let size: u64 = 0
+    p.left = std.num.min(p.left, d.announced.len())
+    while p.left > 0 && size < most {
+        p.left -= 1
+        let key: Vec<u8> = [VERSION, PROVIDED]
+        key.push_bytes(d.announced[p.left].key)
+        let one = Change { key, value: .Some(number(wall_of(c, d.announced[p.left].next_ns))) }
+        size += one.len()
+        out.push(one)
+    }
+    move_on(mut p, p.left > 0)
+}
+
+priv fn next_announced(d: Dht, mut p: Pass, most: u64, mut out: Vec<Change>) {
+    let size: u64 = 0
+    let last = p.last
+    let more = try {
+        d.announcer.keys.for_each_range(after(p), .Unbounded) { at, a =>
+            if size >= most { fail Enough {} }
+            last = .Some(at)
+            let one = Change { key: own_entry(ANNOUNCED, a.key), value: .Some(number(a.told_unix_s)) }
+            size += one.len()
+            out.push(one)
+        }
+        false
+    } catch { Enough {} => true }
+    p.last = last
+    move_on(mut p, more)
+}
+
+priv fn peer_entry(id: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [VERSION, PEER]
+    out.push_bytes(id)
+    out
+}
+
+/// The addresses of a peer that will still be good later. Which relay it uses won't be.
+priv fn peer_value(c: Contact) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for a in c.addrs { if !p2p.proto.addr.is_relayed(a) { p2p.multi.put_frame(mut out, a.view_bytes()) } }
+    out.into_vec()
+}
+
+/// A table of the local network isn't worth keeping: its peers are found again by other means, or this is another network.
+priv fn table_now(d: Dht) -> Vec<Change> {
+    let out: Vec<Change> = []
+    if d.cfg.lan_only { return out }
+    for c in d.table.closest(Key.of(d.me.to_bytes()), std.u64.MAX, .None) {
+        let value = peer_value(c)
+        if !value.is_empty() { out.push(Change { key: peer_entry(c.peer.view_bytes()), value: .Some(value) }) }
+    }
+    out
+}
+
+priv fn all_peers(d: Dht, mut p: Pass, mut out: Vec<Change>) {
+    let now = table_now(d)
+    let here: std.SecureMap<Vec<u8>, ()> = std.SecureMap.with_key(d.map_key)
+    for x in now { here.insert(x.key[2..].to_vec(), ()) }
+    out.append_move(move now)
+    // Those of a better time, as long as they aren't given up.
+    d.keep.saved.for_each { id, value =>
+        if !here.contains(id) { out.push(Change { key: peer_entry(id), value: .Some(value.clone()) }) }
+    }
+    p.stage += 1
+}
+
+/// Compares the table with what was given out of it. It shrinks when this node is cut off, and is small after a start that was
+/// cut short, so until it has grown to half of what was given out, nobody is taken out of that. go-libp2p does the same.
+priv fn table_changes(mut d: Dht, mut out: Vec<Change>) {
+    let now = table_now(d)
+    let here: std.SecureMap<Vec<u8>, ()> = std.SecureMap.with_key(d.map_key)
+    let grown = now.len() * 2 >= d.keep.saved.len() || d.keep.saved.len() > MAX_OLD * 2
+    for x in now {
+        let id = x.key[2..].to_vec()
+        here.insert(id.clone(), ())
+        let .Some(value) = x.value else { continue }
+        if d.keep.saved.get_view(id) is .Some(had) && had == value { continue }
+        d.keep.saved.insert(move id, value.clone())
+        out.push(x.clone())
+    }
+    if !grown { return }
+    let gone: Vec<Vec<u8>> = [id.clone() for id in d.keep.saved.keys_view() if !here.contains(id)]
+    for id in gone {
+        let _ = d.keep.saved.remove(id)
+        out.push(Change { key: peer_entry(id), value: .None })
+    }
+}
+
+/// Takes an entry back. False if it isn't taken, because it is too old, damaged, not for this DHT, out of bounds, or because this node has
+/// something better: then drop it from the storage. `unix_s` is the wall time. Call this at the start, before other peers come.
+///
+/// The peers of the table don't come back into it, but are asked for a sign of life first.
+pub fn Dht.restore(mut d: Dht, key: [u8], value: [u8], unix_s: u64) -> bool {
+    if key.len() < 3 || key[0] != VERSION { return false }
+    let c = Clocks { now_ns: d.now_ns, unix_s }
+    let done: Option<()> = match key[1] {
+        RECORD => restore_record(mut d, key[2..], value, c)
+        PROVIDER => restore_provider(mut d, key[2..], value, c)
+        PROVIDED => restore_provided(mut d, key[2..], value, c)
+        ANNOUNCED => restore_announced(mut d, key[2..], value, c)
+        PEER => restore_peer(mut d, key[2..], value)
+        _ => .None
+    }
+    // The storage has it.
+    if done.is_some() { let _ = d.store.notes.marks.remove(key.to_vec()) }
+    done.is_some()
+}
+
+/// Makes room for an entry of our own, of which nothing else says how many there may be.
+priv fn own_room(mut d: Dht, cost: u64) -> Option<()> {
+    if d.keep.own_bytes + cost > d.cfg.store.max_bytes { return .None }
+    d.keep.own_bytes += cost
+    .Some(())
+}
+
+priv fn restore_record(mut d: Dht, place: [u8], raw: [u8], c: Clocks) -> Option<()> {
+    let at: u64 = 0
+    let owner = (try p2p.peer.PeerId.from_bytes(take_part(raw, mut at)?)).ok()?
+    let received = std.num.min(take_num(raw, mut at)?, c.unix_s)
+    let until_ns = mono_of(c, take_num(raw, mut at)?, d.cfg.store.record_ttl_ns)?
+    let key = take_part(raw, mut at)?
+    let value = raw[at..].to_vec()
+    if key.is_empty() || !std.bytes.eq(place, Key.of(key).hash) { return .None }
+    // Who judges those outside has to be asked, and isn't here now.
+    if is_outside(d, key) || !record_ok(d, key, value) { return .None }
+    if held_record(d, key) is .Some(h) && (h.0 == value || !record_better(d, key, h.0, value)) { return .None }
+    if owner == d.me { own_room(mut d, key.len() + value.len() + OVERHEAD)? }
+    (try put_until(mut d.store, owner, key, value, until_ns, received)).ok()
+}
+
+priv fn restore_provider(mut d: Dht, place: [u8], raw: [u8], c: Clocks) -> Option<()> {
+    if place.len() <= 32 { return .None }
+    let id = place[32..].to_vec()
+    let peer = (try p2p.peer.PeerId.from_bytes(id)).ok()?
+    if peer == d.me { return .None }
+    let at: u64 = 0
+    let until_ns = mono_of(c, take_num(raw, mut at)?, d.cfg.store.provider_ttl_ns)?
+    let fresh = mono_of(c, take_num(raw, mut at)?, std.num.min(d.cfg.store.provider_addrs_ns, until_ns - c.now_ns))
+    let named = take_rest(raw, at)?
+    let addrs = clean_addrs(named, id, d.scope, d.cfg.max_addrs)
+    if fresh is .None { addrs = [] } else if addrs.is_empty() { return .None }
+    let spot = spot_at(d.store, place[0..32])
+    if d.store.providers.get_view(spot) is .Some(list) && list.any({ p => is_from(p, peer) }) { return .None }
+    let one = Provider { packed: pack(Contact { peer: peer.clone(), addrs }), fresh_ns: fresh ?? c.now_ns, until_ns }
+    (try place_provider(mut d.store, spot, peer, move one, c.now_ns)).ok()
+}
+
+priv fn restore_provided(mut d: Dht, key: [u8], raw: [u8], c: Clocks) -> Option<()> {
+    if key.is_empty() || key.len() > MAX_PROVIDER_KEY { return .None }
+    let at: u64 = 0
+    let next = take_num(raw, mut at)?
+    let me = d.me.clone()
+    if d.store.providers.get_view(spot_of(d.store, key)) is .Some(list) && list.any({ p => is_from(p, me) }) { return .None }
+    own_room(mut d, key.len() * 2 + OVERHEAD)?
+    (try d.store.add_provider(key, Contact { peer: me, addrs: d.addrs.clone() }, c.now_ns)).ok()?
+    // One that is overdue goes out as soon as there is somebody to tell.
+    d.announced.push(Announced { key: key.to_vec(), next_ns: mono_of(c, next, d.cfg.provide_interval_ns) ?? c.now_ns })
+    d.keep.hold_ns = c.now_ns.saturating_add(HOLD_NS)
+    .Some(())
+}
+
+/// How many there may be, [[AnnounceLimits]] says.
+priv fn restore_announced(mut d: Dht, key: [u8], raw: [u8], c: Clocks) -> Option<()> {
+    let at: u64 = 0
+    let told_unix_s = std.num.min(take_num(raw, mut at)?, c.unix_s)
+    if d.announcer.keys.contains(spot_of(d.store, key)) { return .None }
+    let _ = (try d.resume_announcing([Announcement { key: key.to_vec(), told_unix_s }])).ok()?
+    d.keep.hold_ns = c.now_ns.saturating_add(HOLD_NS)
+    .Some(())
+}
+
+priv fn restore_peer(mut d: Dht, id: [u8], raw: [u8]) -> Option<()> {
+    let peer = (try p2p.peer.PeerId.from_bytes(id)).ok()?
+    if d.cfg.lan_only || peer == d.me || d.keep.old.len() >= MAX_OLD || d.keep.saved.contains(id.to_vec()) { return .None }
+    let addrs = clean_addrs(take_rest(raw, 0)?, id, d.scope, d.cfg.max_addrs)
+    addrs.retain { a => !p2p.proto.addr.is_relayed(a) }
+    if addrs.is_empty() { return .None }
+    let one = Contact { peer, addrs }
+    d.keep.saved.insert(id.to_vec(), peer_value(one))
+    d.keep.old.push(one)
+    d.keep.recall_ns = d.now_ns
+    .Some(())
+}
+
+/// Asks the peers of an earlier run for a sign of life. Those that answer come into the table as all others do.
+priv fn recall(mut d: Dht) {
+    d.keep.recall_ns = std.u64.MAX
+    let key = d.me.to_bytes()
+    let ask = Message { kind: .FindNode, key: key.clone() }.encode()
+    let q = new_query(mut d, .Ping, move key, move ask, [])
+    q.fan = .Some(Fan { todo: d.keep.old.clone() })
+    q.until_ns = d.now_ns.saturating_add(RECALL_NS)
+    d.keep.recall = q.id
+    let _ = launch(mut d, move q)
+}
+
+/// All peers of an earlier run have been asked. If nobody has answered, the fault may be on our side, so they stay.
+priv fn recalled(mut d: Dht, query: u64) {
+    if query == d.keep.recall && d.table.len() > 0 { d.keep.old = [] }
+}
+
+/// A refresh of the table is over.
+priv fn settled(mut d: Dht) {
+    if d.table.len() == 0 { return }
+    d.keep.hold_ns = 0
+    if query_at(d, d.keep.recall) is .None && d.keep.recall_ns == std.u64.MAX { d.keep.old = [] }
+}
+
+/// Keys of an earlier run may all be overdue. Announced before the table has anybody in it, they would reach nobody, and not be
+/// announced again for a day.
+priv fn may_announce(d: Dht) -> bool {
+    d.keep.hold_ns == 0 || d.table.len() >= d.cfg.k || d.now_ns >= d.keep.hold_ns && d.table.len() > 0
+}
+
+/// When the notes of this file want a [[Dht.tick]]
+priv fn keep_due(d: Dht) -> u64 {
+    if d.now_ns < d.keep.hold_ns { std.num.min(d.keep.recall_ns, d.keep.hold_ns) } else { d.keep.recall_ns }
+}

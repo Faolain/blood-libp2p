@@ -1,0 +1,447 @@
+/// Counting for Prometheus: what happens is counted here as it does, and [[Node.metrics]] adds what is there at the moment.
+///
+/// The other files call the `saw_` functions, which do nothing until [[Node.start_metrics]]. What happens often is counted in plain
+/// fields, the rest in a [[p2p.metrics.Registry]]. No label has a value that a stranger chose.
+namespace p2p.swarm
+
+pub struct MetricsConfig {
+    /// Topics of pubsub with series of their own. The ones we subscribe to get them too until there are `most_topics`; all others are
+    /// `other`. 0 leaves only those named here.
+    pub topics: Vec<str> = []
+    pub most_topics: u64 = 32
+    /// The same for the names of protocols. Peers can't choose them: they are the node's own, and those that the application
+    /// handles or opens streams for.
+    pub most_protocols: u64 = 64
+}
+
+/// Streams of one protocol, by side: 0 is inbound
+priv struct ProtocolRow {
+    name: str
+    opened: [u64; 2] = [0; 2]
+    refused: u64 = 0
+    /// Bytes received and sent on streams that are gone
+    got: u64 = 0
+    sent: u64 = 0
+}
+
+/// When a connection began, and when it was open
+@derive(Copy)
+priv struct Since { began: u64 = 0, open: u64 = 0 }
+
+priv struct Marks {
+    opened: p2p.metrics.Metric
+    closed: p2p.metrics.Metric
+    reasons: p2p.metrics.Metric
+    lasted: p2p.metrics.Metric
+    handshakes: p2p.metrics.Metric
+    handshake_errors: p2p.metrics.Metric
+    refused: p2p.metrics.Metric
+    dial_errors: p2p.metrics.Metric
+    dials: p2p.metrics.Metric
+    dial_time: p2p.metrics.Metric
+    identify_errors: p2p.metrics.Metric
+    identified: p2p.metrics.Metric
+    pushes: p2p.metrics.Metric
+    protocols: p2p.metrics.Metric
+    addrs: p2p.metrics.Metric
+    ping: p2p.metrics.Metric
+    ping_errors: p2p.metrics.Metric
+    memory: p2p.metrics.Metric
+    slots_opened: p2p.metrics.Metric
+    slots_closed: p2p.metrics.Metric
+    slot_errors: p2p.metrics.Metric
+    hops: p2p.metrics.Metric
+    circuits: p2p.metrics.Metric
+    circuit_bytes: p2p.metrics.Metric
+    punches: p2p.metrics.Metric
+    probes: p2p.metrics.Metric
+    probed: p2p.metrics.Metric
+    queries: p2p.metrics.Metric
+    query_time: p2p.metrics.Metric
+    kad_refused: p2p.metrics.Metric
+    slow: p2p.metrics.Metric
+}
+
+priv struct Stats {
+    cfg: MetricsConfig
+    kept: p2p.metrics.Registry
+    m: Marks
+    /// The first is for `other`, and for streams that never came to a protocol.
+    rows: Vec<ProtocolRow>
+    /// Such streams, by side
+    unagreed: [u64; 2] = [0; 2]
+    /// By slot in the table of connections
+    since: Vec<Since> = []
+    /// Bytes that came and went over TCP
+    wire: [u64; 2] = [0; 2]
+    /// What QUIC engines have counted that are gone
+    engines: QuicStats = QuicStats {}
+    /// Queries of the DHT and when they were asked
+    asked: Vec<(u64, u64)> = []
+    /// The application's own, served along with ours
+    extra: Vec<p2p.metrics.Family> = []
+}
+
+/// The most queries whose time is taken at once
+priv const MAX_ASKED_KAD: u64 = 1024
+/// Room for every mix of labels that a connection can have
+priv const CONN_SERIES: u64 = 256
+priv const FEW: u64 = 64
+
+/// Starts counting for [[Node.metrics]]. Connections that are open already count as opened now.
+pub fn Node.start_metrics(mut n: Node, config: MetricsConfig) fails { Error } {
+    if !has_sockets() || !n.stats.is_empty() { fail .Limit }
+    let kept = p2p.metrics.Registry.new()
+    let m: Marks = marks(mut kept) catch { _ => fail .Limit }
+    let first = ProtocolRow { name: p2p.metrics.OTHER.clone() }
+    n.stats.push(Stats { cfg: MetricsConfig { topics: config.topics.clone(), ..config }, kept, m, rows: [first] })
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Free || n.conns[c].hidden { continue }
+        saw_place(mut n, c)
+        if n.conns[c].state is .Open | .Draining { count_open(mut n, c) }
+    }
+    count_our_topics(mut n)
+}
+
+/// Families of the application, to be served and listed along with the node's from now on in place of those given before. Names that
+/// begin with `libp2p_` are the node's.
+pub fn Node.add_metrics(mut n: Node, families: Vec<p2p.metrics.Family>) fails { Error } {
+    if n.stats.is_empty() { fail .NoMetrics }
+    n.stats[0].extra = [f.clone() for f in families if !f.name.starts_with("libp2p_")]
+}
+
+/// Names go-libp2p's where it has the same: see the README.
+priv fn marks(mut r: p2p.metrics.Registry) -> Marks fails { p2p.metrics.Error } {
+    let conn: Vec<str> = ["dir", "transport", "security", "muxer", "early_muxer", "ip_version"]
+    let hand: Vec<str> = ["transport", "security", "muxer", "early_muxer", "ip_version"]
+    let sizes: Vec<f64> = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 100.0]
+    let dialing: Vec<f64> = [0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0, 60.0]
+    let slow: Vec<f64> = p2p.metrics.exponential(0.0625, 2.0, 12)
+    Marks {
+        opened: r.counter("libp2p_swarm_connections_opened_total", "Connections opened", conn, CONN_SERIES)?
+        closed: r.counter("libp2p_swarm_connections_closed_total", "Connections closed", conn, CONN_SERIES)?
+        reasons: r.counter("libp2p_swarm_close_reasons_total", "Connections closed, by reason", ["dir", "reason"], FEW)?
+        lasted: r.histogram("libp2p_swarm_connection_duration_seconds", "How long closed connections had been open", ["dir", "transport"], FEW, p2p.metrics.exponential(0.0625, 4.0, 13))?
+        handshakes: r.histogram("libp2p_swarm_handshake_latency_seconds", "Time from a connected socket, or over QUIC the first packet, to an open connection", hand, CONN_SERIES, p2p.metrics.exponential(0.001, 2.0, 14))?
+        handshake_errors: r.counter("libp2p_swarm_handshake_errors_total", "Connections that ended before they were open", ["dir", "transport", "reason"], CONN_SERIES)?
+        refused: r.counter("libp2p_swarm_connections_refused_total", "Inbound connections closed at once, by the limit that was reached", ["reason"], FEW)?
+        dial_errors: r.counter("libp2p_swarm_dial_errors_total", "Addresses that couldn't be dialed", ["transport", "error", "ip_version"], CONN_SERIES)?
+        dials: r.counter("libp2p_swarm_dials_per_peer_total", "Dials of peers, by outcome and addresses tried", ["outcome", "num_dials"], FEW)?
+        dial_time: r.histogram("libp2p_swarm_dial_latency_seconds", "Time to connect to a peer, or to give up", ["outcome", "num_dials"], FEW, dialing)?
+        identify_errors: r.counter("libp2p_identify_errors_total", "Peers that didn't say who they are", ["reason"], FEW)?
+        identified: r.counter("libp2p_identify_identify_total", "Identify exchanges, by who opened the stream: outbound ones tell us of the peer", ["dir"], FEW)?
+        pushes: r.counter("libp2p_identify_identify_push_total", "Identify pushes, by who sent them", ["dir"], FEW)?
+        protocols: r.histogram("libp2p_identify_protocols_received", "Protocols in an identify message", [], 1, sizes)?
+        addrs: r.histogram("libp2p_identify_addrs_received", "Addresses in an identify message", [], 1, sizes)?
+        ping: r.histogram("libp2p_ping_rtt_seconds", "Round trips measured by ping", [], 1, p2p.metrics.exponential(0.0001, 2.0, 18))?
+        ping_errors: r.counter("libp2p_ping_errors_total", "Pings without an answer", ["reason"], FEW)?
+        memory: r.counter("libp2p_rcmgr_memory_resets_total", "Streams reset because they held the most when memory ran out", [], 1)?
+        slots_opened: r.counter("libp2p_autorelay_reservations_opened_total", "Reservations that relays gave us", [], 1)?
+        slots_closed: r.counter("libp2p_autorelay_reservations_closed_total", "Reservations that ended", [], 1)?
+        slot_errors: r.counter("libp2p_autorelay_reservation_errors_total", "Relays that gave us no reservation", ["reason"], FEW)?
+        hops: r.counter("libp2p_relaysvc_responses_total", "Answers to those who want a reservation or a connection of this relay", ["status"], FEW)?
+        circuits: r.counter("libp2p_relaysvc_connections_total", "Relayed connections", ["type"], FEW)?
+        circuit_bytes: r.counter("libp2p_relaysvc_data_transferred_bytes_total", "Bytes passed on between peers", [], 1)?
+        punches: r.counter("libp2p_holepunch_outcomes_total", "Attempts to replace a relayed connection by a direct one", ["side", "outcome"], FEW)?
+        probes: r.counter("libp2p_autonatv2_client_requests_completed_total", "What peers said about our addresses", ["outcome"], FEW)?
+        probed: r.counter("libp2p_autonatv2_requests_completed_total", "Addresses of others that we have dialed for them", ["dial_status"], FEW)?
+        queries: r.counter("libp2p_kad_queries_total", "Queries of the DHT that are over", ["type", "outcome"], FEW)?
+        query_time: r.histogram("libp2p_kad_query_duration_seconds", "Time that queries of the application took", ["type"], FEW, slow)?
+        kad_refused: r.counter("libp2p_kad_rpc_inbound_errors_total", "Requests to the DHT that got no answer", [], 1)?
+        slow: r.counter("libp2p_gossipsub_slow_peer_drops_total", "RPCs dropped because the peer takes no more", [], 1)?
+    }
+}
+
+/// The browser build has none of this.
+priv fn counting(n: Node) -> bool { has_sockets() && !n.stats.is_empty() }
+
+priv fn tell_one(mut n: Node, m: p2p.metrics.Metric, values: [str]) { n.stats[0].kept.add(m, values, 1) }
+
+priv fn observe_one(mut n: Node, m: p2p.metrics.Metric, values: [str], x: f64) { n.stats[0].kept.observe(m, values, x) }
+
+/// Has the router count the topics that the settings name.
+priv fn count_our_topics(mut n: Node) {
+    if !counting(n) || n.gossip.is_empty() { return }
+    n.gossip[0].router.count_topics(n.stats[0].cfg.topics, n.stats[0].cfg.most_topics)
+}
+
+// Connections
+
+priv fn saw_place(mut n: Node, c: u64) {
+    if !counting(n) { return }
+    while n.stats[0].since.len() <= c { n.stats[0].since.push(Since {}) }
+    n.stats[0].since[c] = Since { began: n.now }
+}
+
+/// `security`, `muxer` and the rest of what go-libp2p tells connections apart by, all but the direction
+priv fn conn_labels(n: Node, c: u64) -> Vec<str> {
+    let about: Connection = describe(n, c, n.me)
+    [conn_transport(n, c), about.security.clone(), about.muxer.clone(), if about.early_muxer { "true" } else { "false" }, ip_name(n.conns[c].addr)]
+}
+
+priv fn count_open(mut n: Node, c: u64) {
+    let labels: Vec<str> = conn_labels(n, c)
+    n.stats[0].since[c].open = n.now
+    labels.insert(0, dir_name(n.conns[c].side)) ?? ()
+    tell_one(mut n, n.stats[0].m.opened, labels)
+}
+
+priv fn saw_open(mut n: Node, c: u64) {
+    if !counting(n) { return }
+    count_open(mut n, c)
+    // An engine reports a client only once it is through.
+    let late: bool = n.conns[c].quic is .Some(_) && n.conns[c].side is .Listener && n.conns[c].call is .None
+    if !late { observe_one(mut n, n.stats[0].m.handshakes, conn_labels(n, c), seconds(n.now - n.stats[0].since[c].began)) }
+    if n.conns[c].caller is .Some(_) { return }
+    if find_dial(n, n.conns[c].dial) is .Some(d) { saw_dialed(mut n, n.dials[d].began, n.dials[d].tries, n.dials[d].quiet || n.dials[d].reached, true) }
+}
+
+/// Before anything of it is thrown away
+priv fn saw_close(mut n: Node, c: u64, why: Reason) {
+    if !counting(n) || n.conns[c].hidden { return }
+    let (dir, transport): (str, str) = (dir_name(n.conns[c].side), conn_transport(n, c))
+    if n.conns[c].state is .Upgrading {
+        // Another address was faster, which is no error.
+        if why != .Superseded { tell_one(mut n, n.stats[0].m.handshake_errors, [dir, transport, reason_name(why)]) }
+        return
+    }
+    let labels: Vec<str> = conn_labels(n, c)
+    labels.insert(0, dir.clone()) ?? ()
+    tell_one(mut n, n.stats[0].m.closed, labels)
+    tell_one(mut n, n.stats[0].m.reasons, [dir.clone(), reason_name(why)])
+    observe_one(mut n, n.stats[0].m.lasted, [dir, transport], seconds(n.now - n.stats[0].since[c].open))
+}
+
+priv fn saw_refused(mut n: Node, why: str) { if counting(n) { tell_one(mut n, n.stats[0].m.refused, [why.clone()]) } }
+
+/// The limit that keeps a new connection out
+priv fn full_name(n: Node) -> str {
+    if n.connection_count() >= n.cfg.limits.connections { "connections" } else if n.inbound >= n.cfg.limits.inbound { "inbound" } else if n.upgrading >= n.cfg.limits.upgrading { "upgrading" } else { "other" }
+}
+
+priv fn saw_bytes(mut n: Node, way: u64, count: u64) { if counting(n) { n.stats[0].wire[way] += count } }
+
+// Dials
+
+priv fn saw_dial_error(mut n: Node, addr: p2p.multi.Multiaddr, why: Reason) {
+    if counting(n) { tell_one(mut n, n.stats[0].m.dial_errors, [transport_name(addr), reason_name(why), ip_name(addr)]) }
+}
+
+/// A dial of a peer is over. Those that the node makes on its own account don't count.
+priv fn saw_dialed(mut n: Node, began: u64, tries: u64, quiet: bool, good: bool) {
+    if !counting(n) || quiet || began > n.now { return }
+    let labels: Vec<str> = [if good { "success" } else { "failed" }, if tries > 5 { ">=6" } else { "$tries" }]
+    tell_one(mut n, n.stats[0].m.dials, labels)
+    observe_one(mut n, n.stats[0].m.dial_time, labels, seconds(n.now - began))
+}
+
+// Streams
+
+/// The row for a protocol, a new one if there is room
+priv fn protocol_row(mut st: Stats, name: str) -> u64 {
+    for i in 0..st.rows.len() { if st.rows[i].name == name { return i } }
+    if st.rows.len() > st.cfg.most_protocols { return 0 }
+    st.rows.push(ProtocolRow { name: name.clone() })
+    st.rows.len() - 1
+}
+
+/// The stream has come to a protocol.
+priv fn saw_stream(mut n: Node, c: u64, s: u64) {
+    if !counting(n) { return }
+    let row: u64 = protocol_row(mut n.stats[0], n.conns[c].streams[s].protocol)
+    n.conns[c].streams[s].row = row.to_u32()
+    n.stats[0].rows[row].opened[way_of(n.conns[c].streams[s].side)] += 1
+}
+
+priv fn saw_stream_refused(mut n: Node, c: u64, s: u64) {
+    if counting(n) { n.stats[0].rows[n.conns[c].streams[s].row.to_u64()].refused += 1 }
+}
+
+priv fn saw_stream_end(mut n: Node, c: u64, s: u64) {
+    if !counting(n) { return }
+    let row: u64 = n.conns[c].streams[s].row.to_u64()
+    n.stats[0].rows[row].got += n.conns[c].streams[s].got
+    n.stats[0].rows[row].sent += n.conns[c].streams[s].sent
+    if !n.conns[c].streams[s].agreed { n.stats[0].unagreed[way_of(n.conns[c].streams[s].side)] += 1 }
+}
+
+priv fn saw_memory_reset(mut n: Node) { if counting(n) { tell_one(mut n, n.stats[0].m.memory, []) } }
+
+// Relays
+
+/// A relay gives us a slot no longer, or never did.
+priv fn saw_slot_lost(mut n: Node, had: bool, why: RelayFault) {
+    if !counting(n) { return }
+    if had { return tell_one(mut n, n.stats[0].m.slots_closed, []) }
+    tell_one(mut n, n.stats[0].m.slot_errors, [match why { .Refused(status) => status_name(status), .Failed(e) => fault_name(e), .Closed => "closed" }])
+}
+
+priv fn saw_slot(mut n: Node) { if counting(n) { tell_one(mut n, n.stats[0].m.slots_opened, []) } }
+
+priv fn saw_hop(mut n: Node, e: p2p.proto.relay.HopEvent) {
+    if !counting(n) { return }
+    tell_one(mut n, n.stats[0].m.hops, [match e { .Reserved(_) => "reserved", .Connect { .. } => return, .Refused(status) => status_name(status), .Failed(_) => "error" }])
+}
+
+/// A relayed connection is up, or over with that many bytes.
+priv fn saw_circuit(mut n: Node, over: Option<u64>) {
+    if !counting(n) { return }
+    tell_one(mut n, n.stats[0].m.circuits, [if over is .Some(_) { "closed" } else { "opened" }])
+    let bytes: p2p.metrics.Metric = n.stats[0].m.circuit_bytes
+    n.stats[0].kept.add(bytes, [], over ?? 0)
+}
+
+/// We have dialed an address for a peer, or couldn't.
+priv fn saw_back(mut n: Node, outcome: Option<p2p.proto.autonat2.DialStatus>) {
+    if !counting(n) { return }
+    tell_one(mut n, n.stats[0].m.probed, [match outcome { .Some(.Ok) => "ok", .Some(.DialError) => "dial_error", .Some(.BackError) => "dial_back_error", .None => "unknown" }])
+}
+
+// The DHT and pubsub
+
+priv fn saw_query(mut n: Node, id: u64) {
+    if !counting(n) { return }
+    if n.stats[0].asked.len() == MAX_ASKED_KAD { let _ = n.stats[0].asked.try_remove(0) }
+    n.stats[0].asked.push((id, n.now))
+}
+
+priv fn saw_kad_refused(mut n: Node) { if counting(n) { tell_one(mut n, n.stats[0].m.kad_refused, []) } }
+
+priv fn saw_query_end(mut n: Node, e: p2p.kad.Event) {
+    let (kind, found): (str, bool) = match e {
+        .Closest { peers, .. } => ("closest", !peers.is_empty())
+        .PeerFound { addrs, .. } => ("find_peer", !addrs.is_empty())
+        .Value { value, .. } => ("get_value", value is .Some(_))
+        .Stored { peers, .. } => ("put_value", !peers.is_empty())
+        .Providers { providers, .. } => ("find_providers", !providers.is_empty())
+        .Provided { peers, .. } => ("provide", !peers.is_empty())
+        .Bootstrapped { peers, .. } => ("bootstrap", peers > 0)
+        _ => return
+    }
+    tell_one(mut n, n.stats[0].m.queries, [kind.clone(), if found { "success" } else { "nothing" }])
+    let id: u64 = e.query()
+    if n.stats[0].asked.find_index({ a => a.0 == id }) is .Some(i) {
+        observe_one(mut n, n.stats[0].m.query_time, [kind], seconds(n.now - n.stats[0].asked[i].1))
+        let _ = n.stats[0].asked.try_remove(i)
+    }
+}
+
+priv fn saw_slow_peer(mut n: Node) { if counting(n) { tell_one(mut n, n.stats[0].m.slow, []) } }
+
+// Events
+
+/// What the application is about to hear of. Much is counted here, where it all comes by.
+priv fn saw_event(mut n: Node, e: Event) {
+    if !counting(n) { return }
+    match e {
+        .Identified { info, push, .. } => {
+            if push { tell_one(mut n, n.stats[0].m.pushes, ["inbound"]) } else { tell_one(mut n, n.stats[0].m.identified, ["outbound"]) }
+            observe_one(mut n, n.stats[0].m.protocols, [], info.protocols.len().to_f64())
+            observe_one(mut n, n.stats[0].m.addrs, [], info.listen_addrs.len().to_f64())
+        }
+        .IdentifyFailed { why, .. } => tell_one(mut n, n.stats[0].m.identify_errors, [fault_name(why)])
+        .Pong { rtt_ns, .. } => observe_one(mut n, n.stats[0].m.ping, [], seconds(rtt_ns))
+        .PingFailed { why, .. } => tell_one(mut n, n.stats[0].m.ping_errors, [fault_name(why)])
+        // We are the one that was reached through the relay, whom go-libp2p calls the initiator.
+        .Punched { .. } => tell_one(mut n, n.stats[0].m.punches, ["initiator", "success"])
+        .PunchFailed { .. } => tell_one(mut n, n.stats[0].m.punches, ["initiator", "failed"])
+        .Reach { reachable, .. } => tell_one(mut n, n.stats[0].m.probes, [if reachable { "reachable" } else { "unreachable" }])
+        .ReachUnknown { .. } => tell_one(mut n, n.stats[0].m.probes, ["unknown"])
+        .Kad(found) => saw_query_end(mut n, found)
+        _ => {}
+    }
+}
+
+// Names
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() / 1_000_000_000.0 }
+
+priv fn way_of(side: Side) -> u64 { if side is .Listener { 0 } else { 1 } }
+
+priv fn dir_name(side: Side) -> str { if side is .Listener { "inbound" } else { "outbound" } }
+
+priv fn ip_name(addr: p2p.multi.Multiaddr) -> str {
+    match addr.ip() { .Some(.V4(_)) => "ip4", .Some(.V6(_)) => "ip6", .None => "unknown" }
+}
+
+/// Where the system doesn't say who has called us, it was over TCP.
+priv fn conn_transport(n: Node, c: u64) -> str {
+    let name: str = transport_name(n.conns[c].addr)
+    if name == "other" && n.conns[c].quic is .None { "tcp" } else { name }
+}
+
+/// As the protocol is called in addresses
+priv fn transport_name(addr: p2p.multi.Multiaddr) -> str {
+    match addr.transport() {
+        .Tcp => "tcp"
+        .Ws => "ws"
+        .Wss => "wss"
+        .QuicV1 => "quic-v1"
+        .WebTransport => "webtransport"
+        .WebRtcDirect => "webrtc-direct"
+        .WebRtc => "webrtc"
+        .Circuit => "p2p-circuit"
+        .DnsAddr => "dnsaddr"
+        _ => "other"
+    }
+}
+
+priv fn reason_name(why: Reason) -> str {
+    match why {
+        .Local => "local"
+        .Remote => "remote"
+        .Aborted => "aborted"
+        .Idle => "idle"
+        .Link(.TimedOut(_)) | .ConnectTimedOut | .Quic(.Timeout) | .WebRtc(.Timeout) | .WebTransport(.Timeout) => "timeout"
+        .Link(.WebSocket(_)) => "websocket"
+        .Link(.PrivateNetwork(_)) => "private_network"
+        .Link(.Security(_)) => "security_negotiation"
+        .Link(.Noise(_)) | .WebTransport(.Noise) => "noise"
+        .Link(.Tls(_)) | .Wss(_) => "tls"
+        .Link(.Muxer(_)) => "muxer_negotiation"
+        .Link(.Yamux(_)) => "yamux"
+        .Link(.Mplex) => "mplex"
+        .Link(.Plaintext(.WrongPeer)) => "wrong_peer"
+        .Link(.Plaintext(_)) => "plaintext"
+        .Link(.NoIdentity) | .Quic(.PeerMismatch) | .WebTransport(.PeerMismatch) => "wrong_peer"
+        .Quic(_) => "quic"
+        .WebRtc(_) => "webrtc"
+        .WebTransport(_) => "webtransport"
+        .ConnectFailed => "connect_failed"
+        .Oneself => "oneself"
+        .Limit => "limit"
+        .Memory => "memory"
+        .Superseded => "superseded"
+        .Unsupported => "unsupported"
+        .Unresolved => "unresolved"
+        .NotPublic => "not_allowed"
+        .Blocked => "blocked"
+        .Trimmed => "trimmed"
+        .Relay(status) => status_name(status)
+    }
+}
+
+priv fn status_name(status: p2p.proto.relay.Status) -> str {
+    match status {
+        .Ok => "ok"
+        .ReservationRefused => "reservation_refused"
+        .ResourceLimitExceeded => "resource_limit_exceeded"
+        .PermissionDenied => "permission_denied"
+        .ConnectionFailed => "connection_failed"
+        .NoReservation => "no_reservation"
+        .MalformedMessage => "malformed_message"
+        .UnexpectedMessage => "unexpected_message"
+        .Other(_) => "other"
+    }
+}
+
+priv fn fault_name(why: p2p.proto.Error) -> str {
+    match why {
+        .TooLarge => "too_large"
+        .BadLength | .BadMessage => "malformed_message"
+        .Unexpected => "unexpected_message"
+        .Closed => "closed"
+        .TimedOut => "timeout"
+        .Refused => "unsupported"
+    }
+}

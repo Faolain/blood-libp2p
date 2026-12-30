@@ -1,0 +1,325 @@
+/// What runs inside DTLS: SCTP, the Noise handshake on channel 0 if the transport is WebRTC Direct, and
+/// streams with libp2p's framing.
+/// `streams.blood` has the life of a stream. No native code: DTLS records go in and come out.
+namespace p2p.webrtc
+
+@derive(Eq)
+priv enum SessionEvent {
+    /// The peer proved who it is.
+    Proven(p2p.peer.PeerId)
+    Stream(StreamEvent)
+    Over(Reason)
+}
+
+priv struct Session {
+    /// We are the DTLS client.
+    client: bool
+    /// The peer, if the certificate is enough to know it, and whether we called it.
+    trusted: Option<p2p.peer.PeerId>
+    caller: bool
+    max_streams: u64
+    stream_buffer: u64
+    connection_buffer: u64
+    window: u64
+    stall: u64
+    /// What a stream may bring at first and at most, if the peer keeps to such credit, and the window that goes with it.
+    credit: u64
+    credit_most: u64
+    credit_window: u64
+    /// What the peer allows us on a new stream. `.None` if it gives no credit, and then neither do we.
+    allowance: Option<u64>
+    /// When `timers` last ran.
+    seen: u64
+    sctp: p2p.sctp.Association
+    /// The Noise handshake while it runs, its channel, or 0 without one, and its bytes from the peer.
+    noise: Option<p2p.noise.Channel>
+    noise_id: u64
+    noise_rx: std.bytes.Bytes
+    proven: bool
+    /// When the pause of the server ends, and whom Noise has proven. See [[PAUSE]].
+    pause_at: u64
+    proof: Option<p2p.peer.PeerId>
+    over: bool
+    streams: Vec<Stream>
+    /// Stream ID, which is the channel's number in SCTP, to place in `streams`.
+    places: Map<u64, u64>
+    /// Streams of the peer that the application knows.
+    inbound: u64
+    /// Streams with a short `write`.
+    blocked: Vec<u64>
+    /// Streams that wait for the peer's FIN_ACK and nothing else, oldest first.
+    lingering: std.VecDeque<u64>
+    /// Events of channels opened before the peer is proven.
+    early: std.VecDeque<p2p.sctp.Event>
+    events: std.VecDeque<SessionEvent>
+}
+
+/// What a DTLS record adds to its contents with the ciphers in use.
+priv const RECORD_OVERHEAD: u64 = 37
+/// Channels that may linger or be on their way out beside the ones in use.
+priv const SPARE_CHANNELS: u64 = 256
+
+/// What a peer may make us keep before it has said who it is. The Noise handshake takes less than a KiB.
+priv const STRANGER_WINDOW: u64 = 65_536
+
+/// How long a server waits before it uses a proven connection, unless the client opens a channel first.
+/// After Noise, rust-libp2p 0.57 drops channels that come before its handler for them is set. It opens none
+/// itself before that.
+priv const PAUSE: u64 = 10_000_000
+
+/// The label of the channel that a caller opens and closes to start things off (specs/webrtc/webrtc.md).
+priv const INIT: [u8] = b"init"
+
+/// A session of WebRTC Direct.
+priv fn session_new(cfg: Config, client: bool, seed: [u8; 32]) -> Session fails { Error } {
+    let s = session_bare(cfg, seed)?
+    s.client = client
+    s.noise_id = s.sctp.attach(0) catch { _ => fail Error.BadConfig }
+    let id = s.noise_id
+    stream_add(mut s, id, false, false)
+    s
+}
+
+/// One without the Noise handshake. [[session_trust]] starts it.
+priv fn session_bare(cfg: Config, seed: [u8; 32]) -> Session fails { Error } {
+    let sctp = p2p.sctp.Association.new(p2p.sctp.Config {
+        mtu: cfg.max_datagram - RECORD_OVERHEAD, window: cfg.window, first_window: STRANGER_WINDOW, max_inbound: cfg.max_streams + SPARE_CHANNELS
+    }, seed) catch { _ => fail Error.BadConfig }
+    Session {
+        client: false, trusted: .None, caller: false, max_streams: cfg.max_streams, stream_buffer: cfg.stream_buffer, connection_buffer: cfg.connection_buffer
+        window: cfg.window, stall: cfg.stall_timeout_ns, seen: 0
+        credit: std.num.min(cfg.credit, cfg.window), credit_most: cfg.window, credit_window: cfg.credit_window, allowance: .None
+        sctp, noise: .None, noise_id: 0, noise_rx: std.bytes.Bytes.new(), proven: false
+        pause_at: NEVER, proof: .None, over: false
+        streams: [], places: Map.new(), inbound: 0, blocked: [], lingering: std.VecDeque.new()
+        early: std.VecDeque.new(), events: std.VecDeque.new()
+    }
+}
+
+/// The peer gives credit for each stream, `theirs` at first. Before there are any streams.
+priv fn session_credit(mut s: Session, theirs: Option<u64>) {
+    if s.credit == 0 || theirs is .None { return }
+    s.allowance = theirs
+    s.window = s.credit_window
+}
+
+/// DTLS is up with a certificate that `peer` itself has named, so there is nothing left to prove.
+priv fn session_trust(mut s: Session, client: bool, caller: bool, peer: p2p.peer.PeerId, now: u64) {
+    s.client = client
+    s.caller = caller
+    s.trusted = .Some(peer.clone())
+    s.sctp.connect(client, now)
+}
+
+/// DTLS is up. `prologue` binds the Noise handshake to it.
+priv fn session_start(mut s: Session, key: p2p.peer.Keypair, expect: Option<p2p.peer.PeerId>, move prologue: Vec<u8>, seed: [u8; 32], now: u64) {
+    // The server speaks first, so it is Noise's initiator although it was dialed.
+    let role: p2p.noise.Role = if s.client { .Listener } else { .Dialer }
+    s.noise = .Some(p2p.noise.Channel.with_options(
+        role, p2p.noise.Config { key: key.clone(), expect: expect.clone(), muxers: [] }, p2p.noise.Options { prologue, credit: if s.credit == 0 { .None } else { .Some(s.credit) } }, seed,
+    ))
+    s.sctp.connect(s.client, now)
+}
+
+/// The bytes that both ends put before the Noise handshake: the two certificates' hashes.
+priv fn noise_prologue(client: [u8; 32], server: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("libp2p-webrtc-noise:")
+    for hash in [client, server] {
+        // The multihash code and length of SHA-256.
+        out.push_byte(0x12)
+        out.push_byte(32)
+        out.push_bytes(hash)
+    }
+    out
+}
+
+/// Takes what a DTLS record carried.
+priv fn session_receive(mut s: Session, record: [u8], now: u64) {
+    if s.over { return }
+    s.sctp.receive(record, now)
+    settle(mut s, now)
+}
+
+priv fn session_tick(mut s: Session, now: u64) {
+    if s.over { return }
+    if s.sctp.deadline() <= now { s.sctp.tick(now) }
+    settle(mut s, now)
+}
+
+priv fn session_deadline(s: Session) -> u64 {
+    if s.over { return NEVER }
+    let at = std.num.min(s.sctp.deadline(), s.pause_at)
+    for x in s.streams {
+        at = std.num.min(at, std.num.min(x.ack_at, x.linger_at))
+        // A time gone by has been looked at.
+        let stalled = x.touched + s.stall
+        if x.known && stalled > s.seen && unread(x) > 0 { at = std.num.min(at, stalled) }
+    }
+    at
+}
+
+/// Bytes buffered in both directions, with what SCTP counts around them.
+priv fn session_held(s: Session) -> u64 {
+    let n = s.sctp.held()
+    for x in s.streams { n += x.ready + x.rx.len() }
+    n
+}
+
+/// Bytes that the peer hasn't confirmed, but for the handshake's and those of the streams in `but`.
+priv fn session_owed(s: Session, but: [u64]) -> u64 {
+    let n = s.sctp.unconfirmed()
+    // Only a session with a handshake begins untrusted.
+    if s.trusted is .None { n -= s.sctp.buffered(s.noise_id) }
+    for id in but { if s.trusted is .Some(_) || id != s.noise_id { n -= s.sctp.buffered(id) } }
+    n
+}
+
+/// The same for one stream, without what SCTP has received for it and not handed over.
+priv fn session_stream_held(s: Session, id: u64) -> u64 {
+    let .Some(i) = s.places.lookup(id) else { return 0 }
+    s.sctp.buffered(id) + s.streams[i].ready + s.streams[i].rx.len()
+}
+
+/// Ends it. The peer is told, if there is still a way.
+priv fn session_abort(mut s: Session) {
+    s.over = true
+    s.sctp.abort()
+}
+
+priv fn fail_with(mut s: Session, move why: Reason) {
+    if s.over { return }
+    session_abort(mut s)
+    s.events.push_back(.Over(why))
+}
+
+/// Handles everything SCTP has to tell and what follows from it.
+priv fn settle(mut s: Session, now: u64) {
+    while s.sctp.poll() is .Some(e) {
+        match e {
+            .Up => greet(mut s, now)
+            .Ended(why) => {
+                let reason: Reason = match why {
+                    .Remote => .Remote
+                    .Timeout => .Timeout
+                    .Violation => .Protocol
+                }
+                return fail_with(mut s, reason)
+            }
+            _ if s.proven || channel_of(e) == s.noise_id => on_channel(mut s, e, now)
+            // Bounded by the channels SCTP lets a peer open: each has at most three.
+            _ => {
+                // Whoever opens a channel is ready for ours.
+                if s.proof is .Some(_) && e is .Opened(_) { s.pause_at = now }
+                s.early.push_back(e)
+            }
+        }
+        if s.over { return }
+    }
+    if s.pause_at <= now {
+        s.pause_at = NEVER
+        if s.proof is .Some(peer) { proven(mut s, peer.clone(), now) }
+    }
+    if !s.proven && s.noise_id != 0 { shake(mut s, now) }
+    if s.over { return }
+    timers(mut s, now)
+    unblock(mut s)
+}
+
+priv fn channel_of(e: p2p.sctp.Event) -> u64 {
+    match e {
+        .Opened(id) => id
+        .Readable(id) => id
+        .Closed(id) => id
+        _ => 0
+    }
+}
+
+priv fn on_channel(mut s: Session, e: p2p.sctp.Event, now: u64) {
+    match e {
+        .Opened(id) => {
+            if s.trusted is .Some(_) && std.bytes.eq(s.sctp.label(id), INIT) { return s.sctp.close(id, now) }
+            if s.inbound >= s.max_streams {
+                s.sctp.close(id, now)
+                return
+            }
+            stream_add(mut s, id, true, true)
+            s.events.push_back(.Stream(.Opened(id)))
+        }
+        .Readable(id) => if s.places.lookup(id) is .Some(i) { pump(mut s, i, now) }
+        .Closed(id) => if s.places.lookup(id) is .Some(i) {
+            s.streams[i].cut = true
+            pump(mut s, i, now)
+        }
+        _ => ()
+    }
+}
+
+// ---- the Noise handshake ----
+
+/// SCTP is up: the server begins, or there is nothing more to say.
+priv fn greet(mut s: Session, now: u64) {
+    if s.trusted is .Some(peer) {
+        if s.caller {
+            // Browsers need the channel to have anything to offer. We don't, but follow the spec.
+            if (try s.sctp.open_labelled(INIT, now)) is .Ok(id) { s.sctp.close(id, now) }
+        }
+        return proven(mut s, peer.clone(), now)
+    }
+    noise_begin(mut s, now)
+}
+
+priv fn noise_begin(mut s: Session, now: u64) {
+    let .Some(noise) = std.mem.replace(mut s.noise, .None) else { return }
+    let tx = std.bytes.Bytes.new()
+    let begun = try noise.start(mut tx)
+    s.noise = .Some(noise)
+    match begun {
+        .Ok(_) => noise_send(mut s, tx, now)
+        .Err(error) => fail_with(mut s, .Noise { error })
+    }
+}
+
+priv fn noise_send(mut s: Session, tx: [u8], now: u64) {
+    if s.places.lookup(s.noise_id) is .Some(i) { send_all(mut s, i, tx, now) }
+}
+
+/// Takes the handshake as far as what has arrived allows.
+priv fn shake(mut s: Session, now: u64) {
+    let .Some(i) = s.places.lookup(s.noise_id) else { return fail_with(mut s, .Protocol) }
+    if s.streams[i].gone { return fail_with(mut s, .Protocol) }
+    if take_out(mut s.streams[i], mut s.noise_rx, NEVER) > 0 {
+        release_read(mut s, i, now)
+        after_reading(mut s, i, now)
+    }
+    if s.noise_rx.is_empty() { return }
+    let .Some(noise) = std.mem.replace(mut s.noise, .None) else { return }
+    let tx = std.bytes.Bytes.new()
+    match (try noise.handshake(mut s.noise_rx, mut tx)) {
+        .Err(error) => {
+            // What is in `tx` would only help the peer guess why.
+            fail_with(mut s, .Noise { error })
+        }
+        .Ok(done) => {
+            noise_send(mut s, tx, now)
+            if !done {
+                s.noise = .Some(noise)
+                return
+            }
+            let who = noise.remote_peer()
+            session_credit(mut s, noise.remote_credit())
+            noise.close()
+            let .Some(peer) = who else { return fail_with(mut s, .Protocol) }
+            if s.client { return proven(mut s, peer, now) }
+            s.proof = .Some(peer)
+            s.pause_at = now + PAUSE
+        }
+    }
+}
+
+priv fn proven(mut s: Session, move peer: p2p.peer.PeerId, now: u64) {
+    s.proven = true
+    s.sctp.widen(s.window, now)
+    s.events.push_back(.Proven(peer))
+    if s.places.lookup(s.noise_id) is .Some(i) { finish_writing(mut s, i, now) }
+    while s.early.pop_front() is .Some(e) { on_channel(mut s, e, now) }
+}

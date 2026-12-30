@@ -1,0 +1,96 @@
+/// UPnP's documents: what real routers send, and what somebody on the network might.
+namespace p2p.portmap
+
+priv fn found(location: str) -> Option<str> {
+    let p = read_found(std.bytes.of_str("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: x\r\nLocation: $location\r\n\r\n"), ROUTER)?
+    .Some("${p.at.text()} ${p.target}")
+}
+
+test "a device can name a place on itself and nowhere else" {
+    assert found("http://192.168.7.1:5000/rootDesc.xml") == .Some("192.168.7.1:5000 /rootDesc.xml")
+    assert found("http://192.168.7.1/a?b=c#d") == .Some("192.168.7.1:80 /a?b=c")
+    let elsewhere: Vec<str> = [
+        "http://192.168.7.2:5000/x", "http://127.0.0.1:5000/x", "http://localhost/x", "http://0.0.0.0/x", "http://[::1]/x", "http://[::ffff:192.168.7.1]/x"
+        "http://8.8.8.8/x", "http://router.lan/x", "http://192.168.7.1.example.com/x", "http://user@192.168.7.1/x", "http://192.168.7.1@8.8.8.8/x"
+        "https://192.168.7.1/x", "file:///etc/passwd", "ftp://192.168.7.1/x", "gopher://192.168.7.1/x", "/x", "//192.168.7.1/x", "", "http://192.168.7.1:0/x", "http://192.168.7.1:70000/x"
+        "http://169.254.169.254/latest", "http://2130706433/x"
+    ]
+    for x in elsewhere { assert found(x) is .None }
+    // Nothing gets out of the request line.
+    assert found("http://192.168.7.1/a b\tc") == .Some("192.168.7.1:80 /a%20bc")
+    let long: str = "http://192.168.7.1/"
+    for _ in 0..1100 { long.push("a") }
+    assert found(long) is .None
+    assert read_found(b"HTTP/1.1 404 Not Found\r\nLocation: http://192.168.7.1/x\r\n\r\n", ROUTER) is .None
+    assert read_found(b"HTTP/1.1 200 OK\r\nST: x\r\n\r\n", ROUTER) is .None
+    assert read_found(b"NOTIFY * HTTP/1.1\r\nLocation: http://192.168.7.1/x\r\n\r\n", ROUTER) is .None
+}
+
+/// In the form of miniupnpd's, with a service of layer 3 forwarding before the one that counts
+priv fn description(kind: str, control: str, base: str) -> str {
+    """
+<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major><minor>1</minor></specVersion>$base<device>
+<deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType><friendlyName>Router &amp; more</friendlyName>
+<serviceList><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/ctl/L3F</controlURL></service></serviceList>
+<deviceList><device><deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType><controlURL>/ctl/CmnIfCfg</controlURL></service></serviceList>
+<deviceList><device><serviceList><service><serviceType>$kind</serviceType><serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId><controlURL>$control</controlURL><eventSubURL>/evt/IPConn</eventSubURL></service></serviceList></device></deviceList></device></deviceList></device></root>
+"""
+}
+
+priv fn from() -> Place { Place { at: std.sys.SocketAddr.v4(ROUTER, 5000), target: "/dir/root.xml" } }
+priv fn services(doc: str) -> Vec<str> { ["${s.kind} ${s.place.at.text()} ${s.place.target}" for s in read_description(std.bytes.of_str(doc), from(), ROUTER)] }
+
+test "the service that maps ports is found in a description, wherever its address is relative to" {
+    assert services(description(SERVICES[1], "/ctl/IPConn", "")) == ["1 192.168.7.1:5000 /ctl/IPConn"]
+    assert services(description(SERVICES[0], "ctl?a=1&amp;b=2", "")) == ["0 192.168.7.1:5000 /dir/ctl?a=1&b=2"]
+    assert services(description(SERVICES[2], "http://192.168.7.1:49000/x", "")) == ["2 192.168.7.1:49000 /x"]
+    assert services(description(SERVICES[1], "x", "<URLBase>http://192.168.7.1:81/up/</URLBase>")) == ["1 192.168.7.1:81 /up/x"]
+    // A base elsewhere doesn't count, nor does an address elsewhere.
+    assert services(description(SERVICES[1], "/x", "<URLBase>http://10.0.0.1:81/</URLBase>")) == ["1 192.168.7.1:5000 /x"]
+    for x in ["http://127.0.0.1:5000/x", "http://192.168.7.9/x", "//8.8.8.8/x", "https://192.168.7.1/x", ""] {
+        assert services(description(SERVICES[1], x, "")).is_empty() || x.is_empty()
+    }
+    assert services(description("urn:schemas-upnp-org:service:WANIPConnection:9", "/x", "")).is_empty()
+}
+
+test "a document that is broken gives what came before, and one that declares entities nothing" {
+    let good: str = description(SERVICES[1], "/x", "")
+    assert services("$good\u{0}garbage <<<").len() == 1
+    for n in 0..good.len() { assert services(good[..n].clone()).len() <= 1 }
+    assert services("<!DOCTYPE a [<!ENTITY x SYSTEM \"file:///etc/passwd\">]>$good").is_empty()
+    assert services(good.replace("<device>", "<!DOCTYPE x><device>")).is_empty()
+    // Names in Latin-1, which UTF-8 can't have
+    let raw: Vec<u8> = std.bytes.of_str(good.replace("Router", "Rout@r"))
+    for i in 0..raw.len() { if raw[i] == '@' { raw[i] = 0xe9 } }
+    assert read_description(raw, from(), ROUTER).len() == 1
+    let deep: str = ""
+    for _ in 0..20_000 { deep.push("<a>") }
+    assert services(deep).is_empty()
+    let many: str = "<r>"
+    for i in 0..500 { many.push("<service><serviceType>${SERVICES[1]}</serviceType><controlURL>/$i</controlURL></service>") }
+    assert services(many).len() == 4
+    let long: str = ""
+    for _ in 0..3000 { long.push("x") }
+    assert services(description(SERVICES[1], "/$long", "")).len() <= 1
+}
+
+test "a call has its arguments in order, and nothing in them can end an element" {
+    let s = Service { kind: 1, place: from() }
+    let raw: str = std.text.from_utf8_lossy(call(s, "AddPortMapping", new_entry(Port { protocol: .Udp, number: 4001 }, 5001, OWN, "a</NewPortMappingDescription><x>&\"", 3600)))
+    assert raw.starts_with("POST /dir/root.xml HTTP/1.1\r\nHost: 192.168.7.1:5000\r\n") && raw.contains("SOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"\r\n")
+    let cut: u64 = raw.find("\r\n\r\n")?
+    let body: str = raw[cut + 4..].clone()
+    assert raw.contains("Content-Length: ${body.len()}\r\n")
+    let args: Vec<str> = []
+    for i in read_xml(std.bytes.of_str(body)) { if i is .Leaf { name, text } { args.push("$name=$text") } }
+    assert args == ["NewRemoteHost=", "NewExternalPort=5001", "NewProtocol=UDP", "NewInternalPort=4001", "NewInternalClient=192.168.7.5", "NewEnabled=1", "NewPortMappingDescription=a</NewPortMappingDescription><x>&\"", "NewLeaseDuration=3600"]
+}
+
+test "what a router says to a call is a set of values or the number of an error" {
+    assert read_said(500, b"<s:Envelope><s:Body><s:Fault><faultcode>s:Client</faultcode><detail><UPnPError><errorCode>718</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>") == .No(718)
+    assert read_said(500, b"") == .No(0) && read_said(404, b"<html>") == .No(0) && read_said(302, b"") == .No(0)
+    let .Yes(items) = read_said(200, b"<a><NewReservedPort>5001</NewReservedPort><X>0</X><Y>65536</Y><Z>-1</Z></a>") else { assert false; return }
+    assert port_value(items, "NewReservedPort") == .Some(5001)
+    for x in ["X", "Y", "Z", "None"] { assert port_value(items, x) is .None }
+}

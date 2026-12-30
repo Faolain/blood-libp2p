@@ -1,0 +1,31 @@
+namespace p2p.kad
+
+test "a key is the SHA-256 of its bytes" {
+    // js-libp2p packages/kad-dht/test/kad-utils.spec.ts, "convertBuffer"
+    assert std.enc.hex_str(Key.of(std.bytes.of_str("hello world")).hash) == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+}
+
+priv fn with_byte(at: u64, v: u8) -> Key {
+    let hash: [u8; 32] = [0; 32]
+    hash[at] = v
+    Key { hash }
+}
+
+test "the common prefix counts leading equal bits" {
+    let zero = with_byte(0, 0)
+    assert zero.common_prefix(zero) == 256
+    assert zero.common_prefix(with_byte(0, 0x80)) == 0
+    assert zero.common_prefix(with_byte(0, 0x01)) == 7
+    assert zero.common_prefix(with_byte(1, 0x40)) == 9
+    assert zero.common_prefix(with_byte(31, 0x01)) == 255
+}
+
+test "nearer compares XOR distances from the most significant byte" {
+    let zero = with_byte(0, 0)
+    let a = with_byte(0, 1)
+    let b = with_byte(31, 0xff)
+    assert zero.nearer(a, b) == .Greater
+    assert zero.nearer(b, a) == .Less
+    assert a.nearer(a, zero) == .Less
+    assert zero.nearer(a, a) == .Equal
+}

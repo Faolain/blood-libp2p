@@ -1,0 +1,386 @@
+/// secp256k1 (SEC 2 §2.4.1) ECDSA over SHA-256 digests, in Blood.
+///
+/// Field and scalar numbers are four limbs in Montgomery form. Points are homogeneous projective
+/// (X : Y : Z) and added with the complete formulas of Renes, Costello and Batina (2015, algorithms
+/// 7 and 9 for a = 0), so no input needs a special case. Signing walks a fixed number of 4-bit
+/// windows and reads the whole table for each.
+namespace p2p.peer
+
+priv const SECP_P: [u64; 4] = [0xffff_fffe_ffff_fc2f, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]
+priv const SECP_N: [u64; 4] = [0xbfd2_5e8c_d036_4141, 0xbaae_dce6_af48_a03b, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff]
+/// (n - 1) / 2: a larger `s` is replaced by `n - s`.
+priv const SECP_HALF_N: [u64; 4] = [0xdfe9_2f46_681b_20a0, 0x5d57_6e73_57a4_501d, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff]
+priv const SECP_P_INV: u64 = limb_n0inv(0xffff_fffe_ffff_fc2f)
+priv const SECP_N_INV: u64 = limb_n0inv(0xbfd2_5e8c_d036_4141)
+priv const SECP_P_RR: [u64; 4] = [0x0000_07a2_000e_90a1, 1, 0, 0]
+priv const SECP_N_RR: [u64; 4] = [0x896c_f214_67d7_d140, 0x7414_96c2_0e7c_f878, 0xe697_f5e4_5bcd_07c6, 0x9d67_1cd5_81c6_9bc5]
+/// 1 in Montgomery form, 2^256 mod p.
+priv const SECP_ONE: [u64; 4] = [0x1_0000_03d1, 0, 0, 0]
+priv const SECP_GX: [u64; 4] = [0x59f2_815b_16f8_1798, 0x029b_fcdb_2dce_28d9, 0x55a0_6295_ce87_0b07, 0x79be_667e_f9dc_bbac]
+priv const SECP_GY: [u64; 4] = [0x9c47_d08f_fb10_d4b8, 0xfd17_b448_a685_5419, 0x5da4_fbfc_0e11_08a8, 0x483a_da77_26a3_c465]
+
+@derive(Copy)
+priv struct SecpPoint { x: [u64; 4], y: [u64; 4], z: [u64; 4] }
+
+priv fn secp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    let t: [u64; 6] = [0; 6]
+    mont_mul(mut out, a, b, SECP_P, SECP_P_INV, mut t)
+    out
+}
+
+priv fn secp_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = a
+    limbs_add_mod(mut out, b, SECP_P)
+    out
+}
+
+priv fn secp_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = a
+    limbs_sub_mod(mut out, b, SECP_P)
+    out
+}
+
+/// 3b = 21 times `a`.
+priv fn secp_mul21(a: [u64; 4]) -> [u64; 4] {
+    let x2 = secp_add(a, a)
+    let x4 = secp_add(x2, x2)
+    let x5 = secp_add(x4, a)
+    let x10 = secp_add(x5, x5)
+    secp_add(secp_add(x10, x10), a)
+}
+
+/// `a * b / 2^256 mod n`.
+priv fn secp_scalar_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    let t: [u64; 6] = [0; 6]
+    mont_mul(mut out, a, b, SECP_N, SECP_N_INV, mut t)
+    out
+}
+
+/// `base^exp` in Montgomery form modulo `n`. Branches on `exp`, which is always a public constant.
+priv fn secp_pow(base: [u64; 4], exp: [u64; 4], one: [u64; 4], n: [u64; 4], n0inv: u64) -> [u64; 4] {
+    let acc: [u64; 4] = one
+    let t: [u64; 6] = [0; 6]
+    for i in 0u64..256 {
+        let sq: [u64; 4] = [0; 4]
+        mont_mul(mut sq, acc, acc, n, n0inv, mut t)
+        let bit = 255 - i
+        if (exp[bit / 64] >> (bit % 64)) & 1 == 1 {
+            mont_mul(mut acc, sq, base, n, n0inv, mut t)
+        } else {
+            acc = sq
+        }
+    }
+    acc
+}
+
+priv fn secp_invert(a: [u64; 4]) -> [u64; 4] {
+    let exp: [u64; 4] = SECP_P
+    exp[0] -= 2
+    secp_pow(a, exp, SECP_ONE, SECP_P, SECP_P_INV)
+}
+
+priv fn secp_scalar_invert(a: [u64; 4]) -> [u64; 4] {
+    let exp: [u64; 4] = SECP_N
+    exp[0] -= 2
+    secp_pow(a, exp, secp_scalar_mul([1, 0, 0, 0], SECP_N_RR), SECP_N, SECP_N_INV)
+}
+
+priv fn secp_identity() -> SecpPoint { SecpPoint { x: [0; 4], y: SECP_ONE, z: [0; 4] } }
+
+priv fn secp_generator() -> SecpPoint {
+    SecpPoint { x: secp_mul(SECP_GX, SECP_P_RR), y: secp_mul(SECP_GY, SECP_P_RR), z: SECP_ONE }
+}
+
+priv fn secp_point_add(p: SecpPoint, q: SecpPoint) -> SecpPoint {
+    let xx = secp_mul(p.x, q.x)
+    let yy = secp_mul(p.y, q.y)
+    let zz = secp_mul(p.z, q.z)
+    let xy = secp_sub(secp_mul(secp_add(p.x, p.y), secp_add(q.x, q.y)), secp_add(xx, yy))
+    let yz = secp_sub(secp_mul(secp_add(p.y, p.z), secp_add(q.y, q.z)), secp_add(yy, zz))
+    let xz = secp_mul21(secp_sub(secp_mul(secp_add(p.x, p.z), secp_add(q.x, q.z)), secp_add(xx, zz)))
+    let xx3 = secp_add(secp_add(xx, xx), xx)
+    let bzz = secp_mul21(zz)
+    let sum = secp_add(yy, bzz)
+    let dif = secp_sub(yy, bzz)
+    SecpPoint {
+        x: secp_sub(secp_mul(xy, dif), secp_mul(yz, xz))
+        y: secp_add(secp_mul(dif, sum), secp_mul(xz, xx3))
+        z: secp_add(secp_mul(sum, yz), secp_mul(xx3, xy))
+    }
+}
+
+priv fn secp_point_double(p: SecpPoint) -> SecpPoint {
+    let yy = secp_mul(p.y, p.y)
+    let yy2 = secp_add(yy, yy)
+    let yy4 = secp_add(yy2, yy2)
+    let yy8 = secp_add(yy4, yy4)
+    let bzz = secp_mul21(secp_mul(p.z, p.z))
+    let sum = secp_add(yy, bzz)
+    let dif = secp_sub(yy, secp_add(secp_add(bzz, bzz), bzz))
+    let x = secp_mul(dif, secp_mul(p.x, p.y))
+    SecpPoint {
+        x: secp_add(x, x)
+        y: secp_add(secp_mul(bzz, yy8), secp_mul(dif, sum))
+        z: secp_mul(secp_mul(p.y, p.z), yy8)
+    }
+}
+
+/// The multiples 0..16 of `p`.
+priv fn secp_table(p: SecpPoint) -> [SecpPoint; 16] {
+    let tab: [SecpPoint; 16] = [secp_identity(); 16]
+    for i in 1u64..16 { tab[i] = secp_point_add(tab[i - 1], p) }
+    tab
+}
+
+/// `tab[digit]`, reading every entry.
+priv fn secp_select(tab: [SecpPoint; 16], digit: u64) -> SecpPoint {
+    let out = SecpPoint { x: [0; 4], y: [0; 4], z: [0; 4] }
+    for i in 0u64..16 {
+        let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(i ^ digit))
+        for j in 0u64..4 {
+            out.x[j] = out.x[j] | (tab[i].x[j] & mask)
+            out.y[j] = out.y[j] | (tab[i].y[j] & mask)
+            out.z[j] = out.z[j] | (tab[i].z[j] & mask)
+        }
+    }
+    out
+}
+
+priv fn secp_point_wipe(mut p: SecpPoint) {
+    limbs_wipe(mut p.x)
+    limbs_wipe(mut p.y)
+    limbs_wipe(mut p.z)
+}
+
+/// `k * p` for a secret `k` below 2^256: 64 windows of four doublings, one table scan and one
+/// complete addition each, whatever `k` is.
+priv fn secp_point_mul(k: [u64; 4], p: SecpPoint) -> SecpPoint {
+    let tab = secp_table(p)
+    let acc = secp_identity()
+    for i in 0u64..64 {
+        for _ in 0u64..4 { acc = secp_point_double(acc) }
+        let bit = 252 - 4 * i
+        let pick = secp_select(tab, (k[bit / 64] >> (bit % 64)) & 15)
+        acc = secp_point_add(acc, pick)
+        secp_point_wipe(mut pick)
+    }
+    acc
+}
+
+/// `a * G + b * q` for public `a` and `b`.
+priv fn secp_point_mul2(a: [u64; 4], b: [u64; 4], q: SecpPoint) -> SecpPoint {
+    let g_tab = secp_table(secp_generator())
+    let q_tab = secp_table(q)
+    let acc = secp_identity()
+    for i in 0u64..64 {
+        for _ in 0u64..4 { acc = secp_point_double(acc) }
+        let bit = 252 - 4 * i
+        acc = secp_point_add(acc, g_tab[(a[bit / 64] >> (bit % 64)) & 15])
+        acc = secp_point_add(acc, q_tab[(b[bit / 64] >> (bit % 64)) & 15])
+    }
+    acc
+}
+
+/// The affine coordinates as plain numbers below p. `p` is not the identity.
+priv fn secp_affine(p: SecpPoint) -> SecpPoint {
+    let zi = secp_invert(p.z)
+    SecpPoint { x: secp_mul(secp_mul(p.x, zi), [1, 0, 0, 0]), y: secp_mul(secp_mul(p.y, zi), [1, 0, 0, 0]), z: [1, 0, 0, 0] }
+}
+
+/// Whether `d` is a private scalar, 1 <= d < n.
+priv fn secp_scalar_valid(d: [u8]) -> bool requires d.len == 32 {
+    let k: [u64; 4] = [0; 4]
+    limbs_load(mut k, d)
+    let ok = limbs_less(k, SECP_N) & (limbs_zero(k) ^ 1)
+    limbs_wipe(mut k)
+    ok == 1
+}
+
+/// The 65-byte point 0x04 || X || Y of the public key for `d`, which `secp_scalar_valid` accepts.
+priv fn secp_public(d: [u8]) -> [u8; 65] requires d.len == 32 {
+    let k: [u64; 4] = [0; 4]
+    limbs_load(mut k, d)
+    let p = secp_point_mul(k, secp_generator())
+    limbs_wipe(mut k)
+    let at = secp_affine(p)
+    secp_point_wipe(mut p)
+    let out: [u8; 65] = [0; 65]
+    out[0] = 0x04
+    limbs_store(at.x, mut out[1..33])
+    limbs_store(at.y, mut out[33..65])
+    out
+}
+
+/// Reads a SEC 1 public key, compressed (33 bytes) or uncompressed (65), and answers 0x04 || X || Y.
+/// `.None` for any other form, a coordinate not below p, or a point off the curve.
+priv fn secp_point_read(src: [u8]) -> Option<[u8; 65]> {
+    let packed = src.len == 33 && (src[0] == 2 || src[0] == 3)
+    if !packed && !(src.len == 65 && src[0] == 4) { return .None }
+    let x: [u64; 4] = [0; 4]
+    limbs_load(mut x, src[1..33])
+    if limbs_less(x, SECP_P) == 0 { return .None }
+    let xm = secp_mul(x, SECP_P_RR)
+    let seven = secp_mul([7, 0, 0, 0], SECP_P_RR)
+    let rhs = secp_add(secp_mul(secp_mul(xm, xm), xm), seven)
+    let out: [u8; 65] = [0; 65]
+    out[0] = 0x04
+    for i in 0u64..32 { out[1 + i] = src[1 + i] }
+    if packed {
+        // p = 3 mod 4, so a square's root is its (p + 1) / 4 power.
+        let exp: [u64; 4] = [0xffff_ffff_bfff_ff0c, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x3fff_ffff_ffff_ffff]
+        let ym = secp_pow(rhs, exp, SECP_ONE, SECP_P, SECP_P_INV)
+        if secp_mul(ym, ym) != rhs { return .None }
+        let y = secp_mul(ym, [1, 0, 0, 0])
+        if y[0] & 1 != (src[0] & 1).to_u64() { y = secp_sub([0; 4], y) }
+        limbs_store(y, mut out[33..65])
+    } else {
+        let y: [u64; 4] = [0; 4]
+        limbs_load(mut y, src[33..65])
+        if limbs_less(y, SECP_P) == 0 { return .None }
+        let ym = secp_mul(y, SECP_P_RR)
+        if secp_mul(ym, ym) != rhs { return .None }
+        for i in 33u64..65 { out[i] = src[i] }
+    }
+    .Some(out)
+}
+
+/// The 33-byte compressed form of 0x04 || X || Y.
+priv fn secp_compress(point: [u8]) -> [u8; 33] requires point.len == 65 {
+    let out: [u8; 33] = [0; 33]
+    out[0] = 2 | (point[64] & 1)
+    for i in 1u64..33 { out[i] = point[i] }
+    out
+}
+
+/// `digest` as a scalar, reduced once mod n.
+priv fn secp_digest_scalar(digest: [u8; 32]) -> [u64; 4] {
+    let e: [u64; 4] = [0; 4]
+    limbs_load(mut e, digest)
+    limbs_trim(mut e, 0, SECP_N)
+    e
+}
+
+/// Verifies DER `sig` over `digest` for a point `secp_point_read` answered. Strict DER, and `s` at
+/// most (n - 1) / 2, as BIP 62 asks. Public inputs only.
+priv fn secp_verify(point: [u8], digest: [u8; 32], sig: [u8]) -> bool requires point.len == 65 {
+    let r: [u64; 4] = [0; 4]
+    let s: [u64; 4] = [0; 4]
+    let parsed = try { ecdsa_sig_read(sig, 32, mut r, mut s)?; true } catch { tls.BadDer { .. } => false }
+    if !parsed { return false }
+    if limbs_zero(r) == 1 || limbs_zero(s) == 1 || limbs_less(r, SECP_N) == 0 || limbs_less(SECP_HALF_N, s) == 1 { return false }
+    let q = SecpPoint { x: [0; 4], y: [0; 4], z: SECP_ONE }
+    limbs_load(mut q.x, point[1..33])
+    limbs_load(mut q.y, point[33..65])
+    q.x = secp_mul(q.x, SECP_P_RR)
+    q.y = secp_mul(q.y, SECP_P_RR)
+    let w = secp_scalar_invert(secp_scalar_mul(s, SECP_N_RR))
+    // `w` is in Montgomery form, so each product with a plain number is plain.
+    let u1 = secp_scalar_mul(secp_digest_scalar(digest), w)
+    let u2 = secp_scalar_mul(r, w)
+    let p = secp_point_mul2(u1, u2, q)
+    if limbs_zero(p.z) == 1 { return false }
+    let x = secp_affine(p).x
+    limbs_trim(mut x, 0, SECP_N)
+    x == r
+}
+
+/// Reads `SEQUENCE { r INTEGER, s INTEGER }` in strict DER, refusing a number over `size` bytes.
+priv fn ecdsa_sig_read(sig: [u8], size: u64, mut r: [u64], mut s: [u64]) fails { tls.BadDer }
+    requires size <= 8 * r.len && size <= 8 * s.len {
+    if sig.len > 2 * size + 8 { fail tls.BadDer { at: 0 } }
+    let top = tls.DerReader.new(sig)
+    let seq = top.expect(sig, 0x30)?
+    top.finish()?
+    let body = top.enter(seq)?
+    let ri = body.expect(sig, 0x02)?
+    let si = body.expect(sig, 0x02)?
+    body.finish()?
+    let rb = tls.der_uint(sig, ri)?
+    let sb = tls.der_uint(sig, si)?
+    if rb.len.to_u64() > size || sb.len.to_u64() > size { fail tls.BadDer { at: 0 } }
+    limbs_load(mut r, der_span(sig, rb))
+    limbs_load(mut s, der_span(sig, sb))
+}
+
+/// The RFC 6979 §3.2 nonce generator over HMAC-SHA256.
+priv struct NonceGen { k: [u8; 32], v: [u8; 32] }
+
+priv fn nonce_step(mut g: NonceGen, sep: u8, x: [u8], h1: [u8]) {
+    let mac = std.crypto.HmacSha256.new(g.k)
+    mac.update(g.v)
+    mac.update([sep])
+    mac.update(x)
+    mac.update(h1)
+    mac.finish_into_wipe(mut g.k)
+    let next: [u8; 32] = [0; 32]
+    std.crypto.hmac_sha256_into(g.k, g.v, mut next)
+    g.v = next
+}
+
+priv fn nonce_new(x: [u8], h1: [u8]) -> NonceGen {
+    let g = NonceGen { k: [0; 32], v: [1; 32] }
+    nonce_step(mut g, 0, x, h1)
+    nonce_step(mut g, 1, x, h1)
+    g
+}
+
+priv fn nonce_next(mut g: NonceGen) {
+    let next: [u8; 32] = [0; 32]
+    std.crypto.hmac_sha256_into(g.k, g.v, mut next)
+    g.v = next
+}
+
+/// Signs `digest` with the private scalar `d`: RFC 6979 nonce, low `s`, strict DER.
+priv fn secp_sign(d: [u8], digest: [u8; 32]) -> Vec<u8> requires d.len == 32 {
+    let key: [u64; 4] = [0; 4]
+    let k: [u64; 4] = [0; 4]
+    limbs_load(mut key, d)
+    defer limbs_wipe(mut key)
+    defer limbs_wipe(mut k)
+    let e = secp_digest_scalar(digest)
+    let h1: [u8; 32] = [0; 32]
+    limbs_store(e, mut h1)
+    let gen = nonce_new(d, h1)
+    defer std.mem.volatile_zero(mut gen.k)
+    defer std.mem.volatile_zero(mut gen.v)
+    loop {
+        nonce_next(mut gen)
+        // A refused candidate is thrown away, so this branch tells nothing about the one used.
+        if secp_scalar_valid(gen.v) {
+            limbs_load(mut k, gen.v)
+            let p = secp_point_mul(k, secp_generator())
+            let r = secp_affine(p).x
+            secp_point_wipe(mut p)
+            limbs_trim(mut r, 0, SECP_N)
+            // s = (e + r d) / k: the numerator is plain, 1/k is in Montgomery form.
+            let num = secp_scalar_mul(r, secp_scalar_mul(key, SECP_N_RR))
+            limbs_add_mod(mut num, e, SECP_N)
+            let ki = secp_scalar_invert(secp_scalar_mul(k, SECP_N_RR))
+            let s = secp_scalar_mul(num, ki)
+            limbs_wipe(mut num)
+            limbs_wipe(mut ki)
+            if limbs_zero(r) == 0 && limbs_zero(s) == 0 {
+                let neg: [u64; 4] = [0; 4]
+                limbs_sub_mod(mut neg, s, SECP_N)
+                let high = std.crypto.ct_mask_u64(limbs_less(SECP_HALF_N, s))
+                for i in 0u64..4 { s[i] = std.crypto.ct_pick_u64(high, neg[i], s[i]) }
+                return ecdsa_sig_write(r, s)
+            }
+        }
+        nonce_step(mut gen, 0, [], [])
+    }
+}
+
+priv fn ecdsa_sig_write(r: [u64], s: [u64]) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled(8 * r.len, 0)
+    let body = std.bytes.Bytes.with_capacity(2 * buf.len() + 8)
+    limbs_store(r, mut buf)
+    der_put_uint(mut body, buf)
+    limbs_store(s, mut buf)
+    der_put_uint(mut body, buf)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3)
+    der_put(mut out, 0x30, body)
+    out.into_vec()
+}

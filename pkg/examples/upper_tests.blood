@@ -1,0 +1,56 @@
+/// What the server does with requests that it doesn't answer
+namespace p2p.examples.upper
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// A server and a client that are connected over TCP on this machine
+priv struct Pair { server: p2p.swarm.Node, client: p2p.swarm.Node, conn: p2p.swarm.ConnId, open: Vec<Asked> }
+
+priv fn node(seed: u8) -> p2p.swarm.Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([seed; 32]) }, [seed + 50; 32])?
+}
+
+priv fn pair() -> Pair needs { p2p.swarm.NodeIo } fails { Stop, std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    let (server, client) = (node(1)?, node(2)?)
+    server.handle(PROTOCOL)?
+    client.dial(server.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0")?)?)?
+    let end: u64 = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < end {
+        let _ = server.poll(.Some(1_000_000))?
+        if client.poll(.Some(1_000_000))? is .Some(.Connected(c)) { return Pair { conn: c.conn, open: [], server: move server, client: move client } }
+    }
+    fail Stop { why: "no connection" }
+}
+
+/// Runs both until the client hears that `id` is reset. If `late`, a request has used up its time as soon as it begins.
+priv fn Pair.is_reset(mut p: Pair, id: p2p.swarm.StreamId, late: bool) -> bool needs { p2p.swarm.NodeIo } fails { std.sys.IoError, p2p.swarm.Error } {
+    let end: u64 = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < end {
+        if p.server.poll(.Some(1_000_000))? is .Some(e) { hear(mut p.server, mut p.open, e, if late { 0 } else { std.sys.Clock.now() }) catch { p2p.swarm.Error.NoStream => {}, _ => ? } }
+        if late && !p.open.is_empty() && p.open[0].text.len() > 0 { serve(mut p.server, mut p.open)? }
+        if p.client.poll(.Some(1_000_000))? is .Some(.StreamReset(x)) && x == id { return true }
+    }
+    false
+}
+
+test "a request that never ends is dropped when its time is over" {
+    provide { std.sys.Host, p2p.swarm.HostSockets, p2p.swarm.NoQuic } {
+        let p = pair()?
+        let id = p.client.open_stream_on(p.conn, [PROTOCOL])?
+        let _ = p.client.write(id, b"and then")?
+        assert p.is_reset(id, true)? && p.open.is_empty()
+        p.client.kill()
+        p.server.kill()
+    }
+}
+
+test "a request that is too long is dropped" {
+    provide { std.sys.Host, p2p.swarm.HostSockets, p2p.swarm.NoQuic } {
+        let p = pair()?
+        let id = p.client.open_stream_on(p.conn, [PROTOCOL])?
+        let _ = p.client.write(id, [65u8 for _ in 0..MOST + 1])?
+        assert p.is_reset(id, false)?
+        p.client.kill()
+        p.server.kill()
+    }
+}

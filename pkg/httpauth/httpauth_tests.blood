@@ -1,0 +1,188 @@
+namespace p2p.httpauth
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+/// The keys of the examples in specs/http/peer-id-auth.md
+priv const SERVER_SEED: [u8; 32] = [1; 32]
+priv const CLIENT_SEED: [u8; 32] = [2; 32]
+priv const SERVER_KEY: str = "CAESIIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29c"
+priv const CLIENT_KEY: str = "CAESIIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOU"
+priv const SERVER_SIG: str = "HQ7BJRaSpRhNCORNiALNJENdwXUyq0eM2cxNoxe-XnQw6oEAMaeYnjMYaHHjgq0XNxZmy4W2ngKUcI1CgprLCQ=="
+priv const OPAQUE: str = "1JrloFj6hobNG859qexB0_odSQlwsb1QSFUMebPJLFp7ImNsaWVudC1wdWJsaWMta2V5IjoiQ0FFU0lJRTVkdzZvZlJkZlZxTlVac05NZnN6TGpZcVJ0TzQzb2wzMkQxdVB5Yk9VIiwiY2hhbGxlbmdlLWNsaWVudCI6IkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkU9IiwiaG9zdG5hbWUiOiJleGFtcGxlLmNvbSIsImNyZWF0ZWQtdGltZSI6IjE5NjktMTItMzFUMTY6MDA6MDAtMDg6MDAifQ=="
+
+/// The challenge there has 24 bytes, and ours have 32.
+priv fn as_in_spec() -> Client {
+    let a = Client.new("example.com", [0; 32])
+    a.challenge = "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz"
+    a
+}
+
+test "the signing example of the spec" {
+    let server = p2p.peer.Keypair.ed25519(SERVER_SEED)
+    let client = p2p.peer.Keypair.ed25519(CLIENT_SEED)
+    let message: Vec<u8> = to_sign([("challenge-server", std.bytes.of_str("ERERERERERERERERERERERERERERERERERERERERERE=")), ("client-public-key", client.public_key().to_proto()), ("hostname", std.bytes.of_str("example.com"))])
+    assert message == hex("6c69627032702d5065657249443d6368616c6c656e67652d7365727665723d455245524552455245524552455245524552455245524552455245524552455245524552455245524552453d36636c69656e742d7075626c69632d6b65793d080112208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b39414686f73746e616d653d6578616d706c652e636f6d")
+    assert std.enc.base64_str(server.sign(message)?, .Url) == "UA88qZbLUzmAxrD9KECbDCgSKAUBAvBHrOCF2X0uPLR1uUCF7qGfLPc7dw3Olo-LaFCDpk5sXN7TkLWPVvuXAA=="
+}
+
+test "the handshake of the spec that the client begins" {
+    let key = p2p.peer.Keypair.ed25519(CLIENT_SEED)
+    let a = as_in_spec()
+    assert a.hello(key) == "libp2p-PeerID challenge-server=\"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz\", public-key=\"$CLIENT_KEY\""
+    let back: str = a.answer(key, "libp2p-PeerID challenge-client=\"ERERERERERERERERERERERERERERERERERERERERERE=\", public-key=\"$SERVER_KEY\", sig=\"$SERVER_SIG\", opaque=\"$OPAQUE\"")?
+    assert back == "libp2p-PeerID opaque=\"$OPAQUE\", sig=\"OrwJPO4buHKJdKXP2av8PFwv3XF_-m5MqndskeVV5UzufYzBCTm7RBaFnBS1sEhuQHZSZPh9RJgN5NmLzrUrBQ==\""
+    assert a.server() == .Some(p2p.peer.Keypair.ed25519(SERVER_SEED).peer_id())
+    a.finish(key, "")?
+}
+
+test "the handshake of the spec that the server begins" {
+    let key = p2p.peer.Keypair.ed25519(CLIENT_SEED)
+    let a = as_in_spec()
+    // The spec's diagram leaves out the server's key here, but its text demands it.
+    let back: str = a.answer(key, "libp2p-PeerID challenge-client=\"ERERERERERERERERERERERERERERERERERERERERERE=\", public-key=\"$SERVER_KEY\", opaque=\"abc=\"")?
+    assert back == "libp2p-PeerID challenge-server=\"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz\", public-key=\"$CLIENT_KEY\", opaque=\"abc=\", sig=\"OrwJPO4buHKJdKXP2av8PFwv3XF_-m5MqndskeVV5UzufYzBCTm7RBaFnBS1sEhuQHZSZPh9RJgN5NmLzrUrBQ==\""
+    assert a.server() is .None
+    assert (try a.finish(key, "")).err() == .Some(.Malformed)
+    // Without commas, as in the text of the spec
+    a.finish(key, "libp2p-PeerID sig=\"$SERVER_SIG\" bearer=\"xyz=\"")?
+    assert a.server().is_some()
+}
+
+test "a server that can't prove itself, or a broken header, gets no signature" {
+    let key = p2p.peer.Keypair.ed25519(CLIENT_SEED)
+    let good: str = "libp2p-PeerID challenge-client=\"ERER\", public-key=\"$SERVER_KEY\", sig=\"$SERVER_SIG\", opaque=\"abc\""
+    let a = as_in_spec()
+    let _ = a.answer(key, good)?
+    // Another name than the one signed, or another challenge
+    let other = Client.new("example.org", [0; 32])
+    other.challenge = a.challenge.clone()
+    assert (try other.answer(key, good)) == .Err(.Unproven)
+    let fresh = Client.new("example.com", [0; 32])
+    assert (try fresh.answer(key, good)) == .Err(.Unproven)
+    let bad: Vec<str> = [
+        "", "Basic abc", "libp2p-PeerID", "libp2p-PeerID ", "libp2p-PeerID =", "libp2p-PeerID a=b", "libp2p-PeerID challenge-client=\"x", good.replace("challenge-client", "challenge"), good.replace("opaque", "opaqe")
+        good.replace(SERVER_KEY, "AAAA"), good.replace(SERVER_KEY, "!"), good.replace(SERVER_SIG, ""), good.replace(SERVER_SIG, "a*"), "$good, opaque=\"twice\"", good.replace("ERER", "ER\\ER"), good.replace("ERER", "é")
+    ]
+    for b in bad { assert (try a.answer(key, b)) == .Err(.Malformed) }
+    let long: str = good.clone()
+    for _ in 0..400 { long.push(", pad=\"xy\"") }
+    assert (try a.answer(key, long)) == .Err(.Malformed)
+    // Every other cut is one of those, and none traps.
+    for n in 0..good.len() { assert (try a.answer(key, good[..n])).is_err() }
+}
+
+/// The server of the examples. The seals in the spec are go's, so ours differ.
+priv fn server_as_in_spec(token_s: u64) -> Server { Server.new(p2p.peer.Keypair.ed25519(SERVER_SEED), [0; 32], token_s) }
+
+priv fn header_of(v: Verdict) -> str { if v is .Challenge(h) { h.clone() } else { "" } }
+
+test "the server's side of both handshakes of the spec" {
+    let s: Server = server_as_in_spec(3600)
+    let client: p2p.peer.PeerId = p2p.peer.Keypair.ed25519(CLIENT_SEED).peer_id()
+    let sig: str = "OrwJPO4buHKJdKXP2av8PFwv3XF_-m5MqndskeVV5UzufYzBCTm7RBaFnBS1sEhuQHZSZPh9RJgN5NmLzrUrBQ=="
+    // The client first
+    let asked: str = header_of(s.check("libp2p-PeerID challenge-server=\"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz\", public-key=\"$CLIENT_KEY\"", "example.com", 0, [0x11; 32]))
+    let p: Vec<(str, str)> = read_params(asked) ?? []
+    assert param(p, "challenge-client") == .Some("ERERERERERERERERERERERERERERERERERERERERERE=") && param(p, "public-key") == .Some(SERVER_KEY) && param(p, "sig") == .Some(SERVER_SIG)
+    let .Known { peer, info } = s.check("libp2p-PeerID opaque=\"${param(p, "opaque") ?? ""}\", sig=\"$sig\"", "example.com", 1, [0; 32]) else { assert false }
+    let q: Vec<(str, str)> = read_params(info) ?? []
+    assert peer == client && param(q, "sig") is .None && param(q, "expires") == .Some("1970-01-01T01:00:01Z")
+    // The token alone from now on
+    let .Known { peer: again, info: none } = s.check("libp2p-PeerID bearer=\"${param(q, "bearer") ?? ""}\"", "example.com", 3601, [0; 32]) else { assert false }
+    assert again == client && none.is_empty()
+    // The server first. The signature in the spec was made with this key, and so ours has to be the same.
+    let first: Vec<(str, str)> = read_params(header_of(s.check("", "example.com", 0, [0x11; 32]))) ?? []
+    assert param(first, "sig") is .None
+    let .Known { peer: second, info: proof } = s.check("libp2p-PeerID public-key=\"$CLIENT_KEY\", challenge-server=\"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz\", sig=\"$sig\", opaque=\"${param(first, "opaque") ?? ""}\"", "example.com", 0, [0; 32]) else { assert false }
+    assert second == client && param(read_params(proof) ?? [], "sig") == .Some(SERVER_SIG)
+}
+
+/// Runs a whole login, and gives the client's token.
+priv fn log_in(s: Server, key: p2p.peer.Keypair, host: str, server_first: bool) -> str fails { Error } {
+    let c: Client = Client.new(host, [7; 32])
+    let asked: str = header_of(s.check(if server_first { "Basic abc" } else { c.hello(key) }, host, 1000, [8; 32]))
+    let answer: str = c.answer(key, asked)?
+    assert c.server().is_some() != server_first && c.claimed() == .Some(s.key.peer_id())
+    let .Known { peer, info } = s.check(answer, host, 1001, [9; 32]) else { fail .Unproven }
+    assert peer == key.peer_id()
+    c.finish(key, info)?
+    assert c.server() == .Some(s.key.peer_id())
+    c.token()
+}
+
+test "both sides log in with every kind of key, whoever goes first" {
+    let ec: p2p.peer.Keypair = p2p.peer.Keypair.ecdsa([5; 32])?
+    let secp: p2p.peer.Keypair = p2p.peer.Keypair.secp256k1([5; 32])?
+    let ed: p2p.peer.Keypair = p2p.peer.Keypair.ed25519([5; 32])
+    for mine in [ec.clone(), secp.clone(), ed.clone()] {
+        for theirs in [ec.clone(), secp.clone(), ed.clone()] {
+            for first in [false, true] {
+                let s: Server = Server.new(theirs, [3; 32], 60)
+                let token: str = log_in(s, mine, "x.test", first)?
+                assert s.check(token, "x.test", 1061, [0; 32]) is .Known { .. }
+            }
+        }
+    }
+}
+
+test "a token is good for one host, one server and a time, and nothing else can stand in for it" {
+    let key: p2p.peer.Keypair = p2p.peer.Keypair.ed25519([5; 32])
+    let s: Server = server_as_in_spec(60)
+    let token: str = log_in(s, key, "x.test", false)?
+    assert s.check(token, "x.test", 1061, [0; 32]) is .Known { .. }
+    assert s.check(token, "x.test", 1062, [0; 32]) is .Challenge(_)
+    assert s.check(token, "y.test", 1001, [0; 32]) is .Challenge(_)
+    assert Server.new(p2p.peer.Keypair.ed25519(SERVER_SEED), [1; 32], 60).check(token, "x.test", 1001, [0; 32]) is .Challenge(_)
+    // Every changed character breaks the seal, and every cut does.
+    let raw: str = token[SCHEME.len() + 9..token.len() - 1].clone()
+    let d: Vec<u8> = unb64(raw) ?? []
+    for i in 0..d.len() {
+        let other: Vec<u8> = d.clone()
+        other[i] = other[i] ^ 1
+        assert s.check("$SCHEME bearer=\"${b64(other)}\"", "x.test", 1001, [0; 32]) is .Challenge(_)
+        assert s.check("$SCHEME bearer=\"${b64(d[..i])}\"", "x.test", 1001, [0; 32]) is .Challenge(_)
+    }
+    // A challenge isn't a token, nor a token a challenge.
+    let opaque: str = param(read_params(header_of(s.check("", "x.test", 1000, [8; 32]))) ?? [], "opaque") ?? ""
+    assert s.check("$SCHEME bearer=\"$opaque\"", "x.test", 1001, [0; 32]) is .Challenge(_)
+    assert s.check("$SCHEME opaque=\"$raw\", sig=\"abcd\"", "x.test", 1001, [0; 32]) is .Challenge(_)
+}
+
+test "who can't prove it, or takes too long, or was lured elsewhere, isn't logged in" {
+    let key: p2p.peer.Keypair = p2p.peer.Keypair.ed25519([5; 32])
+    let s: Server = server_as_in_spec(60)
+    for first in [false, true] {
+        let c: Client = Client.new("x.test", [7; 32])
+        let asked: str = header_of(s.check(if first { "" } else { c.hello(key) }, "x.test", 1000, [8; 32]))
+        let good: str = c.answer(key, asked)?
+        assert s.check(good, "x.test", 1300, [0; 32]) is .Known { .. }
+        assert s.check(good, "x.test", 1301, [0; 32]) is .Challenge(_)
+        assert s.check(good, "y.test", 1000, [0; 32]) is .Challenge(_)
+        // Somebody else's signature
+        let thief: p2p.peer.Keypair = p2p.peer.Keypair.ed25519([6; 32])
+        let sig: str = param(read_params(good) ?? [], "sig") ?? ""
+        let his: Client = Client.new("x.test", [7; 32])
+        let theirs: str = param(read_params(his.answer(thief, header_of(s.check("", "x.test", 1000, [8; 32])))?) ?? [], "sig") ?? ""
+        assert sig != theirs && s.check(good.replace(sig, theirs), "x.test", 1000, [0; 32]) is .Challenge(_)
+        assert s.check(good.replace(sig, "!"), "x.test", 1000, [0; 32]) is .Challenge(_)
+        // A server in between that passes on our challenge under its own name gets a signature for that name.
+        let lured: Client = Client.new("evil.test", [7; 32])
+        if first { assert s.check(lured.answer(key, asked)?, "x.test", 1000, [0; 32]) is .Challenge(_) } else { assert (try lured.answer(key, asked)) is .Err(.Unproven) }
+        // Whatever is cut off, nobody gets in, and nothing traps.
+        for n in 0..good.len() { assert !(s.check(good[..n], "x.test", 1000, [0; 32]) is .Known { .. }) }
+    }
+}
+
+test "headers that make no sense are told from those of others" {
+    let s: Server = server_as_in_spec(60)
+    let bad: Vec<str> = [
+        SCHEME.clone(), "$SCHEME a", "$SCHEME a=b", "$SCHEME a=\"b\"", "$SCHEME a=\"b", "$SCHEME challenge-server=\"abc\"", "$SCHEME public-key=\"$CLIENT_KEY\"", "$SCHEME challenge-server=\"abc\", public-key=\"AAAA\""
+        "$SCHEME bearer=\"a\", bearer=\"a\""
+    ]
+    for b in bad { assert s.check(b, "x.test", 0, [0; 32]) is .Malformed }
+    for other in ["", "Basic abc", "libp2p-PeerIDx a=\"b\"", "libp2p", "é"] { assert s.check(other, "x.test", 0, [0; 32]) is .Challenge(_) }
+    let long: str = "$SCHEME bearer=\""
+    while long.len() < 5000 { long.push("a") }
+    assert s.check("$long\"", "x.test", 0, [0; 32]) is .Malformed
+    assert s.check("", long, 0, [0; 32]) is .Malformed
+}

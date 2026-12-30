@@ -1,0 +1,409 @@
+/// Peers and addresses that are kept out, or let in where nobody else is.
+namespace p2p.swarm
+
+priv fn ip_of(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+
+priv fn net(text: str) -> Who fails { Error } { .Net(Subnet.parse(text)?) }
+
+priv fn shut(n: Node, text: str) -> bool { bars_address(n, .Some(ip_of(text)), false) }
+
+priv fn whose(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519(test_seed(n)).peer_id() }
+
+test "a subnet has the addresses that share its first bits, however they are written" {
+    for (text, inside, outside) in [
+        ("10.0.0.0/8", "10.255.1.2", "11.0.0.0"), ("10.1.2.3/8", "10.0.0.0", "9.255.255.255"), ("0.0.0.0/0", "255.255.255.255", "::1")
+        ("192.0.2.7", "192.0.2.7", "192.0.2.6"), ("192.0.2.128/25", "::ffff:192.0.2.200", "::ffff:192.0.2.5")
+        ("::ffff:10.0.0.0/104", "10.9.9.9", "11.9.9.9"), ("::ffff:192.0.2.7", "192.0.2.7", "::192.0.2.7")
+        ("2001:db8::/32", "2001:db8:ffff::1", "2001:db9::"), ("2001:db8:0:1::/64", "2001:db8:0:1:ffff::", "2001:db8:0:2::"), ("2001:db8::8/125", "2001:db8::f", "2001:db8::10")
+        ("::/0", "2001:db8::", "1.2.3.4"), ("::1", "::1", "::2")
+    ] {
+        let s: Subnet = Subnet.parse(text)?
+        assert s.contains(ip_of(inside)) && !s.contains(ip_of(outside))
+        assert Subnet.parse(s.to_text())? == s
+    }
+    for bad in ["", "/", "10.0.0.0/", "10.0.0.0/33", "10.0.0/8", "::/129", "10.0.0.0/-1", "10.0.0.0/8/8", "x", "10.0.0.0/99999999999999999999999"] { assert (try Subnet.parse(bad)).is_err() }
+    assert Who.parse(whose(3).to_text())? == .Peer(whose(3)) && Who.parse("10.0.0.0/8")? == net("10.0.0.0/8")?
+    assert "${Subnet.parse("10.1.2.3/8")?} ${Subnet.parse("2001:db8::1/32")?}" == "10.0.0.0/8 2001:db8::/32"
+}
+
+test "each entry stands for itself, and blocking goes before allowing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let n: Node = sim_node(1, Limits {})?
+        assert !n.unblock(net("10.0.0.0/8")?) && !n.disallow(.Peer(whose(2))) && n.blocked().is_empty()
+        assert n.block(net("10.0.0.0/8")?) && !n.block(net("10.7.0.0/8")?) && n.block(net("10.1.0.0/16")?) && n.block(net("2001:db8::/32")?)
+        assert shut(n, "10.1.2.3") && shut(n, "::ffff:10.1.2.3") && shut(n, "2001:db8::1") && !shut(n, "11.0.0.1") && !shut(n, "::1")
+        // Gateways turn these into 10.1.2.3.
+        assert shut(n, "64:ff9b::a01:203") && shut(n, "2002:a01:203::1") && !shut(n, "64:ff9b::b01:203")
+        assert n.unblock(net("10.0.0.0/8")?) && shut(n, "10.1.2.3") && !shut(n, "10.2.2.3")
+        assert n.unblock(net("10.1.0.0/16")?) && !shut(n, "10.1.2.3") && !n.unblock(net("10.1.0.0/16")?)
+        assert n.blocked() == [net("2001:db8::/32")?] && n.access[0].blocked.sizes.len() == 1
+        assert n.allow(net("10.0.0.0/8")?) && !shut(n, "10.0.0.1") && !shut(n, "11.0.0.1")
+        n.allow_only(true)
+        assert !shut(n, "10.0.0.1") && shut(n, "11.0.0.1") && !shut(n, "::ffff:10.0.0.1")
+        n.block(net("10.0.0.1")?)
+        assert shut(n, "10.0.0.1") && !shut(n, "10.0.0.2")
+        // Whoever comes may be this peer.
+        n.allow(.Peer(whose(2)))
+        assert !shut(n, "11.0.0.1") && !bars_peer(n, whose(2), true) && bars_peer(n, whose(3), true) && !bars_peer(n, whose(3), false)
+        assert bars_address(n, .Some(ip_of("11.0.0.1")), true) && !bars_address(n, .None, false)
+        n.disallow(.Peer(whose(2)))
+        assert bars_address(n, .None, false) && n.allowed() == [net("10.0.0.0/8")?]
+        n.kill()
+    }
+}
+
+test "a blocked peer gets no connection, whoever dials, and loses those it has" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        for web in [false, true] {
+            std.sim.Env.seed(1)
+            let w: Crowd = plain_crowd(3)?
+            if web { for i in 0..3 { w.at[i] = w.nodes[i].listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/ws")?)? } }
+            let bad: Who = .Peer(w.nodes[1].peer_id())
+            w.join(1, 0)?
+            w.join(2, 0)?
+            w.run(300)?
+            w.nodes[0].handle("/any/1")?
+            let mine: StreamId = w.nodes[1].open_stream(w.nodes[0].peer_id(), ["/any/1"])?
+            w.run(300)?
+            // It loses what it has, and the other keeps its own.
+            assert w.nodes[0].block(bad)
+            w.run(10)?
+            assert w.nodes[0].connections(w.nodes[1].peer_id()).is_empty() && w.nodes[0].connection_count() == 1
+            assert w.count(0, "disconnected Reason.Blocked") == 1 && w.count(0, "reset") == 1
+            w.run(200)?
+            assert w.nodes[1].connection_count() == 0 && (try w.nodes[1].write(mine, b"x")).is_err()
+            // It comes back, and is gone before the application hears of it.
+            for _ in 0..3 {
+                w.join(1, 0)?
+                w.run(300)?
+            }
+            assert w.count(0, "connected in") == 2 && w.nodes[0].connection_count() == 1 && w.nodes[1].connection_count() == 0
+            // We don't go there either, not even if we don't know who it is.
+            assert (try w.join(0, 1)) is .Err(.Blocked)
+            assert (try w.nodes[0].dial_anew(w.at[1].with_peer(w.nodes[1].peer_id().to_bytes())?)) is .Err(.Blocked)
+            w.nodes[0].dial(w.at[1])?
+            w.run(300)?
+            assert w.count(0, "dial failed 1 Reason.Blocked") == 1 && w.count(0, "connected out") == 0
+            assert w.nodes[0].unblock(bad)
+            w.join(0, 1)?
+            w.run(300)?
+            assert w.count(0, "connected out") == 1
+            for i in 0..3 { w.nodes[i].kill() }
+        }
+    }
+}
+
+test "from a blocked address nobody gets in, and nobody is dialed there by any name" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = plain_crowd(2)?
+        w.join(0, 1)?
+        w.run(300)?
+        w.nodes[0].block(net("127.0.0.0/8")?)
+        w.run(100)?
+        assert w.count(0, "disconnected Reason.Blocked") == 1
+        w.join(1, 0)?
+        w.run(300)?
+        assert w.count(0, "connected in") == 0 && w.nodes[0].inbound == 0 && w.nodes[0].upgrading == 0
+        w.join(0, 1)?
+        w.nodes[0].dial(p2p.multi.Multiaddr.parse("/dns4/localhost/tcp/${w.at[1].port() ?? 0}")?)?
+        w.run(300)?
+        assert w.count(0, "dial failed 1 Reason.Blocked") == 2
+        assert w.count(0, "connected out") == 1 && w.nodes[0].dials.is_empty() && w.nodes[0].connection_count() == 0
+        for i in 0..2 { w.nodes[i].kill() }
+    }
+}
+
+test "a dial under way ends when its address is blocked" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = plain_crowd(1)?
+        let trap: i32 = sock_listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 7777), false)?
+        w.nodes[0].dial(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?)?
+        w.run(100)?
+        assert w.nodes[0].attempts.len() + w.nodes[0].connection_count() == 1
+        w.nodes[0].block(net("127.0.0.1")?)
+        w.run(10)?
+        assert w.seen[0].log == ["dial failed 1 Reason.Blocked"] && w.nodes[0].attempts.is_empty() && w.nodes[0].connection_count() == 0
+        sock_close(trap)
+        w.nodes[0].kill()
+    }
+}
+
+test "a private service takes and dials those on its list only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = plain_crowd(4)?
+        w.join(3, 0)?
+        w.run(300)?
+        w.nodes[0].allow(.Peer(whose(2)))
+        w.nodes[0].allow_only(true)
+        w.run(100)?
+        assert w.count(0, "disconnected Reason.Blocked") == 1
+        w.join(1, 0)?
+        w.join(2, 0)?
+        w.run(500)?
+        assert w.nodes[0].connections(whose(2)).len() == 1 && w.nodes[0].connection_count() == 1 && w.count(0, "connected in") == 2
+        assert (try w.join(0, 2)) is .Err(.Blocked)
+        w.nodes[0].dial(w.at[2])?
+        w.run(300)?
+        assert w.count(0, "dial failed 1 Reason.Blocked") == 1
+        // By address, anybody there will do.
+        w.nodes[0].allow(net("127.0.0.0/8")?)
+        w.join(2, 0)?
+        w.join(0, 3)?
+        w.run(300)?
+        assert w.nodes[0].connection_count() == 3
+        // Whom nothing allows any more has to go.
+        w.nodes[0].disallow(net("127.0.0.0/8")?)
+        w.run(100)?
+        assert w.nodes[0].connection_count() == 1 && w.nodes[0].connections(whose(2)).len() == 1
+        w.nodes[0].disallow(.Peer(whose(2)))
+        w.run(100)?
+        assert w.nodes[0].connection_count() == 0
+        // Now nobody can be the right one, so nobody is asked who it is.
+        w.join(1, 0)?
+        for _ in 0..30 {
+            w.run(10)?
+            assert w.nodes[0].connection_count() == 0
+        }
+        w.nodes[0].allow_only(false)
+        w.join(1, 0)?
+        w.run(300)?
+        assert w.nodes[0].connections(whose(2)).len() == 1
+        for i in 0..4 { w.nodes[i].kill() }
+    }
+}
+
+test "a blocked peer doesn't come in through a relay, whatever the relay says of it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(5)
+        let w: Crowd = relayed(0, 0)?
+        let bad: Who = .Peer(whose(3))
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit() is .Some(_)
+        w.nodes[1].block(bad)
+        w.run(300)?
+        assert w.circuit() is .None && w.nodes[1].connection_count() == 1 && w.nodes[0].joints.is_empty()
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.count(2, "dial failed 1 Reason.Relay { 0: Status.ConnectionFailed }") == 1 && w.count(1, "connected in") == 1
+        // We don't go to it either.
+        assert (try w.nodes[1].dial(w.at[0].with_peer(whose(1).to_bytes())?.with(p2p.multi.P_CIRCUIT, [])?.with_peer(whose(3).to_bytes())?)) is .Err(.Blocked)
+        // A list of the allowed needs the relay as well.
+        w.nodes[1].unblock(bad)
+        w.nodes[1].allow(.Peer(whose(1)))
+        w.nodes[1].allow_only(true)
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit() is .None && w.nodes[1].held.len() == 1
+        w.nodes[1].allow(bad)
+        w.nodes[2].dial(w.through())?
+        w.run(500)?
+        assert w.circuit() is .Some(_)
+        // A relay that is blocked takes its slot and everybody behind it along.
+        w.nodes[1].block(.Peer(whose(1)))
+        w.run(300)?
+        assert w.nodes[1].connection_count() == 0 && w.nodes[1].held.is_empty() && w.circuit() is .None
+        for i in 0..3 { w.nodes[i].kill() }
+    }
+}
+
+test "a relay that lies about who comes gets the blocked peer no further" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(6)
+        let w: Crowd = relayed(0, 0)?
+        w.nodes[2].dial(w.through())?
+        // Blocked after the relay's word and before the handshake has ended
+        for _ in 0..100 {
+            w.run(10)?
+            if !w.nodes[1].joining.is_empty() || w.nodes[1].connection_count() == 2 { break }
+        }
+        assert w.count(1, "connected in") == 0
+        w.nodes[1].block(.Peer(whose(3)))
+        w.run(500)?
+        assert w.count(1, "connected in") == 0 && w.nodes[1].connection_count() == 1 && w.nodes[1].joining.is_empty()
+        for i in 0..3 { w.nodes[i].kill() }
+    }
+}
+
+test "a hole is not punched to a blocked address" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for shut in [false, true] {
+            std.sim.Env.seed(7)
+            let w: Crowd = climbers(loopback()?, false)?
+            w.run(200)?
+            w.nodes[1].reserve(w.nodes[0].peer_id())?
+            w.run(200)?
+            // The peer names an address in a net that is blocked. Its relay is elsewhere.
+            w.nodes[2].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.9.0.1/tcp/${w.at[2].port() ?? 0}")?
+            w.nodes[1].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?
+            if shut { w.nodes[1].block(net("127.9.0.0/16")?) }
+            w.come()?
+            let tried: bool = false
+            for _ in 0..200 {
+                w.run(10)?
+                if w.nodes[1].attempts.any({ a => a.target.addr.to_text().starts_with("/ip4/127.9") }) { tried = true }
+            }
+            assert !shut || !tried && !w.near()
+            assert w.nodes[1].connections(whose(3)).len() >= 1
+            for i in 0..3 { w.nodes[i].kill() }
+        }
+    }
+}
+
+test "a server that may not dial an address says nothing about it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(8)
+        let w: Crowd = testers(1, loopback()?)?
+        w.nodes[0].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.9.0.1/tcp/7777")?
+        w.nodes[1].block(net("127.9.0.0/16")?)
+        w.run(20_000)?
+        assert w.seen[0].log.all({ l => !l.starts_with("reach true") && !l.starts_with("reach false") })
+        for i in 0..2 { w.nodes[i].kill() }
+    }
+}
+
+test "names that lead to a blocked address lead nowhere" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        let zone: Vec<Entry> = [
+            host("node.test", [127, 0, 0, 1])
+            txt("_dnsaddr.boot.test", "dnsaddr=/dns4/node.test/tcp/4001/p2p/${me(2)}")
+        ]
+        for addr in ["/dns4/node.test/tcp/4001", "/dns4/node.test/tcp/4002/ws", "/dnsaddr/boot.test/p2p/${me(2)}"] {
+            for shut in [false, true] {
+                std.sim.Env.seed(9)
+                let b: Node = sim_node(2, Limits {})?
+                b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/4001")?)?
+                b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/4002/ws")?)?
+                let dns = FakeDns { fd: sock_udp(dns_at(127, 1, 5300))?, zone: zone.clone(), mood: .Honest, asked: 0 }
+                let a: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), dns_servers: [dns_at(127, 1, 5300)] }, test_seed(51))?
+                if shut { a.block(net("127.0.0.0/8")?) }
+                a.dial(p2p.multi.Multiaddr.parse(addr)?)?
+                let (wa, wb): (Watch, Watch) = (new_watch(), new_watch())
+                for _ in 0..100 {
+                    spin(mut a, mut wa)?
+                    spin(mut b, mut wb)?
+                    dns.run()
+                    std.sim.Env.advance_ns(10 * MS)
+                }
+                assert dns.asked > 0 && wa.log[0] == (if shut { "dial failed 1 Reason.Blocked" } else { "connected out" })
+                sock_close(dns.fd)
+                a.kill()
+                b.kill()
+            }
+        }
+    }
+}
+
+test "a web server turns away the address and the login that are blocked" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (a, b, port): (HttpParty, HttpParty, u16) = web_parties(HttpConfig { names: ["localhost"] })?
+        let private: str = "/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/p2p/${b.n.peer_id().to_text()}/http-path/private"
+        b.n.block(.Peer(a.n.peer_id()))
+        let login: HttpId = a.n.http_ask_at(place_at(private), HttpAsk {})?
+        for _ in 0..1000 {
+            web_turns(mut a, mut b, 1)?
+            if !a.seen.is_empty() { break }
+        }
+        assert a.seen[a.at(login)].what == "403" && b.seen.is_empty()
+        // Its address, with a connection open
+        assert b.n.webs.len() == 1
+        b.n.block(net("127.0.0.1")?)
+        web_turns(mut a, mut b, 20)?
+        assert b.n.webs.is_empty()
+        let echo: str = "/ip4/127.0.0.1/tcp/$port/tls/sni/localhost/http/http-path/echo%2Fx"
+        let late: HttpId = a.n.http_ask_at(place_at(echo), HttpAsk {})?
+        web_turns(mut a, mut b, 200)?
+        assert a.seen[a.at(late)].failed is .Some(_) && b.seen.is_empty()
+        // And we ask nothing of a server there.
+        b.n.unblock(net("127.0.0.1")?)
+        a.n.block(net("127.0.0.0/8")?)
+        let off: HttpId = a.n.http_ask_at(place_at(echo), HttpAsk {})?
+        web_turns(mut a, mut b, 200)?
+        assert a.seen[a.at(off)].failed is .Some(_) && b.seen.is_empty()
+        a.n.kill()
+        b.n.kill()
+    }
+}
+
+/// Real sockets: 127.0.0.1 and ::1 stand for two hosts.
+test "over real sockets, one host is kept out and another gets in" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        for only in [false, true] {
+            let node: Node = sim_node(1, Limits {})?
+            let four: p2p.multi.Multiaddr = node.listen(loopback()?)?
+            let six: p2p.multi.Multiaddr = node.listen(p2p.multi.Multiaddr.parse("/ip6/::1/tcp/0")?)?
+            if only { node.allow(net("::1")?); node.allow_only(true) } else { node.block(net("::ffff:127.0.0.0/104")?) }
+            let (bad, good): (Node, Node) = (sim_node(2, Limits {})?, sim_node(3, Limits {})?)
+            let (wn, wb, wg): (Watch, Watch, Watch) = (new_watch(), new_watch(), new_watch())
+            bad.dial_peer(node.peer_id(), [four])?
+            good.dial_peer(node.peer_id(), [six])?
+            for _ in 0..3000 {
+                if !wg.conns.is_empty() && !wb.log.is_empty() { break }
+                spin(mut node, mut wn)?
+                spin(mut bad, mut wb)?
+                spin(mut good, mut wg)?
+            }
+            assert wg.conns.len() == 1 && wb.conns.is_empty() && wb.log[0].starts_with("dial failed") && node.connection_count() == 1
+            node.kill()
+            bad.kill()
+            good.kill()
+        }
+    }
+}
+
+test "a hundred thousand entries are found as fast as a few" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        let n: Node = sim_node(1, Limits {})?
+        for i in 0u32..100_000 {
+            n.block(.Net(Subnet.host(.V4(std.sys.Ipv4Addr.from_bits(0x0b00_0000 + i * 7)))))
+        }
+        assert n.access[0].blocked.sizes.len() == 1 && n.blocked().len() == 100_000
+        assert bars_address(n, .Some(.V4(std.sys.Ipv4Addr.from_bits(0x0b00_0000 + 7 * 77_777))), false)
+        assert !bars_address(n, .Some(.V4(std.sys.Ipv4Addr.from_bits(0x0b00_0001))), false)
+        n.kill()
+    }
+}
+
+test "datagrams from a blocked address are dropped, and only calls stop sending there" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        for joined in [true, false] {
+            let far: i32 = sock_udp(at_home(0))?
+            SockCalls.widen(far)
+            provide { Postman([sock_port(far)?, sock_port(far)?]) } {
+                let n: Node = test_node(1)?
+                let u: u64 = open_udp(mut n, at_home(0), true) ?? 99
+                n.udp[u].trains = false
+                if !joined && n.udp[u].joined != 0 {
+                    SockCalls.gather_end(n.udp[u].joined)
+                    n.udp[u].joined = 0
+                }
+                let to: std.sys.SocketAddr = at_home(sock_port(n.udp[u].fd)?)
+                n.block(net("127.0.0.0/8")?)
+                for i in 0..3 { assert sock_send_to(far, to, std.bytes.Bytes.from_vec(letter(i, mail()[i].1))) is .Moved(_) }
+                receive_udp(mut n, u)
+                assert come(n, u) == (0, 0)
+                // The goodbye of a connection that is being closed has to get there, a question for a new way of a call doesn't.
+                for _ in 0..8 { send_udp(mut n) }
+                let all: Vec<(u64, u64)> = mail()
+                let (got, quiet): (std.bytes.Bytes, u64) = (std.bytes.Bytes.new(), 0)
+                for i in 0..all.len() {
+                    if letter(i, all[i].1)[0] < 4 { quiet += 1; continue }
+                    got.clear()
+                    assert sock_recv_from(far, mut got, MAX_DATAGRAM) is .Some(_) && got.view_of() == letter(i, all[i].1)[..]
+                }
+                assert quiet > 1 && sock_recv_from(far, mut got, MAX_DATAGRAM) is .None
+                // The application's own servers are its own affair.
+                n.cfg.stun_servers = [at_home(3478)]
+                n.block(net("10.0.0.0/8")?)
+                for i in 0..3 { assert sock_send_to(far, to, std.bytes.Bytes.from_vec(letter(i, mail()[i].1))) is .Moved(_) }
+                receive_udp(mut n, u)
+                assert come(n, u) == (3, 0)
+                n.kill()
+            }
+            sock_close(far)
+        }
+    }
+}

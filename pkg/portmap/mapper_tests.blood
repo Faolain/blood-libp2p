@@ -1,0 +1,614 @@
+/// The whole state machine against a router made up here, on a clock that jumps.
+namespace p2p.portmap
+
+/// One mapping of the router's
+priv struct Row { protocol: Protocol, external: u16, client: str, internal: u16, name: str, until: u64, nonce: [u8; 12] = [0; 12] }
+
+/// What a router does. It keeps its mappings in `rows` and counts what it was asked.
+priv struct Fake {
+    pcp: bool = false
+    pmp: bool = false
+    /// The kind of its service in [[SERVICES]], if it does UPnP
+    upnp: Option<u64> = .None
+    ip: std.sys.Ipv4Addr = v4(8, 8, 4, 4)
+    started: u64 = 0
+    /// Nothing gets an answer.
+    dead: bool = false
+    rows: Vec<Row> = []
+    /// The longest lease it gives
+    most: u32 = 1_000_000
+    /// It takes only leases without an end.
+    endless: bool = false
+    /// Every request for a mapping ends with this number.
+    refuse: u64 = 0
+    /// Description to give in place of its own
+    says: str = ""
+    asked: u64 = 0
+    /// Datagrams, requests over TCP, and mappings deleted
+    datagrams: u64 = 0
+    requests: u64 = 0
+    deleted: u64 = 0
+}
+
+priv struct Bench { m: Mapper, r: Fake, now: u64, log: Vec<str>, port: u16 = 5000 }
+
+priv fn bench(move r: Fake, move cfg: Config) -> Bench {
+    let now: u64 = 1000 * SECOND
+    r.started = std.num.max(r.started, 900 * SECOND)
+    Bench { m: Mapper.new(move cfg, OWN, ROUTER, [9; 32], [1; 32], now), r, now, log: [] }
+}
+
+priv const TCP: Port = Port { protocol: .Tcp, number: 4001 }
+priv const UDP: Port = Port { protocol: .Udp, number: 4001 }
+
+priv fn row(b: Bench, p: Protocol, external: u16) -> Option<u64> { b.r.rows.find_index({ x => x.protocol == p && x.external == external && x.until > b.now }) }
+
+/// Takes a free port for a client, near the one it wants.
+priv fn give(mut b: Bench, p: Port, want: u16, lease: u32, nonce: [u8; 12]) -> u16 {
+    let have: Option<u64> = b.r.rows.find_index({ x => x.protocol == p.protocol && x.internal == p.number && x.client == OWN.text() })
+    let external: u16 = if have is .Some(i) { b.r.rows[i].external } else { want }
+    if have is .Some(i) { let _ = try b.r.rows.remove(i) }
+    while row(b, p.protocol, external) is .Some(_) { external += 1 }
+    b.r.rows.push(Row { protocol: p.protocol, external, client: OWN.text(), internal: p.number, name: "NAT-PMP", until: b.now + lease.to_u64() * SECOND, nonce })
+    external
+}
+
+priv fn on_datagram(mut b: Bench, raw: Vec<u8>) {
+    let from = std.sys.SocketAddr.v4(ROUTER, PMP_PORT)
+    let epoch: u32 = ((b.now - b.r.started) / SECOND).to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if raw[0] == 2 && b.r.pcp {
+        out.push_bytes([2, raw[1] | 128, 0, b.r.refuse.to_u8()])
+        let lease: u32 = std.num.min(be32(raw, 4), b.r.most)
+        out.push_u32_be(lease)
+        out.push_u32_be(epoch)
+        out.push_bytes([0u8; 12])
+        if raw[1] == PCP_ANNOUNCE { out.set(3, 0) } else {
+            b.r.asked += 1
+            let port = Port { protocol: if raw[36] == 6 { .Tcp } else { .Udp }, number: be16(raw, 40) }
+            let nonce: [u8; 12] = [0; 12]
+            for i in 0..12 { nonce[i] = raw[24 + i] }
+            let external: u16 = 0
+            if lease == 0 {
+                b.r.rows.retain { x => !(x.nonce == nonce && x.protocol == port.protocol && x.internal == port.number) }
+                b.r.deleted += 1
+            } else if b.r.refuse == 0 { external = give(mut b, port, be16(raw, 42), lease, nonce) }
+            out.push_bytes(raw[24..42])
+            out.push_u16_be(external)
+            push_mapped(mut out, b.r.ip)
+        }
+    } else if raw[0] == 2 && b.r.pmp {
+        out.push_bytes([0, 128, 0, 1])
+        out.push_u32_be(epoch)
+    } else if raw[0] == 0 && b.r.pmp {
+        out.push_bytes([0, raw[1] | 128, 0, if raw[1] == 0 { 0 } else { b.r.refuse.to_u8() }])
+        out.push_u32_be(epoch)
+        if raw[1] == 0 { out.push_bytes(b.r.ip.octets()) } else {
+            b.r.asked += 1
+            let port = Port { protocol: if raw[1] == 2 { .Tcp } else { .Udp }, number: be16(raw, 4) }
+            let lease: u32 = std.num.min(be32(raw, 8), b.r.most)
+            let external: u16 = 0
+            if lease == 0 {
+                b.r.rows.retain { x => !(x.client == OWN.text() && x.protocol == port.protocol && x.internal == port.number) }
+                b.r.deleted += 1
+            } else if b.r.refuse == 0 { external = give(mut b, port, be16(raw, 6), lease, [0; 12]) }
+            out.push_u16_be(port.number)
+            out.push_u16_be(external)
+            out.push_u32_be(lease)
+        }
+    } else { return }
+    b.m.receive(from, out, b.now)
+}
+
+priv fn soap(status: u64, body: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 $status x\r\nContent-Length: ${body.len()}\r\n\r\n$body") }
+priv fn soap_no(code: u64) -> Vec<u8> { soap(500, "<e:Envelope><UPnPError><errorCode>$code</errorCode></UPnPError></e:Envelope>") }
+
+priv fn on_request(mut b: Bench, raw: Vec<u8>) -> Vec<u8> {
+    let text: str = std.text.from_utf8_lossy(raw)
+    let kind: u64 = b.r.upnp ?? 0
+    if text.starts_with("GET /root.xml ") { return soap(200, if b.r.says.is_empty() { description(SERVICES[kind], "/ctl", "") } else { b.r.says.clone() }) }
+    if !text.starts_with("POST /ctl ") { return soap(404, "") }
+    let items: Vec<Item> = read_xml(raw)
+    let has: Vec<str> = [a.clone() for a in ["GetExternalIPAddress", "GetSpecificPortMappingEntry", "AddAnyPortMapping", "AddPortMapping", "DeletePortMapping"] if text.contains("#$a\"")]
+    let what: str = if has.is_empty() { "" } else { has[0].clone() }
+    if what == "GetExternalIPAddress" { return soap(200, "<r><NewExternalIPAddress>${b.r.ip.text()}</NewExternalIPAddress></r>") }
+    let protocol: Protocol = if value(items, "NewProtocol") == .Some("UDP") { .Udp } else { .Tcp }
+    let external: u16 = port_value(items, "NewExternalPort") ?? 0
+    let there: Option<u64> = row(b, protocol, external)
+    if what == "GetSpecificPortMappingEntry" {
+        let .Some(i) = there else { return soap_no(714) }
+        return soap(200, "<r><NewInternalPort>${b.r.rows[i].internal}</NewInternalPort><NewInternalClient>${b.r.rows[i].client}</NewInternalClient><NewPortMappingDescription>${b.r.rows[i].name}</NewPortMappingDescription></r>")
+    }
+    if what == "DeletePortMapping" {
+        let .Some(i) = there else { return soap_no(714) }
+        let _ = try b.r.rows.remove(i)
+        b.r.deleted += 1
+        return soap(200, "<r/>")
+    }
+    b.r.asked += 1
+    let lease: u32 = (std.num.parse_u64(value(items, "NewLeaseDuration") ?? "") ?? 0).to_u32()
+    if b.r.refuse != 0 { return soap_no(b.r.refuse) }
+    if b.r.endless && lease != 0 { return soap_no(725) }
+    if what == "AddAnyPortMapping" && b.r.upnp != .Some(0) { return soap_no(401) }
+    if there is .Some(i) {
+        let mine: bool = b.r.rows[i].client == (value(items, "NewInternalClient") ?? "")
+        if !mine && what == "AddPortMapping" { return soap_no(718) }
+        if mine { let _ = try b.r.rows.remove(i) }
+    }
+    while row(b, protocol, external) is .Some(_) { external += 1 }
+    let until: u64 = if lease == 0 { std.u64.MAX } else { b.now + lease.to_u64() * SECOND }
+    b.r.rows.push(Row { protocol, external, client: value(items, "NewInternalClient") ?? "", internal: port_value(items, "NewInternalPort") ?? 0, name: value(items, "NewPortMappingDescription") ?? "", until })
+    soap(200, if what == "AddAnyPortMapping" { "<r><NewReservedPort>$external</NewReservedPort></r>" } else { "<r/>" })
+}
+
+priv fn reason(f: Fault) -> str {
+    match f {
+        .NotPublic(_) => "not public"
+        .Refused(code) => "refused $code"
+        .NoAnswer => "no answer"
+        .OnlyPermanent => "only permanent"
+        .Taken => "taken"
+        .Broken => "broken"
+    }
+}
+priv fn note(p: Port) -> str { "${if p.protocol == .Tcp { "tcp" } else { "udp" }} ${p.number}" }
+
+/// Does what the mapper asks for, until it asks for nothing.
+priv fn serve(mut b: Bench) {
+    while b.m.poll() is .Some(e) {
+        match e {
+            .Send { to, bytes } => {
+                b.r.datagrams += 1
+                assert to.ip() == .V4(ROUTER) && to.port() == PMP_PORT || to == std.sys.SocketAddr.v4(SSDP_GROUP, SSDP_PORT)
+                if b.r.dead { continue }
+                if to.port() == PMP_PORT { on_datagram(mut b, bytes) } else if b.r.upnp is .Some(_) {
+                    b.m.receive(std.sys.SocketAddr.v4(ROUTER, SSDP_PORT), std.bytes.of_str("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.7.1:${b.port}/root.xml\r\n\r\n"), b.now)
+                }
+            }
+            .Fetch { id, to, request } => {
+                b.r.requests += 1
+                assert to.ip() == .V4(ROUTER)
+                if b.r.dead || to.port() != b.port { b.m.answered(id, [], true, b.now) } else {
+                    let answer: Vec<u8> = on_request(mut b, request)
+                    b.m.answered(id, answer, false, b.now)
+                }
+            }
+            .Cancel { .. } => {}
+            .Mapped(x) => b.log.push("+${note(x.port)} ${x.external.text()}")
+            .Unmapped(x) => b.log.push("-${note(x.port)} ${x.external.text()}")
+            .Failed(why) => b.log.push(reason(why))
+        }
+    }
+}
+
+/// Lets time pass, from one deadline to the next.
+priv fn pass(mut b: Bench, ns: u64) {
+    let end: u64 = b.now + ns
+    serve(mut b)
+    let rounds: u64 = 0
+    while b.m.deadline() <= end {
+        b.now = std.num.max(b.now, b.m.deadline())
+        b.m.tick(b.now)
+        serve(mut b)
+        rounds += 1
+        assert rounds < 20_000
+    }
+    b.now = end
+    b.m.tick(end)
+    serve(mut b)
+}
+
+priv fn all_kinds() -> Vec<Fake> { [Fake { pcp: true, pmp: true }, Fake { pmp: true }, Fake { upnp: .Some(0) }, Fake { upnp: .Some(1) }, Fake { upnp: .Some(2) }] }
+priv fn taken(ext: u16, p: Protocol) -> Row { Row { protocol: p, external: ext, client: "192.168.7.9", internal: 80, name: "other", until: std.u64.MAX } }
+
+test "ports are mapped, renewed for a day and taken back at the end, in all three ways" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 10 * SECOND)
+        assert b.log == ["+tcp 4001 8.8.4.4:4001", "+udp 4001 8.8.4.4:4001"]
+        assert b.m.mappings().len() == 2 && b.r.rows.len() == 2 && b.r.rows.all({ x => x.until == b.r.rows[0].until || x.until <= b.now + 3600 * SECOND })
+        for _ in 0..24 {
+            pass(mut b, 3600 * SECOND)
+            assert b.r.rows.len() == 2 && b.r.rows.all({ x => x.until > b.now })
+        }
+        assert b.log.len() == 2
+        // Every half hour for each, and with PCP and NAT-PMP one of them six times a minute
+        assert b.r.asked < 24 * 360 + 200 && b.r.requests < 2 * 24 * 360 + 400
+        b.m.stop(b.now)
+        serve(mut b)
+        assert b.m.is_done() && b.r.rows.is_empty() && b.r.deleted == 2 && b.log.len() == 4 && b.m.mappings().is_empty()
+        assert b.m.deadline() == std.u64.MAX
+    }
+}
+
+test "a router that answers nothing costs a few packets, less and less often" {
+    let b = bench(Fake {}, Config {})
+    pass(mut b, 100 * SECOND)
+    // Without ports there is nothing to ask.
+    assert b.r.datagrams == 0
+    b.m.set_ports([TCP])
+    pass(mut b, 20 * SECOND)
+    assert b.log == ["no answer"] && b.r.datagrams == 6 + 6
+    pass(mut b, 86_400 * SECOND)
+    assert b.log.len() == 1 && b.r.datagrams < 12 * 34
+    // Then one comes.
+    b.r.pmp = true
+    pass(mut b, 3700 * SECOND)
+    assert b.log[1] == "+tcp 4001 8.8.4.4:4001"
+    let asked: u64 = b.r.datagrams
+    b.r.dead = true
+    b.m.stop(b.now)
+    serve(mut b)
+    assert !b.m.is_done()
+    pass(mut b, 3 * SECOND)
+    assert b.m.is_done() && b.r.datagrams <= asked + 4 && b.log.len() == 3
+}
+
+test "a port that somebody else has is left alone, and another one found" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        r.rows = [taken(4001, .Tcp)]
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 10 * SECOND)
+        let maps: Vec<Mapping> = b.m.mappings()
+        assert maps.len() == 2 && maps[0].external.port() != 4001 && maps[1].external.port() == 4001
+        let mine: u16 = maps[0].external.port()
+        pass(mut b, 86_400 * SECOND)
+        assert b.m.mappings()[0].external.port() == mine && b.log.len() == 2
+        // Somebody takes that one too while we are away, and the router has forgotten ours.
+        if b.r.upnp is .Some(_) {
+            b.r.rows.retain { x => x.external != mine }
+            b.r.rows.push(taken(mine, .Tcp))
+            pass(mut b, 130 * SECOND)
+            assert b.m.mappings()[0].external.port() != mine
+        }
+        b.m.stop(b.now)
+        serve(mut b)
+        assert b.m.is_done() && b.r.rows.len() >= 1 && b.r.rows.all({ x => x.name == "other" })
+    }
+}
+
+test "a mapping made by hand for our own port is used and never touched" {
+    let hand = Row { protocol: .Tcp, external: 4001, client: OWN.text(), internal: 4001, name: "my node", until: std.u64.MAX }
+    let b = bench(Fake { upnp: .Some(1), rows: [hand] }, Config {})
+    b.m.set_ports([TCP])
+    pass(mut b, 86_400 * SECOND)
+    assert b.log == ["+tcp 4001 8.8.4.4:4001"] && b.r.asked == 0
+    b.m.stop(b.now)
+    serve(mut b)
+    assert b.m.is_done() && b.r.rows.len() == 1 && b.r.deleted == 0
+    // One left over from an earlier run is ours.
+    let old = Row { protocol: .Tcp, external: 4001, client: OWN.text(), internal: 4001, name: "libp2p", until: 5000 * SECOND }
+    let c = bench(Fake { upnp: .Some(1), rows: [old] }, Config {})
+    c.m.set_ports([TCP])
+    pass(mut c, 10 * SECOND)
+    c.m.stop(c.now)
+    serve(mut c)
+    assert c.r.asked == 1 && c.r.rows.is_empty()
+}
+
+test "a router that has started anew gets its mappings back within a minute or two" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 600 * SECOND)
+        b.r.rows = []
+        b.r.started = b.now
+        pass(mut b, 70 * SECOND)
+        assert b.r.rows.len() == 2 && b.log.len() == 2
+        // Away for a while, and then with its description elsewhere
+        b.r.rows = []
+        b.r.dead = true
+        pass(mut b, 90 * SECOND)
+        b.r.dead = false
+        b.r.started = b.now
+        b.port = 6000
+        pass(mut b, 180 * SECOND)
+        assert b.r.rows.len() == 2 && b.m.mappings().len() == 2
+    }
+}
+
+test "a router that has lost its mappings gets them back even if its epoch looks right, or it has none" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        // It had only just started when it started anew.
+        r.started = 999 * SECOND
+        let b = bench(move r, Config { watch_s: 5 })
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 2 * SECOND)
+        // Over UPnP, only one of them is gone.
+        if b.r.upnp is .Some(_) { let _ = b.r.rows.pop() ?? taken(1, .Tcp) } else { b.r.rows = [] }
+        b.r.started = b.now
+        pass(mut b, 11 * SECOND)
+        assert b.r.rows.len() == 2
+    }
+}
+
+test "without the router a mapping counts until its lease has run out" {
+    let b = bench(Fake { pmp: true, most: 120 }, Config {})
+    b.m.set_ports([TCP])
+    pass(mut b, 10 * SECOND)
+    b.r.dead = true
+    pass(mut b, 100 * SECOND)
+    assert b.log == ["+tcp 4001 8.8.4.4:4001", "no answer"] && b.m.mappings().len() == 1
+    pass(mut b, 30 * SECOND)
+    assert b.log[2] == "-tcp 4001 8.8.4.4:4001" && b.m.mappings().is_empty()
+}
+
+test "a new address outside is noticed, and one that isn't public is never told" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP])
+        pass(mut b, 10 * SECOND)
+        b.r.ip = v4(9, 9, 9, 9)
+        pass(mut b, 70 * SECOND)
+        assert b.log == ["+tcp 4001 8.8.4.4:4001", "-tcp 4001 8.8.4.4:4001", "+tcp 4001 9.9.9.9:4001"]
+        b.r.ip = v4(100, 64, 1, 2)
+        pass(mut b, 70 * SECOND)
+        assert b.log.len() == 5 && b.log[3] == "-tcp 4001 9.9.9.9:4001" && b.log[4].starts_with("not public")
+        assert b.m.mappings().is_empty() && b.r.rows.is_empty()
+        b.r.ip = v4(8, 8, 4, 4)
+        pass(mut b, 120 * SECOND)
+        assert b.log.len() == 6 && b.log[5] == "+tcp 4001 8.8.4.4:4001"
+    }
+    for ip in [v4(10, 0, 0, 1), v4(192, 168, 1, 7), v4(172, 20, 0, 1), v4(100, 100, 0, 1), v4(0, 0, 0, 0), v4(127, 0, 0, 1), v4(169, 254, 1, 1), v4(192, 0, 2, 1)] {
+        for kind in all_kinds() {
+            let r: Fake = kind.clone()
+            r.ip = ip
+            let b = bench(move r, Config {})
+            b.m.set_ports([TCP])
+            pass(mut b, 3600 * SECOND)
+            assert b.log.len() == 1 && b.log[0].starts_with("not public") && b.m.mappings().is_empty() && b.r.rows.is_empty()
+        }
+    }
+}
+
+test "what the router won't renew is withdrawn, and all at once if it has no network" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        let pcp: bool = r.pcp
+        let upnp: bool = r.upnp is .Some(_)
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 10 * SECOND)
+        assert b.log.len() == 2
+        b.r.refuse = if upnp { 501 } else if pcp { 7 } else { 3 }
+        // With no words for that, UPnP says so for one mapping after the other.
+        pass(mut b, if upnp { 1900 } else { 70 } * SECOND)
+        assert b.m.mappings().is_empty() && b.log.len() == 5 && b.log[4].starts_with("refused ")
+        b.r.refuse = 0
+        pass(mut b, 300 * SECOND)
+        assert b.m.mappings().len() == 2
+    }
+}
+
+test "a short lease is renewed in time, and an absurd one doesn't make us busy" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        if r.upnp is .Some(_) { continue }
+        r.most = 20
+        let b = bench(r.clone(), Config {})
+        b.m.set_ports([TCP])
+        for _ in 0..100 {
+            pass(mut b, 10 * SECOND)
+            assert b.r.rows.any { x => x.until > b.now }
+        }
+        assert b.log.len() == 1
+        r.most = 1
+        let c = bench(move r, Config {})
+        c.m.set_ports([TCP])
+        pass(mut c, 1000 * SECOND)
+        assert c.r.asked < 250
+    }
+}
+
+test "a router without leases is used only if that is asked for" {
+    let b = bench(Fake { upnp: .Some(1), endless: true }, Config {})
+    b.m.set_ports([TCP])
+    pass(mut b, 20 * SECOND)
+    assert b.log == ["only permanent"] && b.r.rows.is_empty()
+    let c = bench(Fake { upnp: .Some(1), endless: true }, Config { permanent: true })
+    c.m.set_ports([TCP])
+    pass(mut c, 86_400 * SECOND)
+    assert c.log == ["+tcp 4001 8.8.4.4:4001"] && c.r.rows.len() == 1
+    c.m.stop(c.now)
+    serve(mut c)
+    assert c.r.rows.is_empty()
+}
+
+test "a router that refuses is asked the other ways and then left in peace" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        r.refuse = 2
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 3600 * SECOND)
+        assert b.log == ["refused 2"] && b.r.asked < 40 && b.r.rows.is_empty()
+    }
+    // On UPnP, these say that somebody else has the port, or that it isn't for us. Others are tried, but not for ever.
+    for code in [718u64, 729, 606] {
+        let c = bench(Fake { upnp: .Some(0), refuse: code }, Config {})
+        c.m.set_ports([TCP])
+        pass(mut c, 20 * SECOND)
+        assert c.log == ["taken"] && c.r.asked >= 4 && c.r.asked < 8
+    }
+    // What NAT-PMP won't do, UPnP may.
+    let b = bench(Fake { pcp: true, pmp: true }, Config {})
+    b.m.set_ports([TCP])
+    b.r.refuse = 2
+    pass(mut b, 8 * SECOND)
+    assert b.m.mappings().is_empty() && b.r.datagrams > 0
+    b.r.refuse = 0
+    b.r.upnp = .Some(1)
+    pass(mut b, 60 * SECOND)
+    assert b.m.mappings().len() == 1
+}
+
+test "a port that is no longer wanted is taken back, and may come again" {
+    for kind in all_kinds() {
+        let r: Fake = kind.clone()
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 10 * SECOND)
+        b.m.set_ports([UDP])
+        pass(mut b, 10 * SECOND)
+        assert b.r.rows.len() == 1 && b.r.rows[0].protocol == .Udp && b.log[2] == "-tcp 4001 8.8.4.4:4001"
+        b.m.set_ports([TCP, UDP, Port { protocol: .Tcp, number: 0 }])
+        pass(mut b, 10 * SECOND)
+        assert b.r.rows.len() == 2 && b.m.mappings().len() == 2
+        // Dropped and wanted again before the router has answered
+        b.m.set_ports([UDP])
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 10 * SECOND)
+        assert b.r.rows.len() == 2 && b.m.mappings().len() == 2
+    }
+}
+
+/// A mapper that waits for an answer to a request for a port over PCP or NAT-PMP, and the request
+priv fn waiting(pcp: bool) -> (Bench, Vec<u8>) {
+    let b = bench(Fake { pcp, pmp: !pcp }, Config {})
+    b.m.set_ports([TCP])
+    loop {
+        let .Some(.Send { bytes, .. }) = b.m.poll() else { break }
+        let map: bool = if pcp { bytes[0] == 2 && bytes[1] == 1 } else { bytes[0] == 0 && bytes[1] == 2 }
+        if map { return (b, bytes) }
+        on_datagram(mut b, bytes)
+    }
+    assert false
+    (b, [])
+}
+
+test "an answer counts only from the router, and only with the nonce and the port that were asked for" {
+    let router = std.sys.SocketAddr.v4(ROUTER, PMP_PORT)
+    let (b, ask): (Bench, Vec<u8>) = waiting(true)
+    let good: Vec<u8> = hex("02 81 00 00 00000e10 00000064 000000000000000000000000")
+    for i in 24..42 { good.push(ask[i]) }
+    for x in hex("1389 00000000000000000000ffff08080404") { good.push(x) }
+    b.m.receive(std.sys.SocketAddr.v4(v4(192, 168, 7, 66), PMP_PORT), good, b.now)
+    b.m.receive(std.sys.SocketAddr.v4(ROUTER, 5352), good, b.now)
+    b.m.receive(std.sys.SocketAddr.v4(v4(127, 0, 0, 1), PMP_PORT), good, b.now)
+    // One bit of the nonce, the protocol or the port
+    for i in [24u64, 35, 36, 40, 41] {
+        let bad: Vec<u8> = good.clone()
+        bad[i] ^= 1
+        b.m.receive(router, bad, b.now)
+    }
+    // An answer of the older protocol to a question that nobody asked
+    b.m.receive(router, hex("00 82 0000 00000064 0fa1 1389 00000e10"), b.now)
+    assert b.m.mappings().is_empty()
+    b.m.receive(router, good, b.now)
+    assert b.m.mappings() == [Mapping { port: TCP, external: std.sys.SocketAddr.v4(v4(8, 8, 4, 4), 5001) }]
+    // Another one for the same question changes nothing.
+    good[43] = 0x99
+    b.m.receive(router, good, b.now)
+    assert b.m.mappings()[0].external.port() == 5001
+
+    let (c, _): (Bench, Vec<u8>) = waiting(false)
+    for bad in ["00 81 0000 00000064 0fa1 1389 00000e10", "00 82 0000 00000064 0fa2 1389 00000e10", "00 80 0000 00000064 09090909"] { c.m.receive(router, hex(bad), c.now) }
+    assert c.m.mappings().is_empty()
+    c.m.receive(router, hex("00 82 0000 00000064 0fa1 1389 00000e10"), c.now)
+    assert c.m.mappings().len() == 1
+    // Port 0 or no time at all is no mapping.
+    for bad in ["00 82 0000 00000064 0fa1 0000 00000e10", "00 82 0000 00000064 0fa1 1389 00000000"] {
+        let (d, _): (Bench, Vec<u8>) = waiting(false)
+        d.m.receive(router, hex(bad), d.now)
+        assert d.m.mappings().is_empty()
+    }
+}
+
+test "the nonce is the same in every run with the same key, and tells ports apart" {
+    let a = Mapper.new(Config {}, OWN, ROUTER, [9; 32], [1; 32], 0)
+    let b = Mapper.new(Config {}, OWN, ROUTER, [9; 32], [2; 32], 5)
+    let c = Mapper.new(Config {}, OWN, ROUTER, [8; 32], [1; 32], 0)
+    assert nonce(a, TCP) == nonce(b, TCP) && nonce(a, TCP) != nonce(c, TCP) && nonce(a, TCP) != nonce(a, UDP)
+}
+
+/// A mapper that searches for UPnP devices
+priv fn searching(move r: Fake) -> Bench {
+    let b = bench(move r, Config {})
+    b.m.set_ports([TCP])
+    while !(b.m.work is .Some(w) && w.job == .Search) {
+        while b.m.poll() is .Some(_) {}
+        b.now = b.m.deadline()
+        b.m.tick(b.now)
+    }
+    b
+}
+
+test "devices other than the router, and places other than on it, are never asked" {
+    let b = searching(Fake {})
+    let say: Vec<u8> = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.7.66:80/x\r\n\r\n"
+    b.m.receive(std.sys.SocketAddr.v4(v4(192, 168, 7, 66), 1900), say, b.now)
+    b.m.receive(std.sys.SocketAddr.v4(ROUTER, 1900), say, b.now)
+    for to in ["http://127.0.0.1:631/", "http://8.8.8.8/", "http://router/", "http://192.168.7.1.nip.io/"] {
+        for from in [ROUTER, v4(192, 168, 7, 66), v4(127, 0, 0, 1)] { b.m.receive(std.sys.SocketAddr.v4(from, 1900), std.bytes.of_str("HTTP/1.1 200 OK\r\nLOCATION: $to\r\n\r\n"), b.now) }
+    }
+    while b.m.poll() is .Some(e) { assert !(e is .Fetch { .. }) }
+    // A description that leads elsewhere is one without a service, whatever it says before.
+    for doc in [description(SERVICES[1], "http://192.168.7.66/ctl", ""), description(SERVICES[1], "http://127.0.0.1/ctl", "<URLBase>http://127.0.0.1/</URLBase>")] {
+        let c = searching(Fake { upnp: .Some(1), says: doc.clone() })
+        pass(mut c, 20 * SECOND)
+        assert c.r.requests == 1 && c.log == ["broken"]
+    }
+}
+
+test "many devices that answer, slow ones and endless ones all come to an end" {
+    let b = searching(Fake {})
+    let from = std.sys.SocketAddr.v4(ROUTER, 1900)
+    for i in 0..500 { b.m.receive(from, std.bytes.of_str("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.7.1:${1000 + i}/\r\n\r\n"), b.now) }
+    assert b.m.places.len() == MAX_PLACES
+    // Each sends a byte a second and never ends.
+    let (fetches, start): (u64, u64) = (0, b.now)
+    while !b.log.contains("no answer") && !b.log.contains("broken") {
+        let live: u64 = 0
+        while b.m.poll() is .Some(e) {
+            if e is .Fetch { .. } { fetches += 1 }
+            if e is .Failed(why) { b.log.push(reason(why)) }
+        }
+        if b.m.work is .Some(w) { live = w.id }
+        b.now += SECOND
+        b.m.answered(live, if b.now % 2 == 0 { b"H" } else { b"T" }, false, b.now)
+        assert b.now < start + 60 * SECOND
+    }
+    assert fetches == MAX_PLACES
+    // One that sends as fast as it can
+    let c = searching(Fake {})
+    c.m.receive(from, b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.7.1:1000/\r\n\r\n", c.now)
+    let much: Vec<u8> = b"HTTP/1.1 200 OK\r\n\r\n"
+    for _ in 0..200_000 { much.push('<') }
+    c.m.answered(c.m.next_id, much, false, c.now)
+    let ended: bool = false
+    while c.m.poll() is .Some(e) { if e is .Cancel { .. } { ended = true } }
+    assert ended && !(c.m.work is .Some(w) && w.id != 0)
+}
+
+test "answers made up at random change nothing for the worse" {
+    let rng = p2p.multi.Prng.new([3; 32])
+    for round in 0..60 {
+        let r: Fake = all_kinds()[round % 5].clone()
+        let b = bench(move r, Config {})
+        b.m.set_ports([TCP, UDP])
+        for _ in 0..200 {
+            let raw: Vec<u8> = []
+            for _ in 0..rng.below(64) { raw.push(rng.below(256).to_u8()) }
+            if raw.len() >= 2 {
+                raw[0] = (2 * rng.below(2)).to_u8()
+                raw[1] = 128 + rng.below(3).to_u8()
+            }
+            b.m.receive(std.sys.SocketAddr.v4(ROUTER, if rng.below(2) == 0 { PMP_PORT } else { 1900 }), raw, b.now)
+            if rng.below(4) == 0 { b.m.answered(b.m.next_id, raw, rng.below(2) == 0, b.now) }
+            pass(mut b, rng.below(SECOND))
+        }
+        // In the end the honest answers prevail.
+        pass(mut b, 7300 * SECOND)
+        assert b.m.mappings().len() == 2
+        b.m.stop(b.now)
+        pass(mut b, 3 * SECOND)
+        assert b.m.is_done()
+    }
+}

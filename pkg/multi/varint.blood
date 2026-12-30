@@ -1,0 +1,97 @@
+/// Unsigned varints and length-prefixed frames.
+namespace p2p.multi
+
+/// The most bytes a varint may take on the wire: values stop at 2^63 - 1.
+const MAX_VARINT_LEN: u64 = 9
+
+@derive(Copy, Eq, Show)
+pub enum VarintError {
+    /// The input ends inside the varint: more bytes could complete it.
+    Truncated
+    /// Longer than nine bytes.
+    Overflow
+    /// A shorter encoding of the same value exists.
+    NotMinimal
+}
+
+@derive(Copy, Eq, Show)
+pub struct Uvarint {
+    pub value: u64
+    /// The index just after the varint.
+    pub next: u64
+}
+
+/// Appends `v`. A value of 2^63 or more takes ten bytes, which `read_uvarint` refuses.
+pub fn put_uvarint(mut out: std.bytes.Bytes, v: u64) {
+    let rest: u64 = v
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// How many bytes `put_uvarint` writes for `v`.
+pub fn uvarint_len(v: u64) -> u64 {
+    loop (rest: u64 = v >> 7, n: u64 = 1) {
+        if rest == 0 { break n }
+        continue(rest >> 7, n + 1)
+    }
+}
+
+/// Reads the varint at `at`. An `at` past the end is `Truncated`.
+pub fn read_uvarint(src: [u8], at: u64) -> Uvarint fails { VarintError } {
+    let value: u64 = 0
+    for i in 0..MAX_VARINT_LEN {
+        if at >= src.len() || i >= src.len() - at { fail .Truncated }
+        let b: u8 = src[at + i]
+        value = value | ((b & 127).to_u64() << (7 * i))
+        if b < 128 {
+            if b == 0 && i > 0 { fail .NotMinimal }
+            return Uvarint { value, next: at + i + 1 }
+        }
+    }
+    fail .Overflow
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameError {
+    /// The announced length is over the caller's limit.
+    TooLarge
+    /// The length is not a valid varint.
+    BadLength
+}
+
+/// Where a frame's body lies: `src[from..to]`; the next frame starts at `to`.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub from: u64
+    pub to: u64
+}
+
+/// Appends `body` behind its varint length.
+pub fn put_frame(mut out: std.bytes.Bytes, body: [u8]) {
+    put_uvarint(mut out, body.len())
+    out.push_bytes(body)
+}
+
+/// Finds the frame at `at` without copying or consuming. `.None` means more bytes are needed.
+/// An oversized length fails before its body arrives.
+pub fn peek_frame(src: [u8], at: u64, max: u64) -> Option<Frame> fails { FrameError } {
+    let head: Uvarint = read_uvarint(src, at) catch {
+        VarintError.Truncated => { return .None }
+        VarintError.Overflow | VarintError.NotMinimal => { fail FrameError.BadLength }
+    }
+    if head.value > max { fail .TooLarge }
+    if head.value > src.len() - head.next { return .None }
+    .Some(Frame { from: head.next, to: head.next + head.value })
+}
+
+/// Takes one whole frame off the front of `rx`. `.None` means more bytes are needed, and leaves
+/// `rx` as it was. Each call shifts the tail, so use `peek_frame` to walk many small frames.
+pub fn take_frame(mut rx: std.bytes.Bytes, max: u64) -> Option<Vec<u8>> fails { FrameError } {
+    let .Some(f) = peek_frame(rx, 0, max)? else { return .None }
+    let body: Vec<u8> = rx.view_range(f.from, f.to).to_vec()
+    rx.consume(f.to)
+    .Some(move body)
+}

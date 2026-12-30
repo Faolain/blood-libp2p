@@ -1,0 +1,284 @@
+/// An authority, a broker and its DNS, as far as a [[Manager]] sees them, in virtual time. They check what they get like the
+/// real ones: nonces, signatures, the proof of who we are, and the request for the certificate.
+namespace p2p.autotls
+
+priv const CA: str = "https://ca.test/dir"
+priv const DAY: u64 = 86_400
+/// 2026-01-01
+priv const START_S: u64 = 1_767_225_600
+
+/// What the world does wrong
+@derive(Copy, Eq, Show)
+priv enum Trick {
+    None
+    BrokerDown
+    BrokerRefuses
+    /// The broker wants to see our proof before it gives its own.
+    BrokerFirst
+    /// It takes the answer and does nothing.
+    NoDns
+    CaDown
+    RateLimited
+    ForgotAccount
+    /// Every nonce is refused, or every other one.
+    BadNonce
+    OddNonce
+    /// The challenge fails.
+    Invalid
+    /// The order needs a while after the request for the certificate, or for ever.
+    Slow
+    Stuck
+    /// The certificate is for another name or key, or has run out.
+    WrongName
+    WrongKey
+    Old
+    /// Links lead elsewhere.
+    Abroad
+}
+
+priv struct World {
+    trick: Trick
+    life_s: u64
+    /// Every request, as method, host and path
+    log: Vec<str>
+    nonces: Vec<str>
+    count: u64
+    accounts: Vec<p2p.peer.PublicKey>
+    answer: str
+    checked: bool
+    looks: u64
+    issued: Vec<u8>
+    addrs: str
+    /// Whether a request that makes no sense is our fault
+    strict: bool
+}
+
+priv fn world(trick: Trick) -> World {
+    World { trick, life_s: 90 * DAY, log: [], nonces: [], count: 0, accounts: [], answer: "", checked: false, looks: 0, issued: [], addrs: "", strict: true }
+}
+
+priv fn node_key() -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([7; 32]) }
+priv fn broker_key() -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([8; 32]) }
+
+priv fn settings() -> Config { Config { ca: CA, broker: "https://broker.test", domain: "tls.test" } }
+
+priv fn manager(move cfg: Config, unix_s: u64) -> Manager fails { Error } { Manager.new(move cfg, node_key(), [3; 32], 1_000, unix_s)? }
+
+priv fn addrs(texts: Vec<str>) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for t in texts { if (try p2p.multi.Multiaddr.parse(t)) is .Ok(a) { out.push(a) } }
+    out
+}
+
+priv fn public() -> Vec<p2p.multi.Multiaddr> { addrs(["/ip4/9.8.7.6/tcp/4001", "/ip4/9.8.7.6/udp/4001/quic-v1"]) }
+
+priv fn reply(status: u16, headers: str, body: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 $status X\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body") }
+
+priv fn problem(status: u16, nonce: str, kind: str) -> Vec<u8> { reply(status, "${nonce}Retry-After: 7200\r\n", "{\"type\":\"urn:ietf:params:acme:error:$kind\",\"detail\":\"no\"}") }
+
+/// What `host` answers. Empty if nobody is there.
+priv fn world_answer(mut w: World, host: str, port: u16, raw: Vec<u8>, unix_s: u64) -> Vec<u8> {
+    let text: str = std.text.from_utf8_lossy(raw)
+    let cut: u64 = text.find("\r\n\r\n") ?? 0
+    let head_text: str = text[..cut].clone()
+    let lines: Vec<str> = [l.clone() for l in head_text.split("\r\n")]
+    let first: Vec<str> = lines[0].split(" ")
+    let (body, path): (str, str) = (text[cut + 4..].clone(), first[1].clone())
+    w.log.push("${first[0]} $host$path")
+    assert port == 443 && lines.contains("Host: $host") && lines.contains("Connection: close") && text.contains("\r\nUser-Agent: blood")
+    if host == "broker.test" { return broker(mut w, path, lines, body) }
+    assert host == "ca.test"
+    if w.trick == .CaDown { return [] }
+    w.count += 1
+    let nonce: str = "nonce${w.count}"
+    w.nonces.push(nonce.clone())
+    let head: str = "Replay-Nonce: $nonce\r\n"
+    let base: str = if w.trick == .Abroad { "https://elsewhere.test" } else { "https://ca.test" }
+    if path == "/dir" { return reply(200, "", "{\"newNonce\":\"$base/nonce\",\"newAccount\":\"$base/account\",\"newOrder\":\"$base/order\",\"meta\":{}}") }
+    if path == "/nonce" { return std.bytes.of_str("HTTP/1.1 204 No Content\r\n$head\r\n") }
+    let order: str = "\"authorizations\":[\"https://ca.test/authz/1\"],\"finalize\":\"https://ca.test/finalize/1\""
+    let .Some(payload) = open_request(mut w, "https://$host$path", body) else { return problem(400, head, "malformed") }
+    if payload == "bad nonce" { return problem(400, head, "badNonce") }
+    if w.trick == .ForgotAccount && path == "/order" && w.accounts.len() == 1 { return problem(400, head, "accountDoesNotExist") }
+    if w.trick == .RateLimited && path == "/order" { return problem(429, head, "rateLimited") }
+    if path == "/account" { return reply(201, "${head}Location: https://ca.test/acct/${w.accounts.len()}\r\n", "{\"status\":\"valid\"}") }
+    if path == "/order" {
+        assert !w.strict || payload.contains("\"value\":\"*.${zone()}\"")
+        w.checked = false
+        return reply(201, "${head}Location: https://ca.test/order/1\r\n", "{\"status\":\"pending\",$order}")
+    }
+    if path == "/authz/1" {
+        let state: str = if !w.checked { "pending" } else if w.trick == .Invalid { "invalid" } else { "valid" }
+        let why: str = if state == "invalid" { ",\"error\":{\"type\":\"urn:ietf:params:acme:error:dns\"}" } else { "" }
+        return reply(200, head, "{\"status\":\"$state\",\"identifier\":{\"type\":\"dns\",\"value\":\"${zone()}\"},\"wildcard\":true,\"challenges\":[{\"type\":\"http-01\",\"url\":\"x\"},{\"type\":\"dns-01\",\"url\":\"https://ca.test/chall/1\",\"token\":\"tok_en-1\",\"status\":\"$state\"$why}]}")
+    }
+    if path == "/chall/1" {
+        assert !w.strict || payload == "{}" && w.answer == dns_answer(w.accounts[w.accounts.len() - 1], "tok_en-1")
+        w.checked = true
+        return reply(200, head, "{\"type\":\"dns-01\"}")
+    }
+    if path == "/finalize/1" {
+        w.issued = issue(w, payload, unix_s)
+        w.looks = 0
+    }
+    if path == "/finalize/1" || path == "/order/1" {
+        w.looks += 1
+        let busy: bool = w.trick == .Stuck || w.trick == .Slow && w.looks < 4
+        return reply(200, "${head}Retry-After: 2\r\n", if busy { "{\"status\":\"processing\",$order}" } else { "{\"status\":\"valid\",$order,\"certificate\":\"https://ca.test/cert/1\"}" })
+    }
+    if path == "/cert/1" { return reply(200, head, std.text.from_utf8_lossy(w.issued)) }
+    reply(404, head, "{}")
+}
+
+priv fn zone() -> str { "${peer_label(node_key().peer_id()) ?? ""}.tls.test" }
+
+/// Checks a signed request and answers its payload.
+priv fn open_request(mut w: World, url: str, body: str) -> Option<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let (head64, payload64, sig): (str, str, Vec<u8>) = (text_at(c, "protected") ?? "", long_text(c, "payload"), unb64(text_at(c, "signature") ?? "")?)
+    let head: Vec<u8> = unb64(head64)?
+    let h = std.json.Cursor.new(head)
+    if text_at(h, "alg") != .Some("ES256") || text_at(h, "url") != .Some(url.clone()) { return .None }
+    let nonce: str = text_at(h, "nonce")?
+    let known: bool = w.nonces.contains(nonce)
+    w.nonces.retain { n => n != nonce }
+    if !known || w.trick == .BadNonce || w.trick == .OddNonce && w.count % 2 == 0 { return .Some("bad nonce") }
+    if (try h.opt_field("jwk")) is .Ok(.Some(k)) {
+        assert url.ends_with("/account")
+        let point: Vec<u8> = node_curve_head()
+        point.push_bytes(unb64(text_at(k, "x")?)?)
+        point.push_bytes(unb64(text_at(k, "y")?)?)
+        w.accounts.push((try p2p.peer.PublicKey.from_data(.Ecdsa, point)).ok()?)
+    } else if text_at(h, "kid") != .Some("https://ca.test/acct/${w.accounts.len()}") { return .None }
+    if !w.accounts[w.accounts.len() - 1].verify(std.bytes.of_str("$head64.$payload64"), der_signature(sig)) { return .None }
+    .Some(std.text.from_utf8_lossy(unb64(payload64) ?? []))
+}
+
+/// Without the limit of [[text_at]]
+priv fn long_text(c: std.json.Cursor, name: str) -> str { if (try c.opt_str(name)) is .Ok(.Some(s)) { s } else { "" } }
+
+/// Everything of a P-256 SubjectPublicKeyInfo before the coordinates
+priv fn node_curve_head() -> Vec<u8> {
+    let key = (try p2p.peer.Keypair.ecdsa([9; 32])).ok()
+    if key is .Some(k) { k.public_key().data()[..27].to_vec() } else { [] }
+}
+
+priv fn broker(mut w: World, path: str, lines: Vec<str>, body: str) -> Vec<u8> {
+    if w.trick == .BrokerDown { return [] }
+    if path == "/v1/health" { return std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n") }
+    let sent: str = ""
+    for l in lines { if l.starts_with("Authorization: ") { sent = l[15..].clone() } }
+    let door = p2p.httpauth.Server.new(broker_key(), [5; 32], 60)
+    // It has to say who it is at once, but only prove it later.
+    let first: bool = !sent.contains("sig=")
+    let info: str = ""
+    match door.check(if w.trick == .BrokerFirst && first { "" } else { sent }, "broker.test", 1000, [6; 32]) {
+        .Challenge(asked) => {
+            assert !w.strict || first && body.is_empty() && sent.contains("public-key=\"${std.enc.base64_str(node_key().public_key().to_proto(), .Url)}\"")
+            return reply(401, "WWW-Authenticate: Basic realm=\"x\"\r\nWWW-Authenticate: $asked\r\nSet-Cookie: lb=7; Path=/\r\n", "")
+        }
+        .Known { peer, info: proof } => {
+            assert !w.strict || peer == node_key().peer_id() && lines.contains("Cookie: lb=7")
+            info = proof.clone()
+        }
+        .Malformed => {
+            assert !w.strict
+            return reply(400, "", "")
+        }
+    }
+    if w.trick == .BrokerRefuses { return reply(400, "Retry-After: 60\r\n", "can't reach you") }
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    if (try c.field("addresses")) is .Ok(a) && (try a.raw()) is .Ok(d) { w.addrs = std.text.from_utf8_lossy(d) }
+    if w.trick != .NoDns { w.answer = text_at(c, "value") ?? "" }
+    reply(200, "Authentication-Info: $info\r\n", "")
+}
+
+/// Makes the certificate that the request asks for, or a worse one.
+priv fn issue(w: World, payload: str, unix_s: u64) -> Vec<u8> {
+    let csr: Vec<u8> = unb64(text_at(std.json.Cursor.new(std.bytes.of_str(payload)), "csr") ?? "") ?? []
+    let made: Option<Vec<u8>> = (try issue_for(csr, w.trick, unix_s, w.life_s)).ok()
+    assert made is .Some(_)
+    made ?? []
+}
+
+priv fn part(der: [u8], s: std.bytes.Span) -> Vec<u8> { der[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec() }
+
+priv fn issue_for(csr: [u8], trick: Trick, unix_s: u64, life_s: u64) -> Vec<u8> fails { tls.BadDer, tls.CertWriteError, tls.CertRejected, p2p.peer.KeyError } {
+    let top = tls.DerReader.new(csr)
+    let all = top.enter(top.expect(csr, 0x30)?)?
+    let info = all.expect(csr, 0x30)?
+    let _ = all.expect(csr, 0x30)?
+    let sig = tls.der_bits(csr, all.expect(csr, 0x03)?)?
+    let inside = all.enter(info)?
+    let _ = inside.expect(csr, 0x02)?
+    assert inside.expect(csr, 0x30)?.body.len == 0
+    let spki: Vec<u8> = part(csr, inside.expect(csr, 0x30)?.whole)
+    assert p2p.peer.PublicKey.from_data(.Ecdsa, spki)?.verify(part(csr, info.whole), part(csr, sig.bytes))
+    assert std.text.from_utf8_lossy(csr).contains("*.${zone()}")
+    if trick == .WrongKey { spki = p2p.peer.Keypair.ecdsa([9; 32])?.public_key().data().to_vec() }
+    let from: u64 = if trick == .Old { unix_s - 2 * life_s } else { unix_s }
+    let root = p2p.peer.Keypair.ecdsa([4; 32])?
+    let span = tls.CertValidity { not_before: stamp(START_S - 400 * DAY), not_after: stamp(START_S + 4000 * DAY) }
+    let ca_der: Vec<u8> = tls.cert_ca_p256(move tls.CertAuthority { common_name: "Test CA", key: [4; 32], serial: [5; 16], validity: span })?
+    let ca: tls.Cert = tls.Cert.parse(ca_der)?
+    let name: str = if trick == .WrongName { "*.other.tls.test" } else { "*.${zone()}" }
+    let names: Vec<u8> = wrapped(0x30, [SUBJECT_ALT_NAME[..].to_vec(), [0x01, 0x01, 0xff], wrapped(0x04, [wrapped(0x30, [wrapped(0x82, [std.bytes.of_str(name)])])])])
+    let alg: Vec<u8> = wrapped(0x30, [ECDSA_SHA256[..].to_vec()])
+    let tbs: Vec<u8> = wrapped(0x30, [
+        [0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x11], alg.clone(), part(ca_der, ca.subject), wrapped(0x30, [utc(from), utc(from + life_s)]), [0x30, 0x00], spki, wrapped(0xa3, [wrapped(0x30, [names])])
+    ])
+    let leaf: Vec<u8> = wrapped(0x30, [tbs, alg, wrapped(0x03, [[0x00], root.sign(tbs)?])])
+    let out: Vec<u8> = tls.cert_pem(leaf)
+    out.push_bytes(tls.cert_pem(ca_der))
+    out
+}
+
+priv fn stamp(unix_s: u64) -> std.time.Timestamp { std.time.Timestamp { ns: unix_s.to_i64() * 1_000_000_000 } }
+
+priv fn utc(unix_s: u64) -> Vec<u8> {
+    let d = std.time.civil_from_days((unix_s / DAY).to_i64())
+    let s: u64 = unix_s % DAY
+    let out: str = ""
+    for n in [d.year.to_u64() % 100, d.month.to_u64(), d.day.to_u64(), s / 3600, s / 60 % 60, s % 60] { out.push(if n < 10 { "0$n" } else { "$n" }) }
+    wrapped(0x17, [std.bytes.of_str(out), [0x5a]])
+}
+
+/// What came out, apart from requests, and when, in seconds since the start
+priv struct Run { events: Vec<(u64, str)>, saved: Option<Saved>, now: u64 }
+
+/// Lets the machine go on for `for_s` seconds. `chop` gives it its answers byte by byte.
+priv fn go(mut m: Manager, mut w: World, mut r: Run, for_s: u64, chop: bool) {
+    let end: u64 = r.now + for_s
+    for _ in 0..200_000 {
+        let unix_s: u64 = START_S + r.now
+        while m.poll() is .Some(e) {
+            match move e {
+                .Fetch { id, host, port, request } => {
+                    let back: Vec<u8> = world_answer(mut w, host, port, request, unix_s)
+                    if back.is_empty() { m.unreached(id, false, m.now, m.unix_s) } else if chop {
+                        for i in 0..back.len() { m.answered(id, back[i..i + 1], false, m.now, m.unix_s) }
+                    } else { m.answered(id, back, true, m.now, m.unix_s) }
+                }
+                .Cancel { .. } => {}
+                .Ask { id, name } => {
+                    assert name == "_acme-challenge.${zone()}"
+                    m.resolved(id, if w.answer.is_empty() { [] } else { [std.bytes.of_str("other"), std.bytes.of_str(w.answer)] }, m.now, m.unix_s)
+                }
+                .Save(s) => r.saved = .Some(s)
+                .Obtained { until } => r.events.push((r.now, "obtained ${until - unix_s}"))
+                .Renewed { until } => r.events.push((r.now, "renewed ${until - unix_s}"))
+                .Failed { why, retry_ns } => r.events.push((r.now, "$why ${retry_ns / SECOND}"))
+                .Expired => r.events.push((r.now, "expired"))
+            }
+        }
+        let next: u64 = m.deadline()
+        let at: u64 = if next == std.u64.MAX { end } else { std.num.max((next.saturating_sub(1_000) + SECOND - 1) / SECOND, r.now) }
+        if at >= end { break }
+        r.now = at
+        m.tick(1_000 + at * SECOND, START_S + at)
+    }
+    r.now = end
+    m.tick(1_000 + end * SECOND, START_S + end)
+}
+
+priv fn run() -> Run { Run { events: [], saved: .None, now: 0 } }

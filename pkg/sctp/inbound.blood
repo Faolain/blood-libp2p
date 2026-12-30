@@ -1,0 +1,190 @@
+/// What has arrived: which numbers (TSNs), and messages being put back together.
+///
+/// Everything is handled strictly in TSN order. A sender numbers the fragments of a message in a row
+/// and a stream's messages in order, so there is never more than one unfinished message and no
+/// bookkeeping per stream. The price is that a lost packet holds up all streams for a round trip.
+namespace p2p.sctp
+
+/// How far past the last number received in a row data is kept.
+priv const AHEAD_MAX: u32 = 4096
+/// What a kept fragment or message counts for besides its bytes, so that tiny ones can't take far
+/// more memory than the window allows.
+priv const OVERHEAD: u64 = 96
+/// Repeated numbers to mention in one report.
+priv const REPEATS_MAX: u64 = 16
+
+priv struct Arrived {
+    tsn: u32
+    flags: u8
+    stream: u16
+    ssn: u16
+    ppid: u32
+    data: Vec<u8>
+}
+
+/// A whole message.
+priv struct Message {
+    stream: u16
+    ssn: u16
+    ordered: bool
+    ppid: u32
+    data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum Took {
+    New
+    Again
+    /// No room, or too far ahead: as if it was lost.
+    Refused
+    /// It breaks the protocol, or belongs to a message longer than allowed.
+    Bad
+}
+
+priv struct Inbound {
+    /// The last number received in a row.
+    cum: u32
+    /// What came after a gap, in order.
+    ahead: Vec<Arrived>
+    /// The message the last fragment left unfinished.
+    partial: Option<Message>
+    /// Whole messages, for the association to hand out.
+    ready: std.VecDeque<Message>
+    repeats: Vec<u32>
+    /// What `ahead`, `partial` and `unread` add up to.
+    held: u64
+    /// Whole messages the application hasn't consumed yet.
+    unread: u64
+    window: u64
+    longest: u64
+}
+
+priv fn cost(len: u64) -> u64 { len + OVERHEAD }
+
+priv fn inbound_new(first: u32, window: u64, longest: u64) -> Inbound {
+    Inbound {
+        cum: serial_past(first, 1), ahead: [], partial: .None, ready: std.VecDeque.new(), repeats: []
+        held: 0, unread: 0, window, longest
+    }
+}
+
+/// The receive window to announce.
+priv fn inbound_room(i: Inbound) -> u64 { std.u64.saturating_sub(i.window, i.held) }
+
+/// Takes one DATA chunk. Memory is bounded: what is out of order must fit the window; what is next in
+/// line is refused only while the application itself has a window's worth to consume, because anything
+/// else may be waiting for it.
+priv fn inbound_take(mut i: Inbound, move a: Arrived) -> Took {
+    let distance = serial_past(a.tsn, i.cum)
+    if distance == 0 || distance >= 0x8000_0000 { return repeated(mut i, a.tsn) }
+    if distance == 1 {
+        if i.unread >= i.window { return .Refused }
+        i.held += cost(a.data.len())
+        if !advance(mut i, move a) { return .Bad }
+        return if drain(mut i) { .New } else { .Bad }
+    }
+    if distance > AHEAD_MAX { return .Refused }
+    let at = place(i, distance)
+    if at < i.ahead.len() && i.ahead[at].tsn == a.tsn { return repeated(mut i, a.tsn) }
+    let size = cost(a.data.len())
+    if i.held + size > i.window { return .Refused }
+    i.held += size
+    // `place` never answers more than the length, so this can't fail.
+    if (try i.ahead.insert(at, move a)) is .Err(_) { return .Bad }
+    .New
+}
+
+priv fn repeated(mut i: Inbound, tsn: u32) -> Took {
+    if i.repeats.len() < REPEATS_MAX { i.repeats.push(tsn) }
+    .Again
+}
+
+/// Where in `ahead` a number this far past `cum` is or belongs. Most come last.
+priv fn place(i: Inbound, distance: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = i.ahead.len()
+    if hi > 0 && serial_past(i.ahead[hi - 1].tsn, i.cum) < distance { return hi }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if serial_past(i.ahead[mid].tsn, i.cum) < distance { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Moves on through what now follows without a gap.
+priv fn drain(mut i: Inbound) -> bool {
+    let n: u64 = 0
+    while n < i.ahead.len() && i.ahead[n].tsn == serial_add(i.cum, 1) {
+        let empty = Arrived { tsn: i.ahead[n].tsn, flags: 0, stream: 0, ssn: 0, ppid: 0, data: [] }
+        let a = std.mem.replace(mut i.ahead[n], move empty)
+        if !advance(mut i, move a) { return false }
+        n += 1
+    }
+    if n > 0 { i.ahead.drop_front(n) }
+    true
+}
+
+/// Takes the fragment after `cum`, whose cost is already in `held`. False if it makes no message with
+/// those before it.
+priv fn advance(mut i: Inbound, move a: Arrived) -> bool {
+    i.cum = a.tsn
+    let ordered = a.flags & DATA_UNORDERED == 0
+    let whole = a.flags & DATA_END != 0
+    let started = std.mem.replace(mut i.partial, .None)
+    let message = if a.flags & DATA_BEGIN != 0 {
+        if started.is_some() { return false }
+        if a.data.len() > i.longest { return false }
+        Message { stream: a.stream, ssn: a.ssn, ordered, ppid: a.ppid, data: a.data }
+    } else {
+        let .Some(m) = move started else { return false }
+        if m.stream != a.stream || m.ordered != ordered || (ordered && m.ssn != a.ssn) { return false }
+        if m.data.len() + a.data.len() > i.longest { return false }
+        m.data.push_bytes(a.data)
+        // One entry from here on.
+        i.held -= OVERHEAD
+        m
+    }
+    if whole {
+        i.unread += cost(message.data.len())
+        i.ready.push_back(move message)
+    } else {
+        i.partial = .Some(message)
+    }
+    true
+}
+
+/// The application is done with messages that cost this much.
+priv fn inbound_release(mut i: Inbound, n: u64) {
+    let size = std.num.min(n, i.unread)
+    i.unread -= size
+    i.held -= size
+}
+
+/// The body of a SACK (RFC 9260 §3.3.4), at most `room` bytes long, for which 12 is the least.
+priv fn inbound_report(mut i: Inbound, room: u64) -> std.bytes.Bytes {
+    let gaps = std.bytes.Bytes.new()
+    let repeats = std.mem.take(mut i.repeats)
+    let left = std.u64.saturating_sub(room, 12)
+    if 4 * repeats.len() > left { repeats.truncate(left / 4) }
+    left -= 4 * repeats.len()
+    let n: u64 = 0
+    while n < i.ahead.len() && gaps.len() + 4 <= left {
+        let from = serial_past(i.ahead[n].tsn, i.cum)
+        let to = from
+        n += 1
+        while n < i.ahead.len() && serial_past(i.ahead[n].tsn, i.cum) == to + 1 {
+            to += 1
+            n += 1
+        }
+        gaps.push_u16_be(from.to_u16())
+        gaps.push_u16_be(to.to_u16())
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + gaps.len() + 4 * repeats.len())
+    out.push_u32_be(i.cum)
+    out.push_u32_be(inbound_room(i).to_u32())
+    out.push_u16_be((gaps.len() / 4).to_u16())
+    out.push_u16_be(repeats.len().to_u16())
+    out.push_bytes(gaps)
+    for t in repeats { out.push_u32_be(t) }
+    out
+}

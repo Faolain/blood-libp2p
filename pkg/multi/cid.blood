@@ -1,0 +1,90 @@
+/// Content identifiers, versions 0 and 1.
+namespace p2p.multi
+
+/// Multicodec values of the content types libp2p names.
+pub const CODEC_RAW: u64 = 0x55
+pub const CODEC_DAG_PB: u64 = 0x70
+pub const CODEC_LIBP2P_KEY: u64 = 0x72
+
+@derive(Copy, Eq, Show)
+pub enum CidError {
+    Truncated
+    BadVarint
+    /// Neither version 0 nor version 1, or a version 0 CID wrapped in multibase.
+    BadVersion
+    /// The text is not valid in its base.
+    BadText
+    /// The multihash does not fill the rest exactly.
+    BadHash
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Cid {
+    priv version: u64
+    pub codec: u64
+    pub hash: Multihash
+}
+
+/// A version 1 CID.
+pub fn Cid.v1(codec: u64, move hash: Multihash) -> Cid { Cid { version: 1, codec, hash } }
+
+/// A version 0 CID, which is always dag-pb: `.None` unless `hash` is a full sha2-256.
+pub fn Cid.v0(move hash: Multihash) -> Option<Cid> {
+    if hash.code != HASH_SHA2_256 || hash.digest.len() != 32 { return .None }
+    .Some(Cid { version: 0, codec: CODEC_DAG_PB, hash })
+}
+
+pub fn Cid.version(c: Cid) -> u64 { c.version }
+
+/// Reads a CID that fills all of `src`.
+pub fn Cid.from_bytes(src: [u8]) -> Cid fails { CidError } {
+    if src.len() == 34 && src[0] == 0x12 && src[1] == 0x20 {
+        return Cid { version: 0, codec: CODEC_DAG_PB, hash: cid_hash(src)? }
+    }
+    let version: Uvarint = cid_varint(src, 0)?
+    if version.value != 1 { fail .BadVersion }
+    let codec: Uvarint = cid_varint(src, version.next)?
+    Cid { version: 1, codec: codec.value, hash: cid_hash(src[codec.next..])? }
+}
+
+pub fn Cid.to_bytes(c: Cid) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if c.version == 1 {
+        put_uvarint(mut out, 1)
+        put_uvarint(mut out, c.codec)
+    }
+    out.push_bytes(c.hash.to_bytes())
+    out.into_vec()
+}
+
+/// Reads bare base58btc for version 0 (`Qm...`) and any supported multibase for version 1.
+pub fn Cid.parse(text: str) -> Cid fails { CidError } {
+    if text.len() == 46 && text.starts_with("Qm") {
+        let raw: Vec<u8> = base58_decode(text) catch { _ => { fail CidError.BadText } }
+        return Cid.from_bytes(raw)?
+    }
+    let raw: Vec<u8> = multibase_decode(text) catch { _ => { fail CidError.BadText } }
+    let c: Cid = Cid.from_bytes(raw)?
+    if c.version == 0 { fail .BadVersion }
+    c
+}
+
+/// Base58btc for version 0 and lowercase base32 for version 1.
+pub fn Cid.to_text(c: Cid) -> str {
+    if c.version == 0 { base58_encode(c.to_bytes()) } else { multibase_encode(.Base32, c.to_bytes()) }
+}
+
+priv fn cid_varint(src: [u8], at: u64) -> Uvarint fails { CidError } {
+    read_uvarint(src, at) catch {
+        VarintError.Truncated => { fail CidError.Truncated }
+        VarintError.Overflow | VarintError.NotMinimal => { fail CidError.BadVarint }
+    }
+}
+
+priv fn cid_hash(src: [u8]) -> Multihash fails { CidError } {
+    Multihash.from_bytes(src) catch {
+        MultihashError.Truncated => { fail CidError.Truncated }
+        MultihashError.BadVarint => { fail CidError.BadVarint }
+        MultihashError.Trailing => { fail CidError.BadHash }
+    }
+}

@@ -1,0 +1,35 @@
+/// Gives back the storage of buffers that have run empty. They keep their size otherwise, for whatever comes next, and
+/// what is empty doesn't count against `Limits.memory`.
+namespace p2p.swarm
+
+/// An empty buffer of a quiet connection keeps at most this.
+priv const SMALL_BUFFER: u64 = 4096
+/// How often all connections are looked through. A busy one gets its buffers back at once, so it loses next to nothing.
+priv const TIDY_EVERY_NS: u64 = 10_000_000_000
+
+priv fn slim(mut b: std.bytes.Bytes, keep: u64) { if b.is_empty() && b.cap() > keep { b = std.bytes.Bytes.new() } }
+
+/// After a stream's turn: an RPC can take megabytes, and the next one may never come.
+priv fn slim_stream(mut n: Node, c: u64, s: u64) {
+    let keep: u64 = n.cfg.limits.stream_buffer.saturating_mul(2)
+    slim(mut n.conns[c].streams[s].io.rx, keep)
+    slim(mut n.conns[c].streams[s].io.tx, keep)
+}
+
+/// It wakes nobody up: a connection that says nothing at all still has its keep-alives.
+priv fn tidy(mut n: Node) {
+    if n.now < n.tidy_at { return }
+    n.tidy_at = n.now.saturating_add(TIDY_EVERY_NS)
+    n.crew = Crew {}
+    if !n.meeting.is_empty() && has_rendezvous() { n.meeting[0].expire(n.unix_s) }
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Free { continue }
+        n.conns[c].link.slim(SMALL_BUFFER)
+        slim(mut n.conns[c].wire_rx, SMALL_BUFFER)
+        slim(mut n.conns[c].wire_tx.data, SMALL_BUFFER)
+        for s in 0..n.conns[c].streams.len() {
+            slim(mut n.conns[c].streams[s].io.rx, SMALL_BUFFER)
+            slim(mut n.conns[c].streams[s].io.tx, SMALL_BUFFER)
+        }
+    }
+}

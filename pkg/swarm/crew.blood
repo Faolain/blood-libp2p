@@ -1,0 +1,178 @@
+/// Several CPUs for one node. The node stays a single loop that owns everything. But where many TCP connections are due at once, what
+/// each needs for itself alone, that is reading its socket, the handshake, encryption and yamux, is done side by side, and the loop waits
+/// for all of it before it goes on. So nothing else ever runs beside the loop, and limits, order and shutdown are those of one thread.
+///
+/// It takes the layer [[SockCalls.Threaded]]. Without that the node does everything itself, one connection after the other.
+namespace p2p.swarm
+
+/// What one connection has to do, with its [[Link]], which is away from the connection table meanwhile.
+pub struct LinkWork {
+    priv conn: u64
+    priv link: Link
+    priv fd: i32
+    /// Read the socket and go on with what came, or else encrypt what is ready and write it
+    priv take: bool
+    priv now: u64
+    priv unix_s: u64
+    /// Bytes read or written, and what the socket said last
+    priv count: u64
+    priv flow: Flow
+}
+
+/// The part of the work that needs nothing but the connection
+pub fn LinkWork.run(mut w: LinkWork) needs { std.sys.Net } {
+    if !w.take {
+        let _ = w.link.flush()
+        let before: u64 = w.link.outgoing()
+        w.flow = link_send(mut w.link, w.fd)
+        w.count = before - w.link.outgoing()
+        return
+    }
+    w.flow = if w.link.is_wrapped() { sock_recv(w.fd, mut w.link.outer_rx, READ_CHUNK) } else { sock_recv(w.fd, mut w.link.rx, READ_CHUNK) }
+    if w.flow is .Moved(got) { w.count = got }
+    let _ = w.link.advance(w.now, w.unix_s)
+}
+
+/// Writes as much as the socket takes, and answers what it said last.
+priv fn link_send(mut l: Link, fd: i32) -> Flow needs { std.sys.Net } {
+    let wrapped: bool = l.is_wrapped()
+    while l.outgoing() > 0 {
+        let flow: Flow = if wrapped { sock_send(fd, l.outer_tx.data, l.outer_tx.from) } else { sock_send(fd, l.tx.data, l.tx.from) }
+        let .Moved(count) = flow else { return flow }
+        if wrapped { l.outer_tx.sent(count) } else { l.tx.sent(count) }
+    }
+    .Moved(0)
+}
+
+/// Has up to `threads` CPUs work on connections. Provide `std.tasks.PoolTasks` around it, and [[HostSockets]].
+pub layer SockCalls.Threaded(threads: u64): SockCalls needs { SockCalls, std.sys.Net, std.tasks.Tasks } {
+    fn threads() -> u64 { std.num.max(std.num.min(threads, std.tasks.Tasks.width()), 1) }
+    fn work(mut all: Vec<LinkWork>) {
+        // With more CPUs than `threads`, the shares are what keeps to that number.
+        let size: u64 = if std.tasks.Tasks.width() <= threads { 1 } else { (all.len() + threads - 1) / threads }
+        std.tasks.par_for_chunks_mut(mut all, size) { _, mut some => for i in 0..some.len() { some[i].run() } }
+    }
+    ..
+}
+
+/// What the node keeps for its sockets and for the work of several threads
+priv struct Crew {
+    /// What stands in for the links that are lent out
+    blanks: Vec<Link> = []
+    /// Datagrams as they come: see [[receive_joined]] and [[receive_all]]
+    taken: Vec<std.bytes.Bytes> = []
+    /// Buffers for datagrams to send
+    spare: Vec<std.bytes.Bytes> = []
+}
+
+/// Bytes that those buffers take. [[tidy]] gives them back.
+priv fn crew_room(n: Node) -> u64 {
+    let sum: u64 = 0
+    for b in n.crew.taken { sum += b.cap() }
+    for b in n.crew.spare { sum += b.cap() }
+    sum
+}
+
+/// What a handshake costs next to moving bytes, in bytes
+priv const HANDSHAKE_WEIGHT: u64 = 65_536
+/// Less than this in all isn't worth waking anybody for.
+priv const LEAST_WEIGHT: u64 = 24_576
+/// Nor is work smaller than this, however much there is of it: at least two connections need to have more.
+priv const HEAVY: u64 = 4096
+
+/// Whether pieces of work of these sizes are worth waking the other threads for.
+priv fn is_worth(weights: Vec<u64>) -> bool {
+    let (sum, heavy): (u64, u64) = (0, 0)
+    for w in weights {
+        sum += w
+        if w >= HEAVY { heavy += 1 }
+    }
+    heavy > 1 && sum >= LEAST_WEIGHT
+}
+
+/// The turns of all connections that are due, like [[turn]] for one after the other.
+priv fn turns(mut n: Node, batch: Vec<u64>) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    if batch.len() == 1 {
+        quench(mut n, batch[0])
+        turn(mut n, batch[0])
+        return
+    }
+    let work: Vec<LinkWork> = []
+    if is_worth([heft(n, c) for c in batch if may_lend(n, c)]) {
+        for c in batch { if may_lend(n, c) { lend(mut n, mut work, c, true) } }
+    }
+    if work.len() > 1 { SockCalls.work(mut work) } else { for i in 0..work.len() { work[i].run() } }
+    while work.try_pop() is .Some(w) { give_back(mut n, move w) }
+    let after: Vec<(u64, u32)> = []
+    let sizes: Vec<u64> = []
+    for c in batch {
+        quench(mut n, c)
+        if !in_crew(n, c) { turn(mut n, c); continue }
+        if !begin_turn(mut n, c) { continue }
+        run_streams(mut n, c)
+        sizes.push(n.conns[c].link.backlog())
+        after.push((c, n.conns[c].gen))
+    }
+    let shared: bool = is_worth(sizes)
+    for (c, gen) in after {
+        // The turn of another may have ended it.
+        if n.conns[c].gen != gen || n.conns[c].state is .Free || n.conns[c].link.backlog() == 0 { continue }
+        if shared { lend(mut n, mut work, c, false) } else { n.conns[c].link.flush(); send(mut n, c) }
+    }
+    if work.len() > 1 { SockCalls.work(mut work) } else { for i in 0..work.len() { work[i].run() } }
+    while work.try_pop() is .Some(w) { give_back(mut n, move w) }
+    for (c, gen) in after {
+        if n.conns[c].gen != gen || n.conns[c].state is .Free { continue }
+        if !n.conns[c].active.is_empty() && backlog(n, c) < n.cfg.limits.backlog { wake(mut n, c) }
+        end_turn(mut n, c)
+    }
+}
+
+/// Whether a connection has a socket and a link that nobody else has to do with
+priv fn in_crew(n: Node, c: u64) -> bool {
+    n.conns[c].quic is .None && n.conns[c].via is .None && n.conns[c].wss == 0 && !(n.conns[c].state is .Free) && n.conns[c].raw_approved
+}
+
+/// Whether somebody else can read its socket for it
+priv fn may_lend(n: Node, c: u64) -> bool { n.conns[c].thirsty && in_crew(n, c) && is_reading(n, c) }
+
+/// How much its last read was, as a guess at the next
+priv fn heft(n: Node, c: u64) -> u64 { if n.conns[c].state is .Upgrading { HANDSHAKE_WEIGHT } else { n.conns[c].heft } }
+
+priv fn lend(mut n: Node, mut work: Vec<LinkWork>, c: u64, take: bool) {
+    let blank: Link = n.crew.blanks.try_pop() ?? blank_link()
+    let link: Link = std.mem.replace(mut n.conns[c].link, move blank)
+    work.push(LinkWork { conn: c, link: move link, fd: n.conns[c].fd, take, now: n.now, unix_s: n.unix_s, count: 0, flow: .Blocked })
+}
+
+priv fn give_back(mut n: Node, move w: LinkWork) {
+    let LinkWork { conn: c, link, take, count, flow, .. } = move w
+    n.crew.blanks.push(std.mem.replace(mut n.conns[c].link, move link))
+    saw_bytes(mut n, if take { 0 } else { 1 }, count)
+    if take {
+        n.conns[c].thirsty = false
+        n.conns[c].advanced = true
+        n.conns[c].heft = count
+        n.conns[c].grown += count
+    }
+    if flow is .Failed || take && flow is .Ended {
+        n.conns[c].ending = .Some(.Remote)
+        n.conns[c].drain_by = 0
+    }
+}
+
+/// Whether the node has more than one thread to work with
+priv fn is_crewed() -> bool needs { SockCalls } { has_sockets() && SockCalls.threads() > 1 }
+
+/// Leaves the reading to the connection's turn.
+priv fn thirst(mut n: Node, c: u64, hangup: bool) {
+    n.conns[c].thirsty = true
+    n.conns[c].hangup = hangup
+}
+
+/// Reads the socket if the poller said so and nobody has yet.
+priv fn quench(mut n: Node, c: u64) needs { std.sys.Net, SockCalls } {
+    if !n.conns[c].thirsty { return }
+    n.conns[c].thirsty = false
+    if !(n.conns[c].state is .Free) { fill(mut n, c, n.conns[c].hangup) }
+}

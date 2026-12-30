@@ -1,0 +1,47 @@
+{
+ "about": "A client opens a stream, writes `hello`, closes its side and reads the reply in input.",
+ "agreed_by": {
+  "open, hello, close": {
+   "go_away": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "resets_stream": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "session_closed": [
+    "go",
+    "js"
+   ],
+   "streams": [
+    "go",
+    "js",
+    "rust"
+   ]
+  }
+ },
+ "cases": {
+  "open, hello, close": {
+   "go_away": null,
+   "input": [
+    "000100020000000100000000",
+    "000000000000000100000005776f726c64",
+    "000000040000000100000000"
+   ],
+   "resets_stream": false,
+   "session_closed": false,
+   "streams": [
+    "world eof"
+   ]
+  }
+ },
+ "status": "agreed",
+ "versions": {
+  "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0",
+  "js": "libp2p 3.6.1, @libp2p/noise 17.0.15, @libp2p/tls 3.1.19, @libp2p/yamux 8.0.15, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7",
+  "rust": "libp2p 0.57.1 (crates.io)"
+ }
+}

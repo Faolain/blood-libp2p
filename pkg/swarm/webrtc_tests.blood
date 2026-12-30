@@ -1,0 +1,137 @@
+/// Where a call tells the peer to look for us
+namespace p2p.swarm
+
+/// A machine with two addresses
+priv layer TwoHomes: SockCalls needs { SockCalls } {
+    fn peer(fd: i32) -> Option<std.sys.SocketAddr> { SockCalls.peer(fd) }
+    fn widen(fd: i32) { SockCalls.widen(fd) }
+    fn share(fd: i32) -> bool { SockCalls.share(fd) }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+    fn addresses() -> Option<Vec<HostAddr>> {
+        let all: Vec<HostAddr> = SockCalls.addresses()?
+        let some: HostAddr = all[0]
+        let out: Vec<HostAddr> = []
+        for ip in ["192.168.7.2", "10.7.0.2"] {
+            some.ip = (std.sys.SocketAddr.parse("$ip:1") ?? std.sys.SocketAddr.localhost(1)).ip()
+            out.push(some)
+        }
+        .Some(out)
+    }
+}
+
+test "a call names the address at which others see our QUIC socket, once that is sure" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        provide { TwoHomes, Postman([1, 1]) } {
+            let n: Node = test_node(1)?
+            let u: u64 = open_udp(mut n, std.sys.SocketAddr.unspecified(0), true) ?? 99
+            let port: u16 = n.udp[u].local.port()
+            let who: Vec<p2p.peer.PeerId> = [p2p.peer.Keypair.ed25519([(i + 50).to_u8(); 32]).peer_id() for i in 0..ENOUGH_WITNESSES]
+            let saw: Vec<Witness> = [Witness { peer: who[i].clone(), from: .Some(Origin { v6: false, net: i }) } for i in 0..who.len()]
+            let outside: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/ip4/203.0.113.9/udp/4711/quic-v1")?
+            for told in 0..=ENOUGH_WITNESSES {
+                n.seen = if told == 0 { [] } else { [Seen { addr: outside.clone(), by: [saw[i].clone() for i in 0..told] }] }
+                let .Some((at, places)) = call_socket(mut n) else { assert false }
+                assert at == u && places.len() == 2 && places.all({ p => p.addr.port() == port })
+                assert places[0].outside == (if told == ENOUGH_WITNESSES { outside.socket_addr() } else { .None }) && places[1].outside is .None
+            }
+            // One word is enough if it comes from a relay of ours. What others saw of TCP says nothing.
+            n.seen = [Seen { addr: outside.clone(), by: [saw[0].clone()] }]
+            n.held.push(Held { relay: who[0].clone(), addrs: [], renew_at: std.u64.MAX })
+            assert call_socket(mut n) is .Some(got) && got.1[0].outside == outside.socket_addr()
+            n.seen = [Seen { addr: p2p.multi.Multiaddr.parse("/ip4/203.0.113.9/tcp/4711")?, by: saw.clone() }]
+            assert call_socket(mut n) is .Some(tcp) && tcp.1[0].outside is .None
+            n.kill()
+        }
+    }
+}
+
+/// What a peer says about where it sees us.
+priv fn seeing(n: Node, at: str) -> p2p.proto.identify.Info fails { p2p.multi.AddrError } {
+    p2p.proto.identify.Info { peer: n.me.clone(), public_key: .None, protocol_version: .None, agent_version: .None, listen_addrs: [], certified: false, signed_peer_record: .None, seq: 0, observed_addr: .Some(p2p.multi.Multiaddr.parse(at)?), protocols: [] }
+}
+
+/// The outside address that a call over connection `c` would name.
+priv fn named(mut n: Node, c: u64) -> Option<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    let .Some((_, places)) = call_places(mut n, c) else { return .None }
+    places[0].outside
+}
+
+test "a call names where its relay sees the very socket that it uses, and nothing else that the relay says" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets } {
+        provide { TwoHomes, Postman([1, 1]) } {
+            // Neither a listener nor a slot is needed.
+            for listening in [false, true] {
+                let n: Node = test_node(1)?
+                let u: u64 = open_udp(mut n, std.sys.SocketAddr.unspecified(0), listening) ?? 99
+                let other: u64 = own_udp(mut n, std.sys.SocketAddr.parse("192.0.2.1:4001")?) ?? 99
+                let relay: p2p.multi.Multiaddr = p2p.multi.Multiaddr.parse("/ip4/203.0.113.1/udp/4001/quic-v1")?
+                let below: Vec<u64> = []
+                for socket in [u, other] {
+                    let r: u64 = place(mut n, -1, .Some(QuicRef { socket, engine: 1, conn: socket, kind: .Quic }), .Dialer, relay, .None, 0, .None, [0; 32], .None)
+                    n.conns[r].state = .Open
+                    below.push(r)
+                }
+                let tcp: u64 = place(mut n, -1, .None, .Dialer, relay, .None, 0, .None, [0; 32], .None)
+                n.conns[tcp].state = .Open
+                below.push(tcp)
+                let c: u64 = place(mut n, -1, .None, .Dialer, relay, .None, 0, .None, [0; 32], .None)
+                for i in 0..below.len() {
+                    let r: u64 = below[i]
+                    let s: u64 = start_stream(mut n, r, ["/x"], .Drain) ?? 99
+                    n.conns[c].via = .Some(Via { stream: stream_id(n, r, s), limit: .None })
+                    // It hasn't said anything yet.
+                    assert call_places(mut n, c) is .Some(first) && first.0 == u && first.1[0].outside is .None
+                    note_end(mut n, r, seeing(n, "/ip4/8.8.4.4/udp/4711/quic-v1")?)
+                    let .Some((at, places)) = call_places(mut n, c) else { assert false }
+                    assert at == u && places.len() == 2 && places[1].outside is .None
+                    assert places[0].outside == (if i == 0 { .Some(std.sys.SocketAddr.parse("8.8.4.4:4711")?) } else { .None })
+                }
+                let r: u64 = below[0]
+                let s: u64 = start_stream(mut n, r, ["/x"], .Drain) ?? 99
+                n.conns[c].via = .Some(Via { stream: stream_id(n, r, s), limit: .None })
+                // What it saw on another connection, over TCP or another transport, says nothing here.
+                for odd in ["/ip4/8.8.4.7/tcp/4711", "/ip4/8.8.4.7/udp/4711/webrtc-direct", "/ip4/8.8.4.7/udp/4711/quic-v1/webtransport", "/dns4/example.org/udp/4711/quic-v1"] {
+                    note_end(mut n, r, seeing(n, odd)?)
+                    assert named(mut n, c) == (if odd.starts_with("/dns4") { .None } else { .Some(std.sys.SocketAddr.parse("8.8.4.4:4711")?) })
+                }
+                // Nor may it send the peer into a private network, unless that is allowed.
+                for hidden in ["10.0.0.1:4711", "127.0.0.1:4711", "169.254.1.1:4711"] {
+                    let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(hidden)?
+                    note_end(mut n, r, seeing(n, quic_addr(at).to_text())?)
+                    n.cfg.punch_private = false
+                    assert named(mut n, c) is .None
+                    n.cfg.punch_private = true
+                    assert named(mut n, c) == .Some(at)
+                }
+                for odd in ["/ip4/8.8.4.4/udp/0/quic-v1", "/ip6/2001:4860:4860::8888/udp/4711/quic-v1"] {
+                    note_end(mut n, r, seeing(n, odd)?)
+                    assert named(mut n, c) is .None
+                }
+                n.kill()
+            }
+        }
+    }
+}
+
+test "a socket for one connection closes with it, its place is used again, and only so many exist" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, Postman([1, 1]) } {
+        let n: Node = test_node(1)?
+        let to: std.sys.SocketAddr = std.sys.SocketAddr.parse("192.0.2.1:4001")?
+        let u: u64 = udp_for(mut n, to, false) ?? 99
+        let own: u64 = own_udp(mut n, to) ?? 99
+        assert own != u && n.udp[own].use == .Own && n.udp[own].local.port() != n.udp[u].local.port()
+        // Nobody else uses it.
+        assert udp_for(mut n, to, false) == .Some(u) && n.udp.len() == 2
+        n.udp[own].by_conn.insert(7, 0)
+        close_own(mut n)
+        assert n.udp[own].use == .Own
+        let _ = n.udp[own].by_conn.remove(7)
+        close_own(mut n)
+        assert n.udp[own].use == .Closed && own_udp(mut n, to) == .Some(own) && n.udp.len() == 2
+        for _ in 1..MAX_OWN { assert own_udp(mut n, to) is .Some(_) }
+        assert own_udp(mut n, to) is .None && n.udp.len() == MAX_OWN + 1
+        close_own(mut n)
+        assert own_udp(mut n, to) is .Some(_) && n.udp.len() == MAX_OWN + 1
+        n.kill()
+    }
+}

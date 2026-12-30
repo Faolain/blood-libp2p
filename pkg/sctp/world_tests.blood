@@ -1,0 +1,329 @@
+/// Two associations joined by a bad network: it loses, repeats, delays, reorders and damages packets.
+namespace p2p.sctp
+
+priv struct Flying { to_b: bool, at: u64, bytes: Vec<u8> }
+
+/// How bad the network is. Chances are in a thousand.
+@derive(Copy)
+priv struct Weather {
+    loss: u64 = 0
+    repeats: u64 = 0
+    damage: u64 = 0
+    delay: u64 = 1_000_000
+    /// Added at random, which reorders.
+    jitter: u64 = 0
+}
+
+priv struct World {
+    a: Association
+    b: Association
+    air: Vec<Flying>
+    now: u64
+    rng: std.rand.Rng
+    weather: Weather
+    carried: u64
+}
+
+priv fn seed_of(n: u64) -> [u8; 32] {
+    let s: [u8; 32] = [7; 32]
+    for i in 0u64..8 { s[i] = ((n >> (8 * i)) & 255).to_u8() }
+    s
+}
+
+priv fn world(cfg: Config, seed: u64, weather: Weather) -> World fails { Error } {
+    World {
+        a: Association.new(cfg, seed_of(2 * seed))?, b: Association.new(cfg, seed_of(2 * seed + 1))?
+        air: [], now: 1_000, rng: std.rand.seeded(seed), weather, carried: 0
+    }
+}
+
+/// Both sides connected, over a good network.
+priv fn joined(cfg: Config) -> World fails { Error } {
+    let w = world(cfg, 1, Weather {})?
+    w.a.connect(true, w.now)
+    w.b.connect(false, w.now)
+    run(mut w, 1_000_000_000)
+    assert w.a.poll() == .Some(.Up) && w.b.poll() == .Some(.Up)
+    w
+}
+
+priv fn launch(mut w: World, to_b: bool, move bytes: Vec<u8>) {
+    w.carried += 1
+    if w.rng.below(1000) < w.weather.loss { return }
+    let copies: u64 = if w.rng.below(1000) < w.weather.repeats { 2 } else { 1 }
+    for _ in 0..copies {
+        let sent = bytes.clone()
+        if w.rng.below(1000) < w.weather.damage {
+            let at = w.rng.below(sent.len())
+            sent[at] = sent[at] ^ (1u8 << w.rng.below(8).to_u8())
+        }
+        let at = w.now + w.weather.delay + w.rng.below(w.weather.jitter + 1)
+        w.air.push(Flying { to_b, at, bytes: sent })
+    }
+}
+
+priv fn gather(mut w: World) {
+    while w.a.poll_transmit() is .Some(p) { launch(mut w, true, move p) }
+    while w.b.poll_transmit() is .Some(p) { launch(mut w, false, move p) }
+}
+
+/// The next moment anything happens.
+priv fn next_moment(w: World) -> u64 {
+    let at = std.num.min(w.a.deadline(), w.b.deadline())
+    for f in w.air { at = std.num.min(at, f.at) }
+    at
+}
+
+/// Moves time to the next moment and does what is due. False if nothing ever will be.
+priv fn step(mut w: World) -> bool {
+    gather(mut w)
+    let at = next_moment(w)
+    if at == NEVER { return false }
+    w.now = std.num.max(w.now, at)
+    let due: Vec<Flying> = []
+    let rest: Vec<Flying> = []
+    for f in std.mem.take(mut w.air) { if f.at <= w.now { due.push(f.clone()) } else { rest.push(f.clone()) } }
+    w.air = rest
+    due.sort_by { x, y => x.at.cmp(y.at) }
+    for f in due { if f.to_b { w.b.receive(f.bytes, w.now) } else { w.a.receive(f.bytes, w.now) } }
+    turn(mut w.a, w.now)
+    turn(mut w.b, w.now)
+    assert_sound(w.a)
+    assert_sound(w.b)
+    gather(mut w)
+    true
+}
+
+/// Ticks if it is time to. The next time then lies ahead, or a host that sleeps until it would never sleep again.
+priv fn turn(mut a: Association, now: u64) {
+    if a.deadline() > now { return }
+    a.tick(now)
+    assert a.deadline() > now
+}
+
+/// Lets `ns` pass.
+priv fn run(mut w: World, ns: u64) {
+    let until = w.now + ns
+    gather(mut w)
+    while next_moment(w) <= until { if !step(mut w) { break } }
+    w.now = until
+}
+
+/// Books that have to balance at every moment.
+priv fn assert_sound(a: Association) {
+    if a.phase == Phase.Ended { return }
+    let flight: u64 = 0
+    let lost: u64 = 0
+    let unconfirmed: u64 = 0
+    for s in a.out.sent {
+        if s.fate == Fate.Flying { flight += s.data.len() }
+        if s.fate == Fate.Lost { lost += 1 }
+        unconfirmed += s.data.len()
+    }
+    for i in 0..a.out.queue.len() {
+        if a.out.queue.get(i) is .Some(q) {
+            assert q.done < q.data.len() && (i == 0 || q.done == 0)
+            // The part already cut is in `sent`, or confirmed; either way it is counted there.
+            unconfirmed += q.data.len() - q.done
+        }
+    }
+    let lanes: u64 = 0
+    for l in a.out.lanes { lanes += l.buffered }
+    assert flight == a.out.flight && lost == a.out.lost
+    assert unconfirmed == a.out.buffered && lanes == a.out.buffered
+    assert a.out.sent.is_empty() == (a.out.resend_at == NEVER)
+    let ahead: u64 = 0
+    for i in 0..a.inbound.ahead.len() {
+        ahead += cost(a.inbound.ahead[i].data.len())
+        let before = if i == 0 { a.inbound.cum } else { a.inbound.ahead[i - 1].tsn }
+        assert serial_after(a.inbound.ahead[i].tsn, before)
+    }
+    let partial = if a.inbound.partial is .Some(m) { cost(m.data.len()) } else { 0 }
+    assert a.inbound.held == ahead + partial + a.inbound.unread
+    assert a.inbound.held <= 2 * a.cfg.window + 2 * a.cfg.longest
+    let waiting: u64 = 0
+    let used: u64 = 0
+    let inbound: u64 = 0
+    for i in 0..a.table.slots.len() {
+        if a.table.slots[i].id == 0 { continue }
+        used += 1
+        waiting += a.table.slots[i].waiting
+        if a.table.slots[i].inbound { inbound += 1 }
+        assert a.table.streams.get_cloned(a.table.slots[i].stream) == .Some(i)
+    }
+    // What was received and not released yet is in `unread` alone.
+    assert waiting <= a.inbound.unread && inbound == a.table.inbound
+    assert used == a.table.streams.len() && used + a.table.free.len() == a.table.slots.len()
+}
+
+/// The bytes one side sends on a stream, so that the other can check them by position.
+priv fn pattern(id: u64, at: u64) -> u8 { ((id * 31 + at * 7 + at / 256) % 251).to_u8() }
+
+priv fn patterned(id: u64, at: u64, n: u64) -> Vec<u8> { Vec.from_fn(n) { i => pattern(id, at + i) } }
+
+/// Sends `count` messages on each of `channels` channels one way, closes them, and checks what arrives.
+/// Answers how many packets it took.
+priv fn carry(mut w: World, channels: u64, count: u64, longest: u64) -> u64 fails { Error } {
+    w.a.connect(true, w.now)
+    w.b.connect(false, w.now)
+    let ids: Vec<u64> = []
+    let sent: Vec<u64> = []
+    let total: Vec<u64> = []
+    // By the receiver's number for the channel: bytes and messages.
+    let got: Map<u64, (u64, u64)> = Map.new()
+    let closed: u64 = 0
+    let rounds: u64 = 0
+    while closed < channels {
+        rounds += 1
+        assert rounds < 400_000 && !w.a.is_over() && !w.b.is_over()
+        while w.a.poll() is .Some(e) {
+            if e is .Up { for _ in 0..channels {
+                ids.push(w.a.open(w.now)?)
+                sent.push(0)
+                total.push(0)
+            } }
+        }
+        for i in 0..ids.len() {
+            while sent[i] < count && w.a.held() < 300_000 {
+                let n = 1 + w.rng.below(longest)
+                w.a.send(ids[i], patterned(i, total[i], n), w.now)?
+                total[i] += n
+                sent[i] += 1
+                if sent[i] == count { w.a.close(ids[i], w.now) }
+            }
+        }
+        while w.b.poll() is .Some(e) {
+            match e {
+                .Opened(id) => got.insert(id, (0, 0))
+                .Readable(id) => while w.b.recv(id) is .Some(m) {
+                    let (at, n) = got.lookup(id) ?? (0, 0)
+                    // Streams 2, 4, ... are channels 1, 2, ... of ours and theirs.
+                    for k in 0..m.len() { if m[k] != pattern(id - 1, at + k) { assert false } }
+                    got.insert(id, (at + m.len(), n + 1))
+                    w.b.release(m.len(), w.now)
+                }
+                .Closed(id) => {
+                    let (at, n) = got.lookup(id) ?? (0, 0)
+                    assert n == count && at == total[id - 1]
+                    w.b.close(id, w.now)
+                    closed += 1
+                }
+                .Ended(_) => { assert false }
+                _ => ()
+            }
+        }
+        if !step(mut w) { assert closed == channels }
+    }
+    run(mut w, 60_000_000_000)
+    // Nothing is left on either side.
+    for x in [w.a.table.slots.len() - w.a.table.free.len(), w.b.table.slots.len() - w.b.table.free.len()] { assert x == 0 }
+    assert w.a.held() == 0 && w.b.held() == 0 && w.a.inbound.held == 0 && w.b.inbound.held == 0
+    w.carried
+}
+
+test "a good network carries everything" {
+    let w = world(Config {}, 1, Weather {})?
+    let packets = carry(mut w, 5, 40, 20_000)?
+    assert packets > 1000
+}
+
+test "loss, reordering, repeats and damage change nothing" (seed: u64) {
+    let w = world(Config {}, seed % 1_000_000, Weather { loss: 50, repeats: 50, damage: 20, jitter: 20_000_000 })?
+    assert carry(mut w, 4, 25, 9_000)? > 100
+}
+
+test "a small window and many small messages get through" (seed: u64) {
+    let cfg = Config { window: 8192, longest: 3000 }
+    let w = world(cfg, seed % 1_000_000, Weather { loss: 30, jitter: 3_000_000 })?
+    assert carry(mut w, 3, 60, 3_000)? > 100
+}
+
+test "a very bad network still carries a little" (seed: u64) {
+    let w = world(Config {}, seed % 1_000_000, Weather { loss: 250, repeats: 200, damage: 50, jitter: 50_000_000 })?
+    assert carry(mut w, 2, 6, 4_000)? > 10
+}
+
+priv fn drop_channel(mut a: Association, id: u64, discard: bool, now: u64) {
+    if discard { a.discard(id) }
+    a.close(id, now)
+}
+
+/// The channel an event opened or closed.
+priv fn channel_in(e: Event) -> Option<u64> {
+    match e {
+        .Opened(id) => .Some(id)
+        .Closed(id) => .Some(id)
+        _ => .None
+    }
+}
+
+/// Both sides open, write, read, close and are reused at random, over few streams.
+priv fn churn(mut w: World, steps: u64) -> u64 {
+    w.a.connect(true, w.now)
+    w.b.connect(false, w.now)
+    // Per side: channels, and per channel the bytes read. The first message names the sender's pattern.
+    let ends: Vec<Vec<u64>> = [[], []]
+    let moved: u64 = 0
+    for _ in 0..steps {
+        for side in 0u64..2 {
+            let now = w.now
+            let dice = w.rng.below(100)
+            let pick = w.rng.next()
+            let live = ends[side].len()
+            if dice < 10 && live < 12 {
+                let made = if side == 0 { try w.a.open(now) } else { try w.b.open(now) }
+                if made is .Ok(id) { ends[side].push(id) }
+            } else if live > 0 && dice < 60 {
+                let id = ends[side][pick % live]
+                let n = 1 + w.rng.below(4000)
+                let r = if side == 0 { try w.a.send(id, patterned(9, 0, n), now) } else { try w.b.send(id, patterned(9, 0, n), now) }
+                assert !(r is .Err(Error.NoChannel))
+            } else if live > 0 && dice < 75 {
+                let id = ends[side][pick % live]
+                ends[side].retain { x => x != id }
+                let discard = pick >> 40 & 1 == 1
+                if side == 0 { drop_channel(mut w.a, id, discard, now) } else { drop_channel(mut w.b, id, discard, now) }
+            }
+            loop {
+                let e = if side == 0 { w.a.poll() } else { w.b.poll() }
+                let .Some(event) = e else { break }
+                if event is .Opened(id) { ends[side].push(id) }
+                if event is .Ended(why) {
+                    assert why == .Remote
+                    return moved
+                }
+                if event is .Closed(id) {
+                    ends[side].retain { x => x != id }
+                    if side == 0 { drop_channel(mut w.a, id, true, now) } else { drop_channel(mut w.b, id, true, now) }
+                }
+                if event is .Readable(id) {
+                    loop {
+                        let m = if side == 0 { w.a.recv(id) } else { w.b.recv(id) }
+                        let .Some(data) = m else { break }
+                        assert std.bytes.eq(data, patterned(9, 0, data.len()))
+                        moved += data.len()
+                        if side == 0 { w.a.release(data.len(), now) } else { w.b.release(data.len(), now) }
+                    }
+                }
+            }
+        }
+        step(mut w)
+    }
+    for id in ends[0] { drop_channel(mut w.a, id, true, w.now) }
+    for id in ends[1] { drop_channel(mut w.b, id, true, w.now) }
+    for _ in 0u64..40 {
+        run(mut w, 5_000_000_000)
+        while w.a.poll() is .Some(e) { if channel_in(e) is .Some(id) { drop_channel(mut w.a, id, true, w.now) } }
+        while w.b.poll() is .Some(e) { if channel_in(e) is .Some(id) { drop_channel(mut w.b, id, true, w.now) } }
+    }
+    assert w.a.table.streams.is_empty() && w.b.table.streams.is_empty()
+    assert w.a.held() == 0 && w.b.held() == 0 && w.a.inbound.held == 0 && w.b.inbound.held == 0
+    moved
+}
+
+test "channels come, go and are used again under loss" (seed: u64) {
+    let w = world(Config {}, seed % 1_000_000, Weather { loss: 40, repeats: 40, damage: 10, jitter: 10_000_000 })?
+    // Few stream numbers, so they are used again all the time.
+    w.a.table.next_stream = 0
+    assert churn(mut w, 1500) > 0
+}

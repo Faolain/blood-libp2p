@@ -1,0 +1,246 @@
+namespace p2p.mss
+
+priv const NOISE: str = "/noise"
+priv const TLS: str = "/tls/1.0.0"
+
+priv fn wire(lines: Vec<str>) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for l in lines { put_line(mut b, l) }
+    b
+}
+
+/// What a listener for `/noise` and `/tls/1.0.0` answers to these bytes, header not included.
+priv fn answer(input: [u8]) -> std.bytes.Bytes fails { Error } {
+    let l: Listener = Listener.new([NOISE, TLS])
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_bytes(input)
+    l.step(mut rx, mut tx)?
+    tx
+}
+
+priv fn dial_error(protocols: Vec<str>, input: [u8]) -> Option<Error> {
+    let d: Dialer = Dialer.new(protocols)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.start(mut tx)
+    rx.push_bytes(input)
+    let r: Result<Option<str>, Error> = try d.step(mut rx, mut tx)
+    let again: Result<Option<str>, Error> = try d.step(mut rx, mut tx)
+    if r.is_err() && !(again is .Err(.Failed)) { return .None }
+    r.err()
+}
+
+priv fn listen_error(input: [u8]) -> Option<Error> {
+    let r: Result<std.bytes.Bytes, Error> = try answer(input)
+    r.err()
+}
+
+test "messages have the spec's bytes" {
+    // specs/connections/README.md gives `na` as 0x036e610a
+    assert std.bytes.eq(wire(["na"]), b"\x03na\n")
+    assert std.bytes.eq(wire([HEADER]), b"\x13/multistream/1.0.0\n")
+}
+
+test "the dialer sends its header and first proposal together" {
+    let d: Dialer = Dialer.new([NOISE, TLS])
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.start(mut tx)
+    assert std.bytes.eq(tx, b"\x13/multistream/1.0.0\n\x07/noise\n")
+}
+
+test "the listener answers na, echoes a match and leaves the rest alone" {
+    let l: Listener = Listener.new([NOISE])
+    let rx: std.bytes.Bytes = wire([HEADER, "/plaintext/2.0.0", NOISE])
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    l.start(mut tx)
+    rx.push_str("\x05early")
+    assert l.step(mut rx, mut tx)? == .Some(NOISE)
+    assert rx.to_str()? == "\x05early"
+    assert std.bytes.eq(tx, wire([HEADER, "na", NOISE]))
+    // Asking again changes nothing.
+    assert l.step(mut rx, mut tx)? == .Some(NOISE)
+    assert rx.len() == 6
+}
+
+test "the dialer moves on after na and keeps early data" {
+    let d: Dialer = Dialer.new([NOISE, TLS])
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.start(mut tx)
+    tx.clear()
+    let rx: std.bytes.Bytes = wire([HEADER, "na"])
+    assert d.step(mut rx, mut tx)? is .None
+    assert std.bytes.eq(tx, wire([TLS]))
+    put_line(mut rx, TLS)
+    rx.push_str("data")
+    assert d.step(mut rx, mut tx)? == .Some(TLS)
+    assert rx.to_str()? == "data"
+    assert d.step(mut rx, mut tx)? == .Some(TLS)
+    assert rx.to_str()? == "data"
+}
+
+test "every split of the listener's answer gives the dialer the same result" {
+    let full: std.bytes.Bytes = wire([HEADER, "na", TLS])
+    full.push_str("tail")
+    for cut in 0u64..=full.len() {
+        let d: Dialer = Dialer.new([NOISE, TLS])
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        rx.push_bytes(full.view_range(0, cut))
+        let first: Option<str> = d.step(mut rx, mut tx)?
+        rx.push_bytes(full.view_range(cut, full.len()))
+        assert d.step(mut rx, mut tx)? == .Some(TLS)
+        assert first is .None || cut >= full.len() - 4
+        assert rx.to_str()? == "tail"
+        assert std.bytes.eq(tx, wire([TLS]))
+    }
+}
+
+test "both sides agree one byte at a time, with 0-RTT data" {
+    for wanted in 0u64..2 {
+        let offered: Vec<str> = if wanted == 0 { [NOISE] } else { ["/a", "/b", TLS] }
+        let d: Dialer = Dialer.new(offered)
+        let l: Listener = Listener.new([TLS, NOISE])
+        let to_l: std.bytes.Bytes = std.bytes.Bytes.new()
+        let to_d: std.bytes.Bytes = std.bytes.Bytes.new()
+        let l_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let d_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        d.start(mut to_l)
+        if wanted == 0 { to_l.push_str("early") }
+        l.start(mut to_d)
+        let d_got: str = ""
+        let l_got: str = ""
+        while to_l.len() + to_d.len() > 0 {
+            if !to_l.is_empty() {
+                l_rx.push_byte(to_l.byte(0))
+                to_l.consume(1)
+                if l.step(mut l_rx, mut to_d)? is .Some(p) { l_got = p.clone() }
+            }
+            if !to_d.is_empty() {
+                d_rx.push_byte(to_d.byte(0))
+                to_d.consume(1)
+                if d.step(mut d_rx, mut to_l)? is .Some(p) { d_got = p.clone() }
+            }
+        }
+        assert d_got == (if wanted == 0 { NOISE } else { TLS })
+        assert l_got == d_got
+        assert d_rx.is_empty()
+        assert l_rx.to_str()? == (if wanted == 0 { "early" } else { "" })
+    }
+}
+
+test "ls lists the protocols the way js and rust encode it" {
+    // js-libp2p packages/multistream-select/src/handle.ts and rust multistream-select protocol.rs
+    let got: std.bytes.Bytes = answer(wire([HEADER, "ls"]))?
+    assert std.bytes.eq(got, b"\x15\x07/noise\n\x0b/tls/1.0.0\n\n")
+}
+
+test "a long ls answer stays within what rust reads" {
+    let names: Vec<str> = []
+    for i in 0u64..100 { names.push("/${i}/".clone()) }
+    let pad: str = ""
+    for _ in 0u64..1000 { pad.push("x") }
+    for i in 0u64..40 { names.push("/$i$pad") }
+    let l: Listener = Listener.new(names)
+    let rx: std.bytes.Bytes = wire([HEADER, "ls"])
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert l.step(mut rx, mut tx)? is .None
+    let .Some(body) = p2p.multi.take_frame(mut tx, 16_383)? else {
+        assert false
+        return
+    }
+    assert tx.is_empty() && body.len() > 15_000
+}
+
+test "the dialer refuses bad answers" {
+    assert dial_error([NOISE], wire([HEADER, "na"])) == .Some(.NoMatch)
+    assert dial_error([], wire([HEADER])) == .Some(.NoMatch)
+    assert dial_error([NOISE], wire([HEADER, TLS])) == .Some(.Unexpected)
+    assert dial_error([NOISE], wire([HEADER, HEADER])) == .Some(.Unexpected)
+    assert dial_error([NOISE], wire([NOISE])) == .Some(.BadHeader)
+    assert dial_error([NOISE], b"\x05/nois") == .Some(.BadMessage)
+    assert dial_error([NOISE], b"\x00") == .Some(.BadMessage)
+    assert dial_error([NOISE], b"\x02\xff\n") == .Some(.BadMessage)
+    assert dial_error([NOISE], b"HTTP/1.1 400 Bad Request") is .None
+    assert dial_error(["/a\n/b"], wire([HEADER])) == .Some(.BadName)
+    assert dial_error(["na"], wire([HEADER])) == .Some(.BadName)
+    assert dial_error([""], wire([HEADER])) == .Some(.BadName)
+}
+
+test "message size is bounded before the body arrives" {
+    // 1025, then 2^63 - 1, then a length that never ends
+    assert listen_error(b"\x81\x08") == .Some(.BadMessage)
+    assert listen_error(b"\xff\xff\xff\xff\xff\xff\xff\xff\x7f") == .Some(.BadMessage)
+    assert listen_error(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff") == .Some(.BadMessage)
+    // 1024 with its newline is fine.
+    let longest: str = "/"
+    while longest.len() < 1023 { longest.push("y") }
+    assert valid_name(longest)
+    assert std.bytes.eq(answer(wire([HEADER, longest.clone()]))?, wire(["na"]))
+    longest.push("y")
+    assert !valid_name(longest)
+}
+
+test "the listener gives up on endless questions" {
+    let asks: std.bytes.Bytes = wire([HEADER, "ls", "ls", "ls", "ls"])
+    assert listen_error(asks) is .None
+    put_line(mut asks, "ls")
+    assert listen_error(asks) == .Some(.TooManyMessages)
+    let tries: std.bytes.Bytes = wire([HEADER])
+    for _ in 0u64..1024 { put_line(mut tries, "/x") }
+    assert listen_error(tries) is .None
+    put_line(mut tries, "/x")
+    assert listen_error(tries) == .Some(.TooManyMessages)
+}
+
+test "random input never traps" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0u64..200 {
+        let rx: std.bytes.Bytes = if rng.below(2) == 0 { wire([HEADER]) } else { std.bytes.Bytes.new() }
+        rx.push_bytes(std.rand.stream_bytes(rng.next(), rng.below(80)))
+        let other: std.bytes.Bytes = rx.clone()
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let l: Listener = Listener.new([NOISE])
+        let _ = try l.step(mut rx, mut tx)
+        let d: Dialer = Dialer.new([NOISE])
+        assert !((try d.step(mut other, mut tx)) is .Ok(.Some(_)))
+    }
+}
+
+test "no value of any byte traps either side" {
+    // Every other value of every byte of a whole conversation, split around that byte.
+    let asked: std.bytes.Bytes = wire([HEADER, "ls", TLS, NOISE])
+    let answered: std.bytes.Bytes = wire([HEADER, "na", NOISE])
+    let agreed: u64 = 0
+    for to_listener in [true, false] {
+        let bytes: std.bytes.Bytes = if to_listener { asked.clone() } else { answered.clone() }
+        for at in 0u64..bytes.len() {
+            let good: u8 = bytes.byte(at)
+            for step in 1u64..256 {
+                bytes.set(at, ((good.to_u64() + step) % 256).to_u8())
+                for cut in [bytes.len(), at, at + 1] {
+                    let l: Listener = Listener.new([NOISE])
+                    let d: Dialer = Dialer.new([TLS, NOISE])
+                    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+                    d.start(mut tx)
+                    rx.push_bytes(bytes.view_range(0, cut))
+                    let first = if to_listener { try l.step(mut rx, mut tx) } else { try d.step(mut rx, mut tx) }
+                    rx.push_bytes(bytes.view_range(cut, bytes.len()))
+                    let last = if first is .Ok(.None) {
+                        if to_listener { try l.step(mut rx, mut tx) } else { try d.step(mut rx, mut tx) }
+                    } else {
+                        first
+                    }
+                    if last is .Ok(.Some(name)) {
+                        assert name == NOISE || (!to_listener && name == TLS)
+                        agreed += 1
+                    }
+                }
+            }
+            bytes.set(at, good)
+        }
+    }
+    // Some changes, such as another name in place of TLS, still lead to an agreement.
+    assert agreed > 0
+}

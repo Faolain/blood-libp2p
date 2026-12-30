@@ -1,0 +1,50 @@
+/// The 12-byte yamux frame header (specs/yamux/README.md, "Framing"). All fields are big endian.
+namespace p2p.yamux
+
+pub const HEADER_LEN: u64 = 12
+
+pub const TYPE_DATA: u8 = 0
+pub const TYPE_WINDOW: u8 = 1
+pub const TYPE_PING: u8 = 2
+pub const TYPE_GO_AWAY: u8 = 3
+
+pub const FLAG_SYN: u16 = 1
+pub const FLAG_ACK: u16 = 2
+pub const FLAG_FIN: u16 = 4
+pub const FLAG_RST: u16 = 8
+
+/// The codes a go-away frame carries.
+pub const CODE_NORMAL: u32 = 0
+pub const CODE_PROTOCOL: u32 = 1
+pub const CODE_INTERNAL: u32 = 2
+
+/// One decoded header. The version byte isn't kept: it is always 0.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub kind: u8
+    pub flags: u16
+    pub stream: u32
+    pub length: u32
+}
+
+pub fn put_header(mut out: std.bytes.Bytes, h: Header) {
+    out.push_byte(0)
+    out.push_byte(h.kind)
+    out.push_u16_be(h.flags)
+    out.push_u32_be(h.stream)
+    out.push_u32_be(h.length)
+}
+
+/// Decodes the first 12 bytes of `src`. Fails on a wrong version or an unknown type; unknown flag
+/// bits are ignored, as go-yamux and rust-yamux do.
+pub fn read_header(src: [u8]) -> Header fails { Error } {
+    if src.len() < HEADER_LEN { fail .Protocol(.Truncated) }
+    if src[0] != 0 { fail .Protocol(.Version) }
+    if src[1] > TYPE_GO_AWAY { fail .Protocol(.FrameType) }
+    Header {
+        kind: src[1],
+        flags: std.bytes.load_u16_be(src, 2),
+        stream: std.bytes.load_u32_be(src, 4),
+        length: std.bytes.load_u32_be(src, 8),
+    }
+}

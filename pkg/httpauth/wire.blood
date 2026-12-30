@@ -1,0 +1,76 @@
+/// What both sides send: headers in the scheme `libp2p-PeerID`, and the bytes that they sign.
+namespace p2p.httpauth
+
+/// The protocol ID of a resource that does nothing but log clients in
+pub const PROTOCOL: str = "/http-peer-id-auth/1.0.0"
+pub const SCHEME: str = "libp2p-PeerID"
+/// For a whole header. The spec suggests 2048, but a large RSA key and its signature come close to that.
+pub const MAX_HEADER: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The header says nothing in this scheme, or something is missing.
+    Malformed
+    /// The server's signature is wrong.
+    Unproven
+    /// Our key can't sign.
+    SignFailed
+}
+
+/// Whether a header is in this scheme
+pub fn is_ours(header: str) -> bool {
+    let text: str = header.trim()
+    text.len() >= SCHEME.len() && std.text.is_ascii(text) && std.text.eq_ignore_ascii_case(text[..SCHEME.len()], SCHEME) && (text.len() == SCHEME.len() || text.byte(SCHEME.len()) == ' ')
+}
+
+/// With padding, which the spec leaves to the sender and go insists on
+priv fn b64(d: [u8]) -> str { std.enc.base64_str(d, .Url) }
+
+/// The bytes under a signature. `parts` are in alphabetical order.
+priv fn to_sign(parts: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SCHEME)
+    for p in parts {
+        p2p.multi.put_uvarint(mut out, p.0.len() + 1 + p.1.len())
+        out.push_str(p.0)
+        out.push_byte('=')
+        out.push_bytes(p.1)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The parameters of a header in our scheme. Some leave out the commas, as the spec does in one place.
+priv fn read_params(header: str) -> Option<Vec<(str, str)>> {
+    let text: str = header.trim()
+    if text.len() > MAX_HEADER || !is_ours(text) || text.len() == SCHEME.len() { return .None }
+    let out: Vec<(str, str)> = []
+    let rest: str = text[SCHEME.len()..].trim()
+    while !rest.is_empty() {
+        let .Ok(eq) = try rest.find("=") else { return .None }
+        let name: str = std.text.ascii_lower_str(rest[..eq].trim())
+        let value: str = rest[eq + 1..].trim()
+        if !value.starts_with("\"") { return .None }
+        let .Ok(end) = try value.find_from("\"", 1) else { return .None }
+        // Nothing here ever needs escaping, and it goes back into a header of ours.
+        if value[1..end].contains("\\") || param(out, name).is_some() { return .None }
+        out.push((name, value[1..end].clone()))
+        rest = value[end + 1..].trim()
+        if rest.starts_with(",") { rest = rest[1..].trim() }
+    }
+    .Some(out)
+}
+
+priv fn param(params: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in params { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// Padding is up to the sender.
+priv fn unb64(text: str) -> Option<Vec<u8>> {
+    let end: u64 = text.len()
+    while end > 0 && text.byte(end - 1) == '=' { end -= 1 }
+    if end == 0 { return .None }
+    (try std.enc.base64_decode_vec(std.bytes.of_str(text[..end]), .UrlNoPad)).ok()
+}
+
+priv fn read_key(text: str) -> Option<p2p.peer.PublicKey> { (try p2p.peer.PublicKey.from_proto(unb64(text)?)).ok() }

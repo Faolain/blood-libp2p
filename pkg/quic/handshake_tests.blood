@@ -1,0 +1,297 @@
+/// Who may connect, and what the other side hears if not.
+namespace p2p.quic
+
+priv fn id_of(n: u64) -> p2p.peer.PeerId { test_key(n).peer_id() }
+
+test "OpenSSL loads what p2p.tls generates, for every kind of host key" {
+    provide { Native } {
+        let scalar = test_seed(9)
+        let keys = [test_key(1), p2p.peer.Keypair.secp256k1(scalar)?, p2p.peer.Keypair.ecdsa(scalar)?]
+        for key in keys { Endpoint.new(key, Config.default(), test_seed(3), T0, UNIX0)?.destroy() }
+    }
+}
+
+test "both sides learn who the other is" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 1)?
+        defer world_end(move w)
+        assert world_dial(mut w, .Some(id_of(2)))? == .Connected { conn: 1, peer: id_of(2), inbound: false }
+        assert next_b(mut w, 1000) == .Some(.Connected { conn: 1, peer: id_of(1), inbound: true })
+        assert (w.a.remote(1) ?? fail Error.NoConnection).id == id_of(2)
+        assert w.b.path(1) == .Some(b_to_a())
+        let rtt = w.a.rtt_ns(1) ?? 0
+        assert rtt >= 10 * MS && rtt < 40 * MS
+        assert w.b.half_open == 0 && w.b.inbound == 1
+    }
+}
+
+test "an error that OpenSSL has kept from elsewhere ends no other connection" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 1)?
+        defer world_end(move w)
+        let _ = w.a.dial(a_to_b(), .None, w.now)?
+        let limit = w.now + 1000 * MS
+        // Before every step of the handshake, and long after it
+        Native.leave_error()
+        while world_step(mut w, limit) { Native.leave_error() }
+        assert w.a_events.pop_front() is .Some(.Connected { .. })
+        assert w.b_events.pop_front() is .Some(.Connected { .. })
+        Native.leave_error()
+        assert world_dial(mut w, .None)? is .Connected { .. }
+        assert w.a.connection_count() == 2 && w.b.connection_count() == 2
+    }
+}
+
+// On a processor without AES the first would be ChaCha20 as well.
+test "rust's clients get AES, and those that want ChaCha20 get that" {
+    provide { Native } {
+        for (rust, cipher) in [(1u32, 0x1302u32), (0, 0x1303)] {
+            let w = world_new(Config.default(), Config.default(), Weather {}, 1)?
+            defer world_end(move w)
+            assert Native.tls_offer(w.a.tls, rust) == 1
+            assert world_dial(mut w, .None)? is .Connected { .. }
+            assert Native.conn_cipher(w.a.links[0].ptr) == cipher
+        }
+    }
+}
+
+test "a dialer refuses another peer than the one it wanted, and the listener is told" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 2)?
+        defer world_end(move w)
+        assert reason_of(.Some(world_dial(mut w, .Some(id_of(3)))?)) == .Some(.PeerMismatch { found: id_of(2) })
+        assert reason_of(next_b(mut w, 1000)) == .Some(.Remote { app: false, code: 0x12a })
+        assert w.a.connection_count() == 0 && w.b.connection_count() == 0
+        assert w.b.half_open == 0 && w.b.inbound == 0
+        world_run(mut w, 5000)
+        assert w.a.routes.len() == 0 && w.b.routes.len() == 0
+    }
+}
+
+/// An endpoint that presents `certs`, with the key of the identity it also returns the DER of.
+priv fn odd_endpoint(n: u64, copies: u64, alpn: str) -> Endpoint needs { Native } fails { Error } {
+    let made = p2p.tls.Identity.generate(test_key(n), test_seed(n + 50), UNIX0) catch { _ => fail Error.BadConfig }
+    let certs: Vec<u8> = []
+    for _ in 0..copies { certs.push_bytes(made.cert_der()) }
+    let secret = made.key_pkcs8() catch { _ => fail Error.BadConfig }
+    endpoint_with(certs, secret, alpn, Config.default(), test_seed(n), T0, UNIX0)?
+}
+
+test "a listener refuses a dialer without a certificate or with two" {
+    provide { Native } {
+        for copies in [0u64, 2] {
+            let w = world_of(odd_endpoint(1, copies, ALPN)?, test_endpoint(2, Config.default())?, Weather {}, 3)
+            defer world_end(move w)
+            let _ = w.a.dial(a_to_b(), .None, w.now)?
+            // certificate_required, or unknown_ca for a chain.
+            let code: u64 = if copies == 0 { 0x174 } else { 0x130 }
+            assert reason_of(next_b(mut w, 2000)) == .Some(.Failed { code })
+            // The dialer may believe itself connected for a round trip, and is then told.
+            let last: Option<Event> = .None
+            while next_a(mut w, 1000) is .Some(ev) { last = .Some(move ev) }
+            assert reason_of(last) == .Some(.Remote { app: false, code })
+        }
+    }
+}
+
+test "a dialer refuses a listener with two certificates" {
+    provide { Native } {
+        let w = world_of(test_endpoint(1, Config.default())?, odd_endpoint(2, 2, ALPN)?, Weather {}, 4)
+        defer world_end(move w)
+        assert world_dial(mut w, .None)? is .Closed { reason: .Failed { code: 0x130 }, .. }
+        assert next_b(mut w, 1000) is .Some(.InboundFailed { reason: .Remote { .. }, .. })
+    }
+}
+
+/// An endpoint with somebody's certificate.
+priv fn stranger(n: u64, certs: [u8], key: [u8]) -> Endpoint needs { Native } fails { Error } {
+    endpoint_with(certs, key, ALPN, Config.default(), test_seed(n), T0, UNIX0)?
+}
+
+test "a certificate that fails the libp2p checks closes the connection on either side" {
+    provide { Native } {
+        // Made by a clock four centuries ahead of the reader's.
+        let made = p2p.tls.Identity.generate(test_key(7), test_seed(8), UNIX0 + 400 * 365 * 86_400)?
+        let w = world_of(test_endpoint(1, Config.default())?, stranger(2, made.cert_der(), made.key_pkcs8()?)?, Weather {}, 5)
+        defer world_end(move w)
+        assert world_dial(mut w, .None)? is .Closed { reason: .Certificate { fault: .NotYetValid }, .. }
+        assert next_b(mut w, 1000) is .Some(.InboundFailed { reason: .Remote { app: false, .. }, .. })
+
+        let back = world_of(stranger(1, made.cert_der(), made.key_pkcs8()?)?, test_endpoint(2, Config.default())?, Weather {}, 6)
+        defer world_end(move back)
+        let _ = back.a.dial(a_to_b(), .None, back.now)?
+        assert next_b(mut back, 1000) is .Some(.InboundFailed { reason: .Certificate { fault: .NotYetValid }, .. })
+        assert back.b.half_open == 0
+    }
+}
+
+test "another protocol than libp2p is refused" {
+    provide { Native } {
+        for dialer_is_odd in [false, true] {
+            let names = if dialer_is_odd { ("h3", ALPN) } else { (ALPN, "h3") }
+            let w = world_of(odd_endpoint(1, 1, names.0)?, odd_endpoint(2, 1, names.1)?, Weather {}, 7)
+            defer world_end(move w)
+            // 0x100 + no_application_protocol.
+            assert world_dial(mut w, .None)? is .Closed { reason: .Remote { app: false, code: 0x178 }, .. }
+        }
+    }
+}
+
+priv fn is_retry(f: Flight) -> bool { f.to_a && f.bytes[0] & 0xf0 == 0xf0 }
+
+test "with address validation on, a client is sent a Retry and connects all the same" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config { retry_after: 0 }, Weather {}, 8)?
+        defer world_end(move w)
+        w.keep = true
+        let _ = world_connect(mut w)?
+        // One for each packet of the ClientHello, which a post-quantum key share makes two of.
+        let retries: u64 = 0
+        for f in w.log { if is_retry(f) { retries += 1 } }
+        assert retries == 1 || retries == 2
+    }
+}
+
+test "a Retry token is good for one address only" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config { retry_after: 0 }, Weather {}, 9)?
+        defer world_end(move w)
+        w.keep = true
+        let _ = world_connect(mut w)?
+        let with_token: Vec<u8> = []
+        let retried = false
+        for f in w.log {
+            if is_retry(f) { retried = true }
+            if retried && !f.to_a && with_token.len() == 0 { with_token = f.bytes.clone() }
+        }
+        let fresh = test_endpoint(2, Config { retry_after: 0 })?
+        defer fresh.destroy()
+        // The same endpoint keys as `w.b`, so only the address differs.
+        let elsewhere = Path { local: addr_b(), remote: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 9]), 4001) }
+        fresh.receive(with_token, elsewhere, w.now)
+        assert fresh.connection_count() == 0
+        let out = std.bytes.Bytes.new()
+        assert fresh.transmit(mut out, w.now) == .Some(elsewhere)
+        fresh.receive(with_token, b_to_a(), w.now)
+        assert fresh.connection_count() == 1
+    }
+}
+
+test "over the limit a dialer is refused" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config { max_inbound: 1 }, Weather {}, 10)?
+        defer world_end(move w)
+        let (_, theirs) = world_connect(mut w)?
+        assert world_dial(mut w, .None)? is .Closed { reason: .Remote { app: false, code: 0x02 }, .. }
+        w.b.close(theirs, 0, w.now)?
+        world_run(mut w, 1000)
+        assert w.a_events.pop_front() is .Some(.Closed { reason: .Remote { app: true, code: 0 }, .. })
+        let _ = world_connect(mut w)?
+    }
+}
+
+test "a dialer that leaves as soon as it is connected leaves nothing behind" {
+    provide { Native } {
+        for early in [false, true] {
+            let w = world_new(Config.default(), Config.default(), Weather {}, 12)?
+            defer world_end(move w)
+            let conn = w.a.dial(a_to_b(), .None, w.now)?
+            let up: bool = false
+            while !up && w.now < T0 + 5000 * MS {
+                // Our last handshake messages may still be waiting to go out, or have just gone.
+                if !early { world_flush(mut w) }
+                while w.a.poll() is .Some(ev) { up = up || ev is .Connected { .. } }
+                while w.a_events.pop_front() is .Some(ev) { up = up || ev is .Connected { .. } }
+                if up { break }
+                let next = w.now + 5000 * MS
+                world_flush(mut w)
+                for f in w.air { next = std.num.min(next, f.at) }
+                w.now = next
+                let i: u64 = 0
+                while i < w.air.len() {
+                    if w.air[i].at > w.now { i += 1; continue }
+                    let f = w.air.remove(i) ?? break
+                    if f.to_a { w.a.receive(f.bytes, f.path, w.now) } else { w.b.receive(f.bytes, f.path, w.now) }
+                }
+            }
+            assert up
+            w.a.close(conn, 0, w.now)?
+            world_run(mut w, 100)
+            assert w.b.connection_count() == 0 && w.b.half_open == 0
+            if early {
+                assert w.b_events.pop_front() is .Some(.InboundFailed { reason: .Remote { .. }, .. })
+            } else {
+                assert w.b_events.pop_front() is .Some(.Connected { .. })
+                assert w.b_events.pop_front() is .Some(.Closed { reason: .Remote { .. }, .. })
+            }
+            assert w.b_events.len() == 0
+        }
+    }
+}
+
+test "a peer that never answers times out" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 11)?
+        defer world_end(move w)
+        w.cut = true
+        assert world_dial(mut w, .None)? is .Closed { reason: .Timeout, .. }
+        assert w.now - T0 <= 10_100 * MS
+        assert w.a.deadline() == .None
+    }
+}
+
+test "keepalive holds a connection, and silence ends it" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config { keepalive_ns: 0 }, Weather {}, 12)?
+        defer world_end(move w)
+        let _ = world_connect(mut w)?
+        world_run(mut w, 300_000)
+        assert w.a.connection_count() == 1 && w.b.connection_count() == 1
+        w.cut = true
+        world_run(mut w, 60_000)
+        assert w.a_events.pop_front() is .Some(.Closed { reason: .Timeout, .. })
+        assert w.b_events.pop_front() is .Some(.Closed { reason: .Timeout, .. })
+        assert w.a.deadline() == .None && w.b.deadline() == .None
+    }
+}
+
+test "both sides dial at once from their listening ports" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 13)?
+        defer world_end(move w)
+        let _ = w.a.dial(a_to_b(), .Some(id_of(2)), w.now)?
+        let _ = w.b.dial(b_to_a(), .Some(id_of(1)), w.now)?
+        world_run(mut w, 1000)
+        assert w.a.connection_count() == 2 && w.b.connection_count() == 2
+        assert w.a_events.len() == 2 && w.b_events.len() == 2
+    }
+}
+
+test "hole punching sends random packets until the peer connects" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 14)?
+        defer world_end(move w)
+        w.b.punch(b_to_a(), w.now)
+        w.b.punch(b_to_a(), w.now)
+        world_run(mut w, 1000)
+        // Ignored by whom they reach, and slower and slower.
+        assert w.sent >= 5 && w.sent <= 40 && w.largest == 64
+        assert w.a.connection_count() == 0 && w.a_events.len() == 0
+        let _ = world_connect(mut w)?
+        assert w.b.punches.len() == 0
+        w.b.punch(b_to_a(), w.now)
+        world_run(mut w, 6000)
+        assert w.b.punches.len() == 0
+    }
+}
+
+test "a limit QUIC cannot carry is refused" {
+    provide { Native } {
+        for cfg in [Config { stream_window: 1 << 62 }, Config { max_streams: (1 << 60) + 1 }, Config { max_datagram: 1199 }, Config { handshake_timeout_ns: 0 }] {
+            match move (try test_endpoint(1, cfg)) {
+                .Ok(e) => { e.destroy(); assert false }
+                .Err(e) => assert e == .BadConfig
+            }
+        }
+    }
+}

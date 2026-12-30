@@ -1,0 +1,133 @@
+/// The `NoiseHandshakePayload` protobuf (specs/noise/README.md, "The libp2p Handshake Payload").
+namespace p2p.noise
+
+/// More stream muxers, or more certificate hashes, than this and the list is dropped whole.
+/// go-libp2p does the same with muxers (`maxProtoNum`).
+pub const MAX_EXTENSION_ITEMS: u64 = 100
+
+/// Our own extension: the bytes that a peer may send on each WebRTC stream before the first [[p2p.webrtc]] credit.
+/// Numbers above 1024 are for experiments (specs/noise/README.md, "Noise Extensions"). Everybody else skips it.
+priv const CREDIT: u64 = 45325
+
+pub struct Payload {
+    pub identity_key: Vec<u8>
+    pub identity_sig: Vec<u8>
+    /// Multihashes of the WebTransport certificates; only a listener sends them.
+    pub certhashes: Vec<Vec<u8>>
+    /// In the sender's order of preference.
+    pub muxers: Vec<str>
+    pub credit: Option<u64> = .None
+}
+
+priv const VARINT: u8 = 0
+priv const FIXED64: u8 = 1
+priv const BYTES: u8 = 2
+priv const FIXED32: u8 = 5
+
+priv fn put_bytes(mut out: std.bytes.Bytes, number: u64, body: [u8]) {
+    p2p.multi.put_uvarint(mut out, (number << 3) | BYTES.to_u64())
+    p2p.multi.put_frame(mut out, body)
+}
+
+pub fn Payload.to_bytes(p: Payload) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_bytes(mut out, 1, p.identity_key)
+    put_bytes(mut out, 2, p.identity_sig)
+    if !p.certhashes.is_empty() || !p.muxers.is_empty() || p.credit.is_some() {
+        let extensions = std.bytes.Bytes.new()
+        for hash in p.certhashes { put_bytes(mut extensions, 1, hash) }
+        for name in p.muxers { put_bytes(mut extensions, 2, name) }
+        if p.credit is .Some(n) {
+            p2p.multi.put_uvarint(mut extensions, CREDIT << 3)
+            p2p.multi.put_uvarint(mut extensions, n)
+        }
+        put_bytes(mut out, 4, extensions)
+    }
+    out.into_vec()
+}
+
+/// A protobuf varint: up to ten bytes, not necessarily minimal, unlike multiformats' own.
+priv fn varint(src: [u8], mut at: u64) -> u64 fails { Error } {
+    let value: u64 = 0
+    for i in 0..10 {
+        if at >= src.len() { fail .BadPayload }
+        let b: u8 = src[at]
+        at += 1
+        if i == 9 && b > 1 { fail .BadPayload }
+        value = value | ((b & 127).to_u64() << (7 * i))
+        if b < 128 { return value }
+    }
+    fail .BadPayload
+}
+
+/// One field. The body of a length-delimited field, or a varint, is `src[from..to]`.
+@derive(Copy)
+priv struct Field { number: u64, wire: u8, from: u64, to: u64 }
+
+/// Reads the field at `at` and moves `at` past it.
+priv fn field(src: [u8], mut at: u64) -> Field fails { Error } {
+    let tag = varint(src, mut at)?
+    let wire = (tag & 7).to_u8()
+    let number = tag >> 3
+    if number == 0 || number > 536_870_911 { fail .BadPayload }
+    let size: u64 = 0
+    match wire {
+        VARINT => {
+            let end = at
+            let _ = varint(src, mut end)?
+            size = end - at
+        }
+        FIXED64 => size = 8
+        BYTES => size = varint(src, mut at)?
+        FIXED32 => size = 4
+        // Groups are long deprecated and nobody sends them here.
+        _ => fail .BadPayload
+    }
+    if size > src.len() - at { fail .BadPayload }
+    let from = at
+    at += size
+    Field { number, wire, from, to: at }
+}
+
+priv fn read_extensions(src: [u8], mut p: Payload) fails { Error } {
+    let at: u64 = 0
+    while at < src.len() {
+        let f = field(src, mut at)?
+        if f.number == CREDIT && f.wire == VARINT {
+            let at = f.from
+            p.credit = .Some(varint(src, mut at)?)
+        }
+        if f.number != 1 && f.number != 2 { continue }
+        if f.wire != BYTES { fail .BadPayload }
+        let body = src[f.from..f.to]
+        // One past the limit is kept, to tell a full list from an overlong one.
+        if f.number == 1 && p.certhashes.len() <= MAX_EXTENSION_ITEMS {
+            p.certhashes.push(std.slice.to_vec(body))
+        }
+        if f.number == 2 && p.muxers.len() <= MAX_EXTENSION_ITEMS {
+            let name = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail Error.BadPayload }
+            p.muxers.push(name)
+        }
+    }
+}
+
+/// Skips fields it doesn't know. As protobuf asks, the last of a repeated single field wins and
+/// repeated `extensions` merge.
+pub fn Payload.from_bytes(src: [u8]) -> Payload fails { Error } {
+    let p = Payload { identity_key: [], identity_sig: [], certhashes: [], muxers: [] }
+    let at: u64 = 0
+    while at < src.len() {
+        let f = field(src, mut at)?
+        if f.number != 1 && f.number != 2 && f.number != 4 { continue }
+        if f.wire != BYTES { fail .BadPayload }
+        let body = src[f.from..f.to]
+        match f.number {
+            1 => p.identity_key = std.slice.to_vec(body)
+            2 => p.identity_sig = std.slice.to_vec(body)
+            _ => read_extensions(body, mut p)?
+        }
+    }
+    if p.certhashes.len() > MAX_EXTENSION_ITEMS { p.certhashes = [] }
+    if p.muxers.len() > MAX_EXTENSION_ITEMS { p.muxers = [] }
+    p
+}

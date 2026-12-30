@@ -1,0 +1,66 @@
+/// Packing, against the limits of the other implementations' decoders.
+namespace p2p.gossipsub
+
+/// What rust-libp2p's validate_rpc_limits counts: everything but the messages.
+priv fn control_bytes(rpc: [u8]) -> u64 fails { RpcError } {
+    let m = Rpc.decode(rpc, Limits {})?
+    m.publish.clear()
+    m.encode().len()
+}
+
+test "a large outbox is split without loss, inside every decoder's limits" {
+    let o = Outbox {}
+    for i in 0u64..3000 {
+        o.subscriptions.push(Subscription { subscribe: true, topic: "topic-$i" })
+        o.graft.push("topic-$i")
+        o.idontwant.push(seq_id(i))
+        o.iwant.push(seq_id(i))
+        o.prune.push(Prune { topic: "topic-$i", backoff: .Some(60) })
+    }
+    let ids: Vec<Vec<u8>> = []
+    for i in 0u64..5000 { ids.push(seq_id(i)) }
+    o.ihave.push(IHave { topic: "x", ids })
+    for i in 0u8..40 { o.messages.push(note("t", [i; 10_000]).encode()) }
+    let subs: u64 = 0
+    let grafts: u64 = 0
+    let idontwant: u64 = 0
+    let iwant: u64 = 0
+    let prune: u64 = 0
+    let ihave: u64 = 0
+    let messages: u64 = 0
+    for rpc in outbox_drain(mut o) {
+        assert rpc.len() <= 65_536 && control_bytes(rpc)? <= 16_384
+        let m = Rpc.decode(rpc, Limits {})?
+        assert m.graft.len() <= 500 && m.prune.len() <= 500
+        subs += m.subscriptions.len()
+        grafts += m.graft.len()
+        idontwant += m.idontwant.len()
+        iwant += m.iwant.len()
+        prune += m.prune.len()
+        for h in m.ihave { ihave += h.ids.len() }
+        messages += m.publish.len()
+    }
+    assert subs == 3000 && grafts == 3000 && idontwant == 3000 && iwant == 3000 && prune == 3000
+    assert ihave == 5000 && messages == 40
+    assert outbox_is_empty(o)
+}
+
+test "a message larger than a batch goes alone, and an oversized prune loses peers" {
+    let o = Outbox { messages: [note("t", [1u8; 200_000]).encode(), note("t", [1u8; 10]).encode()] }
+    assert outbox_drain(mut o).len() == 2
+    let infos: Vec<PeerInfo> = []
+    let record: [u8; 5000] = [0; 5000]
+    for _ in 0..16 { infos.push(PeerInfo { id: [1], record: record.to_vec() }) }
+    o.prune.push(Prune { topic: "t", peers: infos, backoff: .Some(60) })
+    let sent = outbox_drain(mut o)
+    assert sent.len() == 1
+    let m = Rpc.decode(sent[0], Limits {})?
+    assert m.prune[0].peers.len() == 3 && m.prune[0].backoff == .Some(60)
+}
+
+test "one RPC when it all fits" {
+    let m = Rpc { subscriptions: [Subscription { subscribe: true, topic: "a" }], graft: ["a"], publish: [note("a", [1])] }
+    let o = Outbox { subscriptions: m.subscriptions.clone(), graft: m.graft.clone(), messages: [m.publish[0].encode()] }
+    let sent = outbox_drain(mut o)
+    assert sent.len() == 1 && Rpc.decode(sent[0], Limits {})? == m
+}

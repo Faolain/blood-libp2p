@@ -1,0 +1,158 @@
+/// Asks the public DHT what a job file says, and prints one JSON line for each answer.
+///
+/// `pubdht SEEDS JOBS`: SEEDS has one address of a bootstrap peer per line, ending in `/p2p/ID`. JOBS has one job
+/// per line, `NUMBER KIND KEY WANT`, and may grow while this runs. A line `end` ends the run. KIND is `get` for the
+/// IPNS name KEY with quorum WANT, `find` for WANT providers of the CID KEY, or `peer` for the addresses of the peer KEY.
+///
+/// This node is a client and never writes to other peers: it stores, announces and corrects nothing.
+namespace p2p.pubdht
+
+priv const MS: u64 = 1_000_000
+
+/// Why a run ended early
+pub struct Stop { message: str }
+
+priv struct Job {
+    number: u64
+    kind: str
+    key: str
+    query: u64
+    began: u64
+    /// When the first provider was found
+    first: Option<u64> = .None
+}
+
+priv fn stop(message: str) -> Stop { Stop { message: message.clone() } }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, p2p.engines.QuicEngines() } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Stop } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail stop("no randomness") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// What makes this node a reader of the public DHT
+pub fn reader_config() -> p2p.kad.Config {
+    p2p.kad.Config { server: false, correct_others: false, validators: [ipns_validator()] }
+}
+
+priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    if argv.len() != 2 { fail stop("usage: pubdht SEEDS JOBS") }
+    let (own, fresh) = (random_seed()?, random_seed()?)
+    let cfg = p2p.swarm.Config {
+        key: p2p.peer.Keypair.ed25519(own)
+        agent_version: "libp2p-client/0.1"
+        dns_servers: p2p.swarm.dns_servers_of(std.sys.Fs.read_text("/etc/resolv.conf") ?? "")
+        web_roots: .Some(p2p.swarm.WebRoots.system() catch { e => fail stop("this machine's certificates: $e") })
+    }
+    let n = p2p.swarm.Node.new(move cfg, fresh) catch { e => fail stop("$e") }
+    n.start_kad(p2p.kad.PROTOCOL, reader_config(), false) catch { e => fail stop("$e") }
+    let seeds = std.sys.Fs.read_text(argv[0]) catch { _ => fail stop("can't read ${argv[0]}") }
+    for line in seeds.lines() { if !line.is_empty() { add_seed(mut n, line)? } }
+    let start = n.ask_kad(.Bootstrap) catch { _ => fail stop("no bootstrap") }
+    let jobs: Vec<Job> = []
+    let (read, ended): (u64, bool) = (0, false)
+    let (ready, look_at): (bool, u64) = (false, 0)
+    while !ended || !jobs.is_empty() {
+        let now = std.sys.Clock.now()
+        if ready && !ended && now >= look_at {
+            look_at = now + 50 * MS
+            let text = std.sys.Fs.read_text(argv[1]) ?? ""
+            // The last line may still be on its way.
+            let whole = text.lines()
+            if !text.ends_with("\n") { let _ = whole.try_pop() }
+            while read < whole.len() && !ended {
+                if whole[read] == "end" { ended = true } else { jobs.push(begin(mut n, whole[read])?) }
+                read += 1
+            }
+        }
+        let e = n.poll(.Some(50 * MS)) catch { why => fail stop("$why") }
+        let .Some(.Kad(k)) = e else { continue }
+        if k is .Bootstrapped { query, peers } && query == start {
+            ready = true
+            print("{\"event\":\"ready\",\"peers\":$peers}")
+        }
+        settle(mut jobs, k)
+    }
+    n.kill()
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+priv fn add_seed(mut n: p2p.swarm.Node, line: str) fails { Stop } {
+    let whole = p2p.multi.Multiaddr.parse(line) catch { _ => fail stop("bad seed address") }
+    let (addr, id) = whole.split_peer()
+    let .Some(raw) = id else { fail stop("a seed needs its peer ID") }
+    let peer = p2p.peer.PeerId.from_bytes(raw) catch { _ => fail stop("bad peer ID") }
+    n.add_kad_seed(peer, [addr]) catch { e => fail stop("$e") }
+}
+
+priv fn begin(mut n: p2p.swarm.Node, line: str) -> Job needs { std.sys.Clock } fails { Stop } {
+    let parts = line.split(" ")
+    if parts.len() != 4 { fail stop("bad job $line") }
+    let number = std.num.parse_u64(parts[0]) catch { _ => fail stop("bad job $line") }
+    let want = std.num.parse_u64(parts[3]) catch { _ => fail stop("bad job $line") }
+    let key = parts[2].clone()
+    let q: p2p.swarm.KadQuery = match parts[1] {
+        "get" => .Get { key: ipns_key(peer_named(key)?), quorum: want }
+        "find" => {
+            let cid = p2p.multi.Cid.parse(key) catch { _ => fail stop("bad CID $key") }
+            .FindProviders { key: cid.hash.to_bytes(), want }
+        }
+        "peer" => .FindPeer(peer_named(key)?)
+        _ => fail stop("bad job $line")
+    }
+    let began = std.sys.Clock.now()
+    let query = try { n.ask_kad(q)? } catch { _ => fail stop("$line can't start") }
+    Job { number, kind: parts[1].clone(), key, query, began }
+}
+
+priv fn peer_named(text: str) -> p2p.peer.PeerId fails { Stop } { p2p.peer.PeerId.parse(text) catch { _ => fail stop("bad peer ID $text") } }
+
+priv fn names(all: Vec<str>) -> str {
+    let quoted = ["\"$x\"" for x in all]
+    "[${std.text.join(quoted, ",")}]"
+}
+
+/// Prints the answer that `e` brings, if it ends a job.
+priv fn settle(mut jobs: Vec<Job>, e: p2p.kad.Event) needs { std.sys.Stdio, std.sys.Clock } {
+    let id: u64 = match e {
+        .Value { query, .. } | .PeerFound { query, .. } | .Providers { query, .. } | .ProvidersFound { query, .. } => query
+        _ => return
+    }
+    let .Some(i) = jobs.find_index({ j => j.query == id }) else { return }
+    let ms = (std.sys.Clock.now() - jobs[i].began) / MS
+    let found: str = match e {
+        .ProvidersFound { .. } => {
+            if jobs[i].first is .None { jobs[i].first = .Some(ms) }
+            return
+        }
+        .Value { key, value, seen, .. } => {
+            if value is .Some(raw) && IpnsRecord.open(key, raw) is .Some(r) {
+                "\"found\":true,\"seen\":$seen,\"sequence\":${r.sequence},\"expires\":${r.expires.seconds},\"value\":\"${p2p.multi.Base.encode(.Base16, std.crypto.sha256(raw))}\""
+            } else { "\"found\":false,\"seen\":$seen" }
+        }
+        .Providers { providers, .. } => {
+            let with = [p.peer.to_text() for p in providers if !p.addrs.is_empty()]
+            "\"found\":${!providers.is_empty()},\"first_ms\":${jobs[i].first ?? ms},\"with_addrs\":${with.len()},\"providers\":${names([p.peer.to_text() for p in providers])}"
+        }
+        .PeerFound { addrs, .. } => "\"found\":${!addrs.is_empty()},\"addrs\":${names([a.to_text() for a in addrs])}"
+        _ => return
+    }
+    print("{\"event\":\"answer\",\"number\":${jobs[i].number},\"kind\":\"${jobs[i].kind}\",\"ms\":$ms,$found}")
+    let _ = jobs.try_remove(i)
+}

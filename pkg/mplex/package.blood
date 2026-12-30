@@ -1,0 +1,7 @@
+/// `p2p.mplex`: the old mplex stream multiplexer (`/mplex/6.7.0`) as a sans-I/O state machine.
+Package {
+    name: "p2p.mplex"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "p2p.multi" }]
+}

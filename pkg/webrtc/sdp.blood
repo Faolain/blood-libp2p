@@ -1,0 +1,213 @@
+/// The descriptions that two peers exchange over a relay (RFC 8866, RFC 8829): what libp2p's use of them
+/// needs, a single section for data channels.
+namespace p2p.webrtc
+
+/// The longest description, or anything else, to take from the signaling stream. Browsers send about 1 KB.
+priv const SIGNAL_MAX: u64 = 16_384
+
+/// Who opens the DTLS connection (RFC 5763 §5).
+@derive(Copy, Eq, Show)
+priv enum Setup {
+    /// Whoever answers may choose.
+    Either
+    Client
+    Server
+}
+
+@derive(Eq)
+priv struct Description {
+    ufrag: str
+    pwd: str
+    /// Only answers checks
+    lite: bool = false
+    /// SHA-256 hashes of certificates
+    certs: Vec<[u8; 32]> = []
+    setup: Setup
+    /// The name of the section, which an answer repeats
+    mid: str = "0"
+    /// The section is in a bundle. An answer has to say the same.
+    bundled: bool = true
+    /// Candidate lines
+    candidates: Vec<str> = []
+    /// See [[credit_frame]]. Whoever doesn't know the attribute should ignore it (RFC 8866 §5.13), but libdatachannel, which
+    /// js-libp2p uses in Node, copies it from the offer into its answer. So an offer and an answer have a name each.
+    credit: Option<u64> = .None
+}
+
+/// Reads an offer or an answer. `.None` if it isn't one, or lacks what we need, or wants more than a single
+/// section with data channels.
+priv fn sdp_read(text: str) -> Option<Description> {
+    if text.len() > SIGNAL_MAX || !text.starts_with("v=0") { return .None }
+    let d = Description { ufrag: "", pwd: "", setup: .Either, mid: "", bundled: false }
+    let sections: u64 = 0
+    let setup = ""
+    // Whether the section has certificates of its own, which replace those of the session.
+    let own = false
+    let (offered, answered): (Option<u64>, Option<u64>) = (.None, .None)
+    for raw in std.text.split_views(text, "\n") {
+        let line = raw.trim()
+        if line.starts_with("m=") {
+            sections += 1
+            if sections > 1 || !is_data(line) { return .None }
+            continue
+        }
+        if !line.starts_with("a=") { continue }
+        let colon = line.find(":") ?? line.len()
+        let value: str = if colon < line.len() { line[colon + 1..].trim().clone() } else { "" }
+        match line[2..std.num.max(colon, 2)] {
+            "ice-ufrag" => d.ufrag = value
+            "ice-pwd" => d.pwd = value
+            "ice-lite" => d.lite = true
+            "setup" => setup = value
+            "mid" => d.mid = value
+            "group" => if value.starts_with("BUNDLE") { d.bundled = true }
+            "candidate" => d.candidates.push(line[2..].clone())
+            // Our SCTP has just this port.
+            "sctp-port" => if value != "5000" { return .None }
+            "fingerprint" => {
+                if sections == 1 && !own {
+                    own = true
+                    d.certs.clear()
+                }
+                if fingerprint_read(value) is .Some(hash) { d.certs.push(hash) }
+            }
+            "blood-libp2p-credit-offer" => offered = (try std.num.parse_u64(value)).ok()
+            "blood-libp2p-credit-answer" => answered = (try std.num.parse_u64(value)).ok()
+            _ => ()
+        }
+    }
+    d.setup = match setup {
+        "actpass" => .Either
+        "active" => .Client
+        "passive" => .Server
+        _ => return .None
+    }
+    d.credit = if d.setup == Setup.Either { offered } else { answered }
+    let named = !d.mid.is_empty() && d.mid.len() <= 32 && !d.mid.contains(" ")
+    if sections != 1 || !named || d.certs.is_empty() || d.certs.len() > 8 { return .None }
+    .Some(d)
+}
+
+/// A section for data channels that the peer hasn't declined, which it would with port 0.
+priv fn is_data(line: str) -> bool {
+    let words = std.text.split_views(line, " ")
+    words.len() == 4 && words[0] == "m=application" && words[1] != "0" && words[2].contains("DTLS/SCTP") && words[3] == "webrtc-datachannel"
+}
+
+/// `sha-256 AB:CD:...`
+priv fn fingerprint_read(value: str) -> Option<[u8; 32]> {
+    let words = std.text.split_views(value, " ")
+    if words.len() != 2 || !std.text.eq_ignore_ascii_case(words[0], "sha-256") || words[1].len() != 95 { return .None }
+    let digits = std.bytes.of_str(words[1])
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        if i < 31 && digits[3 * i + 2] != ':' { return .None }
+        hash[i] = (hex_digit(digits[3 * i])? << 4) | hex_digit(digits[3 * i + 1])?
+    }
+    .Some(hash)
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Writes ours. `number` is any below 2^63, and the same in every description of a call, where `version` grows by one.
+priv fn sdp_write(d: Description, number: u64, version: u64) -> str {
+    let out = "v=0\r\no=- $number $version IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+    if d.bundled { out.push("a=group:BUNDLE ${d.mid}\r\n") }
+    // The real addresses come as candidates; these stand for none.
+    out.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
+    out.push("a=ice-ufrag:${d.ufrag}\r\na=ice-pwd:${d.pwd}\r\na=ice-options:trickle\r\n")
+    for hash in d.certs {
+        out.push("a=fingerprint:sha-256 ")
+        for i in 0..32 {
+            if i > 0 { out.push(":") }
+            out.push(std.text.ascii_upper_str(std.text.to_hex([hash[i]])))
+        }
+        out.push("\r\n")
+    }
+    let setup = match d.setup {
+        .Either => "actpass"
+        .Client => "active"
+        .Server => "passive"
+    }
+    out.push("a=setup:$setup\r\na=mid:${d.mid}\r\na=sctp-port:5000\r\na=max-message-size:65536\r\n")
+    if d.credit is .Some(n) { out.push("a=blood-libp2p-credit-${if d.setup == Setup.Either { "offer" } else { "answer" }}:$n\r\n") }
+    out
+}
+
+// ---- the signaling stream ----
+
+/// The protocol of the stream on which a call is arranged.
+pub const SIGNALING_PROTOCOL: str = "/webrtc-signaling/0.0.1"
+
+priv const WORD_OFFER: u64 = 0
+priv const WORD_ANSWER: u64 = 1
+priv const WORD_CANDIDATE: u64 = 2
+
+/// A message with its length. Its fields have the numbers and types of a [[Frame]]'s.
+priv fn word_frame(kind: u64, text: str) -> Vec<u8> requires kind < 128 {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x08)
+    body.push_byte(kind.to_u8())
+    body.push_byte(0x12)
+    p2p.multi.put_frame(mut body, std.bytes.of_str(text))
+    let out = std.bytes.Bytes.new()
+    p2p.multi.put_frame(mut out, body)
+    out.into_vec()
+}
+
+/// A candidate as browsers' `RTCIceCandidate.toJSON` gives it.
+priv fn candidate_json(c: p2p.ice.Candidate, mid: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"candidate\":")
+    std.json.push_str(mut out, c.text())
+    out.push_str(",\"sdpMid\":")
+    std.json.push_str(mut out, mid)
+    out.push_str(",\"sdpMLineIndex\":0,\"usernameFragment\":")
+    std.json.push_str(mut out, c.ufrag)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// `.None` for one we can't use, the end of the peer's candidates, and nonsense.
+priv fn candidate_read(json: [u8]) -> Option<p2p.ice.Candidate> {
+    if json.len() > 4096 { return .None }
+    let c = std.json.Cursor.new(json)
+    let .Ok(.Some(line)) = (try c.opt_str("candidate")) else { return .None }
+    let read = p2p.ice.Candidate.parse(line)?
+    if read.ufrag.is_empty() && (try c.opt_str("usernameFragment")) is .Ok(.Some(name)) { read.ufrag = name }
+    .Some(read)
+}
+
+// ---- addresses ----
+
+/// Where a `/webrtc` address leads: the relayed address on which to open the signaling stream, and to whom.
+@derive(Eq, Show)
+pub struct CallTarget {
+    pub relayed: p2p.multi.Multiaddr
+    pub peer: p2p.peer.PeerId
+}
+
+/// Splits `RELAY/p2p-circuit/webrtc/p2p/ID`. `.None` for anything else.
+pub fn call_target(address: p2p.multi.Multiaddr) -> Option<CallTarget> {
+    if address.transport() != p2p.multi.Transport.WebRtc { return .None }
+    let .Ok(peer) = (try p2p.peer.PeerId.from_bytes(address.peer_id_bytes()?)) else { return .None }
+    let parts = [p.clone() for p in address.parts() if p.code != p2p.multi.P_WEBRTC]
+    let .Ok(relayed) = (try p2p.multi.Multiaddr.from_parts(parts)) else { return .None }
+    .Some(CallTarget { relayed, peer })
+}
+
+/// The `/webrtc` address for a relayed one of ours: `RELAY/p2p-circuit`, with or without our ID after it.
+pub fn call_address(relayed: p2p.multi.Multiaddr) -> Option<p2p.multi.Multiaddr> {
+    if relayed.transport() != p2p.multi.Transport.Circuit { return .None }
+    let parts: Vec<p2p.multi.Part> = []
+    for p in relayed.parts() {
+        parts.push(p.clone())
+        if p.code == p2p.multi.P_CIRCUIT { parts.push(p2p.multi.Part { code: p2p.multi.P_WEBRTC, value: [] }) }
+    }
+    (try p2p.multi.Multiaddr.from_parts(parts)).ok()
+}

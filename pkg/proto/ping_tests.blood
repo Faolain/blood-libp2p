@@ -1,0 +1,123 @@
+namespace p2p.proto.ping
+
+priv const SEED: [u8; 32] = [7; 32]
+
+priv fn bytes_of(raw: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(raw)
+    b
+}
+
+test "a ping comes back with its round-trip time, again and again on one stream" {
+    let c = Client.new(SEED, TIMEOUT_NS)
+    let s = Server.new(0, IDLE_NS)
+    let up = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+    let last: Vec<u8> = []
+    for i in 0..3 {
+        let at: u64 = 1_000 * (i + 1)
+        assert c.ping(mut up, at)
+        assert up.len() == SIZE && !std.bytes.eq(up, last)
+        last = up.view_of().to_vec()
+        assert !c.ping(mut up, at)
+        s.receive(mut up, mut down, at + 5)
+        assert up.is_empty() && std.bytes.eq(down, last)
+        c.receive(mut down, mut up, at + 40)
+        assert c.poll() == .Some(Event.Pong(40)) && c.poll() == .None
+    }
+    s.remote_closed()
+    assert s.next() is .Done
+}
+
+test "a ping split at every byte is echoed whole" {
+    for cut in 1..SIZE {
+        let c = Client.new(SEED, TIMEOUT_NS)
+        let s = Server.new(0, IDLE_NS)
+        let up = std.bytes.Bytes.new()
+        let down = std.bytes.Bytes.new()
+        assert c.ping(mut up, 0)
+        let part = bytes_of(up.view_range(0, cut))
+        s.receive(mut part, mut down, 1)
+        assert part.len() == cut && down.is_empty()
+        part.push_bytes(up.view_range(cut, SIZE))
+        s.receive(mut part, mut down, 2)
+        let back = bytes_of(down.view_range(0, cut))
+        c.receive(mut back, mut up, 3)
+        assert c.poll() == .None
+        back.push_bytes(down.view_range(cut, SIZE))
+        c.receive(mut back, mut up, 4)
+        assert c.poll() == .Some(Event.Pong(4))
+    }
+}
+
+// js-libp2p closes its writing side right after the ping (packages/protocol-ping/src/ping.ts).
+test "a dialer that closes after its ping still gets the echo" {
+    let c = Client.new(SEED, TIMEOUT_NS)
+    let up = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+    assert c.ping(mut up, 0)
+    let s = Server.new(0, IDLE_NS)
+    s.receive(mut up, mut down, 1)
+    s.remote_closed()
+    assert s.next() is .Done && down.len() == SIZE
+    c.receive(mut down, mut up, 9)
+    assert c.poll() == .Some(Event.Pong(9))
+}
+
+test "an echo that differs, has extra bytes or was never asked for breaks the stream" {
+    for case in 0..3 {
+        let c = Client.new(SEED, TIMEOUT_NS)
+        let up = std.bytes.Bytes.new()
+        if case < 2 { assert c.ping(mut up, 0) }
+        let raw: Vec<u8> = if case == 2 { SEED.to_vec() } else { up.view_of().to_vec() }
+        if case == 0 { raw[31] ^= 1 }
+        let down = bytes_of(raw)
+        if case == 1 { down.push_byte(0) }
+        c.receive(mut down, mut up, 1)
+        assert c.poll() == .Some(Event.Failed(.Unexpected)) && c.next() is .Reset
+        assert !c.ping(mut up, 2)
+    }
+}
+
+test "timeouts: a missing echo, and a silent dialer" {
+    let c = Client.new(SEED, 100)
+    let up = std.bytes.Bytes.new()
+    assert !c.expired(1_000_000)
+    assert c.ping(mut up, 50) && c.deadline() == 150
+    assert !c.expired(149) && c.expired(150) && !c.expired(151)
+    assert c.poll() == .Some(Event.Failed(.TimedOut)) && c.next() is .Reset
+
+    let s = Server.new(0, 100)
+    s.receive(mut up, mut std.bytes.Bytes.new(), 60)
+    assert !s.expired(159) && s.expired(160) && s.next() is .Reset
+}
+
+test "the listener closing while an echo is due is a failure, and otherwise is not" {
+    let up = std.bytes.Bytes.new()
+    let due = Client.new(SEED, TIMEOUT_NS)
+    assert due.ping(mut up, 0)
+    due.remote_closed()
+    assert due.poll() == .Some(Event.Failed(.Closed)) && due.next() is .Reset
+    let idle = Client.new(SEED, TIMEOUT_NS)
+    idle.remote_closed()
+    assert idle.poll() == .None && idle.next() is .Done
+}
+
+test "a dialer that sends without reading cannot grow the echo buffer without end" {
+    let s = Server.new(0, IDLE_NS)
+    let rx = std.bytes.Bytes.new()
+    rx.resize(4 * p2p.proto.MAX_PENDING, 9)
+    let tx = std.bytes.Bytes.new()
+    s.receive(mut rx, mut tx, 0)
+    s.receive(mut rx, mut tx, 0)
+    assert tx.len() == p2p.proto.MAX_PENDING && rx.len() == 3 * p2p.proto.MAX_PENDING
+    s.remote_closed()
+    assert s.next() is .Open
+    let echoed: u64 = tx.len()
+    while s.next() is .Open {
+        tx.clear()
+        s.receive(mut rx, mut tx, 0)
+        echoed += tx.len()
+    }
+    assert echoed == 4 * p2p.proto.MAX_PENDING && s.next() is .Done
+}

@@ -1,0 +1,232 @@
+namespace p2p.mplex
+
+const MS: u64 = 1_000_000
+
+priv struct End { s: Session, rx: std.bytes.Bytes, tx: std.bytes.Bytes, events: Vec<Event> }
+
+priv fn end(cfg: Config) -> End { End { s: Session.new(cfg), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), events: [] } }
+
+/// Hands over what `from` has written, in parts of `step` bytes, and collects the events.
+priv fn deliver(mut from: End, mut to: End, step: u64) fails { Error } {
+    let raw = std.mem.replace(mut from.tx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while at < raw.len() {
+        let n = std.num.min(step, raw.len() - at)
+        to.rx.push_bytes(raw.view_range(at, at + n))
+        to.s.receive(mut to.rx, mut to.tx)?
+        at += n
+    }
+    while to.s.poll() is .Some(e) { to.events.push(e) }
+}
+
+priv fn feed(mut e: End, text: str) -> Option<Error> {
+    e.rx.push_bytes(std.enc.hex_decode_vec(text.replace(" ", "")) ?? [])
+    let done = try e.s.receive(mut e.rx, mut e.tx)
+    while e.s.poll() is .Some(x) { e.events.push(x) }
+    done.err()
+}
+
+priv fn read_all(mut e: End, id: u32) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    e.s.read(id, mut out, 1_000_000)?
+    out.to_str() ?? "?"
+}
+
+test "mplex: a stream both ways, in parts of any size" {
+    for step in [1u64, 2, 7, 1000] {
+        let (a, b): (End, End) = (end(Config { max_frame: 3 }), end(Config {}))
+        let id = a.s.open(mut a.tx)?
+        assert a.s.write(id, "hello world", mut a.tx)? == 11
+        a.s.close_write(id, mut a.tx)?
+        assert (try a.s.write(id, "x", mut a.tx)) is .Err(.WriteClosed)
+        deliver(mut a, mut b, step)?
+        assert b.events == [.Opened(1), .Readable(1)] || step == 1
+        assert read_all(mut b, 1)? == "hello world"
+        assert b.s.poll() is .Some(.RemoteClosed(1))
+        b.s.write(1, "yes", mut b.tx)?
+        b.s.close_write(1, mut b.tx)?
+        assert b.s.stream_count() == 0 && (try b.s.write(1, "x", mut b.tx)) is .Err(.NoStream)
+        deliver(mut b, mut a, step)?
+        assert read_all(mut a, id)? == "yes" && a.s.poll() is .Some(.RemoteClosed(1)) && a.s.stream_count() == 0
+    }
+}
+
+test "mplex: the bytes of the spec" {
+    let a = end(Config {})
+    let first = a.s.open(mut a.tx)?
+    let second = a.s.open(mut a.tx)?
+    a.s.write(second, "ab", mut a.tx)?
+    a.s.close_write(second, mut a.tx)?
+    a.s.reset(first, mut a.tx)?
+    // New 0 and 1 without names, a message, a close and a reset by the initiator
+    assert std.enc.hex_str(a.tx) == "000008000a0261620c000600"
+    a.tx.clear()
+    // The peer opens its own stream 0, named "0", and answers there with the initiator's flags; we use the receiver's.
+    assert feed(mut a, "0001300203616263") == .None && a.events == [.Opened(3), .Readable(3)]
+    a.s.write(3, "z", mut a.tx)?
+    a.s.close_write(3, mut a.tx)?
+    assert std.enc.hex_str(a.tx) == "01017a0300"
+    // Its half of our stream 1
+    assert feed(mut a, "0901 71 0b00") == .None && read_all(mut a, second)? == "q"
+}
+
+test "mplex: what breaks the protocol ends the session, and what is only late does not" {
+    for (raw, why) in [
+        ("0700", Violation.Flag), ("0f00", .Flag), ("8000", .Varint), ("00 8000", .Varint), ("ffffffffffffffffff01", .Varint),
+        ("00 81808001", .TooLong), ("0000 0000", .DuplicateStream),
+    ] {
+        let a = end(Config {})
+        assert feed(mut a, raw) == .Some(.Protocol(why)) && a.rx.is_empty()
+        assert (try a.s.open(mut a.tx)) is .Err(.Dead) && (try a.s.receive(mut a.rx, mut a.tx)) is .Err(.Dead) && a.s.deadline() is .None
+    }
+    let a = end(Config {})
+    // Messages, ends and resets for streams that aren't there, with bodies, then a real one
+    assert feed(mut a, "0103aabbcc 0202ffff 0300 0400 0500 0600 0801 31 0a0178") == .None
+    assert a.events == [.Opened(1), .Readable(1)] && a.tx.is_empty()
+    // Data behind the end is thrown away, and the end comes once.
+    assert feed(mut a, "0c00 0a0179 0c00") == .None && read_all(mut a, 1)? == "x"
+    assert a.s.poll() is .Some(.RemoteClosed(1)) && a.s.poll() is .None
+    // Once it is over, its number can come back.
+    a.s.close_write(1, mut a.tx)?
+    assert feed(mut a, "0800") == .None && a.s.stream_count() == 1
+}
+
+test "mplex: a reset drops unread data, but not data that is complete" {
+    let a = end(Config {})
+    assert feed(mut a, "0000 020161 0600") == .None && a.events == [] && a.s.stream_count() == 0
+    assert feed(mut a, "0800 0a0161") == .None && a.events == [.Opened(2), .Readable(2)]
+    a.events.clear()
+    assert feed(mut a, "0e00") == .None && a.events == [.Reset(2)] && (try read_all(mut a, 2)) is .Err(.NoStream)
+    a.events.clear()
+    assert feed(mut a, "1000 120162 1400 1600") == .None && a.events == [.Opened(3), .Readable(3)]
+    assert (try a.s.write(3, "x", mut a.tx)) is .Err(.WriteClosed) && read_all(mut a, 3)? == "b"
+    assert a.s.poll() is .Some(.RemoteClosed(3)) && a.s.poll() is .Some(.Reset(3)) && a.s.stream_count() == 0
+}
+
+test "mplex: limits on streams" {
+    let a = end(Config { max_inbound: 1, max_outbound: 2, peer_max_streams: 3 })
+    // The second is reset, and what comes on it is ignored.
+    assert feed(mut a, "0000 0800 0a0161") == .None && a.events == [.Opened(1)] && std.enc.hex_str(a.tx) == "0d00"
+    a.s.open(mut a.tx)?
+    a.s.open(mut a.tx)?
+    assert (try a.s.open(mut a.tx)) is .Err(.TooManyStreams) && !a.s.can_open()
+    let b = end(Config { peer_max_streams: 1 })
+    let id = b.s.open(mut b.tx)?
+    assert !b.s.can_open()
+    b.s.reset(id, mut b.tx)?
+    assert b.s.can_open()
+    b.s.go_away()
+    b.tx.clear()
+    assert (try b.s.open(mut b.tx)) is .Err(.GoingAway) && feed(mut b, "0000") == .None && std.enc.hex_str(b.tx) == "0500"
+}
+
+/// A session with one inbound stream for each letter, the first of which gets `count` bytes more in messages of 100.
+priv fn flooded(cfg: Config, count: u64) -> End fails { Error } {
+    let e = end(cfg)
+    let peer = end(Config {})
+    let ids: Vec<u32> = [peer.s.open(mut peer.tx)?, peer.s.open(mut peer.tx)?]
+    for _ in 0..count / 100 { peer.s.write(ids[0], [7u8; 100], mut peer.tx)? }
+    peer.s.write(ids[1], "second", mut peer.tx)?
+    deliver(mut peer, mut e, 1_000_000)?
+    e
+}
+
+test "mplex: a full stream holds the session up until half of it is read" {
+    let e = flooded(Config { max_unread: 1000 }, 5000)?
+    assert e.events == [.Opened(1), .Opened(2), .Readable(1)]
+    assert e.s.readable(1) == 1000 && e.s.is_held() && e.s.room() < 4096 && !e.rx.is_empty()
+    let into = std.bytes.Bytes.new()
+    e.s.read(1, mut into, 499)?
+    let left = e.rx.len()
+    assert e.s.is_held()
+    e.s.receive(mut e.rx, mut e.tx)?
+    assert e.rx.len() == left
+    e.s.read(1, mut into, 1)?
+    assert !e.s.is_held() && e.s.deadline() is .None
+    e.s.receive(mut e.rx, mut e.tx)?
+    assert e.s.is_held() && e.s.readable(1) == 1000
+    while into.len() < 5000 {
+        e.s.read(1, mut into, 1000)?
+        e.s.receive(mut e.rx, mut e.tx)?
+    }
+    assert e.rx.is_empty() && read_all(mut e, 2)? == "second" && !e.s.is_held()
+}
+
+test "mplex: if nobody reads, the full stream is reset in time and the others go on" {
+    let e = flooded(Config { max_unread: 1000 }, 5000)?
+    e.s.tick(1000 * MS, mut e.tx)?
+    // It counts from when it filled up, at 0 here.
+    assert e.s.deadline() == .Some(5000 * MS)
+    e.s.tick(4999 * MS, mut e.tx)?
+    assert e.s.is_held() && e.tx.is_empty()
+    e.s.tick(5000 * MS, mut e.tx)?
+    assert std.enc.hex_str(e.tx) == "0500" && !e.s.is_held()
+    e.s.receive(mut e.rx, mut e.tx)?
+    while e.s.poll() is .Some(x) { e.events.push(x) }
+    assert e.events.contains(.Reset(1)) && read_all(mut e, 2)? == "second" && e.rx.is_empty() && e.s.stream_count() == 1
+}
+
+test "mplex: the total of many streams is held too, and the fullest pay" {
+    let cfg = Config { max_unread: 1000, max_total: 2000 }
+    let e = end(cfg)
+    let peer = end(Config {})
+    let ids: Vec<u32> = []
+    for i in 0u64..10 {
+        ids.push(peer.s.open(mut peer.tx)?)
+        for _ in 0..3 + i { peer.s.write(ids[i], [7u8; 100], mut peer.tx)? }
+    }
+    deliver(mut peer, mut e, 77)?
+    assert e.s.is_held() && total(e) == 2000
+    // Reading a little doesn't help, and the reset comes when it is due.
+    e.s.read(1, mut std.bytes.Bytes.new(), 300)?
+    assert e.s.is_held()
+    e.s.tick(5000 * MS, mut e.tx)?
+    assert !e.s.is_held() && total(e) <= 1500
+    for round in 1u64..20 {
+        e.s.receive(mut e.rx, mut e.tx)?
+        assert total(e) <= 2000 && e.s.room() <= 2000 * 4
+        e.s.tick((round + 1) * 5000 * MS, mut e.tx)?
+    }
+    assert e.rx.is_empty()
+}
+
+priv fn total(e: End) -> u64 {
+    let sum: u64 = 0
+    for i in 1u32..20 { sum += e.s.readable(i) }
+    assert sum == e.s.total
+    sum
+}
+
+test "mplex: anything at all, cut anywhere, neither traps nor exceeds the limits" {
+    let rng = p2p.multi.Prng.new([9; 32])
+    for _ in 0u64..400 {
+        let cfg = Config { max_inbound: 5, max_outbound: 5, max_unread: 300, max_total: 1000, hold_ns: 10 }
+        let e = end(cfg)
+        let now: u64 = 0
+        for _ in 0u64..200 {
+            // Small numbers, so that streams meet, and sometimes noise
+            if rng.below(40) == 0 {
+                for _ in 0..rng.below(6) { e.rx.push_byte(rng.below(256).to_u8()) }
+            } else {
+                p2p.multi.put_uvarint(mut e.rx, (rng.below(8) << 3) | rng.below(7))
+                let n = rng.below(200)
+                p2p.multi.put_uvarint(mut e.rx, n)
+                for _ in 0..n { e.rx.push_byte(1) }
+            }
+            now += rng.below(4)
+            if (try e.s.tick(now, mut e.tx)).is_err() || (try e.s.receive(mut e.rx, mut e.tx)).is_err() { break }
+            while e.s.poll() is .Some(x) { if x is .Opened(id) && rng.below(2) == 0 { let _ = try e.s.write(id, "abc", mut e.tx) } }
+            let id: u32 = rng.below(12).to_u32()
+            match rng.below(5) {
+                0 => { let _ = try e.s.open(mut e.tx) }
+                1 => { let _ = try e.s.close_write(id, mut e.tx) }
+                2 => { let _ = try e.s.reset(id, mut e.tx) }
+                _ => { let _ = try e.s.read(id, mut std.bytes.Bytes.new(), rng.below(400)) }
+            }
+            let sum: u64 = 0
+            for x in e.s.slots { if x.live { sum += x.data.len() - x.head; assert x.data.len() - x.head <= 300 } }
+            assert sum == e.s.total && sum <= 1000 && e.s.theirs.ids.len() <= 5 && e.s.ours.ids.len() <= 5
+            assert e.s.ids.ids.len() == e.s.theirs.ids.len() + e.s.ours.ids.len()
+        }
+    }
+}

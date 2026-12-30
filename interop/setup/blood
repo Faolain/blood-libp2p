@@ -1,0 +1,19 @@
+#!/bin/sh
+# Install the Blood toolchain that workspace.blood pins into ~/.blood, on Linux x86-64, from the official
+# release. The checksum is the one in the release's SHA256SUMS.txt; a new version needs a new one here.
+set -eu
+version=0.0.25 sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+root=$(cd "$(dirname "$0")/../.." && pwd)
+grep -q "toolchain: \"$version\"" "$root/workspace.blood" || { echo "workspace.blood pins another version than $version" >&2; exit 1; }
+[ "$(uname -sm)" = 'Linux x86_64' ] || { echo "Linux x86-64 only" >&2; exit 2; }
+dir="$HOME/.blood/toolchains/v$version"
+[ ! -e "$dir" ] || { echo "$dir is there already"; exit 0; }
+archive=$(mktemp) unpacked=$(mktemp -d)
+curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
+echo "$sha256  $archive" | sha256sum -c --quiet
+tar -xzf "$archive" -C "$unpacked"
+mkdir -p "$HOME/.blood/toolchains" "$HOME/.blood/bin"
+mv "$unpacked" "$dir"
+ln -sfn "toolchains/v$version" "$HOME/.blood/default"
+ln -sf ../default/blood "$HOME/.blood/bin/blood"
+"$HOME/.blood/bin/blood" --version

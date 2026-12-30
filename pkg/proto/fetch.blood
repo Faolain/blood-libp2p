@@ -1,0 +1,183 @@
+/// `/libp2p/fetch/0.0.1`: ask a peer for the value it has under a key. Spec: `fetch/README.md`.
+namespace p2p.proto.fetch
+
+pub const PROTOCOL: str = "/libp2p/fetch/0.0.1"
+
+/// js-libp2p uses the same.
+pub const TIMEOUT_NS: u64 = 10_000_000_000
+
+/// The longest key message accepted, and a sensible limit for values. The specification has none.
+pub const MAX_REQUEST: u64 = 16_384
+pub const MAX_RESPONSE: u64 = 1_048_576
+
+@derive(Eq)
+pub enum Answer {
+    Found(Vec<u8>)
+    NotFound
+    /// The peer's text for what went wrong. It may be empty, and it isn't always UTF-8.
+    Error(Vec<u8>)
+}
+
+pub fn encode_request(key: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bytes(1, key)
+    w.finish()
+}
+
+pub fn decode_request(data: [u8]) -> Vec<u8> fails { p2p.proto.Error } {
+    let got: (i32, Vec<u8>) = read_fields(data, 0, 1, MAX_REQUEST) catch { proto.Error { .. } => fail .BadMessage }
+    got.1
+}
+
+pub fn Answer.encode(a: Answer) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match a {
+        .Found(v) => w.bytes(2, v)
+        .NotFound => w.enum_i32(1, 1)
+        .Error(text) => {
+            w.enum_i32(1, 2)
+            w.bytes(2, text)
+        }
+    }
+    w.finish()
+}
+
+pub fn Answer.decode(data: [u8]) -> Answer fails { p2p.proto.Error } {
+    let got: (i32, Vec<u8>) = read_fields(data, 1, 2, data.len()) catch { proto.Error { .. } => fail .BadMessage }
+    match got.0 {
+        0 => .Found(got.1)
+        1 => .NotFound
+        2 => .Error(got.1)
+        _ => fail .BadMessage
+    }
+}
+
+/// The bytes it carries
+pub fn Answer.size(a: Answer) -> u64 {
+    match a {
+        .Found(v) => v.len()
+        .NotFound => 0
+        .Error(text) => text.len()
+    }
+}
+
+/// The enum in field `status` and the bytes in field `value`, or their defaults.
+priv fn read_fields(data: [u8], status: u32, value: u32, max: u64) -> (i32, Vec<u8>) fails { proto.Error } {
+    let code: i32 = 0
+    let body: Vec<u8> = []
+    let r = proto.Reader.new(data, p2p.proto.wire_options(max))?
+    while r.next(data)? is .Some(f) {
+        if f.number() == status { code = r.enum_i32(data, f)? }
+        if f.number() == value { body = r.bytes(data, f)? }
+    }
+    (code, body)
+}
+
+@derive(Eq)
+pub enum Event {
+    /// To the client: the end.
+    Answered(Answer)
+    /// To the server: look this key up and call `respond`.
+    Lookup(Vec<u8>)
+    Failed(p2p.proto.Error)
+}
+
+/// The side that opened the stream.
+pub struct Client {
+    priv max: u64
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+/// Asks for `key`. An answer longer than `max` bytes fails.
+pub fn Client.start(key: [u8], max: u64, mut tx: std.bytes.Bytes, now_ns: u64, timeout_ns: u64) -> Client {
+    p2p.multi.put_frame(mut tx, encode_request(key))
+    Client { max, link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+pub fn Client.receive(mut c: Client, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, _now_ns: u64) {
+    if !c.link.live() { return }
+    let got: Option<Answer> = read_answer(mut rx, c.max) catch { e => return Client.fail_with(mut c, e) }
+    let .Some(answer) = got else { return }
+    c.link.next = .Done
+    c.events.push_back(.Answered(answer))
+}
+
+priv fn read_answer(mut rx: std.bytes.Bytes, max: u64) -> Option<Answer> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, max)? else { return .None }
+    .Some(Answer.decode(body)?)
+}
+
+pub fn Client.remote_closed(mut c: Client) {
+    if c.link.live() { Client.fail_with(mut c, .Closed) }
+}
+
+pub fn Client.expired(mut c: Client, now_ns: u64) -> bool {
+    if !c.link.overdue(now_ns) { return false }
+    Client.fail_with(mut c, .TimedOut)
+    true
+}
+
+pub fn Client.deadline(c: Client) -> u64 { c.link.deadline }
+
+pub fn Client.next(c: Client) -> p2p.proto.Next { c.link.next }
+
+pub fn Client.poll(mut c: Client) -> Option<Event> { c.events.pop_front() }
+
+priv fn Client.fail_with(mut c: Client, e: p2p.proto.Error) {
+    c.link.next = .Reset
+    c.events.push_back(.Failed(e))
+}
+
+/// The side that accepted the stream. It answers one request.
+pub struct Server {
+    priv asked: bool = false
+    priv link: p2p.proto.Link
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+pub fn Server.new(now_ns: u64, timeout_ns: u64) -> Server {
+    Server { link: p2p.proto.Link.within(now_ns, timeout_ns) }
+}
+
+pub fn Server.receive(mut s: Server, mut rx: std.bytes.Bytes, mut _tx: std.bytes.Bytes, _now_ns: u64) {
+    if !s.link.live() || s.asked { return }
+    let got: Option<Vec<u8>> = read_request(mut rx) catch { e => return Server.fail_with(mut s, e) }
+    let .Some(key) = got else { return }
+    s.asked = true
+    s.events.push_back(.Lookup(key))
+}
+
+priv fn read_request(mut rx: std.bytes.Bytes) -> Option<Vec<u8>> fails { p2p.proto.Error } {
+    let .Some(body) = p2p.proto.take_message(mut rx, MAX_REQUEST)? else { return .None }
+    .Some(decode_request(body)?)
+}
+
+/// Sends the answer to `Lookup`.
+pub fn Server.respond(mut s: Server, answer: Answer, mut tx: std.bytes.Bytes) {
+    if !s.asked || !s.link.live() { return }
+    p2p.multi.put_frame(mut tx, answer.encode())
+    s.link.next = .Done
+}
+
+/// A client may close its side after the request; the answer is still due.
+pub fn Server.remote_closed(mut s: Server) {
+    if s.link.live() && !s.asked { Server.fail_with(mut s, .Closed) }
+}
+
+pub fn Server.expired(mut s: Server, now_ns: u64) -> bool {
+    if !s.link.overdue(now_ns) { return false }
+    Server.fail_with(mut s, .TimedOut)
+    true
+}
+
+pub fn Server.deadline(s: Server) -> u64 { s.link.deadline }
+
+pub fn Server.next(s: Server) -> p2p.proto.Next { s.link.next }
+
+pub fn Server.poll(mut s: Server) -> Option<Event> { s.events.pop_front() }
+
+priv fn Server.fail_with(mut s: Server, e: p2p.proto.Error) {
+    s.link.next = .Reset
+    s.events.push_back(.Failed(e))
+}

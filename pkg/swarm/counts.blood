@@ -1,0 +1,49 @@
+/// What the node keeps, counted: for whoever watches its memory. A number that goes on growing while the peers
+/// come and go is a leak.
+namespace p2p.swarm
+
+/// How many entries each list of the node has, by name, and the bytes it counts against `Limits.memory`.
+/// It looks at every connection and stream, so call it every few seconds at most.
+pub fn Node.counts(n: Node) -> Vec<(str, u64)> needs { Quic } {
+    let (streams, stream_slots, buffers): (u64, u64, u64) = (0, 0, crew_room(n))
+    for conn in n.conns {
+        streams += conn.live
+        stream_slots += conn.streams.len()
+        buffers += conn.link.room() + conn.wire_rx.cap() + conn.wire_tx.data.cap()
+        for st in conn.streams { buffers += st.io.rx.cap() + st.io.tx.cap() }
+    }
+    let out: Vec<(str, u64)> = [
+        ("conns", n.connection_count()), ("conn_slots", n.conns.len()), ("peers", n.peers.len()), ("streams", streams), ("stream_slots", stream_slots)
+        ("used_bytes", n.used), ("buffer_bytes", buffers), ("events", n.events.len()), ("timers", n.timers.len())
+        ("dials", n.dials.len()), ("attempts", n.attempts.len() + n.lookups.len()), ("udp_sockets", n.udp.len()), ("turn_streams", n.lines.len())
+        ("relay_joints", n.joints.len() + n.joining.len()), ("relay_held", n.held.len() + n.relay_waits.len())
+        ("punches", n.climbs.len() + n.punches.len() + n.punched.len() + n.calls.len() + n.restarts.len()), ("seen", n.seen.len())
+    ]
+    if has_lists(n) { out.push(("access", n.access[0].blocked.len() + n.access[0].allowed.len())) }
+    if is_judged(n) { out.push(("judging", n.judging[0].asked.len())) }
+    if is_ranked(n) { out.push(("ranked", n.rank[0].guarded.len() + n.rank[0].tags.len() + n.rank[0].kept.len())) }
+    if !n.errands.is_empty() { out.push(("errands", n.errands.len())) }
+    if !n.fetch.is_empty() { out.push(("fetch_asks", n.fetch[0].asks.len())) }
+    if !n.meeting.is_empty() { out.push(("registrations", n.meeting[0].len())) }
+    if !n.router.is_empty() { out.push(("router", n.router[0].mapper.mappings().len() + n.router[0].fetches.len())) }
+    if !n.relay.is_empty() { out.push(("relay_slots", n.relay[0].slot_count())) }
+    if !n.kad.is_empty() {
+        out.push(("kad.jobs", n.kad[0].jobs.len()))
+        for x in n.kad[0].dht.counts() { out.push(x.clone()) }
+    }
+    if !n.known.is_empty() { out.push(("known", n.known[0].peers.len() + n.known[0].marks.len())) }
+    if has_two(n) {
+        out.push(("lan.jobs", n.lan.kad[0].jobs.len() + n.lan.twins.len()))
+        for x in n.lan.kad[0].dht.counts() { out.push(("lan.${x.0}", x.1)) }
+    }
+    if !n.gossip.is_empty() {
+        out.push(("gossip.out", n.gossip[0].out.len()))
+        for x in n.gossip[0].router.counts() { out.push(x.clone()) }
+    }
+    for s in n.udp {
+        for x in Quic.counts(s.engine) {
+            if out.find_index({ y => y.0 == x.0 }) is .Some(i) { out[i].1 += x.1 } else { out.push(x.clone()) }
+        }
+    }
+    out
+}

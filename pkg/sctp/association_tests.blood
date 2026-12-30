@@ -1,0 +1,351 @@
+namespace p2p.sctp
+
+test "a packet carries the CRC-32C that RFC 9260 asks for" {
+    // The check value of CRC-32C ("123456789") from RFC 3720 and the CRC catalogue.
+    assert std.hash.crc32c(b"123456789") == 0xe306_9283
+    let p = start_packet(0x0102_0304)
+    push_chunk(mut p, COOKIE_ACK, 0, b"")
+    let bytes = finish_packet(move p)
+    assert is_intact(bytes)
+    // Independent of the code above: the sum over the packet with zeros in its place.
+    let zeroed = bytes.clone()
+    for i in 8u64..12 { zeroed[i] = 0 }
+    assert std.bytes.load_u32_le(bytes, 8) == std.hash.crc32c(zeroed)
+    for i in 0..bytes.len() {
+        let bad = bytes.clone()
+        bad[i] = bad[i] ^ 1
+        assert !is_intact(bad)
+    }
+}
+
+test "limits out of range are refused" {
+    for cfg in [Config { mtu: 511 }, Config { mtu: 70_000 }, Config { window: 100 }, Config { longest: 0 }, Config { max_inbound: 100_000 }] {
+        let r = try Association.new(cfg, seed_of(1))
+        assert r is .Err(Error.BadConfig)
+    }
+}
+
+test "one side may start alone" {
+    let w = world(Config {}, 1, Weather {})?
+    w.a.connect(true, w.now)
+    run(mut w, 1_000_000_000)
+    assert w.a.is_up() && w.b.is_up()
+    let id = w.b.open(w.now)?
+    w.b.send(id, b"hi", w.now)?
+    run(mut w, 100_000_000)
+    assert w.a.poll() == .Some(.Up)
+    assert w.a.poll() == .Some(.Opened(1)) && w.a.poll() == .Some(.Readable(1)) && w.a.poll() is .None
+    assert w.a.recv(1) == .Some(b"hi") && w.a.recv(1) is .None
+}
+
+test "nobody there: the association gives up" {
+    let a = Association.new(Config {}, seed_of(1))?
+    a.connect(true, 5)
+    let sent: u64 = 0
+    while a.deadline() != NEVER {
+        while a.poll_transmit() is .Some(_) { sent += 1 }
+        let at = a.deadline()
+        a.tick(at)
+    }
+    assert sent == 9 && a.poll() == .Some(.Ended(.Timeout)) && a.is_over()
+}
+
+test "a peer that falls silent is noticed" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    w.weather.loss = 1000
+    w.a.send(id, b"anyone?", w.now)?
+    run(mut w, 300_000_000_000)
+    assert w.a.poll() == .Some(.Ended(.Timeout))
+    let late = try w.a.send(id, b"x", w.now)
+    assert late is .Err(Error.NotOpen)
+}
+
+test "a probe brings an answer" {
+    let w = joined(Config {})?
+    run(mut w, 1_000_000_000)
+    assert w.a.poll_transmit().is_none()
+    w.a.probe(w.now)
+    let .Some(asked) = w.a.poll_transmit() else { fail Error.BadConfig }
+    w.b.receive(asked, w.now)
+    let .Some(answered) = w.b.poll_transmit() else { fail Error.BadConfig }
+    assert asked.byte(HEAD) == HEARTBEAT && answered.byte(HEAD) == HEARTBEAT_ACK
+    w.a.receive(answered, w.now)
+    assert w.a.poll_transmit().is_none() && w.a.is_up()
+}
+
+test "the agreed channel needs no announcement" {
+    let w = world(Config {}, 3, Weather {})?
+    let x = w.a.attach(0)?
+    let y = w.b.attach(0)?
+    let twice = try w.a.attach(0)
+    assert twice is .Err(Error.TooManyChannels)
+    w.a.connect(true, w.now)
+    w.b.connect(false, w.now)
+    run(mut w, 1_000_000_000)
+    w.a.send(x, b"ping", w.now)?
+    w.b.send(y, b"pong", w.now)?
+    run(mut w, 1_000_000_000)
+    assert w.a.recv(x) == .Some(b"pong") && w.b.recv(y) == .Some(b"ping")
+    // Closing it frees the number, and libp2p never takes it again by itself.
+    w.a.close(x, w.now)
+    run(mut w, 1_000_000_000)
+    w.b.close(y, w.now)
+    run(mut w, 1_000_000_000)
+    assert w.a.table.streams.is_empty() && w.b.table.streams.is_empty()
+    let next = w.a.open(w.now)?
+    let slot = slot_of(w.a, next)?
+    assert w.a.table.slots[slot].stream == 2
+}
+
+test "stream numbers follow the DTLS role and are used again" {
+    let w = joined(Config {})?
+    for round in 0u64..3 {
+        let ids = [w.a.open(w.now)?, w.a.open(w.now)?]
+        let odd = w.b.open(w.now)?
+        assert w.b.table.slots[slot_of(w.b, odd)?].stream % 2 == 1
+        assert w.a.table.slots[slot_of(w.a, ids[0])?].stream % 2 == 0
+        run(mut w, 100_000_000)
+        for id in ids { w.a.close(id, w.now) }
+        w.b.close(odd, w.now)
+        run(mut w, 100_000_000)
+        while w.a.poll() is .Some(e) { if e is .Closed(id) { w.a.close(id, w.now) } }
+        while w.b.poll() is .Some(e) { if e is .Closed(id) { w.b.close(id, w.now) } }
+        run(mut w, 100_000_000)
+        assert w.a.table.streams.is_empty() && w.b.table.streams.is_empty()
+        // The same two slots serve every round.
+        assert w.a.table.slots.len() <= 3 && round < 3
+    }
+    // The last number wraps round to the first.
+    w.a.table.next_stream = 65_534
+    let last = w.a.open(w.now)?
+    let first = w.a.open(w.now)?
+    assert w.a.table.slots[slot_of(w.a, last)?].stream == 65_534
+    assert w.a.table.slots[slot_of(w.a, first)?].stream == 2
+}
+
+test "a peer that takes few streams gets few" {
+    let w = joined(Config {})?
+    w.a.peer.streams = 5
+    w.a.open(w.now)?
+    w.a.open(w.now)?
+    let more = try w.a.open(w.now)
+    assert more is .Err(Error.TooManyChannels)
+}
+
+test "channels over the limit are closed at once" {
+    let w = joined(Config { max_inbound: 3 })?
+    let ids: Vec<u64> = []
+    for _ in 0u64..5 { ids.push(w.a.open(w.now)?) }
+    run(mut w, 1_000_000_000)
+    let opened: u64 = 0
+    while w.b.poll() is .Some(e) { if e is .Opened(_) { opened += 1 } }
+    let refused: u64 = 0
+    while w.a.poll() is .Some(e) { if e is .Closed(id) {
+        assert id == ids[3] || id == ids[4]
+        refused += 1
+        w.a.discard(id)
+    w.a.close(id, w.now)
+    } }
+    assert opened == 3 && refused == 2
+    run(mut w, 1_000_000_000)
+    assert w.a.table.streams.len() == 3 && w.b.table.streams.len() == 3
+}
+
+test "unread data closes the window, reading opens it" {
+    let w = joined(Config { window: 20_000, longest: 5000 })?
+    let id = w.a.open(w.now)?
+    for _ in 0u64..30 { w.a.send(id, patterned(1, 0, 1000), w.now)? }
+    run(mut w, 20_000_000_000)
+    // One message may be on top of the window.
+    assert w.b.inbound.held <= 20_000 + cost(1000) && w.b.inbound.held > 15_000
+    assert w.a.buffered(id) > 8000 && !w.a.is_over()
+    // Minutes later the peer is still there.
+    run(mut w, 600_000_000_000)
+    assert !w.a.is_over() && !w.b.is_over()
+    let got: u64 = 0
+    for _ in 0u64..50 {
+        while w.b.recv(1) is .Some(m) {
+            got += 1
+            w.b.release(m.len(), w.now)
+        }
+        run(mut w, 11_000_000_000)
+    }
+    assert got == 30 && w.a.buffered(id) == 0
+}
+
+test "a peer that shuts down first gets what was queued" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    run(mut w, 1_000_000_000)
+    w.a.send(id, patterned(1, 0, 50_000), w.now)?
+    // It says so again and again, as it would.
+    while !w.a.is_over() {
+        w.a.receive(forge(w.a, SHUTDOWN, 0, [0, 0, 0, 0]), w.now)
+        if w.a.is_over() { break }
+        assert (try w.a.send(id, b"more", w.now)) is .Err(.NotOpen) && (try w.a.open(w.now)) is .Err(.NotOpen)
+        run(mut w, 10_000_000)
+    }
+    assert w.a.poll() == .Some(.Ended(.Remote))
+    let .Some(m) = w.b.recv(1) else { fail Error.NoChannel }
+    assert m == patterned(1, 0, 50_000)
+}
+
+test "a shutdown confirms data as a report does" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    w.a.send(id, b"all there is", w.now)?
+    let last = serial_past(next_tsn(w.a.out), 1)
+    w.a.receive(forge(w.a, SHUTDOWN, 0, [(last >> 24).to_u8(), ((last >> 16) & 255).to_u8(), ((last >> 8) & 255).to_u8(), (last & 255).to_u8()]), w.now)
+    assert w.a.is_over()
+    let kinds: Vec<u8> = []
+    while w.a.poll_transmit() is .Some(p) { kinds.push(p[HEAD]) }
+    assert kinds[kinds.len() - 1] == SHUTDOWN_ACK
+}
+
+test "a stranger may fill only the first window" {
+    let w = joined(Config { first_window: 20_000 })?
+    let id = w.a.open(w.now)?
+    // The peer was told of the whole window, for its congestion control starts from that.
+    assert w.a.out.peer_room == 1_048_576 - 12
+    for _ in 0u64..100 { w.a.send(id, patterned(1, 0, 1000), w.now)? }
+    run(mut w, 60_000_000_000)
+    assert w.b.inbound.held <= 20_000 + 2 * cost(1000) && w.b.inbound.held > 15_000 && !w.a.is_over()
+    w.b.widen(1_048_576, w.now)
+    run(mut w, 60_000_000_000)
+    assert w.b.unread(1) == 100 * cost(1000) && w.a.held() == 0
+    // Once is enough.
+    w.b.widen(1_048_576, w.now)
+    assert w.b.poll_transmit() is .None
+}
+
+test "discard drops only what has not begun" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    for _ in 0u64..20 { w.a.send(id, patterned(1, 0, 3000), w.now)? }
+    w.a.discard(id)
+    w.a.close(id, w.now)
+    run(mut w, 1_000_000_000)
+    let n: u64 = 0
+    while w.b.recv(1) is .Some(m) {
+        assert m.len() == 3000
+        n += 1
+    }
+    assert n > 0 && n < 20 && w.a.held() == 0 && !w.b.is_over()
+}
+
+test "an abort ends both sides" {
+    let w = joined(Config {})?
+    w.a.abort()
+    assert w.a.is_over() && w.a.poll() is .None
+    run(mut w, 1_000_000_000)
+    assert w.b.poll() == .Some(.Ended(.Remote)) && w.b.deadline() == NEVER
+}
+
+test "what arrived before the end can still be read" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    w.a.send(id, b"last words", w.now)?
+    w.a.abort()
+    run(mut w, 1_000_000_000)
+    assert w.b.poll() == .Some(.Opened(1)) && w.b.poll() == .Some(.Readable(1)) && w.b.poll() == .Some(.Ended(.Remote))
+    assert w.b.recv(1) == .Some(b"last words")
+    w.b.release(10, w.now)
+    w.b.close(1, w.now)
+    assert w.b.poll_transmit() is .None
+}
+
+test "a channel closed before it was announced leaves nothing behind" {
+    let w = joined(Config {})?
+    let busy = w.a.open(w.now)?
+    // Fills the congestion window, so that the next channel has to wait.
+    w.a.send(busy, patterned(1, 0, 60_000), w.now)?
+    let id = w.a.open(w.now)?
+    w.a.discard(id)
+    w.a.close(id, w.now)
+    w.a.close(busy, w.now)
+    run(mut w, 5_000_000_000)
+    w.b.close(1, w.now)
+    w.b.close(2, w.now)
+    run(mut w, 5_000_000_000)
+    assert w.a.table.streams.is_empty() && w.b.table.streams.is_empty()
+}
+
+test "after a silence the way on is taken at once, and with the first window" {
+    let took: [u64; 2] = [0, 0]
+    for told in [0u64, 1] {
+        let w = joined(Config {})?
+        let id = w.a.open(w.now)?
+        let data = std.rand.stream_bytes(3, 60_000)
+        w.a.send(id, data, w.now)?
+        run(mut w, 1_500_000)
+        w.weather.loss = 1000
+        run(mut w, 14_000_000_000)
+        assert w.a.out.rto >= 8_000_000_000 && w.a.unconfirmed() > 0
+        w.weather.loss = 0
+        let from = w.now
+        if told == 1 {
+            w.a.moved(true, w.now)
+            assert w.a.errors == 0 && w.a.out.cwnd == first_flight(w.a.out.mtu) && w.a.out.rto == RTO_FIRST
+        }
+        while w.a.unconfirmed() > 0 { assert step(mut w) }
+        took[told] = w.now - from
+        run(mut w, 1_000_000_000)
+        let got: Vec<u8> = []
+        while w.b.recv(id) is .Some(m) { got.push_bytes(m) }
+        assert std.bytes.eq(got, data) && w.b.recv(id) is .None
+    }
+    assert took[1] < 100_000_000 && took[0] > 1_000_000_000
+}
+
+test "a way on while nothing waits is only a report" {
+    let w = joined(Config {})?
+    w.a.moved(false, w.now)
+    let .Some(p) = w.a.poll_transmit() else { assert false }
+    assert p.byte(HEAD) == SACK && w.a.poll_transmit() is .None
+    let fresh = Association.new(Config {}, seed_of(9))?
+    fresh.moved(true, 5)
+    assert fresh.poll_transmit() is .None && fresh.deadline() == NEVER
+}
+
+test "a loss at the end of a window is found before the timer for silence" {
+    // How much of the end is lost. The last is more than one window, so all that flies is lost.
+    for lost in [1u64, 3, 20, 1000] {
+        let w = joined(Config {})?
+        let id = w.a.open(w.now)?
+        w.a.send(id, patterned(1, 0, 60_000), w.now)?
+        run(mut w, 1_000_000_000)
+        while w.b.recv(id) is .Some(_) {}
+        let data = std.rand.stream_bytes(3, 30_000)
+        w.a.send(id, data, w.now)?
+        gather(mut w)
+        let flying = w.air.len()
+        assert flying > 20 && w.a.out.queue.is_empty()
+        w.air.truncate(std.u64.saturating_sub(flying, lost))
+        let from = w.now
+        let window = w.a.out.cwnd
+        while w.a.unconfirmed() > 0 { assert step(mut w) }
+        // A single packet's report may be held back, for 200 ms by RFC 9260, and for 100 ms by us for the one before.
+        assert w.now - from < if lost == 1 { 350_000_000 } else { 50_000_000 }
+        // It counts as one loss, not as a path that has gone.
+        assert w.a.out.cwnd >= window / 2
+        let got: Vec<u8> = []
+        while w.b.recv(id) is .Some(m) { got.push_bytes(m) }
+        assert std.bytes.eq(got, data)
+    }
+}
+
+test "after silence one packet asks, then the timer has its way" {
+    let w = joined(Config {})?
+    let id = w.a.open(w.now)?
+    w.a.send(id, patterned(1, 0, 60_000), w.now)?
+    run(mut w, 1_000_000_000)
+    w.weather.loss = 1000
+    w.a.send(id, patterned(1, 0, 10_000), w.now)?
+    gather(mut w)
+    let carried = w.carried
+    run(mut w, 390_000_000)
+    assert w.carried == carried + 1 && w.a.errors == 0
+    run(mut w, 20_000_000)
+    assert w.a.errors == 1
+}

@@ -1,0 +1,83 @@
+namespace p2p.proto.perf
+
+priv fn buf() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+/// Carries both directions `piece` bytes at a time until both sides are done.
+priv fn run(upload: u64, download: u64, piece: u64) -> (Option<Event>, Option<Event>) {
+    let up = buf()
+    let down = buf()
+    let in_s = buf()
+    let in_c = buf()
+    let c = Client.start(upload, download, mut up, 0, TIMEOUT_NS)
+    let s = Server.new(1 << 30, 0, TIMEOUT_NS)
+    let c_closed: bool = false
+    let s_closed: bool = false
+    for step in 1..100_000 {
+        let n: u64 = std.num.min(piece, up.len())
+        in_s.push_bytes(up.view_range(0, n))
+        up.consume(n)
+        s.receive(mut in_s, mut down, step)
+        if up.is_empty() && !(c.next() is .Open) && !c_closed {
+            c_closed = true
+            s.remote_closed(step)
+        }
+        let m: u64 = std.num.min(piece, down.len())
+        in_c.push_bytes(down.view_range(0, m))
+        down.consume(m)
+        c.receive(mut in_c, mut up, step)
+        if down.is_empty() && s.next() is .Done && !s_closed {
+            s_closed = true
+            c.remote_closed(step)
+        }
+        if s_closed && c.next() is .Done { break }
+    }
+    (c.poll(), s.poll())
+}
+
+test "both sides count the same bytes, whatever the pieces" {
+    let sizes: Vec<(u64, u64)> = [(0, 0), (0, 5), (5, 0), (200_000, 300_000)]
+    for size in sizes {
+        for piece in [3_001u64, 1_000_000] {
+            let r = run(size.0, size.1, piece)
+            let .Some(.Finished(a)) = r.0 else { fail p2p.proto.Error.Closed }
+            let .Some(.Finished(b)) = r.1 else { fail p2p.proto.Error.Closed }
+            assert a.uploaded == size.0 && a.downloaded == size.1
+            assert b.uploaded == size.0 && b.downloaded == size.1
+        }
+    }
+    for piece in 1..9 { assert run(3, 4, piece).0 is .Some(.Finished(_)) }
+}
+
+// perf/perf.md: a big-endian u64, then the upload.
+test "the request on the wire" {
+    let tx = buf()
+    let c = Client.start(2, 0x0102, mut tx, 0, 9)
+    let want: Vec<u8> = [0, 0, 0, 0, 0, 0, 1, 2, 0, 0]
+    assert std.bytes.eq(tx, want) && c.next() is .CloseWrite
+}
+
+test "greed, early ends and silence fail" {
+    let up = buf()
+    let down = buf()
+    let _big = Client.start(0, 1_001, mut up, 0, 9)
+    let s = Server.new(1_000, 0, 9)
+    s.receive(mut up, mut down, 1)
+    assert s.poll() == .Some(.Failed(.TooLarge)) && s.next() is .Reset
+    up.clear()
+    let short = Server.new(1_000, 0, 9)
+    up.push_bytes("1234567")
+    short.receive(mut up, mut down, 1)
+    short.remote_closed(1)
+    assert short.poll() == .Some(.Failed(.Closed))
+    let c = Client.start(0, 5, mut up, 0, 9)
+    down.push_bytes("1234")
+    c.receive(mut down, mut up, 1)
+    c.remote_closed(1)
+    assert c.poll() == .Some(.Failed(.Closed))
+    let d = Client.start(0, 5, mut up, 0, 9)
+    down.push_bytes("123456")
+    d.receive(mut down, mut up, 1)
+    assert d.poll() == .Some(.Failed(.TooLarge))
+    let e = Client.start(0, 5, mut up, 0, 9)
+    assert !e.expired(8) && e.expired(9) && e.poll() == .Some(.Failed(.TimedOut))
+}

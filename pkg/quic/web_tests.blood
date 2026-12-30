@@ -1,0 +1,201 @@
+/// Connections for WebTransport beside libp2p's own, on one endpoint
+namespace p2p.quic
+
+/// A certificate, which needn't be one for WebTransport here, with its key and its hash
+priv fn web_cert(n: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { Error } {
+    let made = p2p.tls.Identity.generate(test_key(n), test_seed(n + 70), UNIX0) catch { _ => fail Error.BadConfig }
+    let secret = made.key_pkcs8() catch { _ => fail Error.BadConfig }
+    let der = std.slice.to_vec(made.cert_der())
+    let hash = std.slice.to_vec(std.crypto.sha256(der))
+    (der, secret, hash)
+}
+
+/// `b` listens for both kinds.
+priv fn web_world(weather: Weather, seed: u64) -> World needs { Native } fails { Error } { web_world_with(Config.default(), weather, seed)? }
+
+priv fn web_world_with(cfg: Config, weather: Weather, seed: u64) -> World needs { Native } fails { Error } { web_world_of(cfg, cfg, weather, seed)? }
+
+priv fn web_world_of(cfg_a: Config, cfg_b: Config, weather: Weather, seed: u64) -> World needs { Native } fails { Error } {
+    let (der, secret, _) = web_cert(1)?
+    let b = test_endpoint(2, cfg_b)?
+    errdefer b.destroy()
+    b.web_listen(der, secret)?
+    world_of(test_endpoint(1, cfg_a)?, move b, weather, seed)
+}
+
+/// Dials from `a` as a browser would, and gives both sides' IDs.
+priv fn web_connect(mut w: World, hashes: Vec<Vec<u8>>) -> (u64, u64) needs { Native } fails { Error } {
+    let conn = w.a.web_dial(a_to_b(), "", hashes, w.now)?
+    let .Some(.WebConnected { conn: ours, inbound: false, cert }) = next_a(mut w, 60_000) else { fail .NoConnection }
+    if ours != conn || !hashes.contains(std.slice.to_vec(std.crypto.sha256(cert))) { fail .NotReady }
+    // Damaged first packets count as clients of their own.
+    let heard = next_b(mut w, 60_000)
+    while heard is .Some(.InboundFailed { .. }) { heard = next_b(mut w, 60_000) }
+    let .Some(.WebConnected { conn: theirs, inbound: true, cert: none }) = heard else { fail .NoConnection }
+    if !none.is_empty() { fail .NotReady }
+    (ours, theirs)
+}
+
+test "WebTransport and libp2p connections share an endpoint" {
+    provide { Native } {
+        for seed in [1u64, 2, 3] {
+            let weather = if seed == 1 { Weather {} } else { Weather { loss: 10, twice: 5, jitter_ms: 10, damage: 20 } }
+            let w = web_world(weather, seed)?
+            defer world_end(move w)
+            let (_, _, hash) = web_cert(1)?
+            let (ours, theirs) = web_connect(mut w, [std.slice.to_vec(test_seed(9)), hash])?
+            assert w.b.half_open >= 1
+            let before = w.b.half_open
+            w.b.web_ready(theirs)?
+            w.b.web_ready(theirs)?
+            assert w.b.half_open == before - 1
+            assert w.a.remote(ours) is .None && w.b.remote(theirs) is .None
+
+            let bidi = w.a.open(ours)?
+            let uni = w.a.open_uni(ours)?
+            assert bidi == 0 && uni == 2 && w.b.open_uni(theirs)? == 3
+            assert w.a.write(ours, uni, b"control")? == 7
+            assert await_b(mut w, .Opened(uni))
+            assert await_b(mut w, .Readable(uni))
+            let got = std.bytes.Bytes.new()
+            assert w.b.read(theirs, uni, mut got, 100)? == 7 && got.view_of() == b"control"
+
+            // libp2p's own still know each other, and take no unidirectional stream.
+            w.weather = Weather {}
+            world_run(mut w, 11_000)
+            w.a_events.clear()
+            w.b_events.clear()
+            let (plain, other) = world_connect(mut w)?
+            assert w.b.remote(other) is .Some(_)
+            assert failed_with(try w.a.open_uni(plain), .TooManyStreams)
+        }
+    }
+}
+
+test "a dialer refuses a certificate with another hash" {
+    provide { Native } {
+        let w = web_world(Weather {}, 4)?
+        defer world_end(move w)
+        let wrong: Vec<Vec<u8>> = [std.slice.to_vec(test_seed(9))]
+        let none: Vec<Vec<u8>> = []
+        for hashes in [wrong, none] {
+            let _ = w.a.web_dial(a_to_b(), "x.example", hashes, w.now)?
+            assert reason_of(next_a(mut w, 5000)) == .Some(.CertHash)
+            assert next_b(mut w, 5000) is .Some(.InboundFailed { .. })
+            assert w.b.half_open == 0
+        }
+    }
+}
+
+test "a changed certificate is for new connections" {
+    provide { Native } {
+        let w = web_world(Weather {}, 5)?
+        defer world_end(move w)
+        let (_, _, first) = web_cert(1)?
+        let (ours, _) = web_connect(mut w, [first.clone()])?
+        let (der, secret, second) = web_cert(3)?
+        w.b.web_listen(der, secret)?
+        let _ = web_connect(mut w, [second.clone()])?
+        let _ = w.a.web_dial(a_to_b(), "", [first.clone()], w.now)?
+        assert reason_of(next_a(mut w, 5000)) == .Some(.CertHash)
+        assert w.a.open(ours)? == 0
+    }
+}
+
+test "without web_listen a browser is refused" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather {}, 6)?
+        defer world_end(move w)
+        let (_, _, hash) = web_cert(1)?
+        let _ = w.a.web_dial(a_to_b(), "", [hash.clone()], w.now)?
+        // no_application_protocol
+        assert reason_of(next_a(mut w, 5000)) == .Some(.Remote { app: false, code: 0x178 })
+        assert next_b(mut w, 5000) is .Some(.InboundFailed { .. })
+    }
+}
+
+test "a WebTransport client that proves nothing is still an unfinished handshake" {
+    provide { Native } {
+        let w = web_world(Weather {}, 7)?
+        defer world_end(move w)
+        let (_, _, hash) = web_cert(1)?
+        let (_, theirs) = web_connect(mut w, [hash.clone()])?
+        world_run(mut w, 1000)
+        assert w.b.half_open == 1
+        w.b.close(theirs, 0, w.now)?
+        assert w.b.half_open == 0
+        world_run(mut w, 1000)
+        w.a_events.clear()
+        let (ours, _) = web_connect(mut w, [hash.clone()])?
+        w.a.close(ours, 0, w.now)?
+        world_run(mut w, 1000)
+        assert w.b.half_open == 0
+    }
+}
+
+test "a WebTransport connection holds no more than its window, however it grew" {
+    provide { Native } {
+        let data = std.bytes.Bytes.zeroed(1_000_000)
+        let sink = std.bytes.Bytes.new()
+        for there in [true, false] {
+            // What is written counts as held, too, so each direction has a world of its own.
+            let (_, _, hash) = web_cert(1)?
+            let w = web_world_with(Config { connection_window: 300_000, max_connection_window: 1_000_000 }, Weather {}, 8)?
+            defer world_end(move w)
+            let (ours, theirs) = web_connect(mut w, [hash])?
+            w.a.web_ready(ours)?
+            w.b.web_ready(theirs)?
+            let ids: Vec<u64> = []
+            for _ in 0u64..4 { ids.push(if there { w.a.open(ours)? } else { w.b.open(theirs)? }) }
+            let most: u64 = 0
+            for n in 0u64..600 {
+                for id in ids { let _ = if there { w.a.write(ours, id, data)? } else { w.b.write(theirs, id, data)? } }
+                world_run(mut w, 20)
+                sink.clear()
+                // A reader that keeps up lets the window grow. Then it stops.
+                if n < 400 {
+                    for id in ids {
+                        let _ = if there { w.b.read(theirs, id, mut sink, 9_000_000) ?? 0 } else { w.a.read(ours, id, mut sink, 9_000_000) ?? 0 }
+                    }
+                }
+                most = std.num.max(most, if there { data_held(w.b, theirs) } else { data_held(w.a, ours) })
+            }
+            assert most > 900_000 && most <= 1_000_000
+        }
+    }
+}
+
+test "a WebTransport peer can send 64 KiB until it is known, and then as much as any other" {
+    provide { Native } {
+        for dialer in [true, false] {
+            let w = web_world(Weather {}, 8)?
+            defer world_end(move w)
+            let (_, _, hash) = web_cert(1)?
+            let (ours, theirs) = web_connect(mut w, [hash])?
+            let data = std.bytes.Bytes.zeroed(400_000)
+            let sink = std.bytes.Bytes.new()
+            let taken: u64 = 0
+            // Neither what is read nor what is reset makes room for more.
+            for n in 0u64..6 {
+                let id = if dialer { w.a.open(ours)? } else { w.b.open(theirs)? }
+                let _ = if dialer { w.a.write(ours, id, data)? } else { w.b.write(theirs, id, data)? }
+                world_run(mut w, 300)
+                let held = if dialer { data_held(w.b, theirs) } else { data_held(w.a, ours) }
+                sink.clear()
+                // The later streams never get through, so the reader doesn't know them.
+                taken += if dialer { w.b.read(theirs, id, mut sink, 20_000) ?? 0 } else { w.a.read(ours, id, mut sink, 20_000) ?? 0 }
+                if n == 1 {
+                    if dialer { w.b.reset(theirs, id, 0) ?? () } else { w.a.reset(ours, id, 0) ?? () }
+                }
+                world_run(mut w, 300)
+                let after = if dialer { data_held(w.b, theirs) } else { data_held(w.a, ours) }
+                assert held <= 65_536 && taken + after <= 65_536
+            }
+            assert taken > 0
+            if dialer { w.b.web_ready(theirs)? } else { w.a.web_ready(ours)? }
+            world_run(mut w, 500)
+            let held = if dialer { data_held(w.b, theirs) } else { data_held(w.a, ours) }
+            assert held > 700_000 && held <= 786_432
+        }
+    }
+}

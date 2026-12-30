@@ -1,0 +1,55 @@
+name: interop
+
+# Against go, rust and js, in the releases that the lock files of interop/peers name. By hand, and every Monday.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ISO_ROOT: /home/runner/blood-mirror
+  BLOOD_TOOLCHAIN_AUTO: '0'
+
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Only restored: a job that runs the code of others never saves a cache that the tests use.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/native
+          key: native-ubuntu-24.04-${{ hashFiles('interop/setup/native') }}
+      - run: interop/setup/blood
+      - run: NATIVE_STAGE="$HOME/native" interop/setup/native
+      - name: Build the Blood peer
+        run: |
+          mkdir -p interop/peers/blood/bin
+          tools/iso peer build pkg/peerd -- --release -o "$PWD/interop/peers/blood/bin/peer"
+      - name: Build the peers of go, rust and js
+        run: PATH="$GOROOT_1_26_X64/bin:$PATH" interop/build
+      # Every pair that Blood is part of, on all four stacks. A case that passes only when repeated fails the run.
+      - run: interop/run --impls blood --only blood --stacks tcp/noise,tcp/tls,ws/noise,quic/tls
+      - run: interop/star
+        if: success() || failure()
+        env:
+          BLOOD_PEER: ${{ github.workspace }}/interop/peers/blood/bin/peer
+      - run: cat interop/out/latest.md >> "$GITHUB_STEP_SUMMARY"
+        if: success() || failure()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: interop-logs
+          path: interop/out
+          retention-days: 7
+          if-no-files-found: ignore

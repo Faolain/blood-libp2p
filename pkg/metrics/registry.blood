@@ -1,0 +1,114 @@
+/// Metrics for programs that don't keep the numbers themselves. The number of series has a limit, because label values
+/// often come from others: once a metric has as many as it may, new values are counted under `other`.
+namespace p2p.metrics
+
+/// What stands for label values beyond the limit
+pub const OTHER: str = "other"
+/// Longer label values are counted under `other` too.
+priv const MAX_VALUE: u64 = 256
+
+/// A metric of a [[Registry]]
+@derive(Copy, Eq, Show)
+pub struct Metric { priv at: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// See [[is_metric_name]] and [[is_label_name]].
+    BadName
+    /// There is one of that name.
+    Taken
+}
+
+priv struct Row {
+    family: Family
+    names: Vec<str>
+    bounds: Vec<f64>
+    most: u64
+    index: Map<str, u64>
+}
+
+pub struct Registry { priv rows: Vec<Row> }
+
+pub fn Registry.new() -> Registry { Registry { rows: [] } }
+
+/// A new metric with these labels and at most `most` different sets of values for them, the one for `other` not counted.
+/// `bounds` are for histograms.
+pub fn Registry.add_metric(mut r: Registry, kind: Kind, name: str, help: str, labels: [str], most: u64, bounds: [f64]) -> Metric fails { Error } {
+    if !is_metric_name(name, kind) { fail .BadName }
+    let names: Vec<str> = []
+    for x in labels {
+        if !is_label_name(x) || names.contains(x) { fail .BadName }
+        names.push(x.clone())
+    }
+    if r.rows.any({ x => x.family.name == name }) { fail .Taken }
+    r.rows.push(Row { family: Family { name: name.clone(), help: help.clone(), kind }, names, bounds: bounds.to_vec(), most, index: Map.new() })
+    let m = Metric { at: r.rows.len() - 1 }
+    // Without labels it is there from the start, at 0.
+    if labels.is_empty() { let _ = series(mut r.rows[m.at], []) }
+    m
+}
+
+pub fn Registry.counter(mut r: Registry, name: str, help: str, labels: [str], most: u64) -> Metric fails { Error } { r.add_metric(.Counter, name, help, labels, most, [])? }
+
+pub fn Registry.gauge(mut r: Registry, name: str, help: str, labels: [str], most: u64) -> Metric fails { Error } { r.add_metric(.Gauge, name, help, labels, most, [])? }
+
+/// See [[exponential]] for bounds.
+pub fn Registry.histogram(mut r: Registry, name: str, help: str, labels: [str], most: u64, bounds: [f64]) -> Metric fails { Error } { r.add_metric(.Histogram, name, help, labels, most, bounds)? }
+
+/// The sample for these label values, made if need be. Missing values are empty, and there are none beyond the names.
+priv fn series(mut row: Row, values: [str]) -> u64 {
+    let own: Vec<str> = []
+    for i in 0..row.names.len() {
+        let v: str = if i < values.len() { values[i].clone() } else { "" }
+        own.push(if v.len() > MAX_VALUE { OTHER.clone() } else { v })
+    }
+    let key: str = joined(own)
+    if row.index.lookup(key) is .Some(i) { return i }
+    if row.index.len() >= row.most && !row.names.is_empty() {
+        own = [OTHER.clone() for _ in row.names]
+        key = joined(own)
+        if row.index.lookup(key) is .Some(i) { return i }
+    }
+    let labels: Vec<(str, str)> = [(row.names[i].clone(), own[i].clone()) for i in 0..own.len()]
+    let value: Value = match row.family.kind { .Counter => .Count(0), .Gauge => .Number(0.0), .Histogram => .Spread(Histogram.new(row.bounds)) }
+    row.family.samples.push(Sample { labels, value })
+    row.index.insert(key, row.family.samples.len() - 1)
+    row.family.samples.len() - 1
+}
+
+/// The lengths keep `a`, `bc` apart from `ab`, `c`.
+priv fn joined(values: Vec<str>) -> str {
+    let out: str = ""
+    for v in values { out.push("${v.len()}:$v") }
+    out
+}
+
+/// Counts `n` more of a counter, or raises a gauge.
+pub fn Registry.add(mut r: Registry, m: Metric, values: [str], n: u64) {
+    if m.at >= r.rows.len() { return }
+    let i: u64 = series(mut r.rows[m.at], values)
+    match r.rows[m.at].family.samples[i].value {
+        .Count(old) => r.rows[m.at].family.samples[i].value = .Count(old.saturating_add(n))
+        .Number(old) => r.rows[m.at].family.samples[i].value = .Number(old + n.to_f64())
+        .Spread(_) => {}
+    }
+}
+
+/// Sets a gauge. Other kinds stay as they are.
+pub fn Registry.set(mut r: Registry, m: Metric, values: [str], x: f64) {
+    if m.at >= r.rows.len() || r.rows[m.at].family.kind != .Gauge { return }
+    let i: u64 = series(mut r.rows[m.at], values)
+    r.rows[m.at].family.samples[i].value = .Number(x)
+}
+
+/// Counts a value of a histogram.
+pub fn Registry.observe(mut r: Registry, m: Metric, values: [str], x: f64) {
+    if m.at >= r.rows.len() || r.rows[m.at].family.kind != .Histogram { return }
+    let i: u64 = series(mut r.rows[m.at], values)
+    if move std.mem.replace(mut r.rows[m.at].family.samples[i].value, .Count(0)) is .Spread(h) {
+        h.observe(x)
+        r.rows[m.at].family.samples[i].value = .Spread(h)
+    }
+}
+
+pub fn Registry.gather(r: Registry) -> Vec<Family> { [x.family.clone() for x in r.rows] }

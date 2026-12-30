@@ -1,0 +1,207 @@
+/// The sessions of go-yamux, rust-yamux and js-libp2p, from interop/vectors/yamux_server.json,
+/// yamux_client.json and yamux_transcripts.json.
+namespace p2p.yamux
+
+priv const PINGED: str = "000200010000000000000000"
+priv const WORLD: str = "000000000000000100000005776f726c64"
+
+/// Splits hex frames written with spaces between them, or into single bytes.
+priv fn pieces(frames: str, bytewise: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for f in frames.split(" ") {
+        let raw: Vec<u8> = std.enc.hex_decode_vec(f) ?? b"bad hex in a test"[..].to_vec()
+        if bytewise {
+            for b in raw { out.push([b]) }
+        } else {
+            out.push(move raw)
+        }
+    }
+    out
+}
+
+/// Plays `input` to `s` as an application that reads at once and answers `reply` when a stream
+/// ends. Returns what it saw: `TEXT eof` or `TEXT reset` for the stream, `away CODE`, and the
+/// violation if there was one.
+priv fn play(mut s: Session, input: Vec<Vec<u8>>, reply: str, mut tx: std.bytes.Bytes) -> str fails { Error } {
+    let log: Vec<str> = []
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    for piece in input {
+        rx.push_bytes(piece)
+        let r: Result<(), Error> = try s.receive(mut rx, mut tx)
+        while s.poll() is .Some(e) {
+            match e {
+                .Readable(id) => { let _ = s.read(id, mut text, 1000, mut tx)? }
+                .RemoteClosed(id) => {
+                    log.push("${std.text.from_utf8_lossy(text)} eof")
+                    if !reply.is_empty() {
+                        s.write(id, reply, mut tx)?
+                        s.close_write(id, mut tx)?
+                    }
+                }
+                .Reset(_) => log.push("${std.text.from_utf8_lossy(text)} reset")
+                .GoAway(code) => log.push("away $code")
+                _ => {}
+            }
+        }
+        if r is .Err(.Protocol(v)) {
+            log.push("$v".replace("Violation.", ""))
+            break
+        }
+    }
+    std.text.join(log, ", ")
+}
+
+/// What our listener makes of a client's frames. It must see the same in whole frames and in single bytes,
+/// though the window it grants with its ACK then depends on how much has come.
+priv fn served(frames: str, mut tx: std.bytes.Bytes) -> str fails { Error } {
+    let one: Session = listener(quiet())
+    let other_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let by_byte: str = play(mut one, pieces(frames, true), "world", mut other_tx)?
+    let s: Session = listener(quiet())
+    let log: str = play(mut s, pieces(frames, false), "world", mut tx)?
+    assert log == by_byte
+    log
+}
+
+/// The `yamux_server` cases: the same frames, with the same outcome as in the file.
+test "vectors: a server session given a client's frames" {
+    // js-libp2p's own answer to a plain stream, which ours matches byte for byte.
+    let answer: str = "000100020000000100000005${WORLD}000100040000000100000000"
+    let cases: Vec<(str, str, str)> = [
+        // window-syn, data, data-fin
+        ("000100010000000100000000 00000000000000010000000568656c6c6f 000000040000000100000000", "hello eof", answer.clone())
+        // data-syn with payload, window-fin
+        ("00000001000000010000000568656c6c6f 000100040000000100000000", "hello eof", answer.clone())
+        // data with syn and fin. js loses the data; go and rust deliver it.
+        ("00000005000000010000000568656c6c6f", "hello eof", "000100020000000100000000${WORLD}000100040000000100000000")
+        // syn grants extra window
+        ("000100010000000100040000 00000000000000010000000568656c6c6f 000000040000000100000000", "hello eof", answer.clone())
+        // ping during stream
+        ("000100010000000100000000 000200010000000001020304 00000000000000010000000568656c6c6f 000000040000000100000000", "hello eof", "000200020000000001020304$answer")
+        // data for a stream never opened
+        ("00000000000000070000000568656c6c6f 000100010000000100000000 00000000000000010000000568656c6c6f 000000040000000100000000", "hello eof", answer.clone())
+        // unsolicited ping reply. rust and js refuse it. docs/DEVIATIONS.md, "A pong nobody asked for".
+        ("000200020000000000000007 000100010000000100000000 00000000000000010000000568656c6c6f 000000040000000100000000", "hello eof", answer.clone())
+        // window overflow. rust refuses it, go and js don't, and the spec sets no limit.
+        ("000100010000000100000000 0001000000000001ffffffff 00000000000000010000000568656c6c6f 000000040000000100000000", "hello eof", answer.clone())
+        // data after fin: the end was reported before the data came.
+        ("000100010000000100000000 000000040000000100000000 00000000000000010000000568656c6c6f", " eof", "000000020000000100000005776f726c64000100040000000100000000")
+        // reset, as js reports it. go drops what it had, rust reports a normal end.
+        ("000100010000000100000000 00000000000000010000000568656c6c6f 000100080000000100000000", "hello reset", "000100020000000100000005")
+        // go away normal
+        ("000300000000000000000000", "away 0", "")
+        // bad version, unknown type, even stream id from the client, stream id zero, duplicate syn.
+        // Every implementation ends the session, save js after the duplicate.
+        ("010100010000000100000000", "Version", "000300000000000000000001")
+        ("000900010000000100000000", "FrameType", "000300000000000000000001")
+        ("000100010000000200000000", "StreamId", "000300000000000000000001")
+        ("000000010000000000000000", "StreamId", "000300000000000000000001")
+        ("000100010000000100000000 000100010000000100000000", "DuplicateStream", "000300000000000000000001")
+    ]
+    for c in cases {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert served(c.0, mut tx)? == c.1
+        assert std.enc.hex_str(tx) == c.2
+    }
+}
+
+test "vectors: data beyond the receive window" {
+    let s: Session = listener(quiet())
+    let long: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_header(mut long, Header { kind: TYPE_DATA, flags: 0, stream: 1, length: 262_145 })
+    assert std.enc.hex_str(long) == "000000000000000100040001"
+    for _ in 0..262_145 { long.push_byte('x') }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert play(mut s, [std.enc.hex_decode_vec("000100010000000100000000")?, long.into_vec()], "world", mut tx)? == "WindowExceeded"
+    assert std.enc.hex_str(tx) == "000300000000000000000001"
+}
+
+test "vectors: window updates add up in the send window" {
+    let s: Session = listener(quiet())
+    feed(mut s, frame(TYPE_WINDOW, FLAG_SYN, 1, 0x40000))?
+    assert s.writable(1) == 0x80000
+    feed(mut s, frame(TYPE_WINDOW, 0, 1, 0xffff_ffff))?
+    assert s.writable(1) == 0x80000 + 0xffff_ffff
+}
+
+/// Every header must decode and encode to the same bytes.
+priv fn check_headers(raw: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < raw.len() {
+        let h: Header = read_header(raw[at..])?
+        let again: std.bytes.Bytes = std.bytes.Bytes.new()
+        put_header(mut again, h)
+        assert std.bytes.eq(again, raw[at..at + HEADER_LEN])
+        at += HEADER_LEN + (if h.kind == TYPE_DATA { h.length.to_u64() } else { 0 })
+    }
+    assert at == raw.len()
+}
+
+test "vectors: what each client sends reaches our listener" {
+    let clients: Vec<str> = [
+        "00020001000000000000000000010001000000010000000000000000000000010000000568656c6c6f000100040000000100000000" // go
+        "00020001000000000000000000000001000000010000000568656c6c6f000000040000000100000000" // rust
+        "00010001000000010000000000000000000000010000000568656c6c6f000100040000000100000000" // js
+    ]
+    for c in clients {
+        check_headers(std.enc.hex_decode_vec(c)?)?
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert served(c, mut tx)? == "hello eof"
+        // Each ping gets its answer, and nothing else goes on stream 0.
+        assert std.enc.hex_str(tx).starts_with("000200020000000000000000") == c.starts_with(PINGED)
+    }
+}
+
+/// A dialer that has opened stream 1, sent `hello` and closed its side.
+priv fn asked(mut tx: std.bytes.Bytes) -> Session fails { Error } {
+    let s: Session = Session.new(.Dialer, quiet())
+    let id: u32 = s.open(mut tx)?
+    s.write(id, b"hello", mut tx)?
+    s.close_write(id, mut tx)?
+    s
+}
+
+/// All the different bytes that server sessions answered with. The rest of the 51 transcripts are
+/// repeats, or empty because the session closed without a word.
+test "vectors: what each server sends reaches our dialer" {
+    let ours: std.bytes.Bytes = std.bytes.Bytes.new()
+    asked(mut ours)?
+    // js opens a stream with exactly these bytes.
+    assert std.enc.hex_str(ours) == "00010001000000010000000000000000000000010000000568656c6c6f000100040000000100000000"
+    let servers: Vec<(str, str)> = [
+        // yamux_client: the scripted reply
+        ("000100020000000100000000000000000000000100000005776f726c64000000040000000100000000", "world eof")
+        // go
+        ("000200010000000000000000000100020000000100000000000000000000000100000005776f726c64000100040000000100000000", "world eof")
+        ("000100020000000100000000000000000000000100000005776f726c64000100040000000100000000000200010000000000000000", "world eof")
+        ("000200020000000001020304000100020000000100000000000000000000000100000005776f726c64000100040000000100000000000200010000000000000000", "world eof")
+        ("000200010000000000000000000100020000000100000000", "")
+        ("000200010000000000000000", "") // rust too
+        // rust
+        ("000200010000000000000000000000020000000100000005776f726c64000000040000000100000000", "world eof")
+        ("000200010000000000000000000200020000000001020304000000020000000100000005776f726c64000000040000000100000000", "world eof")
+        ("000200010000000000000000000300000000000000000001", "away 1")
+        // It sends its go-away before what the application had written.
+        ("000200010000000000000000000300000000000000000001000000020000000100000005776f726c64000000040000000100000000", "away 1, world eof")
+        // js
+        ("000100020000000100000000000000000000000100000005776f726c64000100040000000100000000", "world eof")
+        ("000100020000000100000005000000000000000100000005776f726c64000100040000000100000000", "world eof")
+        ("000200020000000001020304000100020000000100000005000000000000000100000005776f726c64000100040000000100000000", "world eof")
+        ("000100020000000100000005", "")
+        ("000100080000000100000000000300000000000000000001", " reset, away 1")
+        ("000300000000000000000001", "away 1")
+        ("000300000000000000000002", "away 2")
+    ]
+    for c in servers {
+        check_headers(std.enc.hex_decode_vec(c.0)?)?
+        for bytewise in [false, true] {
+            let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: Session = asked(mut tx)?
+            tx.clear()
+            assert play(mut s, pieces(c.0, bytewise), "", mut tx)? == c.1
+            // Only a ping wants an answer.
+            assert std.enc.hex_str(tx) == (if c.0.contains(PINGED) { "000200020000000000000000" } else { "" })
+        }
+    }
+}

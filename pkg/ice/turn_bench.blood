@@ -1,0 +1,204 @@
+/// A TURN server in memory, for tests of programs with a [[Relay]]. It is strict where RFC 8656 lets a server be,
+/// and has no protection against misuse. Never put it on a network.
+namespace p2p.ice
+
+/// A datagram and its two ends
+pub struct TurnFlight {
+    pub from: std.sys.SocketAddr
+    pub to: std.sys.SocketAddr
+    pub bytes: Vec<u8>
+}
+
+priv struct TurnSeat {
+    client: std.sys.SocketAddr
+    addr: std.sys.SocketAddr
+    until: u64
+    permits: Vec<(std.sys.IpAddr, u64)>
+    channels: Vec<(u16, std.sys.SocketAddr, u64)>
+}
+
+pub struct TurnBench {
+    pub account: TurnServer
+    /// Offers SHA-256 as RFC 8489 has it, or signs like the servers before it.
+    pub modern: bool = false
+    /// How many requests one nonce is good for
+    pub nonce_uses: u64 = 1000
+    /// Answers every request with this error, once it knows who asks.
+    pub refuse: u64 = 0
+    pub lifetime: u64 = 600
+    /// Counted: datagrams passed on each way, those dropped for want of a permission, and requests by method
+    pub passed: u64 = 0
+    pub dropped: u64 = 0
+    pub short: u64 = 0
+    pub asked: Vec<u16> = []
+    priv nonce: u64 = 1
+    priv used: u64 = 0
+    /// The port of the next address. 0 makes them all of no use.
+    pub next_port: u16 = 50_000
+    priv seats: Vec<TurnSeat> = []
+}
+
+pub fn TurnBench.new(account: TurnServer) -> TurnBench { TurnBench { account: account.clone() } }
+
+/// Addresses given out and not given back.
+pub fn TurnBench.seat_count(b: TurnBench) -> u64 { b.seats.len() }
+
+/// Forgets every address, as after a restart.
+pub fn TurnBench.seats_clear(mut b: TurnBench) { b.seats.clear() }
+
+pub fn TurnBench.nonce_text(b: TurnBench) -> str { if b.modern { "obMatJos2gAAA/n${b.nonce}" } else { "n${b.nonce}" } }
+
+priv const BENCH_REALM: str = "bench.example"
+
+/// Takes a datagram for the server or one of the addresses it has given out, and answers what it sends then.
+pub fn TurnBench.receive(mut b: TurnBench, from: std.sys.SocketAddr, to: std.sys.SocketAddr, bytes: [u8], now: u64) -> Vec<TurnFlight> {
+    b.seats.retain { s => now < s.until }
+    if to != b.account.addr { return b.from_peer(from, to, bytes, now) }
+    if bytes.len() >= 4 && bytes[0] >= 0x40 && bytes[0] <= 0x4f { return b.from_channel(from, bytes, now) }
+    let .Some(m) = turn_read(bytes) else { return [] }
+    if m.kind == TURN_SEND {
+        let .Some(peer) = m.peer else { return [] }
+        let .Some(d) = m.data else { return [] }
+        return b.pass_out(from, peer, bytes[d.from..d.to], now)
+    }
+    b.asked.push(m.kind)
+    let answer = b.on_request(from, bytes, m, now)
+    [TurnFlight { from: to, to: from, bytes: answer }]
+}
+
+priv fn TurnBench.seat_of(b: TurnBench, client: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..b.seats.len() { if b.seats[i].client == client { return .Some(i) } }
+    .None
+}
+
+priv fn TurnBench.pass_out(mut b: TurnBench, client: std.sys.SocketAddr, peer: std.sys.SocketAddr, data: [u8], now: u64) -> Vec<TurnFlight> {
+    let .Some(i) = b.seat_of(client) else { return [] }
+    if !b.seats[i].permits.any({ p => p.0 == peer.ip() && now < p.1 }) {
+        b.dropped += 1
+        return []
+    }
+    b.passed += 1
+    [TurnFlight { from: b.seats[i].addr, to: peer, bytes: data.to_vec() }]
+}
+
+priv fn TurnBench.from_channel(mut b: TurnBench, client: std.sys.SocketAddr, bytes: [u8], now: u64) -> Vec<TurnFlight> {
+    let .Some(i) = b.seat_of(client) else { return [] }
+    let number = std.bytes.load_u16_be(bytes, 0)
+    let len = std.bytes.load_u16_be(bytes, 2).to_u64()
+    if len > bytes.len() - 4 { return [] }
+    let .Some(c) = b.seats[i].channels.find({ c => c.0 == number && now < c.2 }) else { return [] }
+    b.short += 1
+    b.pass_out(client, c.1, bytes[4..4 + len], now)
+}
+
+priv fn TurnBench.from_peer(mut b: TurnBench, from: std.sys.SocketAddr, to: std.sys.SocketAddr, data: [u8], now: u64) -> Vec<TurnFlight> {
+    let .Some(s) = b.seats.find({ s => s.addr == to }) else { return [] }
+    if !s.permits.any({ p => p.0 == from.ip() && now < p.1 }) {
+        b.dropped += 1
+        return []
+    }
+    b.passed += 1
+    let out = std.bytes.Bytes.new()
+    if s.channels.find({ c => c.1 == from && now < c.2 }) is .Some(c) {
+        out.push_u16_be(c.0)
+        out.push_u16_be(data.len().to_u16())
+        out.push_bytes(data)
+    } else {
+        let id: [u8; 12] = [3; 12]
+        out = stun_start(TURN_DATA, id)
+        stun_attr(mut out, ATTR_PEER, address_masked(from, id))
+        stun_attr(mut out, ATTR_DATA, data)
+        out.put_u16_be(2, (out.len() - STUN_HEAD).to_u16())
+    }
+    [TurnFlight { from: b.account.addr, to: s.client, bytes: out.into_vec() }]
+}
+
+priv fn TurnBench.key(b: TurnBench) -> Vec<u8> {
+    let all = std.bytes.of_str("${b.account.user}:$BENCH_REALM:${b.account.password}")
+    if b.modern { std.crypto.sha256(all).to_vec() } else { std.crypto.md5(all).to_vec() }
+}
+
+priv fn TurnBench.on_request(mut b: TurnBench, from: std.sys.SocketAddr, bytes: [u8], m: TurnWords, now: u64) -> Vec<u8> {
+    let id = stun_id(bytes)
+    let key = b.key()
+    if m.integrity == 0 && m.integrity_256 == 0 { return b.challenge(m.kind, id, 401) }
+    let good = if b.modern {
+        m.integrity == 0 && m.integrity_256 != 0 && std.bytes.eq(std.crypto.hmac_sha256(key, bytes[..m.integrity_256]), bytes[m.integrity_256 + 4..m.integrity_256 + 36])
+    } else {
+        stun_signed(bytes, Stun { kind: m.kind, integrity: m.integrity }, key)
+    }
+    if !good { return b.challenge(m.kind, id, 401) }
+    b.used += 1
+    let brought = if m.nonce is .Some(n) { bytes[n.from..n.to].to_vec() } else { [] }
+    if b.used > b.nonce_uses || !std.bytes.eq(brought, std.bytes.of_str(b.nonce_text())) {
+        if b.used > b.nonce_uses { b.nonce += 1 }
+        b.used = 0
+        return b.challenge(m.kind, id, 438)
+    }
+    if b.refuse != 0 { return b.signed(bench_no(b, m.kind, id, b.refuse)) }
+    let seat = b.seat_of(from)
+    if m.kind == TURN_ALLOCATE {
+        if seat is .Some(_) { return b.signed(bench_no(b, m.kind, id, 437)) }
+        let addr = b.account.addr.with_port(b.next_port)
+        if b.next_port != 0 { b.next_port += 1 }
+        b.seats.push(TurnSeat { client: from, addr, until: now + b.lifetime * SECOND, permits: [], channels: [] })
+        let out = stun_start(m.kind + CLASS_SUCCESS, id)
+        stun_attr(mut out, ATTR_RELAYED, address_masked(addr, id))
+        stun_attr(mut out, ATTR_XOR_MAPPED, address_masked(from, id))
+        attr_u32(mut out, ATTR_LIFETIME, b.lifetime.to_u32())
+        return b.signed(move out)
+    }
+    let .Some(i) = seat else { return b.signed(bench_no(b, m.kind, id, 437)) }
+    let out = stun_start(m.kind + CLASS_SUCCESS, id)
+    if m.kind == TURN_REFRESH {
+        let life: u64 = if m.lifetime == .Some(0) { 0 } else { b.lifetime }
+        b.seats[i].until = now + life * SECOND
+        attr_u32(mut out, ATTR_LIFETIME, life.to_u32())
+        if life == 0 { let _ = try b.seats.swap_remove(i) }
+        return b.signed(move out)
+    }
+    let .Some(peer) = m.peer else { return b.signed(bench_no(b, m.kind, id, 400)) }
+    b.seats[i].permits.retain { p => p.0 != peer.ip() }
+    b.seats[i].permits.push((peer.ip(), now + PERMIT_LIFE))
+    if m.kind == TURN_BIND {
+        let number = channel_number(bytes)
+        for c in b.seats[i].channels { if (c.0 == number) != (c.1 == peer) { return b.signed(bench_no(b, m.kind, id, 400)) } }
+        b.seats[i].channels.retain { c => c.0 != number }
+        b.seats[i].channels.push((number, peer, now + CHANNEL_LIFE))
+    }
+    b.signed(move out)
+}
+
+/// The client's [[turn_read]] has no use for this attribute.
+priv fn channel_number(b: [u8]) -> u16 {
+    let at = STUN_HEAD
+    while at + 4 <= b.len() {
+        if std.bytes.load_u16_be(b, at) == ATTR_CHANNEL { return std.bytes.load_u16_be(b, at + 4) }
+        at += 4 + (std.bytes.load_u16_be(b, at + 2).to_u64() + 3) / 4 * 4
+    }
+    0
+}
+
+priv fn bench_no(b: TurnBench, kind: u16, id: [u8; 12], code: u64) -> std.bytes.Bytes {
+    let out = stun_start(kind + CLASS_FAILURE, id)
+    attr_u32(mut out, ATTR_ERROR, ((code / 100) << 8 | code % 100).to_u32())
+    out
+}
+
+priv fn TurnBench.challenge(b: TurnBench, kind: u16, id: [u8; 12], code: u64) -> Vec<u8> {
+    let out = bench_no(b, kind, id, code)
+    stun_attr(mut out, ATTR_REALM, std.bytes.of_str(BENCH_REALM))
+    stun_attr(mut out, ATTR_NONCE, std.bytes.of_str(b.nonce_text()))
+    if b.modern { stun_attr(mut out, ATTR_ALGORITHMS, [0, 2, 0, 0, 0, 1, 0, 0]) }
+    out.put_u16_be(2, (out.len() - STUN_HEAD).to_u16())
+    out.into_vec()
+}
+
+priv fn TurnBench.signed(b: TurnBench, move out: std.bytes.Bytes) -> Vec<u8> {
+    let key = b.key()
+    if !b.modern { return stun_finish(move out, key) }
+    out.put_u16_be(2, (out.len() + 36 - STUN_HEAD).to_u16())
+    let mac = std.crypto.hmac_sha256(key, out)
+    stun_attr(mut out, ATTR_INTEGRITY_256, mac)
+    out.into_vec()
+}

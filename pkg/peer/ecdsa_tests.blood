@@ -1,0 +1,165 @@
+/// P-384 and P-521 against RFC 6979, Wycheproof, and keys and signatures of go-libp2p and js-libp2p.
+namespace p2p.peer
+
+const P384_D: str = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+/// SEC 2 §2.6.1
+const P521_GX_TEXT: str = "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"
+const P521_D: str = "00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b83538"
+
+/// RFC 6979 §A.2.6 and §A.2.7: the private key, and the signatures of "sample" and "test" with SHA-256.
+test "ecdsa: RFC 6979 on P-384" {
+    let key = ecdsa_from_scalar(hex(P384_D))?
+    assert std.enc.hex_str(key.public.point) == "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720"
+    check_rfc6979(key, "sample", "21b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cd", "f3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0")?
+    check_rfc6979(key, "test", "6d6defac9ab64dabafe36c6bf510352a4cc27001263638e5b16d9bb51d451559f918eedaf2293be5b475cc8f0188636b", "2d46f3becbcc523d5f1a1256bf0c9b024d879ba9e838144c8ba6baeb4b53b47d51ab373f9845c0514eefb14024787265")?
+}
+
+test "ecdsa: RFC 6979 on P-521" {
+    let key = ecdsa_from_scalar(hex(P521_D))?
+    assert std.enc.hex_str(key.public.point) == "0401894550d0785932e00eaa23b694f213f8c3121f86dc97a04e5a7167db4e5bcd371123d46e45db6b5d5370a7f20fb633155d38ffa16d2bd761dcac474b9a2f5023a400493101c962cd4d2fddf782285e64584139c2f91b47f87ff82354d6630f746a28a0db25741b5b34a828008b22acc23f924faafbd4d33f81ea66956dfeaa2bfdfcf5"
+    check_rfc6979(key, "sample", "01511bb4d675114fe266fc4372b87682baecc01d3cc62cf2303c92b3526012659d16876e25c7c1e57648f23b73564d67f61c6f14d527d54972810421e7d87589e1a7", "004a171143a83163d6df460aaf61522695f207a58b95c0644d87e52aa1a347916e4f7a72930b1bc06dbe22ce3f58264afd23704cbb63b29b931f7de6c9d949a7ecfc")?
+    check_rfc6979(key, "test", "000e871c4a14f993c6c7369501900c4bc1e9c7b0b4ba44e04868b30b41d8071042eb28c4c250411d0ce08cd197e4188ea4876f279f90b3d8d74a3c76e6f1e4656aa8", "00cd52dbaa33b063c3a6cd8058a1fb0a46a4754b034fcc644766ca14da8ca5ca9fde00e88c1ad60ccba759025299079d7a427ec3cc5b619bfbc828e7769bcd694e86")?
+}
+
+priv fn check_rfc6979(key: Keypair, message: str, r: str, s: str) needs { std.test.Asserts } fails { KeyError } {
+    let body = std.bytes.Bytes.new()
+    der_put_uint(mut body, hex(r))
+    der_put_uint(mut body, hex(s))
+    let want = std.bytes.Bytes.new()
+    der_put(mut want, 0x30, body)
+    let sig = key.sign(message)?
+    assert std.enc.hex_str(sig) == std.enc.hex_str(want)
+    assert key.public_key().verify(message, sig)
+    assert !key.public_key().verify("$message.", sig)
+}
+
+/// Every case, and how many there were. The SPKI goes through the same door as a peer's key.
+priv fn check_wycheproof(cases: str, verify: fn(PublicKey, [u8], [u8]) -> bool) -> u64 needs { std.test.Asserts } fails { KeyError } {
+    let key = ecdsa_from_scalar(hex(P521_D))?.public_key()
+    let count: u64 = 0
+    for line in cases.lines() {
+        let part = line.split(" ")
+        if part[0] == "key" {
+            key = PublicKey.from_data(.Ecdsa, hex(part[1]))?
+        } else {
+            let message = if part[2] == "-" { "" } else { part[2] }
+            let sig = if part[3] == "-" { "" } else { part[3] }
+            assert "${part[1]} ${verify(key, hex(message), hex(sig))}" == "${part[1]} ${part[0] == "valid"}"
+            count += 1
+        }
+    }
+    count
+}
+
+test "ecdsa: Wycheproof on P-384" {
+    assert check_wycheproof(WYCHEPROOF_P384) { key, message, sig => key.verify(message, sig) }? >= 60
+}
+
+test "ecdsa: Wycheproof on P-521" {
+    // Its signatures are over SHA-512, which libp2p never uses.
+    assert check_wycheproof(WYCHEPROOF_P521) { key, message, sig => p521_verify(key.point, std.crypto.sha512(message), sig) }? >= 200
+}
+
+test "rsa: a key made from a seed signs, and reads back" {
+    let key = Keypair.generate_rsa(2048, [7; 32])?
+    let again = Keypair.from_proto(key.to_proto())?
+    assert again.peer_id() == key.peer_id() && again.to_data() == key.to_data()
+    let sig = again.sign("hello")?
+    assert sig.len() == 256 && key.public_key().verify("hello", sig)
+    assert Keypair.generate_rsa(2048, [8; 32])?.peer_id() != key.peer_id()
+    for bits in [0u64, 1024, 2047, 2176, 8448] { assert (try Keypair.generate_rsa(bits, [1; 32])).err() == .Some(.BadKey) }
+}
+
+/// interop/peers/go/cmd/ecdsakeys: a private key message, its public key message, its peer ID and a signature over "hello".
+priv const GO_CURVES: [(str, str, str, str); 2] = [
+    (
+        "080312a7013081a4020101043009d3166c471e2ece26e512f61babcbf0905a9d0e1e68587b4b5ec5b8a617dc375ac9b37a658e8b00dd59acf70301d5b3a00706052b81040022a16403620004a57614ae727b8f319faf80901f8c7901f984950f27da75476cc6a65ea20d59b1338e766aac32a6bcb6a69206400dc28187e3616008ad70d79fead2ede4287a9e2e32a55c5846eace01e39f7e603397b9b5b76123fdfd304fae67baea30d0fd85",
+        "080312783076301006072a8648ce3d020106052b8104002203620004a57614ae727b8f319faf80901f8c7901f984950f27da75476cc6a65ea20d59b1338e766aac32a6bcb6a69206400dc28187e3616008ad70d79fead2ede4287a9e2e32a55c5846eace01e39f7e603397b9b5b76123fdfd304fae67baea30d0fd85",
+        "QmUq8CkX3q1k9LVQ1tFGQcED2D26BY4d7triWejgdsa6h9",
+        "306402304c4bbe11300a43cbd14d903c2f7049e147c303510a486db27f6c8922e572f3e7934223b40eb3b6aced97d51eb15197b502307ceed31240b84acde59bd6c0ec70371cfc7d8221385b1ad4e76d3c37e343773356dcbf42818f7add3f4fe785aa15bdcb",
+    ),
+    (
+        "080312df013081dc02010104420000f4d490108c05fd9e58b5931aff744d55d3028376ee8a1ca4c3cf59d893413bf43c6a0638924544a2255df7d4bd693ee189f53e47efd6dd674dd1f08e2a8be135a00706052b81040023a18189038186000401c49b9750f26ecc059d4b4ed213d83f28198d04ccccf6e39317af0ebb38804fe7bfc4c0569d7171e61218068128de0a4f10a7ec642d598dab70ab8d50b453f9568d00f1e8fe9fce3b27ab6672dc2c5556cbcb0fe51cdd3abbccc182e5fa7dee11c0439bf27e2a064737040503c654b7361daa8300667a5057c87f4e4460543a56414c89",
+        "0803129e0130819b301006072a8648ce3d020106052b81040023038186000401c49b9750f26ecc059d4b4ed213d83f28198d04ccccf6e39317af0ebb38804fe7bfc4c0569d7171e61218068128de0a4f10a7ec642d598dab70ab8d50b453f9568d00f1e8fe9fce3b27ab6672dc2c5556cbcb0fe51cdd3abbccc182e5fa7dee11c0439bf27e2a064737040503c654b7361daa8300667a5057c87f4e4460543a56414c89",
+        "QmdBYnpyzdx9iZes8FB44z7byki7WW53Cy1V5iQLVWmsy8",
+        "3081880242016921ce78f0ed558e00fd709c02fee17f26342ed15862b6b8a898b03785062d749cf9fe5482b8de368be4da26295f86ab163ba686f9424e0b338a079c7eab4347110242011b92bbad93afd7b22ddddc15bea07f20f5368305aeea15f91fae7c546398b1d210416c833ce8a4a87023c18d4a4d279cf987e6b1cd5165d995d83723445e5ae213",
+    ),
+]
+/// The same program's P-224 key, which go-libp2p reads and nothing else does.
+priv const GO_P224_PUB: str = "08031250304e301006072a8648ce3d020106052b81040021033a000413fd271d683f11e0cb55c6be931bc7abbe3576a2ea1c103eee9875debbea32a43060d7a3719b40d988dae56c57e1c6a15e8895219a3e5d59"
+
+test "ecdsa: keys, peer IDs and signatures of go-libp2p" {
+    for (private, public, id, sig) in GO_CURVES {
+        let key = Keypair.from_proto(hex(private))?
+        assert std.enc.hex_str(key.to_proto()) == private
+        assert std.enc.hex_str(key.public_key().to_proto()) == public
+        let read = PublicKey.from_proto(hex(public))?
+        assert read == key.public_key() && read.peer_id().to_text() == id
+        assert read.verify("hello", hex(sig)) && read.verify("hello", key.sign("hello")?)
+        assert !read.verify("hallo", hex(sig))
+    }
+    assert (try PublicKey.from_proto(hex(GO_P224_PUB))).err() == .Some(.BadKey)
+}
+
+priv fn flipped(raw: [u8], at: u64) -> Vec<u8> {
+    let out = raw.to_vec()
+    out[at] = out[at] ^ 1
+    out
+}
+
+test "ecdsa: a key names its own curve, and its scalar is in 1..n" {
+    let small = Keypair.from_proto(hex(GO_CURVES[0].0))?
+    let large = Keypair.from_proto(hex(GO_CURVES[1].0))?
+    // The last byte of the curve's name, in the private and the public form
+    for (raw, at) in [(small.to_data(), 64u64), (large.to_data(), 82)] {
+        assert raw[at] == 0x22 || raw[at] == 0x23
+        assert (try Keypair.from_data(.Ecdsa, flipped(raw, at))) is .Err(KeyError.BadKey)
+    }
+    for (raw, at) in [(small.public.data.clone(), 19u64), (large.public.data.clone(), 20)] {
+        assert raw[at] == 0x22 || raw[at] == 0x23
+        assert (try PublicKey.from_data(.Ecdsa, flipped(raw, at))) is .Err(KeyError.BadKey)
+    }
+    let order: [u8; 66] = [0; 66]
+    limbs_store(P521_N, mut order)
+    assert (try Keypair.ecdsa_p521(order)) is .Err(KeyError.BadKey)
+    order[65] -= 1
+    // (n - 1) G = -G: the generator's x
+    assert std.bytes.eq(Keypair.ecdsa_p521(order)?.public.point[1..67], hex(P521_GX_TEXT))
+    assert (try Keypair.ecdsa_p521([0; 66])) is .Err(KeyError.BadKey) && (try Keypair.ecdsa_p521([0xff; 66])) is .Err(KeyError.BadKey)
+    assert (try Keypair.ecdsa_p384([0; 48])) is .Err(KeyError.BadKey) && (try Keypair.ecdsa_p384([0xff; 48])) is .Err(KeyError.BadKey)
+}
+
+test "ecdsa: edited keys and signatures of the wide curves" {
+    for (private, public, _, sig) in GO_CURVES {
+        let raw = hex(public)
+        // The head and one coordinate byte of each kind; the hostile tests do every byte for P-256.
+        for at in 0..32 { for b in edits_at(raw, at) { assert (try PublicKey.from_proto(b)).is_err() } }
+        for b in random_edits(raw, 21, 300) { read_public(b) }
+        for b in random_edits(hex(private), 22, 200) { let _ = try Keypair.from_proto(b) }
+        let key = PublicKey.from_proto(raw)?
+        let good = hex(sig)
+        for b in random_edits(good, 23, 200) { assert b == good || !key.verify("hello", b) }
+        for n in 0..good.len() { assert !key.verify("hello", good[..n]) }
+    }
+}
+
+/// A 5120-bit key and its signature over "hello", from OpenSSL.
+priv const OPENSSL_RSA_5120: str = "30820b690201000282028100b5206e6c54e8d100ae05176953ea97bd99bdcf281d324b1e1dbd1bf076003af7f515b24370356ecfdea24f713775eeebd2a30fbaa5b1ab1bf5a0869fb3cd6c590f48f429c137a52a24eb48dc1590385fb9ce03ea3ff3a032d6e354de745f687cb470904efb1b064a58cd4fa3d6de4d3a368f24177effdc611ef91b2313bdd174a327b6e6665a83eafa2602aeb811da154436c7a72572a8f75879cea2f033817ad855a01fe259b76accbc5a05c4d822d49cc06cf341f0d13355bdaa7d78bfc8ba388209e61105ef560a9ba337657b335c0b73bff5ac75c85f6737ba83c320e50d7cf1af60d8bb6d1eeaa215f277107bc5751e9a51e8fba9c1425b354f19998c17986b3841963c1ebe06b63fed0deb0a7e8d60e033501aa9897f4c9272d7a1dcab6b4080b040eba1bfd391442dd00e743183cbbcc50734ae10d27e54f05779007934fd45b4e07bb6609c4e6d303918413836448d511a78a7df5e633d367fcf6deecd7ca2f614683ceeee5be8bfd0205dc8559a15679c35f4669312966baa39ded6c4da79bef361bf04da6eb288fcd962d4bbf3ec1b2b9739c7088f2b39f8565320e1b6fcfc2864268f0a0a933ba1f4fec28e1803857a54343438a30cf834df955594788b52694128318250677395e0c68a484d85399363eb64bf947f9b0748743e8906c35062fcfb0e31e92adbbfc9b43b6d383ec024cac9bcaf8d0bbe84fe735d85debf63682b2266b2d73cba81bfe531aaff03ae30279e1045549a8003d6beea9ffd646c204a6eb63ee02570984487844f04eb3b5ac96b759cba6df8219a7ecf2d14a3cb326d3a9253e07224e008f52df605cea607d760e3efeefe541837ac029cacc372b106610ae5f8e827327fdf22d8c0fd80a41c5efeef9a3550cb75d89f02030100010282028057a0d59b76a6de7ad8362161f555e14cbae53024659fafe4e59958bb88b34ad42c8fef1b1e5dd37b20e860cbd2fbacf80d8393380732c22838390df894ba1529af31e9e28b969ac31d727160fcd3b5da661fac1838116b573d4c65826c45be5cdac53ca3e16b6d2b29f4468beb07c8d019963ded5a257a1ec8a7d6ffacece0397037e60e68c570de0d60b75a853629ceb11e59905d972ff4deaaab947be64745c20506ff75f856bb064b37b863c7f76dea5a543b8a12f27b46078944c3d6f14b5acc5af2a218bf765e9276aff5da597a36162d70339c163145d419d9e65cf34407c73bc47c868cdff0bf332407838385ffc82afbe6de5e7ddfd7159eebb1342c3432e7581fd17d440d263e1e376617c12b300bb7f790b6a60d5ee3d948c687e6acf05b722a2e75a6433a9c04180cee1d0878d89e7002861620683b3abdef0e11438c2b81bc623ca4a295f37bd2fddf4e1ae830cf5dc21bac477db2764b92f60ac104c9379ff7a52440921750550ec860f5a03ef7743114b4e8c07b0f6f52f0dd2ed79ac6cd10b43a69b43b811a9d84fb77fa7517053c26489328737f0136f0f7154de99edc875b242835d14c5b542011d94db3222795054fe674183bb16400bf5b934e87d1340e8324f2ae2fbb532a24b612deb28f02e09eccd22d9494c34c14c430bcbca6f2345329959a7fa173a114b045c9b216ba7b7e168cf7b13b87717f6624c5ca0a368cc6de92d1c2dc3eb31a8b43f4b0bd69605e20accf2cc6fdf9915914e0e486c82edbade6f1a2020069faa3ec3c3f49f6d75e70d64705e30444ecbb1871361e496f9d47e825a7b009aef7ffe5b8067a3206943f2d7c64594d74470451461759dd0a9ec201ed64162b2323a2fe9b725583dcb47d852a2d700af9450282014100f6c896a5b3137d93af169fbdb34b2a8f23dc5501743c07024cabbf3189a62e3d3ecb1423358c5780dc9023dcc0d18c74236adcc6b9cbc31535799b69b845abac2063865a3c593402ec3f609badb26312ae3241cbfdc2899627bb43e2fc4590bffd5ec77647b4b33e2493c54771acb31a1c507451879c593a75472867b1731907d60e7fb6fd237d0548b09f35a4be1debb5632de233d55696ad5a643360ae69b7ee40d5bf04d361c0781df6dd426ef10ea01c0618a12e12292339f519f238799d81f0a3ec7b25bfb426ee6bbe7fc18e83aead764f9d84249db150560debafdaa544c01b6650b457c043b930947857c4c26062b3b74b4feb1b37b2867395b102d3bab832618ef74afb4bae94de42c49f90b790e9c21126b0e134c4d7a03f8d11188511512fb9b34966395a2789914d6d43a4db83f7e46b76eb945ed61b565853b50282014100bbe41ed75ed20f765dec4a148c877de74f1d109e5de6ce46e8185f8b3eb244c32991dc7e27f48a97f8de5c4bd88d815235b3fd7e12660d2daec34d5b05e7e8de3d731302156722e12a9c21e33f79bec62af3f014d7637c5eadc468876f71b2efc8cedb9fcd60e79932586e0a6f85c7c09b69ba2eaa7b74484a0ad3ebeb32b0bbd2a689095b54b9501619879f39e3326566567fbf9c95d086fde273ae32f85afbb55e7ad1fdb70ccfe6827fe68297ae4e177b04df55aeae19d3cfd18a19cb59415a3c7fb2874ca18dfaf76e8515c220a77785434adcfbc838d825636ac40adec5173ce5dcaa0208dd5b6d1b8d16323cf853ee87044fa14790e59ab95e826437ee17922d6aa0aaa7fede434479c72e2dde43f1f9540fe08e6fc1ccb5a7ad5bd9a4590767be7ed722b4d245a0b604520624403e61f662fdc1f58d9ff80fdbded7830282014100eddbf28fad25a910f25e6d030bcff42a591721fbafcbb7b9b8aa8532bb08a862b1a64d378e824148dbce3632acca8c84d82a44b76a170265ebcfd542b5b0b941c34a0a11e93ed549c7e962354adab87125e31cd600354425ad0feae3d9e1371e4598d7c9a25d81b1f0d159017e88456c7243fd89239b47c977866964607d9e6f961b0d701356e44676847e3fd714c3840fa593710622a73dbdc274f7ac450f728fba800a881d3187b07eb91513d61893cf309393a3aee3243166c85e04bff8401f2110ee7ad7ac897848af22c2c28d995080b29b14286c9e6d6c103584a84fa6a1b843f07ef303ed35994640a4297c65193fa9168f096d832350f8146a005dc8339d1c3a39f1129d5999e0b4c547fcc0209e1520cf252ab1360a50068d9a6b12e61705d869356c16924ad9f6d74cf8768d6c632b4847682cb22a2255e1086b4d028201407503b20d71392376153266447bec9a05a768b383dd7933b8472d7ebb6a957d6b8a05142be15853c427b2dc0a445884549dab75d0c1469b287b3198887a9a1e95e1f13bc24d7008f1f0268298535ccfe9fcb02531e59e48c37236e2de8e12625d21536ac610132cc964e85bc7d6029c0fa0fa6c80499e4f220232d21e9840de7e6ac75a8ae03d5897bedbb172018c3443a0437895edc003b93e7e7c8adda57c8c4c3d0602a79f0bb4a29b5d6a42a49262820f144ebebee620a1a048a058462355270c8c7eb3f28e9eacd0d21cc21b3f58ec7fab1401a230e4ee0002f5681858faa7e93e427a028060d3629508fdecd5b9d613b434841f2e41d82ccf0b43eb84459c9a65fc8509234d004126712d11de711121aea4a2aab82a73a8b8ed2f73078d6a00c9a482bc1b1a3fe62b1b907f40e1ecbcad27d428b355e918da558e1a2f5f028201410088fd3e587c87e35b067a1e58f2c666a0e8caf58e7f0be8b7e8a286dfa5c8e5a469c425f7fce5d5158b890c787fbcf5a4cc527afe15c773d936a83d1b1ad2e3e04239700b64c459d685da47b1b7d10a896e43331d60da841a2547af8615e85060219dcf151d26769739a3d6d1c184390eb924cf10cd6dc33f8e415d130cb5edd951285bdf67772d1f613c5951e00e7f61097d9e2a6e3ee3e34a7ee66aff09d0c56436d88085905f888dc4cddb0086d584964f09b54d51affc4a2d4fa1aa5c611090817073d896d6b07d90d0cbd4cc55281b65abb356427415745bc52aaad2fdfe6a3693cca6a4f3ff86675f37738cee18863ebc7962f33601a50711670b8fa6fa3718d29e56fbc8c156fc64db42574732e479b6db3dd8d9d2cb041724c2bc10c13e195811950fef8df6c43598b03bcb2eeef133146368c3f40e8bbd0f5bc0cf94"
+priv const OPENSSL_RSA_5120_SIG: str = "3907e64bf9c2a19db51d8f3a8b61991581ec2347030b99a6420809a142a50c0210db36c25b80cfe6605f6465c8baf6084c8233d28913ba0c940b67499a4b546cf57f31520fba5feabacc5550e1cfc3d821c745fb7af4af2c9a838b7dbbc2d73c9276bcce88b058b35552286e3f1d78d71f6852bea4fe5adc5984ce0d13a93fdf015dff3c5d9751644202809a7a8fe846f3fd25bc691de1b595086ba777730e99e5e81a33469a43a29d1fc544d032103fbb426d5b0cd20ae97d73d071457d62d4609cfd1d4a1e8316b362409ebe1fc1174a17ecd264991dc7201ea1a3ae740b591b4c2e9d020510c62ab0b516fbae117c7550e89c406552c194b7f763943004e17afb25080349b9dee62f824416bd137373bb6612940f986f377946bf309d1ee45190fe9cf80fc5ee1f280aac41b5a22940da6f18457ccd051de124a78e4282226adcf85f86bc4b5c6bcfb1ece2161ff975bff0e41ebf2ba5ab13535a6cc68d05455c28d544498b8898fa767b056b09092792158c8c2aa4534c28d1e2e9ced6a6913e8ad5720fb99bb3ce4fa1fa59f004bdd561cf66e28cedb5d5fccdc0a2d2de520294e72c673d9522109babc73d6aa899ca08e9fe562293aa6867d2812ffbb67ecb94d8c381855e6f98365cd07d0b16ed509d887243f264411a3a85751b84618f9aaeaaf94e43f6afb70f3f9ba00ea80f38bcc27746ed3d343a3b5d8fef499d88b1e1b5ee8dcf176615e26dba003099b188d5173a4ddf6c44eb91dab3ae1a8c58f1c4f8262954e3ca7f49e4e7b2450d3390f37eda79457cfb60a80659e7284154f37d3fdb248734dabc48e668b4a54c5905df02444698987790071d62273ff1275d4c66f08ee96b37dc1e62c733e28bebd9b4b35ae82caf88c2cbc125125a90"
+
+test "rsa: a key over 4096 bits signs as OpenSSL does, and one wrong value is refused" {
+    let raw = hex(OPENSSL_RSA_5120)
+    assert std.enc.hex_str(Keypair.rsa(raw)?.sign("hello")?) == OPENSSL_RSA_5120_SIG
+    let at = rsa_private_read(raw) catch { tls.BadDer { .. } => { fail KeyError.BadKey } }
+    for span in [at.n, at.d, at.p, at.q, at.dp, at.dq, at.qi] {
+        let bad = raw.clone()
+        let mid = (span.off + span.len / 2).to_u64()
+        bad[mid] = bad[mid] ^ 0x10
+        assert (try Keypair.rsa(bad)) is .Err(KeyError.BadKey)
+    }
+    let p = limbs_of(der_span(raw, at.p), 40)
+    let r = RsaDraw { seed: [3; 32], at: 0 }
+    assert rsa_prime(p, mut r)
+    p[0] = p[0] + 2
+    assert !rsa_prime(p, mut r)
+}

@@ -1,0 +1,93 @@
+/// What every protocol here shares: why a stream failed, what to do with it next, and framing.
+namespace p2p.proto
+
+/// Why a stream broke off.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A message longer than the protocol allows
+    TooLarge
+    /// A length prefix that isn't a valid uvarint
+    BadLength
+    /// A message that doesn't decode, or lacks something it must have
+    BadMessage
+    /// A well-formed message of the wrong kind, or at the wrong time
+    Unexpected
+    /// The remote stopped writing before it was done
+    Closed
+    TimedOut
+    /// The remote doesn't speak the protocol
+    Refused
+}
+
+/// What the owner of a stream does with it, after sending what is in `tx`.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// Keep reading and writing.
+    Open
+    /// Close our side for writing and keep reading.
+    CloseWrite
+    /// Finished: close our side for writing, and read no more.
+    Done
+    /// The protocol's part is over. What is left in `rx`, and all that follows, is a raw byte pipe.
+    Raw
+    /// Broken: drop `tx` and reset the stream.
+    Reset
+}
+
+/// No deadline.
+pub const NEVER: u64 = std.u64.MAX
+
+pub const SECOND_NS: u64 = 1_000_000_000
+
+/// Above this many bytes waiting in `tx`, a protocol that answers with bulk data stops until the
+/// owner has sent some of them and calls `receive` again.
+pub const MAX_PENDING: u64 = 65_536
+
+/// Where a stream stands. The state machines keep one each and answer `next` and `expired` from it.
+@derive(Copy, Eq, Show)
+pub struct Link {
+    pub deadline: u64 = NEVER
+    pub next: Next = .Open
+}
+
+pub fn Link.within(now_ns: u64, timeout_ns: u64) -> Link {
+    Link { deadline: now_ns.saturating_add(timeout_ns) }
+}
+
+/// True until the protocol has finished with the stream one way or another.
+pub fn Link.live(l: Link) -> bool { l.next is .Open | .CloseWrite }
+
+pub fn Link.overdue(l: Link, now_ns: u64) -> bool {
+    l.live() && l.deadline != NEVER && now_ns >= l.deadline
+}
+
+/// The next whole message in `rx`, or `.None` when more bytes are needed.
+pub fn take_message(mut rx: std.bytes.Bytes, max: u64) -> Option<Vec<u8>> fails { Error } {
+    p2p.multi.take_frame(mut rx, max) catch {
+        p2p.multi.FrameError.TooLarge => fail .TooLarge
+        p2p.multi.FrameError.BadLength => fail .BadLength
+    }
+}
+
+/// Protobuf limits for a message that `take_message` already bounded. No message here nests
+/// deeper than three levels.
+pub fn wire_options(max: u64) -> proto.Options {
+    proto.Options { max_message_bytes: max, max_depth: 8, max_fields: 65_536, discard_unknown: true }
+}
+
+/// The addresses in `raw` that decode, at most `max` of them. The others are skipped, as go-libp2p
+/// and rust-libp2p do, so that one address in a newer format doesn't cost the rest.
+pub fn read_addrs(raw: Vec<Vec<u8>>, max: u64) -> Vec<p2p.multi.Multiaddr> {
+    let out: Vec<p2p.multi.Multiaddr> = []
+    for bytes in raw {
+        if out.len() >= max { break }
+        if read_addr(bytes) is .Some(a) { out.push(a) }
+    }
+    out
+}
+
+pub fn read_addr(raw: [u8]) -> Option<p2p.multi.Multiaddr> {
+    if raw.is_empty() { return .None }
+    (try p2p.multi.Multiaddr.from_bytes(raw)).ok()
+}
+

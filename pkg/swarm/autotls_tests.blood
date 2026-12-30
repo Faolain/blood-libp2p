@@ -1,0 +1,192 @@
+/// Getting a certificate from the node's side: whom it asks and when, what it does with the certificate, and that it leaves
+/// nothing behind. The servers are on loopback. The protocol itself is tested in `p2p.autotls`.
+namespace p2p.swarm
+
+priv const ZONE: str = "tls.test"
+
+priv fn tls_node(n: u8, roots: Option<WebRoots>) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(n)), web_roots: roots.clone() }, test_seed(n + 50))?
+}
+
+priv fn settings(host: str, port: u16, saved: Option<p2p.autotls.Saved>) -> p2p.autotls.Config {
+    p2p.autotls.Config { ca: "https://$host:$port/dir", broker: "https://$host:$port", domain: ZONE, private: true, saved: saved.clone() }
+}
+
+/// As if three peers had reached the node at its first address
+priv fn vouch(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let t = p2p.proto.reach.Tally.new()
+    for i in 1u8..=p2p.proto.reach.AGREE.to_u8() { t.vote(p2p.peer.Keypair.ed25519(test_seed(100 + i)).public_key().peer_id(), true) }
+    n.reach[0].places = [Place { addr: .Some(n.addresses()[0].clone()), tally: t, busy: false, next_at: std.u64.MAX, asked: [] }]
+    autotls_look(mut n)
+}
+
+/// Runs the node until the server has `want` in full. Empty if that never comes.
+priv fn asked(mut n: Node, mut log: Vec<str>, listener: i32, own: u64) -> (Far, str) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    let f: Far = far(-1, 0)
+    for _ in 0..3000 {
+        if n.poll(.Some(MS))? is .Some(e) { note(mut log, e) }
+        if f.fd < 0 {
+            if sock_accept(listener) is .Got(fd) { f = far(fd, own) }
+            continue
+        }
+        far_turn(mut f, 4096)
+        let text: str = std.text.from_utf8_lossy(f.got)
+        if text.contains("\r\n\r\n") { return (f, text) }
+    }
+    (f, "")
+}
+
+priv fn pass(mut n: Node, mut log: Vec<str>, want: str) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..4000 {
+        if log.contains(want) { return true }
+        if n.poll(.Some(MS))? is .Some(e) { note(mut log, e) }
+    }
+    false
+}
+
+test "the broker is asked once others can reach the node, over TLS and one connection for each request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        for host in ["127.0.0.1", "localhost"] {
+            let own: u64 = own_for(host, LATE_S)?
+            let listener: i32 = sock_listen(std.sys.SocketAddr.localhost(0), false)?
+            let n: Node = tls_node(1, test_roots()?)?
+            let log: Vec<str> = []
+            n.start_autotls(settings(host, sock_port(listener)?, .None))?
+            let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0")?)?
+            let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/tls/ws")?)?
+            // The second isn't told to anybody without a certificate.
+            assert n.addresses().len() == 1
+            crank(mut n, 100)?
+            assert !(sock_accept(listener) is .Got(_)) && n.lookups.is_empty()
+            vouch(mut n)
+            let (first, health): (Far, str) = asked(mut n, mut log, listener, own)?
+            assert health.starts_with("GET /v1/health HTTP/1.1\r\nHost: $host:")
+            far_say(mut first, b"HTTP/1.1 204 No Content\r\n\r\n")?
+            let (second, dir): (Far, str) = asked(mut n, mut log, listener, own)?
+            assert dir.starts_with("GET /dir HTTP/1.1\r\n")
+            far_say(mut second, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")?
+            assert pass(mut n, mut log, "no certificate: Fault.Broken { 0: Party.Ca }")? && n.webs.is_empty()
+            n.shutdown()
+            assert n.autotls.is_empty() && n.wss_roots == 0 && !n.is_busy()
+            n.kill()
+            let ends: Vec<Far> = [first, second]
+            for f in mut ends {
+                SockCalls.wss_close(f.tls, mut f.tx.data)
+                sock_close(f.fd)
+            }
+            let none = std.bytes.Bytes.new()
+            SockCalls.wss_close(own, mut none)
+            sock_close(listener)
+        }
+    }
+}
+
+test "a server that isn't there, isn't who it should be, or is cut off in between, is named" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let cases: Vec<(str, Option<WebRoots>, str)> = [
+            ("other.example", test_roots()?, "Fault.Untrusted { 0: Party.Broker }"),
+            ("127.0.0.1", .None, "Fault.Untrusted { 0: Party.Broker }"),
+            ("cut", test_roots()?, "Fault.NoAnswer { 0: Party.Broker }"),
+            ("gone", test_roots()?, "Fault.NoAnswer { 0: Party.Broker }"),
+        ]
+        for one in cases {
+            let own: u64 = own_for(if one.0 == "cut" { "127.0.0.1" } else { one.0 }, LATE_S)?
+            let listener: i32 = sock_listen(std.sys.SocketAddr.localhost(0), false)?
+            let n: Node = tls_node(1, one.1)?
+            let log: Vec<str> = []
+            n.start_autotls(settings("127.0.0.1", sock_port(listener)?, .None))?
+            let _ = n.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0")?)?
+            if one.0 == "gone" { sock_close(listener) }
+            vouch(mut n)
+            let f: Far = far(-1, 0)
+            for _ in 0..3000 {
+                if !log.is_empty() { break }
+                if n.poll(.Some(MS))? is .Some(e) { note(mut log, e) }
+                if one.0 != "gone" && f.fd < 0 && sock_accept(listener) is .Got(fd) { f = far(fd, own) }
+                if f.fd >= 0 && !f.over { far_turn(mut f, 4096) }
+                if one.0 == "cut" && !f.got.is_empty() && !f.over {
+                    sock_close(f.fd)
+                    f.over = true
+                }
+            }
+            assert log == ["no certificate: ${one.2}"] && n.webs.is_empty()
+            n.kill()
+            assert n.autotls.is_empty()
+            if one.0 != "gone" { sock_close(listener) }
+        }
+    }
+}
+
+/// A certificate for `*.zone`, which `tls` can't write: that for `x.zone` with another name and signature.
+priv fn star_cert(zone: str, to_s: i64) -> Vec<u8> fails { tls.CertWriteError, tls.BadDer, p2p.peer.KeyError } {
+    let der: Vec<u8> = tls.cert_leaf_p256("x.$zone", valid(EARLY_S, to_s), authority("Test CA")?, CA_KEY, LEAF_KEY, [2; 16])?
+    let name: Vec<u8> = std.bytes.of_str("x.$zone")
+    for i in 0..der.len() - name.len() { if der[i..i + name.len()] == name[..] { der[i] = '*' } }
+    let top = tls.DerReader.new(der)
+    let all = top.enter(top.expect(der, 0x30)?)?
+    let (tbs, alg): (std.bytes.Span, std.bytes.Span) = (all.expect(der, 0x30)?.whole, all.expect(der, 0x30)?.whole)
+    let signed: Vec<u8> = der[tbs.off.to_u64()..tbs.off.to_u64() + tbs.len.to_u64()].to_vec()
+    let sig: Vec<u8> = [0]
+    sig.push_bytes(p2p.peer.Keypair.ecdsa(CA_KEY)?.sign(signed)?)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(signed)
+    body.push_bytes(der[alg.off.to_u64()..alg.off.to_u64() + alg.len.to_u64()])
+    p2p.peer.der_put(mut body, 0x03, sig)
+    let out = std.bytes.Bytes.new()
+    p2p.peer.der_put(mut out, 0x30, body)
+    out.into_vec()
+}
+
+/// What a run before this one left: a certificate for the node with number `n`, good until `to_s`
+priv fn kept(n: u8, ca: str, to_s: i64) -> (str, Option<p2p.autotls.Saved>) fails { tls.CertWriteError, tls.BadDer, p2p.peer.KeyError } {
+    let zone: str = "${p2p.autotls.peer_label(p2p.peer.Keypair.ed25519(test_seed(n)).public_key().peer_id()) ?? ""}.$ZONE"
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(1)
+    for part in [std.bytes.of_str(ca), std.bytes.of_str("https://ca.test/acct/1"), test_seed(9)[..].to_vec(), tls.cert_pem(star_cert(zone, to_s)?), LEAF_KEY[..].to_vec()] { p2p.multi.put_frame(mut raw, part) }
+    (zone, p2p.autotls.Saved.from_bytes(raw))
+}
+
+test "a saved certificate serves at once under its name, and nobody gets in after its end" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let end_s: u64 = std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64() + 3
+        let cfg: p2p.autotls.Config = settings("127.0.0.1", 1, .None)
+        let (zone, saved): (str, Option<p2p.autotls.Saved>) = kept(2, cfg.ca, end_s.to_i64())?
+        assert saved is .Some(_)
+        let (a, b): (Node, Node) = (tls_node(1, test_roots()?)?, tls_node(2, test_roots()?)?)
+        b.start_autotls(p2p.autotls.Config { ca: cfg.ca, broker: cfg.broker, domain: ZONE, private: true, saved: saved.clone() })?
+        let bound: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/tls/ws")?)?
+        let told: str = "/ip4/127.0.0.1/tcp/${bound.port() ?? 0}/tls/sni/127-0-0-1.$zone/ws"
+        assert b.addresses().len() == 1 && b.addresses()[0].to_text() == told
+        a.dial_peer(b.peer_id(), b.addresses())?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 4 true", "")?
+        let here: ConnId = a.connections(b.peer_id())[0]
+        assert run_until(mut a, mut b, mut la, mut lb, "", "certificate gone")?
+        // Whoever is there stays. Nobody new comes in, and nobody is told of the address.
+        assert b.addresses().is_empty() && b.wss_own == 0
+        a.ping(here)?
+        assert run_until(mut a, mut b, mut la, mut lb, "pong", "")?
+        a.disconnect(here)?
+        assert run_until(mut a, mut b, mut la, mut lb, "disconnected Reason.Local", "disconnected Reason.Remote")?
+        a.dial_peer(b.peer_id(), [p2p.multi.Multiaddr.parse(told)?])?
+        la = []
+        for _ in 0..2000 {
+            if a.poll(.Some(MS))? is .Some(e) { note(mut la, e) }
+            if b.poll(.Some(MS))? is .Some(e) { note(mut lb, e) }
+            if !la.is_empty() { break }
+        }
+        assert la.len() == 1 && la[0].starts_with("dial failed 1 ") && b.connection_count() == 0
+        a.kill()
+        b.kill()
+    }
+}
+
+test "settings that make no sense are refused, and a node that never asked for this does nothing" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let n: Node = tls_node(1, .None)?
+        let bad: Option<p2p.autotls.Error> = (try n.start_autotls(p2p.autotls.Config { ca: "http://ca.test/dir" })).err()
+        assert bad == .Some(.BadUrl) && n.autotls.is_empty() && n.reach.is_empty()
+        assert autotls_due(n) == std.u64.MAX
+        n.kill()
+    }
+}

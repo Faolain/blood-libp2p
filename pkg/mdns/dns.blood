@@ -1,0 +1,214 @@
+/// DNS messages (RFC 1035 section 4, SRV from RFC 2782, AAAA from RFC 3596).
+namespace p2p.mdns
+
+pub const T_A: u16 = 1
+pub const T_PTR: u16 = 12
+pub const T_TXT: u16 = 16
+pub const T_AAAA: u16 = 28
+pub const T_SRV: u16 = 33
+/// Asks for every type.
+pub const T_ANY: u16 = 255
+
+/// The largest message read or written: a 9000 bytes, the limit of RFC 6762 section 17.
+pub const MAX_DNS: u64 = 9000
+/// Questions and records read from one message; the rest is ignored. A name can be two bytes that
+/// point to a long one, so the size alone doesn't bound the work.
+priv const MAX_ENTRIES: u64 = 256
+
+@derive(Show)
+pub struct Question {
+    pub name: Name
+    pub kind: u16
+    /// The top bit of the class: mDNS uses it to ask for a unicast answer.
+    pub unicast: bool = false
+    pub class: u16 = 1
+}
+
+/// The data of a record. Types that aren't read come as `Other`.
+@derive(Show)
+pub enum Data {
+    A([u8; 4])
+    Aaaa([u8; 16])
+    Ptr(Name)
+    /// The strings, each at most 255 bytes. No strings is written as one empty one.
+    Txt(Vec<Vec<u8>>)
+    Srv { priority: u16, weight: u16, port: u16, target: Name }
+    Other { kind: u16, raw: Vec<u8> }
+}
+
+@derive(Show)
+pub struct Answer {
+    pub name: Name
+    pub data: Data
+    pub ttl_s: u32
+    /// The top bit of the class: mDNS uses it for "this replaces what you had".
+    pub flush: bool = false
+    pub class: u16 = 1
+}
+
+@derive(Show)
+pub struct DnsMessage {
+    pub id: u16 = 0
+    /// The 16 flag bits as sent. The top one marks a response.
+    pub flags: u16 = 0
+    pub questions: Vec<Question> = []
+    pub answers: Vec<Answer> = []
+    pub authorities: Vec<Answer> = []
+    pub additionals: Vec<Answer> = []
+}
+
+pub fn DnsMessage.is_response(m: DnsMessage) -> bool { m.flags & 0x8000 != 0 }
+
+/// 0 for a standard query.
+pub fn DnsMessage.opcode(m: DnsMessage) -> u16 { (m.flags >> 11) & 15 }
+
+pub fn DnsMessage.rcode(m: DnsMessage) -> u16 { m.flags & 15 }
+
+pub fn Answer.kind(a: Answer) -> u16 {
+    match a.data {
+        .A(_) => T_A,
+        .Aaaa(_) => T_AAAA,
+        .Ptr(_) => T_PTR,
+        .Txt(_) => T_TXT,
+        .Srv { .. } => T_SRV,
+        .Other { kind, .. } => kind,
+    }
+}
+
+/// Reads one message. Bytes after the last record are ignored.
+pub fn DnsMessage.decode(d: [u8]) -> DnsMessage fails { DnsError } {
+    if d.len() > MAX_DNS { fail .TooLong }
+    if d.len() < 12 { fail .Truncated }
+    let m = DnsMessage { id: u16_at(d, 0)?, flags: u16_at(d, 2)? }
+    let at: u64 = 12
+    // The counts are not trusted: every entry takes bytes, and running out of them fails.
+    let left: u64 = MAX_ENTRIES
+    for _ in 0..u16_at(d, 4)?.to_u64() {
+        if left == 0 { return m }
+        left -= 1
+        let (name, next) = read_name(d, at)?
+        let class = u16_at(d, next + 2)?
+        m.questions.push(Question { name, kind: u16_at(d, next)?, unicast: class & 0x8000 != 0, class: class & 0x7fff })
+        at = next + 4
+    }
+    for part in 0..3 {
+        for _ in 0..u16_at(d, 6 + 2 * part)?.to_u64() {
+            if left == 0 { return m }
+            left -= 1
+            let a = read_answer(d, mut at)?
+            match part {
+                0 => m.answers.push(a),
+                1 => m.authorities.push(a),
+                _ => m.additionals.push(a),
+            }
+        }
+    }
+    m
+}
+
+priv fn read_answer(d: [u8], mut at: u64) -> Answer fails { DnsError } {
+    let (name, next) = read_name(d, at)?
+    let kind = u16_at(d, next)?
+    let class = u16_at(d, next + 2)?
+    let ttl = u32_at(d, next + 4)?
+    let len = u16_at(d, next + 8)?.to_u64()
+    let from = next + 10
+    if d.len() - from < len { fail .Truncated }
+    at = from + len
+    let data = read_data(d, kind, from, at)?
+    // RFC 2181 section 8: a TTL with the top bit set counts as zero.
+    Answer { name, data, ttl_s: if ttl >= 0x8000_0000 { 0 } else { ttl }, flush: class & 0x8000 != 0, class: class & 0x7fff }
+}
+
+/// Reads record data at `from..end`. Names in it may point back into the whole message.
+priv fn read_data(d: [u8], kind: u16, from: u64, end: u64) -> Data fails { DnsError } {
+    match kind {
+        T_A => {
+            if end - from != 4 { fail .BadRecord }
+            let ip: [u8; 4] = [0; 4]
+            for i in 0..4 { ip[i] = d[from + i] }
+            .A(ip)
+        },
+        T_AAAA => {
+            if end - from != 16 { fail .BadRecord }
+            let ip: [u8; 16] = [0; 16]
+            for i in 0..16 { ip[i] = d[from + i] }
+            .Aaaa(ip)
+        },
+        T_PTR => {
+            let (name, after) = read_name(d, from)?
+            if after != end { fail .BadRecord }
+            .Ptr(name)
+        },
+        T_TXT => {
+            let strings: Vec<Vec<u8>> = []
+            let at = from
+            while at < end {
+                let len = d[at].to_u64()
+                if end - at - 1 < len { fail .BadRecord }
+                strings.push(d[at + 1..at + 1 + len].to_vec())
+                at += len + 1
+            }
+            .Txt(strings)
+        },
+        T_SRV => {
+            if end - from < 7 { fail .BadRecord }
+            let (target, after) = read_name(d, from + 6)?
+            if after != end { fail .BadRecord }
+            .Srv { priority: u16_at(d, from)?, weight: u16_at(d, from + 2)?, port: u16_at(d, from + 4)?, target }
+        },
+        _ => .Other { kind, raw: d[from..end].to_vec() },
+    }
+}
+
+/// Writes the message, without name compression.
+pub fn DnsMessage.encode(m: DnsMessage) -> Vec<u8> fails { DnsError } {
+    let out: Vec<u8> = []
+    put_u16(mut out, m.id)
+    put_u16(mut out, m.flags)
+    for n in [m.questions.len(), m.answers.len(), m.authorities.len(), m.additionals.len()] {
+        if n > 0xffff { fail .TooLong }
+        put_u16(mut out, n.to_u16())
+    }
+    for q in m.questions {
+        write_name(mut out, q.name)?
+        put_u16(mut out, q.kind)
+        put_u16(mut out, (q.class & 0x7fff) | (if q.unicast { 0x8000 } else { 0 }))
+    }
+    for a in m.answers { write_answer(mut out, a)? }
+    for a in m.authorities { write_answer(mut out, a)? }
+    for a in m.additionals { write_answer(mut out, a)? }
+    if out.len() > MAX_DNS { fail .TooLong }
+    out
+}
+
+priv fn write_answer(mut out: Vec<u8>, a: Answer) fails { DnsError } {
+    write_name(mut out, a.name)?
+    put_u16(mut out, a.kind())
+    put_u16(mut out, (a.class & 0x7fff) | (if a.flush { 0x8000 } else { 0 }))
+    put_u32(mut out, a.ttl_s)
+    let data: Vec<u8> = []
+    match a.data {
+        .A(ip) => data.push_bytes(ip),
+        .Aaaa(ip) => data.push_bytes(ip),
+        .Ptr(name) => write_name(mut data, name)?,
+        .Txt(strings) => {
+            for s in strings {
+                if s.len() > 255 { fail .TooLong }
+                data.push(s.len().to_u8())
+                data.push_bytes(s)
+            }
+            if strings.is_empty() { data.push(0) }
+        },
+        .Srv { priority, weight, port, target } => {
+            put_u16(mut data, priority)
+            put_u16(mut data, weight)
+            put_u16(mut data, port)
+            write_name(mut data, target)?
+        },
+        .Other { raw, .. } => data.push_bytes(raw),
+    }
+    if data.len() > 0xffff { fail .TooLong }
+    put_u16(mut out, data.len().to_u16())
+    out.push_bytes(data)
+}

@@ -1,0 +1,192 @@
+/// `/metrics` over plain HTTP for Prometheus. There is no encryption and no password, so it listens on loopback unless told otherwise.
+/// One request on each connection, few connections, little memory and little time for each: whoever stalls costs nobody else a scrape.
+namespace p2p.swarm
+
+/// The oldest connection makes room for a new one.
+priv const MAX_SCRAPES: u64 = 8
+priv const SCRAPE_NS: u64 = 10_000_000_000
+priv const SCRAPE_HEAD: p2p.h1.Limits = p2p.h1.Limits { head: 8192, body: 0, headers: 64 }
+/// The same text answers all that ask within this time.
+priv const FRESH_NS: u64 = 1_000_000_000
+/// How long to wait when the system has no descriptor for a new connection
+priv const SCRAPE_PAUSE_NS: u64 = 1_000_000_000
+
+priv struct Scrape {
+    id: u64
+    fd: i32
+    rx: std.bytes.Bytes
+    tx: Outbox
+    due: u64
+    answered: bool = false
+}
+
+priv struct Scrapes {
+    fd: i32
+    /// Anybody may ask, under any name.
+    open: bool
+    links: Vec<Scrape> = []
+    /// 0 while it listens
+    resume_at: u64 = 0
+    /// The last text and when it was made, for each format
+    text: Vec<(p2p.metrics.Format, u64, std.bytes.Bytes)> = []
+}
+
+/// Serves [[Node.metrics]] at `http://AT/metrics` from inside [[Node.poll]], and starts counting if [[Node.start_metrics]] hasn't been
+/// called. Answers the address with its real port. Other addresses than loopback fail with `BadAddress` unless `open` is set, because
+/// everybody who can reach the port can read it all.
+pub fn Node.serve_metrics(mut n: Node, at: std.sys.SocketAddr, open: bool) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, SockCalls } fails { Error, std.sys.IoError } {
+    if n.down { fail Error.Shutdown }
+    if !has_sockets() || !n.scrapes.is_empty() { fail Error.Limit }
+    if !open && !is_loopback(at.ip()) { fail Error.BadAddress }
+    let fd: i32 = sock_listen(at, false)?
+    errdefer sock_close(fd)
+    let port: u16 = sock_port(fd)?
+    std.sys.Poll.register(mut n.poller, fd, token(TOKEN_SCRAPE, 0), std.sys.Interest.of(.Readable))?
+    if n.stats.is_empty() { n.start_metrics(MetricsConfig {})? }
+    n.scrapes.push(Scrapes { fd, open })
+    at.with_port(port)
+}
+
+priv fn on_scrape(mut n: Node, id: u64) needs { std.sys.Net, std.sys.Poll, Quic } {
+    if !has_sockets() || n.scrapes.is_empty() { return }
+    if id == 0 { return accept_scrapes(mut n) }
+    let .Some(k) = n.scrapes[0].links.find_index({ s => s.id == id }) else { return }
+    if !n.scrapes[0].links[k].answered && !hear_scrape(mut n, k) { return }
+    send_scrape(mut n, k)
+}
+
+priv fn accept_scrapes(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..MAX_SCRAPES {
+        match sock_accept(n.scrapes[0].fd) {
+            .Nothing => return
+            .Failed => {
+                std.sys.Poll.deregister(mut n.poller, n.scrapes[0].fd) ?? ()
+                n.scrapes[0].resume_at = n.now.saturating_add(SCRAPE_PAUSE_NS)
+                return
+            }
+            .Got(fd) => {
+                if n.scrapes[0].links.len() == MAX_SCRAPES { end_scrape(mut n, 0) }
+                let id: u64 = next_id(mut n)
+                if (try std.sys.Poll.register(mut n.poller, fd, token(TOKEN_SCRAPE, id), std.sys.Interest.of(.Readable))).is_err() {
+                    sock_close(fd)
+                    continue
+                }
+                n.scrapes[0].links.push(Scrape { id, fd, rx: std.bytes.Bytes.new(), tx: Outbox {}, due: n.now.saturating_add(SCRAPE_NS) })
+            }
+        }
+    }
+}
+
+/// Reads on. True once there is an answer to send.
+priv fn hear_scrape(mut n: Node, k: u64) -> bool needs { std.sys.Net, std.sys.Poll, Quic } {
+    let ended: bool = match sock_recv(n.scrapes[0].links[k].fd, mut n.scrapes[0].links[k].rx, READ_CHUNK) {
+        .Moved(_) => false
+        .Blocked => return false
+        .Ended | .Failed => true
+    }
+    let asked: Result<Option<p2p.h1.Request>, p2p.h1.Error> = try p2p.h1.take_request(mut n.scrapes[0].links[k].rx, SCRAPE_HEAD)
+    match asked {
+        .Ok(.None) => {
+            if ended { end_scrape(mut n, k) }
+            return false
+        }
+        .Ok(.Some(r)) => answer_scrape(mut n, k, r)
+        .Err(_) => put_scrape(mut n, k, "400 Bad Request", [], "Bad request\n")
+    }
+    n.scrapes[0].links[k].rx = std.bytes.Bytes.new()
+    n.scrapes[0].links[k].answered = true
+    let tag: std.sys.Token = token(TOKEN_SCRAPE, n.scrapes[0].links[k].id)
+    std.sys.Poll.modify(mut n.poller, n.scrapes[0].links[k].fd, tag, std.sys.Interest.of(.Writable)) ?? ()
+    true
+}
+
+priv fn answer_scrape(mut n: Node, k: u64, r: p2p.h1.Request) needs { Quic } {
+    let host: str = p2p.h1.header(r.headers, "host") ?? ""
+    let path: str = r.target.split("?")[0].clone()
+    // A page in a browser on this machine could reach us under a name of its own that leads to loopback.
+    if !n.scrapes[0].open && !is_own_name(host) { return put_scrape(mut n, k, "403 Forbidden", [], "Ask for it by IP address or as localhost\n") }
+    if path != "/metrics" { return put_scrape(mut n, k, "404 Not Found", [], "The metrics are at /metrics\n") }
+    if r.method != "GET" && r.method != "HEAD" { return put_scrape(mut n, k, "405 Method Not Allowed", [("allow", "GET, HEAD")], "Only GET\n") }
+    let format: p2p.metrics.Format = p2p.metrics.Format.for_accept(p2p.h1.header(r.headers, "accept") ?? "")
+    let i: u64 = fresh_text(mut n, format)
+    let length: u64 = n.scrapes[0].text[i].2.len()
+    put_scrape_head(mut n, k, "200 OK", [("content-type", format.content_type())], length)
+    if r.method == "GET" { n.scrapes[0].links[k].tx.data.push_bytes(n.scrapes[0].text[i].2) }
+}
+
+/// Where the text in this format is, made again if the last is too old
+priv fn fresh_text(mut n: Node, format: p2p.metrics.Format) -> u64 needs { Quic } {
+    let old: Option<u64> = n.scrapes[0].text.find_index({ t => t.0 == format })
+    if old is .Some(i) && n.now < n.scrapes[0].text[i].1.saturating_add(FRESH_NS) { return i }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    p2p.metrics.encode(n.metrics(), format, mut raw)
+    if old is .Some(i) {
+        n.scrapes[0].text[i] = (format, n.now, raw)
+        return i
+    }
+    n.scrapes[0].text.push((format, n.now, raw))
+    n.scrapes[0].text.len() - 1
+}
+
+/// An IP address or `localhost`, with a port or without, or nothing at all as HTTP/1.0 allows
+priv fn is_own_name(host: str) -> bool {
+    if host.is_empty() || (try std.sys.IpAddr.parse(host)).is_ok() || (try std.sys.SocketAddr.parse(host)).is_ok() { return true }
+    if host.starts_with("[") && host.ends_with("]") { return (try std.sys.IpAddr.parse(host[1..host.len() - 1])).is_ok() }
+    host.split(":")[0] == "localhost"
+}
+
+priv fn put_scrape(mut n: Node, k: u64, status: str, headers: Vec<(str, str)>, text: str) {
+    let all: Vec<(str, str)> = headers.clone()
+    all.push(("content-type", "text/plain; charset=utf-8"))
+    put_scrape_head(mut n, k, status, all, text.len())
+    n.scrapes[0].links[k].tx.data.push_str(text)
+}
+
+priv fn put_scrape_head(mut n: Node, k: u64, status: str, headers: Vec<(str, str)>, length: u64) {
+    let all: Vec<(str, str)> = headers.clone()
+    all.push(("content-length", "$length"))
+    all.push(("connection", "close"))
+    p2p.h1.put_head(mut n.scrapes[0].links[k].tx.data, "HTTP/1.1 $status", all)
+}
+
+/// Sends what the socket takes, and closes when that was all.
+priv fn send_scrape(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    while n.scrapes[0].links[k].tx.pending() > 0 {
+        match sock_send(n.scrapes[0].links[k].fd, n.scrapes[0].links[k].tx.data, n.scrapes[0].links[k].tx.from) {
+            .Moved(count) => n.scrapes[0].links[k].tx.sent(count)
+            .Blocked => return
+            .Ended | .Failed => break
+        }
+    }
+    end_scrape(mut n, k)
+}
+
+priv fn end_scrape(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    let (id, fd): (u64, i32) = (n.scrapes[0].links[k].id, n.scrapes[0].links[k].fd)
+    std.sys.Poll.deregister(mut n.poller, fd) ?? ()
+    sock_close(fd)
+    n.scrapes[0].links.retain { s => s.id != id }
+}
+
+priv fn scrapes_due(n: Node) -> u64 {
+    if !has_sockets() || n.scrapes.is_empty() { return std.u64.MAX }
+    let due: u64 = if n.scrapes[0].resume_at != 0 { n.scrapes[0].resume_at } else { std.u64.MAX }
+    for s in n.scrapes[0].links { due = std.num.min(due, s.due) }
+    due
+}
+
+priv fn scrapes_tick(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
+    if n.now < scrapes_due(n) || !has_sockets() || n.scrapes.is_empty() { return }
+    while n.scrapes[0].links.find_index({ s => s.due <= n.now }) is .Some(k) { end_scrape(mut n, k) }
+    if n.scrapes[0].resume_at == 0 || n.scrapes[0].resume_at > n.now { return }
+    let again: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut n.poller, n.scrapes[0].fd, token(TOKEN_SCRAPE, 0), std.sys.Interest.of(.Readable))
+    n.scrapes[0].resume_at = if again.is_ok() { 0 } else { n.now.saturating_add(SCRAPE_PAUSE_NS) }
+}
+
+priv fn scrapes_stop(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
+    if !has_sockets() || n.scrapes.is_empty() { return }
+    while !n.scrapes[0].links.is_empty() { end_scrape(mut n, 0) }
+    if n.scrapes[0].resume_at == 0 { std.sys.Poll.deregister(mut n.poller, n.scrapes[0].fd) ?? () }
+    sock_close(n.scrapes[0].fd)
+    n.scrapes = []
+}

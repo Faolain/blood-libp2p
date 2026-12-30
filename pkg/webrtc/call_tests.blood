@@ -1,0 +1,982 @@
+/// Calls between two endpoints on a simulated network, with a slower relay beside it for the signaling.
+namespace p2p.webrtc
+
+priv struct Letter { at: u64, to: u64, path: Path, bytes: Vec<u8> }
+
+/// A signaling stream: which connection it belongs to at each end, and what is under way to each.
+/// `again`: it is for a restart of these.
+priv struct Wire { conns: [u64; 2], late: Vec<(u64, u64, Vec<u8>)>, rx: Vec<std.bytes.Bytes>, again: Option<[u64; 2]> = .None }
+
+priv linear struct Scene {
+    ends: Vec<Endpoint>
+    now: u64
+    rng: std.rand.Rng
+    loss: u64
+    air: Vec<Letter>
+    wires: Vec<Wire>
+    events: Vec<std.VecDeque<Event>>
+    /// What the relay replaces in the first message each way
+    forged: (str, str)
+    /// Every datagram sent, by its destination
+    sent: Vec<std.sys.SocketAddr>
+    bench: p2p.ice.TurnBench
+    /// Nothing goes from one to the other but by way of the TURN server.
+    apart: bool
+    /// Only checks get through.
+    mute: bool
+    /// Not even datagrams to the TURN server get through.
+    shut: bool
+    /// Streams to the TURN server
+    lines: Vec<Pipe>
+    /// None can be opened.
+    deaf: bool
+    /// How often each has got another address
+    moves: [u8; 2]
+    /// Bytes that anybody has sent, for whoever wants to send them again
+    tape: Vec<Letter>
+    taping: bool
+}
+
+/// A stream to the TURN server: whose, its number there, the client's end, and what is under way back
+priv struct Pipe { end: u64, line: u64, from: std.sys.SocketAddr, name: Option<str>, back: Vec<(u64, Vec<u8>)>, rx: std.bytes.Bytes, open: bool }
+
+priv fn home(i: u64) -> std.sys.SocketAddr { addr(1 + i.to_u8(), 4001 + i.to_u16()) }
+/// Where one is seen after it has moved. Its socket knows nothing of that, as behind a NAT.
+priv fn spot(s: Scene, i: u64) -> std.sys.SocketAddr { if s.moves[i] == 0 { home(i) } else { addr(100 + 50 * i.to_u8() + s.moves[i], 4001 + i.to_u16()) } }
+priv fn base(i: u64) -> p2p.ice.Base { p2p.ice.Base { socket: home(i), addr: home(i) } }
+
+/// Two endpoints that may use private addresses, for that is what they have here.
+priv fn near() -> Config { Config { private_addrs: true, dtls_resend_ns: 20 * MS } }
+
+priv fn scene(cfg: Config, seed: u64) -> Scene needs { Native } fails { Error } {
+    let certificate = Certificate.generate(UNIX0)?
+    let other = Certificate.generate(UNIX0)?
+    let first = Endpoint.new(key_of(1), certificate, cfg, seed_of(seed), 1000)?
+    let second = match move (try Endpoint.new(key_of(2), other, cfg, seed_of(seed + 1), 1000)) {
+        .Ok(e) => e
+        .Err(why) => {
+            first.destroy()
+            fail why
+        }
+    }
+    let ends: Vec<Endpoint> = Vec.new_linear()
+    ends.push_linear(move first)
+    ends.push_linear(move second)
+    Scene {
+        ends: move ends, now: 1000, rng: std.rand.seeded(seed), loss: 0, air: [], wires: []
+        events: [std.VecDeque.new(), std.VecDeque.new()], forged: ("", ""), sent: []
+        bench: p2p.ice.TurnBench.new(lender()), apart: false, mute: false, shut: false, lines: [], deaf: false, moves: [0, 0], tape: [], taping: false
+    }
+}
+
+priv fn scene_end(move s: Scene) needs { Native } {
+    let Scene { ends, .. } = move s
+    for e in move ends { e.destroy() }
+}
+
+priv fn lender() -> p2p.ice.TurnServer { p2p.ice.TurnServer { addr: addr(9, 3478), user: "ann", password: "secret" } }
+
+/// Two endpoints with an account at a TURN server
+priv fn lent(modern: bool, seed: u64) -> Scene needs { Native } fails { Error } {
+    let cfg = near()
+    cfg.turn_servers.push(lender())
+    let s = scene(cfg, seed)?
+    s.bench.modern = modern
+    s
+}
+
+/// Follows a datagram from address to address at the TURN server until it leaves for one of the two.
+priv fn relay_on(mut s: Scene, x: p2p.ice.TurnFlight) {
+    let todo: Vec<p2p.ice.TurnFlight> = [x.clone()]
+    while (try todo.pop()) is .Ok(f) {
+        if f.to.ip() == s.bench.account.addr.ip() {
+            for y in s.bench.receive(f.from, f.to, f.bytes, s.now) { todo.push(y.clone()) }
+            continue
+        }
+        for p in mut s.lines {
+            if !p.open || p.from != f.to { continue }
+            let b = f.bytes.clone()
+            while b.len() % 4 != 0 { b.push(0) }
+            p.back.push((s.now + 5 * MS, b))
+        }
+        for o in 0u64..2 { if home(o) == f.to { s.air.push(Letter { at: s.now + (3 + s.rng.below(5)) * MS, to: o, path: Path { local: f.to, remote: f.from }, bytes: f.bytes.clone() }) } }
+    }
+}
+
+/// `from` calls the other. Answers the number of the wire.
+priv fn ring(mut s: Scene, from: u64) -> u64 needs { Native } fails { Error } {
+    let x = s.ends[from].call(key_of(2 - from).peer_id(), [base(from)], s.now)?
+    s.wires.push(Wire { conns: if from == 0 { [x, 0] } else { [0, x] }, late: [], rx: [std.bytes.Bytes.new(), std.bytes.Bytes.new()] })
+    s.wires.len() - 1
+}
+
+/// Bytes arrive on a wire. The first ones make the call known, and an empty message resets the stream.
+priv fn hear(mut s: Scene, k: u64, i: u64, b: [u8]) needs { Native } {
+    if b.is_empty() { return s.ends[i].signal_ended(s.wires[k].conns[i], s.now) }
+    if s.wires[k].conns[i] == 0 {
+        let begun = if s.wires[k].again is .Some(all) { try take(mut s, i, all[i]) } else { try s.ends[i].answer(key_of(2 - i).peer_id(), [base(i)], s.now) }
+        match begun {
+            .Ok(conn) => s.wires[k].conns[i] = conn
+            .Err(_) => {
+                s.wires[k].conns[i] = NEVER
+                s.wires[k].late.push((s.now + 40 * MS, 1 - i, []))
+            }
+        }
+    }
+    s.wires[k].rx[i].push_bytes(b)
+    let conn = s.wires[k].conns[i]
+    let _ = try s.ends[i].signal(conn, mut s.wires[k].rx[i], s.now)
+}
+
+/// Opens and closes streams, and has the server read what they bring.
+priv fn plumb(mut s: Scene) needs { Native } {
+    for i in 0u64..2 {
+        while s.ends[i].poll_line() is .Some(ask) {
+            match ask {
+                .Open { line, name, .. } => {
+                    s.lines.push(Pipe { end: i, line, from: addr(1 + i.to_u8(), 52_000 + s.lines.len().to_u16()), name: name.clone(), back: [], rx: std.bytes.Bytes.new(), open: !s.deaf })
+                    if s.deaf { s.ends[i].line_lost(line, s.now) }
+                }
+                .Close { line } => for p in mut s.lines { if p.end == i && p.line == line { p.open = false } }
+            }
+        }
+    }
+    for k in 0..s.lines.len() {
+        if !s.lines[k].open { continue }
+        let tx = std.bytes.Bytes.new()
+        s.ends[s.lines[k].end].line_transmit(s.lines[k].line, mut tx, std.u64.MAX)
+        let at: u64 = 0
+        while at < tx.len() {
+            let body = std.bytes.load_u16_be(tx, at + 2).to_u64()
+            let size = if tx.byte(at) >= 0x40 { 4 + (body + 3) / 4 * 4 } else { 20 + body }
+            relay_on(mut s, p2p.ice.TurnFlight { from: s.lines[k].from, to: s.bench.account.addr, bytes: tx.view_range(at, at + size).to_vec() })
+            at += size
+        }
+    }
+}
+
+/// Brings what the server has said on streams, cut in two somewhere.
+priv fn drip(mut s: Scene) needs { Native } {
+    for k in 0..s.lines.len() {
+        for b in std.mem.take(mut s.lines[k].back) {
+            if b.0 > s.now {
+                s.lines[k].back.push(b.clone())
+                continue
+            }
+            let (end, line, cut) = (s.lines[k].end, s.lines[k].line, s.rng.below(b.1.len() + 1))
+            for part in [b.1[..cut].to_vec(), b.1[cut..].to_vec()] {
+                s.lines[k].rx.push_bytes(part)
+                if s.lines[k].open { s.ends[end].line_receive(line, mut s.lines[k].rx, s.now) }
+            }
+        }
+    }
+}
+
+/// The server's end of every stream breaks, and it forgets their addresses.
+priv fn snap(mut s: Scene) needs { Native } {
+    for k in 0..s.lines.len() {
+        if !s.lines[k].open { continue }
+        s.lines[k].open = false
+        s.ends[s.lines[k].end].line_lost(s.lines[k].line, s.now)
+    }
+}
+
+/// One end takes a restart, and lets go of the wire of its own if it had one.
+priv fn take(mut s: Scene, i: u64, conn: u64) -> u64 needs { Native } fails { Error } {
+    s.ends[i].take_restart(conn, key_of(2 - i).peer_id(), [seen(s, i)], s.now)?
+    for w in mut s.wires { if w.conns[i] == conn { w.conns[i] = NEVER } }
+    conn
+}
+
+/// Our address as we know it after a move
+priv fn seen(s: Scene, i: u64) -> p2p.ice.Base { p2p.ice.Base { socket: home(i), addr: home(i), outside: if s.moves[i] == 0 { .None } else { .Some(spot(s, i)) } } }
+
+/// `from` begins a restart of the connection that `conns` are. Answers the number of the wire.
+priv fn again(mut s: Scene, from: u64, conns: [u64; 2]) -> u64 needs { Native } fails { Error } {
+    s.ends[from].restart(conns[from], [seen(s, from)], s.now)?
+    for w in mut s.wires { if w.conns[from] == conns[from] { w.conns[from] = NEVER } }
+    s.wires.push(Wire { conns: if from == 0 { [conns[0], 0] } else { [0, conns[1]] }, late: [], rx: [std.bytes.Bytes.new(), std.bytes.Bytes.new()], again: .Some(conns) })
+    s.wires.len() - 1
+}
+
+priv fn mail(mut s: Scene) needs { Native } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..2 {
+        while s.ends[i].transmit(mut out) is .Some(p) {
+            s.sent.push(p.remote)
+            if s.rng.below(100) < s.loss { continue }
+            if s.shut || (s.mute && !is_stun(out.byte(0))) { continue }
+            if p.remote.ip() == s.bench.account.addr.ip() {
+                relay_on(mut s, p2p.ice.TurnFlight { from: p.local, to: p.remote, bytes: out.view_of().to_vec() })
+                continue
+            }
+            if s.apart { continue }
+            for o in 0u64..2 {
+                if spot(s, o) != p.remote || o == i { continue }
+                let x = Letter { at: s.now + (3 + s.rng.below(5)) * MS, to: o, path: Path { local: home(o), remote: spot(s, i) }, bytes: out.view_of().to_vec() }
+                if s.taping { s.tape.push(x.clone()) }
+                s.air.push(x)
+            }
+        }
+        while s.ends[i].poll() is .Some(e) {
+            if e is .Signal { conn } {
+                for w in mut s.wires {
+                    if w.conns[i] != conn { continue }
+                    out.clear()
+                    s.ends[i].signals(conn, mut out)
+                    w.late.push((s.now + 40 * MS, 1 - i, forge(s.forged, out)))
+                }
+            } else {
+                // Its program resets the stream then.
+                if e is .RestartFailed { conn } { for w in mut s.wires { if w.conns[i] == conn { w.late.push((s.now + 40 * MS, 1 - i, [])) } } }
+                s.events[i].push_back(e)
+            }
+        }
+    }
+}
+
+/// Changes text of a description on its way and mends the lengths.
+priv fn forge(change: (str, str), b: [u8]) -> Vec<u8> {
+    if change.0.is_empty() { return b.to_vec() }
+    let rx = std.bytes.Bytes.from_vec(b.to_vec())
+    let out: Vec<u8> = []
+    while (try p2p.multi.take_frame(mut rx, SIGNAL_MAX)) is .Ok(.Some(word)) {
+        let f = frame_read(word) ?? Frame { flag: .None, from: 0, to: 0 }
+        out.push_bytes(word_frame(f.flag ?? 0, std.text.from_utf8_lossy(word[f.from..f.to]).replace(change.0, change.1)))
+    }
+    out
+}
+
+priv fn go(mut s: Scene, ms: u64) needs { Native, std.sys.Clock } {
+    let until = s.now + ms * MS
+    loop {
+        mail(mut s)
+        plumb(mut s)
+        let at = std.num.min(s.ends[0].deadline() ?? NEVER, s.ends[1].deadline() ?? NEVER)
+        for f in s.air { at = std.num.min(at, f.at) }
+        for p in s.lines { for b in p.back { at = std.num.min(at, b.0) } }
+        for w in s.wires { for l in w.late { at = std.num.min(at, l.0) } }
+        if at > until { break }
+        // OpenSSL repeats lost flights by the real clock.
+        if at > s.now && busy(s) { std.time.sleep(std.time.nanos(std.num.min(at - s.now, 20 * MS))) }
+        s.now = std.num.max(s.now, at)
+        for f in std.mem.take(mut s.air) { if f.at <= s.now { s.ends[f.to].receive(f.bytes, f.path, s.now) } else { s.air.push(f.clone()) } }
+        drip(mut s)
+        for k in 0..s.wires.len() {
+            for l in std.mem.take(mut s.wires[k].late) {
+                if l.0 > s.now {
+                    s.wires[k].late.push(l.clone())
+                    continue
+                }
+                hear(mut s, k, l.1, l.2)
+            }
+        }
+        for i in 0u64..2 { tick_soundly(mut s.ends[i], s.now) }
+    }
+    s.now = until
+}
+
+/// Whether a handshake may be waiting for that. Datagrams overtake each other here, and the hello of a direct dial
+/// is lost if it overtakes the proof of its address.
+priv fn busy(s: Scene) -> bool {
+    for k in 0u64..2 {
+        for i in 0..s.ends[k].links.len_linear() { if s.ends[k].links[i].stage == Stage.Shaking && (s.loss > 0 || s.ends[k].links[i].call.is_empty()) { return true } }
+    }
+    false
+}
+
+/// Whether both report the connection of a wire.
+priv fn connected(mut s: Scene, wire: u64, caller: u64) -> bool {
+    for i in 0u64..2 {
+        let conn = s.wires[wire].conns[i]
+        if s.events[i].pop_front() != .Some(.Connected { conn, peer: key_of(2 - i).peer_id(), inbound: i != caller }) { return false }
+    }
+    true
+}
+
+/// Sends a message there and back on a stream opened by `from`.
+priv fn talk(mut s: Scene, wire: u64, from: u64) needs { Native, std.sys.Clock } fails { Error } {
+    let to = 1 - from
+    let (x, y) = (s.wires[wire].conns[from], s.wires[wire].conns[to])
+    let id = s.ends[from].open(x, s.now)?
+    let data = std.rand.stream_bytes(5, 50_000)
+    assert s.ends[from].write(x, id, data, s.now)? == 50_000
+    s.ends[from].close_write(x, id, s.now)?
+    go(mut s, 1000)
+    let .Some(.Stream { event: .Opened(at), .. }) = s.events[to].pop_front() else { fail Error.NoStream }
+    let got = std.bytes.Bytes.new()
+    while s.ends[to].read(y, at, mut got, 1 << 20, s.now)? > 0 {}
+    assert got.view_of() == data.view_of()
+    assert s.ends[to].write(y, at, b"thanks", s.now)? == 6
+    s.ends[to].close_write(y, at, s.now)?
+    go(mut s, 1000)
+    got.clear()
+    let _ = s.ends[from].read(x, id, mut got, 100, s.now)?
+    assert got.view_of() == b"thanks"
+    go(mut s, 1000)
+    for q in mut s.events { q.clear() }
+}
+
+priv fn gone(mut s: Scene, i: u64) -> Option<Reason> { closing(mut s.events[i]) }
+
+test "a call connects two peers, and streams go both ways" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 1)?
+        defer scene_end(move s)
+        for caller in 0u64..2 {
+            let w = ring(mut s, caller)?
+            assert s.ends[0].path(s.wires[w].conns[0]) is .None
+            go(mut s, 2000)
+            // The channel named init is nobody's business.
+            assert connected(mut s, w, caller) && s.events[0].is_empty() && s.events[1].is_empty()
+            assert s.ends[0].path(s.wires[w].conns[0]) == .Some(Path { local: home(0), remote: home(1) })
+            assert allowances(s, w) == [.Some(262_144), .Some(262_144)]
+            talk(mut s, w, 0)?
+            talk(mut s, w, 1)?
+            let conn = s.wires[w].conns[caller]
+            // The peer ends the signaling stream now, and that means nothing.
+            s.ends[caller].signal_ended(conn, s.now)
+            go(mut s, 90_000)
+            talk(mut s, w, 0)?
+            s.ends[caller].close(conn, s.now)?
+            go(mut s, 1000)
+            assert gone(mut s, 1 - caller) == .Some(.Remote)
+            for i in 0u64..2 {
+                let e = s.ends[i].links.len_linear()
+                assert e == 0 && s.ends[i].routes.is_empty() && s.ends[i].calls.names.is_empty() && s.ends[i].inbound == 0 && s.ends[i].half_open == 0
+            }
+        }
+    }
+}
+
+/// What the two ends of a call may send on a new stream
+priv fn allowances(s: Scene, w: u64) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for i in 0u64..2 {
+        let slot = s.ends[i].slots.lookup(s.wires[w].conns[i]) ?? 0
+        out.push(s.ends[i].links[slot].session.allowance)
+    }
+    out
+}
+
+/// A call whose offer is changed on the way.
+priv fn altered(from: str, to: str) needs { Native, std.sys.Clock } fails { Error } {
+    let s = scene(near(), 2)?
+    defer scene_end(move s)
+    s.forged = (from.clone(), to.clone())
+    let w = ring(mut s, 0)?
+    go(mut s, 5000)
+    assert connected(mut s, w, 0)
+    talk(mut s, w, 0)?
+    talk(mut s, w, 1)?
+}
+
+test "a caller that offers no credit gets none" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 2)?
+        defer scene_end(move s)
+        s.forged = ("a=blood-libp2p-credit-offer:262144\r\n", "")
+        let w = ring(mut s, 0)?
+        go(mut s, 5000)
+        assert connected(mut s, w, 0) && allowances(s, w) == [.None, .None]
+        talk(mut s, w, 1)?
+    }
+}
+
+test "either side can be the DTLS client" {
+    provide { Native, std.sys.Clock.Live } {
+        // An offer that insists on being the client, on being the server, and one from an ICE Lite host.
+        altered("a=setup:actpass", "a=setup:active")?
+        altered("a=setup:actpass", "a=setup:passive")?
+        altered("a=ice-options:trickle", "a=ice-lite")?
+    }
+}
+
+test "a certificate other than the one described ends the call" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 3)?
+        defer scene_end(move s)
+        s.forged = ("fingerprint:sha-256 ", "fingerprint:sha-256 ${someone()}\r\na=ignore:")
+        let _ = ring(mut s, 0)?
+        go(mut s, 5000)
+        assert gone(mut s, 0) == .Some(.Certificate) || gone(mut s, 1) == .Some(.Certificate)
+        go(mut s, 60_000)
+        assert s.ends[0].connection_count() == 0 && s.ends[1].connection_count() == 0
+        for q in s.events { for i in 0..q.len() { assert !(q.get(i) is .Some(.Connected { .. })) } }
+    }
+}
+
+test "a call gets through loss" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), seed + 10)?
+        defer scene_end(move s)
+        s.loss = 15
+        let w = ring(mut s, seed % 2)?
+        go(mut s, 20_000)
+        assert connected(mut s, w, seed % 2)
+    }
+}
+
+test "two who call each other at once end up with one connection, the same" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), seed + 100)?
+        defer scene_end(move s)
+        let first = ring(mut s, 0)?
+        go(mut s, seed % 4 * 10)
+        let second = ring(mut s, 1)?
+        go(mut s, 60_000)
+        let left: Vec<u64> = []
+        for w in [first, second] {
+            let up = [s.ends[0].path(s.wires[w].conns[0]).is_some(), s.ends[1].path(s.wires[w].conns[1]).is_some()]
+            assert up[0] == up[1]
+            if up[0] { left.push(w) }
+        }
+        assert left.len() == 1 && s.ends[0].connection_count() == 1
+        for q in mut s.events { q.clear() }
+        talk(mut s, left[0], 0)?
+    }
+}
+
+test "a second call where a connection is alive fails, and leaves that one alone" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 4)?
+        defer scene_end(move s)
+        let w = ring(mut s, 0)?
+        go(mut s, 2000)
+        assert connected(mut s, w, 0)
+        let _ = ring(mut s, 0)?
+        assert (try ring(mut s, 0)) is .Err(Error.Calling)
+        go(mut s, 40_000)
+        assert gone(mut s, 0) == .Some(.Busy) || gone(mut s, 1) == .Some(.Busy)
+        for q in mut s.events { q.clear() }
+        talk(mut s, w, 0)?
+    }
+}
+
+test "a peer that starts over reaches us although we still hold its old connection" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 5)?
+        defer scene_end(move s)
+        let w = ring(mut s, 0)?
+        go(mut s, 2000)
+        assert connected(mut s, w, 0)
+        let again = Endpoint.new(key_of(1), Certificate.generate(UNIX0)?, near(), seed_of(77), s.now)?
+        let old = std.mem.replace(mut s.ends[0], move again)
+        old.destroy()
+        // The new endpoint counts its connections from 1 again.
+        s.wires.clear()
+        go(mut s, 10_000)
+        let v = ring(mut s, 0)?
+        go(mut s, 5000)
+        assert gone(mut s, 1) == .Some(.Timeout) && s.ends[1].path(s.wires[v].conns[1]).is_some()
+        for q in mut s.events { q.clear() }
+        talk(mut s, v, 0)?
+    }
+}
+
+test "calls that come to nothing end in time, and a peer gets only two" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 6)?
+        defer scene_end(move s)
+        let peer = key_of(9).peer_id()
+        let first = s.ends[0].answer(peer, [base(0)], s.now)?
+        let _ = s.ends[0].answer(peer, [base(0)], s.now)?
+        assert (try s.ends[0].answer(peer, [base(0)], s.now)) is .Err(Error.TooManyCalls)
+        for i in 0u64..62 { let _ = s.ends[0].answer(key_of(20 + i).peer_id(), [base(0)], s.now)? }
+        assert (try s.ends[0].answer(key_of(99).peer_id(), [base(0)], s.now)) is .Err(Error.TooManyCalls)
+        assert (try s.ends[0].call(key_of(8).peer_id(), [], s.now)) is .Err(Error.NoAddress)
+        // The stream ends before a word was said.
+        s.ends[0].signal_ended(first, s.now)
+        go(mut s, 1)
+        assert s.events[0].pop_front() == .Some(.Closed { conn: first, reason: .Signaling })
+        go(mut s, 29_000)
+        assert s.events[0].is_empty()
+        go(mut s, 2000)
+        assert gone(mut s, 0) == .Some(.Timeout) && s.ends[0].connection_count() == 0
+    }
+}
+
+test "nonsense on the signaling stream ends the call" {
+    provide { Native } {
+        let s = scene(near(), 7)?
+        defer scene_end(move s)
+        let good = sdp_write(Description { ufrag: "abcd", pwd: "0123456789012345678901", certs: [[1; 32]], setup: .Either }, 1, 2)
+        let twice = word_frame(WORD_OFFER, good)
+        twice.push_bytes(word_frame(WORD_OFFER, good))
+        let words: Vec<Vec<u8>> = [
+            word_frame(WORD_OFFER, "hello"), word_frame(WORD_ANSWER, good), word_frame(WORD_OFFER, good.replace("0123456789012345678901", "short")), twice
+            [0xff, 0xff, 0xff, 0x7f], [2, 0x0b, 0],
+        ]
+        for w in words {
+            let conn = s.ends[0].answer(key_of(9).peer_id(), [base(0)], s.now)?
+            let rx = std.bytes.Bytes.from_vec(w.clone())
+            s.ends[0].signal(conn, mut rx, s.now)?
+            let ended = false
+            while s.ends[0].poll() is .Some(e) { if e == (Event.Closed { conn, reason: .Signaling }) { ended = true } }
+            assert ended && s.ends[0].connection_count() == 0
+        }
+        // An offer's answer has to choose who begins.
+        let x = s.ends[0].call(key_of(9).peer_id(), [base(0)], s.now)?
+        let rx = std.bytes.Bytes.from_vec(word_frame(WORD_ANSWER, good))
+        s.ends[0].signal(x, mut rx, s.now)?
+        assert s.ends[0].connection_count() == 0
+    }
+}
+
+/// An answered call whose peer names `count` addresses made by `place`.
+priv fn aim(mut s: Scene, who: u64, count: u64, place: u64 -> str) needs { Native } fails { Error } {
+    let conn = s.ends[0].answer(key_of(who).peer_id(), [base(0)], s.now)?
+    let said = std.bytes.Bytes.new()
+    said.push_bytes(word_frame(WORD_OFFER, sdp_write(Description { ufrag: "abcd", pwd: "0123456789012345678901", certs: [[1; 32]], setup: .Either }, 1, 2)))
+    for n in 0..count { said.push_bytes(word_frame(WORD_CANDIDATE, "{\"candidate\":\"candidate:1 1 udp 1 ${place(n)} typ host\"}")) }
+    s.ends[0].signal(conn, mut said, s.now)?
+}
+
+test "nobody can aim our checks at private hosts, nor many at one or at all" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(Config {}, 8)?
+        defer scene_end(move s)
+        aim(mut s, 9, 40, { n => "192.168.0.${1 + n} 4000" })?
+        go(mut s, 31_000)
+        assert s.sent.is_empty()
+        // Thirty peers, each with sixteen ports of one victim: 3840 checks without a limit.
+        for who in 0u64..30 { aim(mut s, 20 + who, 60, { n => "8.8.8.8 ${4000 + 100 * who + n}" })? }
+        go(mut s, 31_000)
+        assert s.sent.len() >= 64 && s.sent.len() <= 64 + 5 * 31
+        // And each with other victims: two hundred a second.
+        s.sent.clear()
+        for who in 0u64..60 { aim(mut s, 60 + who, 60, { n => "8.8.${who}.${1 + n} 4000" })? }
+        go(mut s, 1000)
+        assert s.sent.len() > 200 && s.sent.len() <= 400
+        go(mut s, 30_000)
+        assert s.sent.len() == 60 * 16 * 8 || s.sent.len() <= 200 * 32
+        assert s.ends[0].calls.paid_by.len() <= HOSTS_MAX
+    }
+}
+
+test "calls and direct connections share an endpoint" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 9)?
+        defer scene_end(move s)
+        let hash: Vec<u8> = [0x12, 32]
+        hash.push_bytes(s.ends[1].hash)
+        let x = s.ends[0].dial(Path { local: home(0), remote: home(1) }, [hash], .Some(key_of(2).peer_id()), s.now)?
+        go(mut s, 2000)
+        assert s.events[0].pop_front() is .Some(.Connected { conn: x, .. }) && s.events[1].pop_front() is .Some(.Connected { .. })
+        // The path is taken, so a call has nowhere to go.
+        let _ = ring(mut s, 1)?
+        go(mut s, 40_000)
+        assert s.ends[0].connection_count() == 1 && s.ends[0].path(x).is_some()
+    }
+}
+
+test "an address that a caller only claimed is free for its owner" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(near(), 11)?
+        defer scene_end(move s)
+        let w = ring(mut s, 0)?
+        go(mut s, 2000)
+        assert connected(mut s, w, 0)
+        // Endpoint 1 believes that the peer of its call is at a third address as well, and there somebody dials.
+        let owner = addr(9, 9000)
+        let .Some(slot) = s.ends[1].slots.lookup(s.wires[w].conns[1]) else { fail Error.NoConnection }
+        claim(mut s.ends[1], slot, owner)
+        assert s.ends[1].routes.contains(address_key(owner))
+        let hash: Vec<u8> = [0x12, 32]
+        hash.push_bytes(s.ends[1].hash)
+        let third = Endpoint.new(key_of(3), Certificate.generate(UNIX0)?, near(), seed_of(50), s.now)?
+        defer third.destroy()
+        let _ = third.dial(Path { local: owner, remote: home(1) }, [hash], .Some(key_of(2).peer_id()), s.now)?
+        let out = std.bytes.Bytes.new()
+        for _ in 0u64..60 {
+            while third.transmit(mut out) is .Some(p) { s.ends[1].receive(out, Path { local: p.remote, remote: p.local }, s.now) }
+            while s.ends[1].transmit(mut out) is .Some(p) { if p.remote == owner { third.receive(out, Path { local: p.remote, remote: p.local }, s.now) } }
+            s.now += 10 * MS
+            third.tick(s.now)
+            s.ends[1].tick(s.now)
+        }
+        assert third.poll() is .Some(.Connected { .. }) && s.ends[1].connection_count() == 2
+        go(mut s, 1)
+        for q in mut s.events { q.clear() }
+        talk(mut s, w, 0)?
+    }
+}
+
+test "the owner of an address gets in although a call that is under way has claimed it" {
+    provide { Native, std.sys.Clock.Live } {
+        // The claim comes first, or after the owner's first check.
+        for first in [true, false] {
+            let s = scene(near(), 12)?
+            defer scene_end(move s)
+            s.loss = 100
+            let _ = ring(mut s, 0)?
+            go(mut s, 200)
+            assert s.ends[1].links.len_linear() == 1 && s.ends[1].links[0].stage == Stage.Checking
+            let owner = addr(9, 9000)
+            if first { claim(mut s.ends[1], 0, owner) }
+            let hash: Vec<u8> = [0x12, 32]
+            hash.push_bytes(s.ends[1].hash)
+            let third = Endpoint.new(key_of(3), Certificate.generate(UNIX0)?, near(), seed_of(50), s.now)?
+            defer third.destroy()
+            let _ = third.dial(Path { local: owner, remote: home(1) }, [hash], .Some(key_of(2).peer_id()), s.now)?
+            let out = std.bytes.Bytes.new()
+            for _ in 0u64..60 {
+                while third.transmit(mut out) is .Some(p) {
+                    s.ends[1].receive(out, Path { local: p.remote, remote: p.local }, s.now)
+                    claim(mut s.ends[1], 0, owner)
+                }
+                while s.ends[1].transmit(mut out) is .Some(p) { if p.remote == owner { third.receive(out, Path { local: p.remote, remote: p.local }, s.now) } }
+                s.now += 10 * MS
+                third.tick(s.now)
+                s.ends[1].tick(s.now)
+            }
+            assert third.poll() is .Some(.Connected { .. })
+        }
+    }
+}
+
+test "calls that end at once don't flood a STUN server" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = scene(Config { stun_servers: [std.sys.SocketAddr.parse("9.9.9.9:3478") ?? home(5)] }, 3)?
+        defer scene_end(move s)
+        let out = std.bytes.Bytes.new()
+        let n: u64 = 0
+        // One peer opens a signaling stream and resets it, a thousand times in a second.
+        for _ in 0u64..1000 {
+            let conn = s.ends[0].answer(key_of(9).peer_id(), [base(0)], s.now)?
+            s.ends[0].signal_ended(conn, s.now)
+            while s.ends[0].transmit(mut out) is .Some(_) { n += 1 }
+            s.now += MS
+        }
+        assert n >= 64 && n <= 70
+        assert s.ends[0].calls.asked.len() + s.ends[0].calls.asked_before.len() <= 70
+    }
+}
+
+test "random words never trap an endpoint" (seed: u64) {
+    provide { Native } {
+        let s = scene(near(), seed)?
+        defer scene_end(move s)
+        let rng = std.rand.seeded(seed)
+        for _ in 0u64..30 {
+            let conn = s.ends[0].answer(key_of(9).peer_id(), [base(0)], s.now)?
+            let raw: Vec<u8> = []
+            for _ in 0u64..1 + rng.below(4) {
+                let text = [CHROMIUM, FIREFOX, "{\"candidate\":\"candidate:0 1 UDP 1 1.2.3.4 60184 typ host\"}", ""][rng.below(4)].clone()
+                raw.push_bytes(word_frame(rng.below(4), text))
+            }
+            for _ in 0u64..rng.below(4) { raw[rng.below(raw.len())] = rng.below(256).to_u8() }
+            let rx = std.bytes.Bytes.from_vec(raw)
+            let _ = try s.ends[0].signal(conn, mut rx, s.now)
+            s.now += 10 * MS
+            s.ends[0].tick(s.now)
+            let _ = try s.ends[0].close(conn, s.now)
+            assert s.ends[0].connection_count() == 0
+        }
+    }
+}
+
+/// Whether either end of a connection's path is at the TURN server.
+priv fn is_lent(s: Scene, wire: u64) -> bool {
+    for i in 0u64..2 {
+        if s.ends[i].path(s.wires[wire].conns[i]) is .Some(p) { if p.local.ip() == s.bench.account.addr.ip() || p.remote.ip() == s.bench.account.addr.ip() { return true } }
+    }
+    false
+}
+
+test "calls without a direct path go over a TURN server, share an address there and give it back" {
+    provide { Native, std.sys.Clock.Live } {
+        for modern in [false, true] {
+            let s = lent(modern, 21)?
+            defer scene_end(move s)
+            s.apart = true
+            let w = ring(mut s, 0)?
+            go(mut s, 5000)
+            assert connected(mut s, w, 0) && is_lent(s, w)
+            talk(mut s, w, 0)?
+            talk(mut s, w, 1)?
+            let x = ring(mut s, 1)?
+            go(mut s, 5000)
+            assert connected(mut s, x, 1) && is_lent(s, x)
+            assert s.ends[0].leases.len() <= 1 && s.ends[1].leases.len() <= 1
+            let n = s.bench.seat_count()
+            assert n > 0 && n <= 2
+            // Well past every lifetime
+            go(mut s, 1_500_000)
+            talk(mut s, w, 0)?
+            talk(mut s, x, 1)?
+            s.ends[0].close(s.wires[w].conns[0], s.now)?
+            go(mut s, 60_000)
+            assert gone(mut s, 1) == .Some(.Remote)
+            talk(mut s, x, 0)?
+            s.ends[1].close(s.wires[x].conns[1], s.now)?
+            go(mut s, 60_000)
+            assert gone(mut s, 0) == .Some(.Remote)
+            assert s.bench.seat_count() == 0 && s.ends[0].leases.is_empty() && s.ends[1].leases.is_empty()
+            assert s.ends[0].routes.is_empty() && s.ends[1].routes.is_empty() && s.ends[0].deadline() is .None
+        }
+    }
+}
+
+test "a direct path is taken where there is one, and the TURN server is left again" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lent(false, 22)?
+        defer scene_end(move s)
+        let w = ring(mut s, 0)?
+        go(mut s, 3000)
+        assert connected(mut s, w, 0) && !is_lent(s, w)
+        go(mut s, 30_000)
+        assert s.bench.seat_count() == 0 && s.ends[0].leases.is_empty() && s.ends[1].leases.is_empty()
+        talk(mut s, w, 0)?
+        talk(mut s, w, 1)?
+    }
+}
+
+/// The caller, number 0, ends a connection.
+priv fn over(mut s: Scene, wire: u64) needs { Native, std.sys.Clock } fails { Error } {
+    s.ends[0].close(s.wires[wire].conns[0], s.now)?
+    go(mut s, 2000)
+    for q in mut s.events { q.clear() }
+}
+
+test "a TURN server that refuses or is silent costs a call nothing, and is left alone for a while" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lent(false, 23)?
+        defer scene_end(move s)
+        s.bench.refuse = 486
+        let w = ring(mut s, 0)?
+        go(mut s, 3000)
+        assert connected(mut s, w, 0)
+        let asked = s.bench.asked.len()
+        over(mut s, w)?
+        let x = ring(mut s, 0)?
+        go(mut s, 3000)
+        assert connected(mut s, x, 0) && s.bench.asked.len() == asked
+        over(mut s, x)?
+        go(mut s, 200_000)
+        s.bench.refuse = 0
+        let y = ring(mut s, 0)?
+        go(mut s, 3000)
+        assert connected(mut s, y, 0) && s.bench.asked.len() > asked
+    }
+}
+
+test "a TURN server whose addresses are of no use keeps nobody awake" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lent(false, 26)?
+        defer scene_end(move s)
+        s.bench.next_port = 0
+        let w = ring(mut s, 0)?
+        // The scene checks that the next deadline always lies ahead.
+        go(mut s, 20_000)
+        assert connected(mut s, w, 0) && !is_lent(s, w) && s.bench.seat_count() == 0
+        for i in 0u64..2 { assert s.ends[i].leases.len() == 1 && s.ends[i].leases[0].failed }
+        assert s.bench.asked.len() < 30
+        go(mut s, 700_000)
+        assert s.ends[0].leases.is_empty() && s.ends[1].leases.is_empty()
+    }
+}
+
+test "when the TURN server takes an address back, the call over it ends" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lent(false, 24)?
+        defer scene_end(move s)
+        s.apart = true
+        let w = ring(mut s, 0)?
+        go(mut s, 5000)
+        assert connected(mut s, w, 0)
+        s.bench.refuse = 437
+        go(mut s, 700_000)
+        assert gone(mut s, 0) is .Some(_) && gone(mut s, 1) is .Some(_)
+        for i in 0u64..2 {
+            let left = s.ends[i].links.len_linear()
+            assert left == 0 && s.ends[i].routes.is_empty() && s.ends[i].out.is_empty()
+        }
+    }
+}
+
+test "nothing but calls comes in over a TURN server" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lent(false, 25)?
+        defer scene_end(move s)
+        s.apart = true
+        let w = ring(mut s, 0)?
+        go(mut s, 5000)
+        assert connected(mut s, w, 0)
+        // One end's address has been enough, and the other has given its own back.
+        assert s.ends[0].leases.len() + s.ends[1].leases.len() == 1
+        let i: u64 = if s.ends[0].leases.is_empty() { 1 } else { 0 }
+        let mine = s.ends[i].leases[0].addr ?? home(i)
+        let hello: Vec<u8> = [22u8, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+        for port in 1u16..200 { on_relayed(mut s.ends[i], hello, Path { local: mine, remote: addr(2, 5000 + port) }, s.now) }
+        let links = s.ends[i].links.len_linear()
+        assert links == 1 && s.ends[i].half_open == 0 && s.ends[i].partials.is_empty()
+        // Only what the server sends to the socket that it knows is taken for its own.
+        assert s.ends[i].is_from_relay(Path { local: home(i), remote: lender().addr })
+        assert !s.ends[i].is_from_relay(Path { local: home(i), remote: home(1 - i) }) && !s.ends[i].is_from_relay(Path { local: home(1 - i), remote: lender().addr })
+        talk(mut s, w, 0)?
+    }
+}
+
+/// Two endpoints with an account at a server over UDP, if `also`, and at the same over TCP and TLS
+priv fn lined(also: bool, seed: u64) -> Scene needs { Native } fails { Error } {
+    let cfg = near()
+    let account = lender()
+    if also { cfg.turn_servers.push(account.clone()) }
+    for via in [p2p.ice.TurnVia.Tcp, .Tls("turn.example")] {
+        account.via = via.clone()
+        cfg.turn_servers.push(account.clone())
+    }
+    scene(cfg, seed)?
+}
+
+test "where no datagram gets out calls go over a stream to the TURN server" {
+    provide { Native, std.sys.Clock.Live } {
+        for also in [true, false] {
+            let s = lined(also, 31)?
+            defer scene_end(move s)
+            s.shut = true
+            let w = ring(mut s, 0)?
+            go(mut s, 400)
+            // Those over UDP get half a second, if there are any.
+            assert s.lines.is_empty() == also
+            go(mut s, 5000)
+            assert connected(mut s, w, 0) && is_lent(s, w) && s.lines.len() == 4
+            assert s.lines[0].name is .None && s.lines[1].name == .Some("turn.example")
+            // The address at the server over TCP comes before that over TLS.
+            for i in 0u64..2 {
+                let here = (s.ends[i].path(s.wires[w].conns[i]) ?? Path { local: home(i), remote: home(i) }).local
+                for x in s.ends[i].leases { if x.addr == .Some(here) { assert x.via == p2p.ice.TurnVia.Tcp } }
+            }
+            talk(mut s, w, 0)?
+            talk(mut s, w, 1)?
+            // Well past every lifetime
+            go(mut s, 1_500_000)
+            talk(mut s, w, 1)?
+            // One that begins while this is up doesn't wait again.
+            let n = s.lines.len()
+            let other = s.ends[0].call(key_of(9).peer_id(), [base(0)], s.now)?
+            go(mut s, 1)
+            assert s.lines.len() == n + 1 && s.ends[0].leases.len() >= 2
+            s.ends[0].close(other, s.now)?
+            s.ends[0].close(s.wires[w].conns[0], s.now)?
+            go(mut s, 60_000)
+            assert gone(mut s, 1) == .Some(.Remote)
+            assert s.bench.seat_count() == 0 && s.ends[0].leases.is_empty() && s.ends[1].leases.is_empty() && !s.lines.any({ p => p.open })
+            assert s.ends[0].deadline() is .None && s.ends[1].deadline() is .None
+        }
+    }
+}
+
+test "where UDP works no stream is opened" {
+    provide { Native, std.sys.Clock.Live } {
+        for apart in [true, false] {
+            let s = lined(true, 32)?
+            defer scene_end(move s)
+            s.apart = apart
+            let w = ring(mut s, 0)?
+            go(mut s, 5000)
+            assert connected(mut s, w, 0) && is_lent(s, w) == apart && s.lines.is_empty()
+            talk(mut s, w, 0)?
+        }
+        // Not even if there is nothing but streams does a call go over one that has a direct way.
+        let s = lined(false, 33)?
+        defer scene_end(move s)
+        let w = ring(mut s, 0)?
+        go(mut s, 3000)
+        assert connected(mut s, w, 0) && !is_lent(s, w)
+        go(mut s, 30_000)
+        assert s.bench.seat_count() == 0 && !s.lines.any({ p => p.open }) && s.ends[0].leases.is_empty()
+        talk(mut s, w, 0)?
+    }
+}
+
+test "when the stream breaks the call over it ends in three seconds, and the next gets another" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lined(true, 34)?
+        defer scene_end(move s)
+        s.shut = true
+        let w = ring(mut s, 0)?
+        go(mut s, 5000)
+        assert connected(mut s, w, 0)
+        s.bench.seats_clear()
+        snap(mut s)
+        go(mut s, 1)
+        // There might be a direct way by now.
+        assert s.ends[0].connection_count() + s.ends[1].connection_count() == 2
+        go(mut s, 3000)
+        // The one whose address the path had knows, and the other hears nothing more.
+        assert s.ends[0].connection_count() + s.ends[1].connection_count() <= 1
+        go(mut s, 40_000)
+        assert s.ends[0].connection_count() + s.ends[1].connection_count() == 0
+        for q in mut s.events { q.clear() }
+        let x = ring(mut s, 0)?
+        go(mut s, 8000)
+        assert connected(mut s, x, 0)
+        talk(mut s, x, 0)?
+    }
+}
+
+test "a stream that breaks while a call looks for its path is opened again, but not all the time" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lined(false, 35)?
+        defer scene_end(move s)
+        s.shut = true
+        s.loss = 0
+        let _ = s.ends[0].call(key_of(9).peer_id(), [base(0)], s.now)?
+        for _ in 0u64..67 {
+            go(mut s, 300)
+            s.bench.seats_clear()
+            snap(mut s)
+        }
+        // Twenty seconds, two servers, and two seconds between
+        assert s.lines.len() >= 10 && s.lines.len() <= 22
+        go(mut s, 60_000)
+        let n = s.lines.len()
+        assert s.ends[0].leases.is_empty() && !s.lines.any({ p => p.open })
+        go(mut s, 60_000)
+        assert s.lines.len() == n
+    }
+}
+
+test "a server that takes no stream is left alone, and costs a call nothing" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lined(false, 36)?
+        defer scene_end(move s)
+        s.deaf = true
+        for n in 0u64..3 {
+            let w = ring(mut s, 0)?
+            go(mut s, 2000)
+            assert connected(mut s, w, 0)
+            // Two servers, asked by each end once
+            assert s.lines.len() == 4 && s.ends[0].leases.all({ x => x.failed && x.line == 0 })
+            if n < 2 { over(mut s, w)? }
+        }
+        go(mut s, 100_000)
+        assert s.ends[0].leases.is_empty()
+    }
+}
+
+test "nonsense from a server ends the stream and nothing else" (seed: u64) {
+    provide { Native, std.sys.Clock.Live } {
+        let s = lined(false, 40 + seed)?
+        defer scene_end(move s)
+        let w = ring(mut s, 0)?
+        go(mut s, 100)
+        let rng = std.rand.seeded(seed)
+        for k in 0..s.lines.len() {
+            let rx = std.bytes.Bytes.from_vec(std.rand.stream_bytes(rng.below(1 << 40), 1 + rng.below(3000)))
+            s.ends[s.lines[k].end].line_receive(s.lines[k].line, mut rx, s.now)
+            assert rx.len() < 2048
+        }
+        go(mut s, 5000)
+        assert connected(mut s, w, 0) && !is_lent(s, w)
+        // Of numbers that nobody has given out nothing comes.
+        let rx = std.bytes.Bytes.from_vec([1u8, 2, 3])
+        s.ends[0].line_receive(0, mut rx, s.now)
+        s.ends[0].line_receive(99_999, mut rx, s.now)
+        s.ends[0].line_lost(99_999, s.now)
+        s.ends[0].line_transmit(99_999, mut rx, 10)
+        assert rx.is_empty()
+    }
+}

@@ -1,0 +1,30 @@
+/// Limits how often peers may ask for something expensive.
+namespace p2p.proto.window
+
+pub const MINUTE_NS: u64 = 60_000_000_000
+
+priv struct Use {
+    peer: p2p.peer.PeerId
+    at_ns: u64
+}
+
+/// At most `max` uses a minute, and `max_per_peer` by one peer. It never holds more than `max`.
+pub struct Window {
+    priv max: u64
+    priv max_per_peer: u64
+    priv uses: Vec<Use> = []
+}
+
+pub fn Window.new(max: u64, max_per_peer: u64) -> Window { Window { max, max_per_peer } }
+
+/// Counts a use by `peer`, or says no.
+pub fn Window.take(mut w: Window, peer: p2p.peer.PeerId, now_ns: u64) -> bool {
+    w.uses.retain { u => now_ns.saturating_sub(u.at_ns) < MINUTE_NS }
+    let own: u64 = 0
+    for u in w.uses {
+        if u.peer == peer { own += 1 }
+    }
+    if w.uses.len() >= w.max || own >= w.max_per_peer { return false }
+    w.uses.push(Use { peer: peer.clone(), at_ns: now_ns })
+    true
+}

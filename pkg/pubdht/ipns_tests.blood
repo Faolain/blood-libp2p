@@ -1,0 +1,135 @@
+/// Records made here, with the layout of https://specs.ipfs.tech/ipns/ipns-record/
+namespace p2p.pubdht
+
+priv struct Parts {
+    seed: u8 = 1
+    value: str = "/ipfs/bafkqaaa"
+    validity: str = "2030-01-02T03:04:05.123456789Z"
+    kind: u64 = 0
+    sequence: u64 = 7
+    /// Repeat the signed fields outside, as records for old readers do
+    old: bool = false
+    old_sequence: u64 = 7
+    context: str = "ipns-signature:"
+    key: Option<p2p.peer.PublicKey> = .None
+}
+
+priv fn pair(seed: u8) -> p2p.peer.Keypair { p2p.peer.Keypair.ed25519([seed; 32]) }
+
+priv fn record(p: Parts) -> Vec<u8> fails { p2p.peer.KeyError } {
+    let c = cbor.Encoder.new()
+    c.map(5)
+    c.text("TTL")
+    c.u64(60)
+    c.text("Value")
+    c.bytes(std.bytes.of_str(p.value))
+    c.text("Sequence")
+    c.u64(p.sequence)
+    c.text("Validity")
+    c.bytes(std.bytes.of_str(p.validity))
+    c.text("ValidityType")
+    c.u64(p.kind)
+    let data = c.finish()
+    let signed: Vec<u8> = std.bytes.of_str(p.context)
+    signed.push_bytes(data)
+    let w = proto.Writer.new()
+    if p.old {
+        w.bytes(1, std.bytes.of_str(p.value))
+        w.bytes(2, [1, 2, 3])
+        w.bytes(4, std.bytes.of_str(p.validity))
+        w.uint64(5, p.old_sequence)
+        w.uint64(6, 60)
+    }
+    if p.key is .Some(k) { w.bytes(7, k.to_proto()) }
+    w.bytes(8, pair(p.seed).sign(signed)?)
+    w.bytes(9, data)
+    w.finish()
+}
+
+priv fn name_of(seed: u8) -> Vec<u8> { ipns_key(pair(seed).peer_id()) }
+
+/// 2030-01-02T03:04:05Z
+priv const END: u64 = 1_893_553_445
+
+test "a genuine record counts until its end, with and without the old fields" {
+    for old in [false, true] {
+        let raw = record(Parts { old })?
+        assert check_ipns(name_of(1), raw, END) && !check_ipns(name_of(1), raw, END + 1)
+        let r = IpnsRecord.open(name_of(1), raw)
+        assert r is .Some(x) && x.sequence == 7 && x.value == b"/ipfs/bafkqaaa" && x.expires == Moment { seconds: 1_893_553_445, nanos: 123_456_789 }
+    }
+}
+
+// Seconds from Python's datetime
+test "the end can be in any year of four digits" {
+    let cases: Vec<(str, i64, i64)> = [
+        ("1970-01-01T00:00:00Z", 0, 0),
+        ("1969-12-31T23:59:59.5Z", 0 - 1, 500_000_000),
+        ("0001-01-01T00:00:00Z", 0 - 62_135_596_800, 0),
+        ("2100-02-28T00:00:00Z", 4_107_456_000, 0),
+        ("2400-02-29T12:00:00+01:00", 13_574_602_800, 0),
+        ("9013-04-12T04:30:13.190Z", 222_264_361_813, 190_000_000),
+        ("9999-12-31T23:59:59Z", 253_402_300_799, 0),
+    ]
+    for (text, seconds, nanos) in cases { assert Moment.parse(text) == .Some(Moment { seconds, nanos }) }
+    for text in ["", "9013", "9013-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "+013-04-12T04:30:13Z", "10000-01-01T00:00:00Z", "901\u{e9}-01-01T00:00:00Z"] { assert Moment.parse(text) is .None }
+    // Found on the public network
+    let far = record(Parts { validity: "9013-04-12T04:30:13.190000000Z" })?
+    assert check_ipns(name_of(1), far, END) && better_ipns(name_of(1), record(Parts {})?, far)
+}
+
+test "a record for another name, or with another key inside, is refused" {
+    assert !check_ipns(name_of(2), record(Parts {})?, 0)
+    assert check_ipns(name_of(1), record(Parts { key: .Some(pair(1).public_key()) })?, 0)
+    assert !check_ipns(name_of(1), record(Parts { key: .Some(pair(2).public_key()) })?, 0)
+    assert !check_ipns(name_of(1), record(Parts { seed: 2, key: .Some(pair(2).public_key()) })?, 0)
+}
+
+test "a name that is only a hash needs the key in the record" {
+    let k = p2p.peer.Keypair.secp256k1([3; 32])?
+    // Identity IDs carry their key; a hashed ID, such as that of an RSA key, doesn't.
+    let hashed: Vec<u8> = b"/ipns/"
+    hashed.push_bytes(p2p.multi.Multihash.sha256(k.public_key().to_proto()).to_bytes())
+    assert !check_ipns(hashed, record(Parts {})?, 0)
+}
+
+test "a record with a wrong signature, kind, end or disagreeing fields is refused" {
+    let bad = [
+        Parts { context: "ipns-signature" },
+        Parts { kind: 1 },
+        Parts { validity: "tomorrow" },
+        Parts { old: true, old_sequence: 8 },
+    ]
+    for p in bad { assert !check_ipns(name_of(1), record(p)?, 0) }
+    assert !check_ipns(b"/ipns/", record(Parts {})?, 0) && !check_ipns(b"/pk/x", record(Parts {})?, 0)
+}
+
+test "a changed or cut record is refused and never traps" {
+    let raw = record(Parts { old: true, key: .Some(pair(1).public_key()) })?
+    // The signature of old readers is the only field that nothing checks.
+    let unchecked: u64 = 0
+    for i in 0..raw.len() {
+        assert !check_ipns(name_of(1), raw[..i], 0)
+        let other = raw.clone()
+        other[i] = other[i] ^ 1
+        if check_ipns(name_of(1), other, 0) { unchecked += 1 }
+    }
+    assert unchecked <= 5
+    let long = raw.clone()
+    while long.len() <= MAX_IPNS { long.push(0) }
+    assert !check_ipns(name_of(1), long, 0)
+}
+
+test "the higher sequence wins, then the later end, and never both ways" {
+    let all = [record(Parts { sequence: 8, validity: "2029-01-01T00:00:00Z" })?, record(Parts { validity: "2031-01-01T00:00:00Z" })?, record(Parts {})?]
+    for i in 0..3 {
+        for j in 0..3 { assert better_ipns(name_of(1), all[i], all[j]) == (j < i) }
+    }
+    let (a, b) = (record(Parts { value: "/ipfs/a" })?, record(Parts { value: "/ipfs/b" })?)
+    assert better_ipns(name_of(1), a, b) != better_ipns(name_of(1), b, a)
+}
+
+test "the node that reads the public DHT neither serves nor corrects" {
+    let c = reader_config()
+    assert !c.server && !c.correct_others && c.validators.len() == 1
+}

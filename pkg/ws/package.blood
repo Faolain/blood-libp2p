@@ -1,0 +1,7 @@
+/// `p2p.ws`: a WebSocket byte stream (RFC 6455) for multiaddrs ending in `/ws`. Sans-I/O.
+Package {
+    name: "p2p.ws"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "p2p.multi", caps: [] }]
+}

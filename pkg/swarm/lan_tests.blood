@@ -1,0 +1,315 @@
+/// Two DHTs in one node: which peers and addresses come into which, and one answer from both.
+namespace p2p.swarm
+
+priv const LAN_TEST: str = "/test/lan/kad/1.0.0"
+
+priv fn lan_config() -> p2p.kad.Config {
+    p2p.kad.Config { server: true, loopback: true, bootstrap_interval_ns: 0, validators: [p2p.kad.Validator { name: "t", check: any_record, better: longer }] }
+}
+
+priv fn start_two(mut n: Node, wide: bool, lan: bool) fails { Error } {
+    n.start_kad(KAD_TEST, p2p.kad.Config { server: wide, loopback: false, ..lan_config() }, true)?
+    n.start_lan_kad(LAN_TEST, p2p.kad.Config { server: lan, ..lan_config() })?
+}
+
+/// Everybody is on loopback, and in both DHTs unless said otherwise: `S` in both, `W` only in the wide one, `L` only in the other.
+priv fn town(kinds: str) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0..kinds.len() {
+        let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+        start_two(mut n, kinds.byte(i) != 'L', kinds.byte(i) != 'W')?
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    // The first knows all the others.
+    for i in 1..kinds.len() { w.join(0, i)? }
+    w
+}
+
+/// What a query of node 0 ends with, by the number it was given.
+priv fn answer(mut w: Crowd, q: KadQuery) -> Option<p2p.kad.Event> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error, p2p.kad.StartError } {
+    let id = w.nodes[0].ask_kad(q)?
+    let e = w.kad_end(0, id)?
+    // Nothing stays behind, and both are where they were.
+    assert w.nodes[0].lan.twins.is_empty() && !w.nodes[0].kad[0].lan && w.nodes[0].lan.kad[0].lan
+    e
+}
+
+priv fn refused(mut n: Node, net: KadNet, q: KadQuery) -> bool {
+    let id: Option<u64> = try n.ask_kad_in(net, q)
+    id is .None
+}
+
+test "one question to two DHTs has one answer, from both" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(1)
+        let w = town("SWWLL")?
+        w.run(1000)?
+        assert w.nodes[0].kad_peers() == 2 && w.nodes[0].lan_kad_peers() == 2
+        assert w.nodes[0].lan_kad_nearest(b"x", 9).len() == 2
+        assert answer(mut w, .Bootstrap)? is .Some(.Bootstrapped { peers, .. }) && peers == 4
+        assert answer(mut w, .Closest { key: b"x" })? is .Some(.Closest { peers, .. }) && peers.len() == 4
+        assert answer(mut w, .Put { key: b"/t/one", value: b"first" })? is .Some(.Stored { peers, .. }) && peers.len() == 4
+        assert w.nodes[1].kad_held(b"/t/one").is_some() && w.nodes[3].kad_held(b"/t/one").is_some()
+        let key: Vec<u8> = p2p.multi.Multihash.sha256(b"content").to_bytes()
+        assert answer(mut w, .Provide { key: key.clone() })? is .Some(.Provided { peers, .. }) && peers.len() == 4
+        // One provider in each, and this node itself in both
+        w.nodes[1].ask_kad_in(.Wide, .Provide { key: key.clone() })?
+        w.nodes[4].ask_kad_in(.Lan, .Provide { key: key.clone() })?
+        w.run(1000)?
+        assert answer(mut w, .FindProviders { key: key.clone(), want: 0 })? is .Some(.Providers { providers, .. }) && providers.len() == 3
+        assert answer(mut w, .FindProviders { key: key.clone(), want: 2 })? is .Some(.Providers { providers, .. }) && providers.len() >= 2
+        assert answer(mut w, .FindPeer(w.nodes[4].peer_id()))? is .Some(.PeerFound { addrs, .. }) && addrs.contains(w.at[4])
+        // The better record is with the neighbours, and the wide one is cancelled for no other reason than having one.
+        w.nodes[3].ask_kad_in(.Lan, .Put { key: b"/t/two", value: b"longer" })?
+        w.run(1000)?
+        assert answer(mut w, .Get { key: b"/t/two", quorum: 0 })? is .Some(.Value { value: .Some(v), .. }) && v == b"longer"
+        assert answer(mut w, .Get { key: b"/t/none", quorum: 0 })? is .Some(.Value { value: .None, .. })
+        // One place alone
+        let id = w.nodes[0].ask_kad_in(.Wide, .Closest { key: b"x" })?
+        assert w.kad_end(0, id)? is .Some(.Closest { peers, .. }) && peers.len() == 2
+        let near = w.nodes[0].ask_kad_in(.Lan, .Closest { key: b"x" })?
+        assert is_lan_query(near) && w.kad_end(0, near)? is .Some(.Closest { peers, .. }) && peers.len() == 2
+        w.nodes[0].stop_providing(key)?
+        for n in w.nodes { assert n.kad[0].jobs.is_empty() && n.lan.kad[0].jobs.is_empty() && !n.kad[0].lan }
+    }
+}
+
+test "a query can be cancelled in both, and one with nobody to ask ends at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(2)
+        let w = town("SS")?
+        assert answer(mut w, .Closest { key: b"x" })? is .Some(.Closest { peers, .. }) && peers.is_empty()
+        w.run(1000)?
+        let id = w.nodes[0].ask_kad(.Closest { key: b"x" })?
+        assert id >= TWINS && w.nodes[0].kad[0].jobs.len() == 1 && w.nodes[0].lan.kad[0].jobs.len() == 1
+        w.nodes[0].cancel_kad(id)
+        let near = w.nodes[0].ask_kad_in(.Lan, .Closest { key: b"x" })?
+        w.nodes[0].cancel_kad(near)
+        assert w.nodes[0].kad[0].jobs.is_empty() && w.nodes[0].lan.kad[0].jobs.is_empty() && w.nodes[0].lan.twins.is_empty()
+        while w.nodes[0].poll(.Some(0))? is .Some(e) { assert !(e is .Kad(_)) }
+        // What neither takes fails, and what is outdated in one isn't put into the other.
+        assert refused(mut w.nodes[0], .Both, .Put { key: b"/t/bad", value: b"x" })
+        w.nodes[0].ask_kad_in(.Lan, .Put { key: b"/t/one", value: b"longer" })?
+        w.run(1000)?
+        assert refused(mut w.nodes[0], .Both, .Put { key: b"/t/one", value: b"short" })
+        w.run(1000)?
+        assert w.nodes[0].kad[0].dht.running() == 0 && w.nodes[1].kad[0].dht.held(b"/t/one") is .Some(v) && v == b"longer" || w.nodes[1].kad[0].dht.held(b"/t/one") is .None
+        // Two bootstraps are one in each DHT, and each has its answer.
+        let (a, b) = (w.nodes[0].ask_kad(.Bootstrap)?, w.nodes[0].ask_kad(.Bootstrap)?)
+        assert a != b && w.kad_end(0, a)? is .Some(_)
+        assert w.nodes[0].lan.twins.is_empty()
+    }
+}
+
+test "each DHT is served on its own, and a node without the second is as before" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(3)
+        let w = town("SLW")?
+        w.run(1000)?
+        assert inbound_protocols(w.nodes[1]).contains(LAN_TEST) && !inbound_protocols(w.nodes[1]).contains(KAD_TEST)
+        assert !inbound_protocols(w.nodes[2]).contains(LAN_TEST) && inbound_protocols(w.nodes[2]).contains(KAD_TEST)
+        w.nodes[1].serve_lan_kad(false)?
+        w.nodes[2].serve_lan_kad(true)?
+        w.run(3000)?
+        assert w.nodes[0].lan_kad_nearest(b"x", 9)[0].peer == w.nodes[2].peer_id() && w.nodes[0].lan_kad_peers() == 1
+        let plain = sim_node(7, Limits {})?
+        assert (try plain.start_lan_kad(LAN_TEST, lan_config())) is .Err(.NoKad)
+        assert (try plain.serve_lan_kad(true)) is .Err(.NoKad)
+        plain.start_kad(KAD_TEST, lan_config(), true)?
+        assert (try plain.start_lan_kad(KAD_TEST, lan_config())) is .Err(.BadProtocol)
+        assert plain.ask_kad(.Closest { key: b"x" })? == 1 && plain.lan_kad_peers() == 0
+        assert refused(mut plain, .Lan, .Bootstrap)
+    }
+}
+
+test "with two DHTs, public addresses go to one and private addresses to the other" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(4)
+        let (n, m) = (sim_node(1, Limits {})?, sim_node(2, Limits {})?)
+        n.start_kad(KAD_TEST, p2p.kad.Config { server: true }, false)?
+        n.start_lan_kad(LAN_TEST, p2p.kad.Config { loopback: false, ..lan_config() })?
+        start_two(mut m, true, true)?
+        n.here = [HostAddr { ip: loopback()?.ip() ?? std.sys.SocketAddr.localhost(1).ip(), prefix: 8, interface: 1 }]
+        let key: Vec<u8> = p2p.multi.Multihash.sha256(b"content").to_bytes()
+        // An address on loopback is no good in either.
+        n.announce(.Some([p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/1")?]))
+        assert refused(mut n, .Both, .Provide { key: key.clone() })
+        n.announce(.Some([p2p.multi.Multiaddr.parse("/ip4/192.168.1.1/tcp/1")?, p2p.multi.Multiaddr.parse("/ip4/8.8.8.8/tcp/1")?, p2p.multi.Multiaddr.parse("/dns4/example.com/tcp/1")?]))
+        n.ask_kad(.Provide { key: key.clone() })?
+        assert n.kad[0].dht.own_addrs() == [p2p.multi.Multiaddr.parse("/ip4/8.8.8.8/tcp/1")?, p2p.multi.Multiaddr.parse("/dns4/example.com/tcp/1")?]
+        assert n.lan.kad[0].dht.own_addrs() == [p2p.multi.Multiaddr.parse("/ip4/192.168.1.1/tcp/1")?]
+        // The other one is seen on this machine, and names no public address: next door, but not of the wide DHT.
+        let at = m.listen(loopback()?)?
+        let w: Crowd = Crowd { nodes: [], seen: [new_watch(), new_watch()], at: [at.clone(), at.clone()] }
+        w.nodes.push(move n)
+        w.nodes.push(move m)
+        w.nodes[0].dial_peer(w.nodes[1].peer_id(), [at.clone()])?
+        w.run(1000)?
+        assert w.nodes[0].kad_peers() == 0 && w.nodes[0].lan_kad_peers() == 1
+        assert w.nodes[1].kad_peers() == 1 && w.nodes[1].lan_kad_peers() == 1
+        // On its word it is of both.
+        w.nodes[1].announce(.Some([at.clone(), p2p.multi.Multiaddr.parse("/ip4/8.8.4.4/tcp/1")?]))
+        w.run(3000)?
+        assert w.nodes[0].kad_peers() == 1 && w.nodes[0].kad_nearest(b"x", 1)[0].addrs == [p2p.multi.Multiaddr.parse("/ip4/8.8.4.4/tcp/1")?]
+    }
+}
+
+priv fn store_bytes(n: Node) -> u64 {
+    for x in n.lan.kad[0].dht.counts() { if x.0 == "kad.store_bytes" { return x.1 } }
+    0
+}
+
+test "the DHT of the local network tells nobody from elsewhere what it holds, and takes nothing from them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(5)
+        let w = town("SS")?
+        w.run(1000)?
+        let key: Vec<u8> = p2p.multi.Multihash.sha256(b"content").to_bytes()
+        w.nodes[1].ask_kad_in(.Lan, .Put { key: b"/t/one", value: b"mine" })?
+        w.nodes[1].ask_kad_in(.Lan, .Provide { key: key.clone() })?
+        w.run(1000)?
+        let had = store_bytes(w.nodes[1])
+        for c in mut w.nodes[1].conns { c.ends_at = .Some(.V4(std.sys.Ipv4Addr.from_octets([9, 9, 9, 9]))) }
+        let near = w.nodes[0].ask_kad_in(.Lan, .Closest { key: b"x" })?
+        assert w.kad_end(0, near)? is .Some(.Closest { peers, .. }) && peers.is_empty()
+        w.nodes[0].ask_kad_in(.Lan, .Put { key: b"/t/one", value: b"a longer one" })?
+        w.nodes[0].ask_kad_in(.Lan, .Provide { key: p2p.multi.Multihash.sha256(b"other").to_bytes() })?
+        w.run(1000)?
+        assert w.nodes[1].lan.kad[0].dht.held(b"/t/one") is .Some(v) && v == b"mine"
+        assert store_bytes(w.nodes[1]) == had
+    }
+}
+
+test "metrics tell the two DHTs apart, and count a query of both once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(7)
+        let w = town("SWLL")?
+        for n in mut w.nodes { n.start_metrics(MetricsConfig {})? }
+        w.run(1000)?
+        assert answer(mut w, .Closest { key: b"x" })? is .Some(.Closest { peers, .. }) && peers.len() == 3
+        assert metric(w.nodes[0], "libp2p_kad_routing_table_peers{protocol=\"$KAD_TEST\"}") == 1
+        assert metric(w.nodes[0], "libp2p_kad_routing_table_peers{protocol=\"$LAN_TEST\"}") == 2
+        assert metric(w.nodes[0], "libp2p_kad_queries_total{type=\"closest\",outcome=\"success\"}") == 1
+        assert w.nodes[0].stats[0].asked.is_empty()
+    }
+}
+
+test "what belongs to no query doesn't end one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        let n: Node = sim_node(1, Limits {})?
+        start_two(mut n, true, true)?
+        n.lan.twins.push(Twin { id: TWINS, wide: 0, near: LAN_QUERIES, began: 0, want: 0 })
+        kad_event(mut n, .Announced { keys: 3 })
+        assert n.events.pop_back() is .Some(.Kad(.Announced { keys })) && keys == 3
+        assert n.lan.twins.len() == 1 && n.lan.twins[0].near == LAN_QUERIES && n.lan.twins[0].had is .None
+        n.kill()
+    }
+}
+
+/// Polls these nodes alone, so that the others are silent, and answers what the query of node 0 ends with and after how many milliseconds. The clock of
+/// node 0 may be 10 behind at the start, as `Crowd.run` moves it by so many after the last poll.
+priv fn ends_after(mut w: Crowd, awake: [u64], id: u64, most_ms: u64) -> (Option<p2p.kad.Event>, u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error } {
+    for ms in 0..most_ms {
+        for k in awake {
+            while w.nodes[k].poll(.Some(0))? is .Some(e) {
+                if k == 0 && e is .Kad(found) && found.query() == id && !(found is .ProvidersFound { .. }) { return (.Some(found.clone()), ms) }
+            }
+        }
+        std.sim.Env.advance_ns(MS)
+    }
+    (.None, most_ms)
+}
+
+test "when nobody in the wide DHT says anything, what the neighbours have is the answer after two seconds" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(8)
+        let w = town("SWL")?
+        w.run(1000)?
+        let (key, mine): (Vec<u8>, Vec<u8>) = (p2p.multi.Multihash.sha256(b"content").to_bytes(), p2p.multi.Multihash.sha256(b"mine").to_bytes())
+        w.nodes[2].ask_kad_in(.Lan, .Provide { key: key.clone() })?
+        w.nodes[2].ask_kad_in(.Lan, .Put { key: b"/t/one", value: b"first" })?
+        w.run(1000)?
+        let id = w.nodes[0].ask_kad(.FindProviders { key: key.clone(), want: 0 })?
+        let (found, ms) = ends_after(mut w, [0, 2], id, 20_000)?
+        assert found is .Some(.Providers { providers, .. }) && providers.len() == 1 && ms >= 1990 && ms < 2200
+        assert w.nodes[0].lan.twins.is_empty() && w.nodes[0].kad[0].dht.running() == 0 && w.nodes[0].kad[0].jobs.is_empty()
+        let value = w.nodes[0].ask_kad(.Get { key: b"/t/one", quorum: 0 })?
+        let (got, took) = ends_after(mut w, [0, 2], value, 20_000)?
+        assert got is .Some(.Value { value: .Some(v), .. }) && v == b"first" && took < 2200
+        // An announcement isn't given up. When the other one wakes, it gets it, and the application hears nothing more.
+        let told = w.nodes[0].ask_kad(.Provide { key: mine.clone() })?
+        let (done, after) = ends_after(mut w, [0, 2], told, 20_000)?
+        assert done is .Some(.Provided { peers, .. }) && peers == [w.nodes[2].peer_id()] && after < 2200
+        assert w.nodes[0].lan.twins.len() == 1
+        w.nodes[0].cancel_kad(told)
+        assert w.nodes[0].lan.twins.len() == 1
+        assert ends_after(mut w, [0, 1, 2], told, 3000)?.0 is .None
+        assert w.nodes[0].lan.twins.is_empty()
+        let there = w.nodes[1].ask_kad_in(.Wide, .FindProviders { key: mine.clone(), want: 0 })?
+        w.run(500)?
+        assert there > 0 && w.nodes[1].kad[0].dht.running() == 0
+        assert providers_at(w.nodes[1]) == 1
+        // If the neighbours have nothing, the wide DHT gets all its time.
+        let none = w.nodes[0].ask_kad(.Get { key: b"/t/none", quorum: 0 })?
+        let (nothing, long) = ends_after(mut w, [0, 2], none, 60_000)?
+        assert nothing is .Some(.Value { value: .None, .. }) && long > 2500
+    }
+}
+
+priv fn providers_at(n: Node) -> u64 {
+    for x in n.kad[0].dht.counts() { if x.0 == "kad.provider_keys" { return x.1 } }
+    0
+}
+
+test "a wide DHT that answers is waited for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(9)
+        let w = town("SWWL")?
+        w.run(1000)?
+        // Node 2 is silent. Node 1 answers, but it's next door, which says nothing of the internet.
+        let next_door = w.nodes[0].ask_kad(.Closest { key: b"x" })?
+        assert ends_after(mut w, [0, 1, 3], next_door, 60_000)?.1 < 2200
+        for c in mut w.nodes[0].conns { if c.peer == .Some(w.nodes[1].peer_id()) { c.ends_at = .Some(.V4(std.sys.Ipv4Addr.from_octets([9, 9, 9, 9]))) } }
+        let id = w.nodes[0].ask_kad(.Closest { key: b"x" })?
+        let (found, ms) = ends_after(mut w, [0, 1, 3], id, 60_000)?
+        assert found is .Some(.Closest { peers, .. }) && peers.any({ c => c.peer == w.nodes[1].peer_id() }) && ms > 2200
+    }
+}
+
+test "many keys are announced in both DHTs, or in neither" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(10)
+        let w = town("SWL")?
+        w.run(2000)?
+        let keys = some_keys(30)
+        let bad: Option<u64> = try w.nodes[0].announce_kad([keys[0].clone(), []])
+        assert bad is .None && w.nodes[0].announcing().keys == 0 && w.nodes[0].lan_announcing().keys == 0
+        w.nodes[0].lan.kad[0].dht.may_resume([])?
+        assert w.nodes[0].announce_kad(keys)? == 30
+        w.run(2000)?
+        let all = p2p.kad.Announcing { keys: 30, told: 30 }
+        assert w.nodes[0].announcing() == all && w.nodes[0].lan_announcing() == all
+        for i in [1u64, 2] {
+            let id = w.nodes[i].ask_kad(.FindProviders { key: keys[7].clone(), want: 0 })?
+            let got: Option<p2p.kad.Event> = w.kad_end(i, id)?
+            assert got is .Some(.Providers { providers, .. }) && providers.any({ c => c.peer == w.nodes[0].peer_id() })
+        }
+        w.nodes[0].stop_announcing(keys)?
+        assert w.nodes[0].announcing().keys == 0 && w.nodes[0].lan_announcing().keys == 0
+    }
+}
+
+test "a neighbour that is gone holds up a query for two seconds, and no longer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        std.sim.Env.seed(11)
+        let w = town("SWLL")?
+        w.run(1000)?
+        let key: Vec<u8> = p2p.multi.Multihash.sha256(b"content").to_bytes()
+        let id = w.nodes[0].ask_kad(.Provide { key: key.clone() })?
+        // Neither the wide one's peer nor one of the neighbours says anything. The two waits don't add up.
+        let (done, ms) = ends_after(mut w, [0, 2], id, 20_000)?
+        assert done is .Some(.Provided { peers, .. }) && peers.contains(w.nodes[2].peer_id()) && ms >= 1990 && ms < 2300
+    }
+}

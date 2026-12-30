@@ -1,0 +1,171 @@
+// Standalone component interfaces. The swarm uses these same packages internally.
+namespace p2p.web
+
+priv struct Secure {
+    channel: p2p.noise.Channel
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+/// Whether the page has loaded what only it calls, and no node: Noise by itself, and the old key stretching. web/link makes it say so.
+@inline(never)
+priv fn has_tools() -> bool { true.black_box() }
+
+@export("web_secure")
+pub fn secure(role: u32, kind: u32, key: [u8], expected: [u8], own: [u8], prologue: [u8], muxers: [u8]) -> u64 needs { Host } {
+    if has_tools() { start_secure(role, kind, key, expected, own, prologue, muxers) } else { 0 }
+}
+
+priv fn start_secure(role: u32, kind: u32, key: [u8], expected: [u8], own: [u8], prologue: [u8], muxers: [u8]) -> u64 needs { Host } {
+    let t: p2p.peer.KeyType = match kind {
+        0 => .Rsa
+        1 => .Ed25519
+        2 => .Secp256k1
+        _ => return 0
+    }
+    let expect: Option<p2p.peer.PeerId> = parse_peer(expected, true)
+    if !expected.is_empty() && expect.is_none() { return 0 }
+    let seed: [u8; 32] = [0; 32]
+    if Host.random(mut seed) != 1 { return 0 }
+    let .Ok(pair) = try p2p.peer.Keypair.from_data(t, key) else { return 0 }
+    let .Ok(names) = try std.text.from_utf8_slice(muxers) else { return 0 }
+    let cfg = p2p.noise.Config { key: pair, expect, muxers: if names.is_empty() { [] } else { names.split("\n") } }
+    let options = p2p.noise.Options { prologue: prologue.to_vec() }
+    if own.len() == 32 {
+        let known: [u8; 32] = [0; 32]
+        for i in 0..32 { known[i] = own[i] }
+        options.static_key = .Some(known)
+    }
+    let channel = p2p.noise.Channel.with_options(if role == 0 { .Listener } else { .Dialer }, move cfg, move options, seed)
+    let tx = std.bytes.Bytes.new()
+    if (try channel.start(mut tx)).is_err() { return 0 }
+    Host.result(tx)
+    std.hot.box_new(Secure { channel })
+}
+
+/// How many whole messages there are
+priv fn messages(rx: [u8]) -> i32 {
+    let at: u64 = 0
+    let n: i32 = 0
+    while at + 2 <= rx.len() {
+        at += 2 + rx[at].to_u64() * 256 + rx[at + 1].to_u64()
+        if at <= rx.len() { n += 1 }
+    }
+    n
+}
+
+/// Answers whether the handshake has just ended, plus twice the number of messages that were opened. -3 if it can't go on without the code
+/// for the peer's key: once that is there, this takes no data.
+priv fn step_secure(mut s: Secure, op: u32, data: [u8]) -> i32 needs { Host } fails { p2p.noise.Error } {
+    let tx = std.bytes.Bytes.new()
+    if op == 1 {
+        s.channel.seal(data, mut tx)?
+        Host.result(tx)
+        return 0
+    }
+    let asked = s.channel.question().is_some()
+    if data.len() > 4194304 || asked && s.rx.len() + data.len() > 4194304 { return -1 }
+    s.rx.push_bytes(data)
+    if asked {
+        if !p2p.peer.has_rare_keys() { return -3 }
+        s.channel.answer([])?
+    }
+    let established = !s.done && s.channel.handshake(mut s.rx, mut tx)?
+    if s.channel.question().is_some() { return -3 }
+    Host.result(tx)
+    if established {
+        s.done = true
+        let .Some(key) = s.channel.remote_key() else { return -1 }
+        Host.result(key.peer_id().view_bytes())
+        Host.result(key.data())
+        emit(s.channel.muxer() ?? "")
+    }
+    let opened: i32 = 0
+    if s.done {
+        opened = messages(s.rx)
+        let out = std.bytes.Bytes.new()
+        s.channel.open(mut s.rx, mut out)?
+        Host.result(out)
+    }
+    2 * opened + if established { 1 } else { 0 }
+}
+
+@export("web_noise")
+pub fn noise(raw: u64, op: u32, data: [u8]) -> i32 needs { Host } {
+    if has_tools() { run_secure(raw, op, data) } else { -1 }
+}
+
+@inline(never)
+priv fn run_secure(raw: u64, op: u32, data: [u8]) -> i32 needs { Host } {
+    if op == 2 {
+        if std.hot.try_box_into_inner<Secure>(raw) is .Some(s) { s.channel.close() }
+        return 0
+    }
+    let .Some(s) = std.hot.try_box_take<Secure>(raw) else { return -1 }
+    let code: i32 = step_secure(mut s, op, data) catch {
+        p2p.noise.Error.PeerMismatch => -2
+        _ => -1
+    }
+    std.hot.box_put(raw, move s)
+    code
+}
+
+priv struct Mux {
+    session: p2p.yamux.Session
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@export("web_mux")
+pub fn mux(role: u32, settings: [u8]) -> u64 {
+    let .Some(cfg) = yamux_settings(settings) else { return 0 }
+    cfg.peer_max_streams = 0
+    cfg.ack_backlog = 1024
+    cfg.max_total_window = std.num.max(cfg.max_total_window, 256 * cfg.max_window.to_u64())
+    let session = p2p.yamux.Session.new(if role == 0 { .Listener } else { .Dialer }, cfg)
+    std.hot.box_new(Mux { session })
+}
+
+priv fn step_mux(mut m: Mux, op: u32, id: u32, data: [u8], mut tx: std.bytes.Bytes) -> i32 needs { Host } fails { p2p.yamux.Error } {
+    if op == 0 {
+        if data.len() > 4194304 { return -1 }
+        m.rx.push_bytes(data)
+        m.session.receive(mut m.rx, mut tx)?
+    } else if op == 1 { return m.session.open(mut tx)?.to_i32() }
+    else if op == 2 { return m.session.write(id, data, mut tx)?.to_i32() }
+    else if op == 3 { m.session.close_write(id, mut tx)? }
+    else if op == 4 { m.session.reset(id, mut tx)? }
+    else if op == 5 { m.session.go_away(0, mut tx) }
+    while m.session.poll() is .Some(e) {
+        match e {
+            .Opened(i) => {
+                m.session.accept(i, mut tx) ?? ()
+                emit("open $i")
+            }
+            .RemoteClosed(i) => emit("fin $i")
+            .Reset(i) => emit("reset $i")
+            .GoAway(i) => emit("end $i")
+            .Writable(i) => emit("drain $i")
+            .Readable(i) => {
+                let out = std.bytes.Bytes.new()
+                let _ = m.session.read(i, mut out, 65536, mut tx)?
+                emit("data $i")
+                Host.result(out)
+            }
+        }
+    }
+    0
+}
+
+@export("web_yamux")
+pub fn yamux(raw: u64, op: u32, id: u32, data: [u8]) -> i32 needs { Host } {
+    if op == 6 {
+        let _ = std.hot.try_box_drop<Mux>(raw)
+        return 0
+    }
+    let .Some(m) = std.hot.try_box_take<Mux>(raw) else { return -1 }
+    let tx = std.bytes.Bytes.new()
+    let code: i32 = step_mux(mut m, op, id, data, mut tx) ?? -1
+    Host.result(tx)
+    std.hot.box_put(raw, move m)
+    code
+}

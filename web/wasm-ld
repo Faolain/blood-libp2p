@@ -1,0 +1,12 @@
+#!/bin/sh
+# Blood calls this as its linker: ... @OBJECTS.rsp -o OUT ... The objects hold LLVM bitcode. This only puts it into one
+# file, and build.sh makes the modules out of that.
+set -eu
+while [ $# -gt 0 ]; do
+  case $1 in
+    @*) objects=$1 ;;
+    -o) out=$2; shift ;;
+  esac
+  shift
+done
+exec llvm-link "$objects" -o "$out"

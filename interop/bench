@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Compare the speed of go, rust, js and Blood peers on one machine, over loopback.
+
+  interop/bench --check                 tiny jobs, to prove the harness; the numbers mean nothing
+  interop/bench --impls go,rust,js,blood --name NAME
+  interop/bench --benches upload-1,ping --stacks tcp/noise --rounds 7
+
+Every implementation is paired with itself and, in both directions, with --common. `raw` is plain TCP.
+Each side is pinned to its own CPUs. A round runs every pair once, and each round starts one pair
+later, so slow drift of the machine hits all of them. The peer warms up with a tenth of the job.
+CPU time is user plus system over the timed part, for each side. Peak memory is for the whole process.
+Writes out/bench-NAME.json (every run) and out/bench-NAME.md (median, lowest and highest).
+"""
+import argparse, datetime, json, os, pathlib, re, statistics, subprocess, sys, threading, time
+
+ROOT = pathlib.Path(__file__).resolve().parent
+OUT = ROOT / "out"
+SEEDS = {"listener": "01" * 32, "dialer": "02" * 32}
+TICK = os.sysconf("SC_CLK_TCK")
+MiB = 1 << 20
+# name: (peer options, options that shrink it for --check)
+BENCHES = {
+    "upload-1": (dict(bench="upload", streams=1, bytes=256 * MiB), dict(bytes=16 * MiB)),
+    "upload-8": (dict(bench="upload", streams=8, bytes=32 * MiB), dict(bytes=2 * MiB)),
+    "download-1": (dict(bench="download", streams=1, bytes=256 * MiB), dict(bytes=16 * MiB)),
+    "download-8": (dict(bench="download", streams=8, bytes=32 * MiB), dict(bytes=2 * MiB)),
+    "connect": (dict(bench="connect", count=400), dict(count=20)),
+    "ping": (dict(bench="ping", count=20000), dict(count=500)),
+    "streams": (dict(bench="streams", count=5000, streams=8), dict(count=200)),
+    "reqres-1k": (dict(bench="reqres", count=5000, streams=8, bytes=1024), dict(count=200)),
+    "gossip-256": (dict(bench="gossip", count=8000, bytes=256), dict(count=400)),
+}
+NO_RAW = {"streams", "gossip-256"}
+
+
+def command(impl):
+    return ["sh", str(ROOT / "peers" / impl / "peer.sh")]
+
+
+def cpu(pid):
+    """User plus system seconds of all threads, dead ones included. Works on a zombie too."""
+    f = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) / TICK
+
+
+class Peer:
+    def __init__(self, impl, role, stack, cpus, log, timeout, **opts):
+        transport, security = stack.split("/")
+        cmd = ["taskset", "-c", cpus, *command(impl), "--do", "perf", "--transport", transport,
+               "--security", security, "--seed", SEEDS[role], "--timeout", str(timeout)]
+        for k, v in opts.items():
+            cmd += ["--" + k, str(v)]
+        self.who, self.err, self.peak = f"{impl} {role}", open(f"{log}.{role}.err", "w"), 0
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "BLOOD_PEER") if k in os.environ} | {"NODE_ENV": "production"}
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.err, text=True, env=env)
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        while self.proc.returncode is None:
+            self.memory()
+            time.sleep(0.02)
+
+    def memory(self):
+        try:
+            m = re.search(r"VmHWM:\s+(\d+)", pathlib.Path(f"/proc/{self.proc.pid}/status").read_text())
+            self.peak = max(self.peak, int(m[1]) * 1024 if m else 0)
+        except OSError:
+            pass
+
+    def wait_for(self, name):
+        for line in self.proc.stdout:  # the peer's own --timeout ends this
+            e = json.loads(line)
+            if e.get("event") == name:
+                return e
+            if e.get("event") == "error":
+                raise RuntimeError(f"{self.who}: {e.get('stage')}: {e.get('message')}")
+        raise RuntimeError(f"{self.who}: exited before '{name}'")
+
+    def drain(self):
+        """Reads and drops the rest of the output. A peer blocks once nobody empties a full pipe."""
+        threading.Thread(target=lambda: [None for _ in self.proc.stdout], daemon=True).start()
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.err.close()
+
+
+def measure(dialer, listener, stack, opts, cpus, log, timeout):
+    l = d = None
+    result = {"load_before": os.getloadavg()[0]}
+    try:
+        l = Peer(listener, "listener", stack, cpus[0], log, timeout + 10, mode="listen")
+        addr = l.wait_for("listening")["addr"]
+        l.drain()
+        d = Peer(dialer, "dialer", stack, cpus[1], log, timeout, mode="dial", peer=addr, **opts)
+        d.wait_for("perf-start")
+        before = cpu(d.proc.pid), cpu(l.proc.pid)
+        perf = d.wait_for("perf")
+        after = cpu(d.proc.pid), cpu(l.proc.pid)
+        d.memory(), l.memory()
+        d.wait_for("done")
+        result |= {k: perf[k] for k in ("ops", "bytes", "seconds", "latency_us", "failed") if k in perf}
+        result |= dict(dialer_cpu_s=round(after[0] - before[0], 3), listener_cpu_s=round(after[1] - before[1], 3),
+                       dialer_peak_bytes=d.peak, listener_peak_bytes=l.peak)
+    except RuntimeError as e:
+        result["error"] = str(e)
+    finally:
+        for p in (d, l):
+            if p:
+                p.stop()
+    return result
+
+
+def rate(name, r):
+    return r["bytes"] / r["seconds"] / 1e6 if "load" in name else r["ops"] / r["seconds"]
+
+
+def spread(xs, digits):
+    return f"{statistics.median(xs):,.{digits}f} ({min(xs):,.{digits}f} to {max(xs):,.{digits}f})"
+
+
+def compare(xs, base):
+    """The ratio of medians, or nothing when the two ranges touch."""
+    if not base or max(min(xs), min(base)) <= min(max(xs), max(base)):
+        return "within the spread" if base else ""
+    return f"{statistics.median(xs) / statistics.median(base):.2f}x"
+
+
+def report(doc):
+    lines = [f"# Speed, {doc['began']}", "", doc["note"], "",
+             "Median (lowest to highest). CPU seconds and peak memory are medians, dialer / listener. The last column "
+             f"compares rates with {doc['common']} against itself, and gives no ratio when the two ranges overlap."]
+    for stack, name in dict.fromkeys((r["stack"], r["bench"]) for r in doc["runs"]):
+        rows, base = {}, []
+        for r in doc["runs"]:
+            if (r["stack"], r["bench"]) == (stack, name):
+                rows.setdefault((r["dialer"], r["listener"]), []).append(r)
+        good = {p: [r for r in rs if "error" not in r] for p, rs in rows.items()}
+        base = [rate(name, r) for r in good.get((doc["common"],) * 2, [])]
+        lines += ["", f"## {name}, {stack}", "", f"`{json.dumps(doc['benches'][name])}`", "",
+                  "| dialer | listener | " + ("MB/s" if "load" in name else "per second") + " | median latency, us | p99, us | CPU s | peak MB | runs | rate |", "|---|---|---|---|---|---|---|---|---|"]
+        for (d, l), rs in sorted(rows.items(), key=lambda kv: (kv[0][0] != kv[0][1], kv[0])):
+            ok = good[d, l]
+            if not ok:
+                lines.append(f"| {d} | {l} | failed: {rs[0]['error'][:120]} |||||| 0/{len(rs)} | |".replace("||||||", "| | | | |"))
+                continue
+            xs = [rate(name, r) for r in ok]
+            lat = [[r["latency_us"][k] for r in ok] for k in ("median", "p99")] if "latency_us" in ok[0] else None
+            med = lambda k, f=1: statistics.median(r[k] for r in ok) / f
+            lines.append(f"| {d} | {l} | {spread(xs, 1 if max(xs) < 100 else 0)} | " + (" | ".join(spread(x, 0) for x in lat) if lat else " | ")
+                         + f" | {med('dialer_cpu_s'):.2f} / {med('listener_cpu_s'):.2f} | {med('dialer_peak_bytes', 1e6):.0f} / {med('listener_peak_bytes', 1e6):.0f}"
+                         + f" | {len(ok)}/{len(rs)} | {'' if d == l == doc['common'] else compare(xs, base)} |")
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--impls", default="go,rust,js")
+    ap.add_argument("--common", default="go", help="the peer everyone is also paired with")
+    ap.add_argument("--benches", default=",".join(BENCHES))
+    ap.add_argument("--stacks", default="tcp/noise,tcp/tls")
+    ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--cpus", default="0,1/2,3", help="listener's CPUs / dialer's CPUs")
+    ap.add_argument("--timeout", type=int, default=90)
+    ap.add_argument("--name", default="latest")
+    ap.add_argument("--check", action="store_true", help="one round of tiny jobs on one CPU per side")
+    a = ap.parse_args()
+    if a.check:
+        a.rounds, a.cpus, a.name = 1, "2/3", "check"
+    impls, benches = a.impls.split(","), {}
+    for n in a.benches.split(","):
+        benches[n] = BENCHES[n][0] | (BENCHES[n][1] if a.check else {})
+    pairs = [(i, i) for i in impls] + [p for i in impls if i != a.common for p in ((i, a.common), (a.common, i))]
+    busy = os.getloadavg()[0]
+    if busy > 0.5 and not a.check:
+        print(f"warning: load is {busy:.2f} before starting; these numbers will be noisy", file=sys.stderr)
+    logs = OUT / "bench-logs" / a.name
+    logs.mkdir(parents=True, exist_ok=True)
+    cpuinfo = re.search(r"model name\s*: (.*)", pathlib.Path("/proc/cpuinfo").read_text())
+    doc = dict(began=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), common=a.common, cpus=a.cpus, rounds=a.rounds,
+               note="**A check of the harness with tiny jobs. These are not results.**" if a.check else f"{a.rounds} rounds, listener/dialer CPUs {a.cpus}, load {busy:.2f} at the start.",
+               machine=dict(cpu=cpuinfo[1] if cpuinfo else "", cpus=os.cpu_count(), kernel=os.uname().release), load=busy, benches=benches,
+               versions=json.loads((ROOT / "versions.json").read_text()), runs=[])
+    for stack in a.stacks.split(","):
+        for name, opts in benches.items():
+            todo = pairs + ([("raw", "raw")] if name not in NO_RAW else [])
+            for r in range(a.rounds):
+                for d, l in todo[r % len(todo):] + todo[:r % len(todo)]:
+                    x = measure(d, l, stack, opts, a.cpus.split("/"), logs / f"{stack.replace('/', '-')}.{name}.{d}-{l}.{r}", a.timeout)
+                    doc["runs"].append(dict(stack=stack, bench=name, dialer=d, listener=l, round=r) | x)
+                    print(f"{stack} {name:<11} {d:>5} -> {l:<5} " + (x.get("error") or f"{rate(name, x):12.1f}"), flush=True)
+            (OUT / f"bench-{a.name}.json").write_text(json.dumps(doc, indent=1) + "\n")
+            (OUT / f"bench-{a.name}.md").write_text(report(doc))
+    sys.exit(any("error" in r for r in doc["runs"]))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,136 @@
+/// Message signing, the four signature policies, and message IDs.
+namespace p2p.gossipsub
+
+/// Both sides of the spec's signature policy. The lax ones are legacy and insecure.
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    /// Sign, and refuse a message that is not signed.
+    StrictSign
+    /// Leave out every authorship field, and refuse a message that has one.
+    StrictNoSign
+    /// Sign, but take unsigned messages. A signature that is there must hold.
+    LaxSign
+    /// Do not sign, and otherwise as `LaxSign`.
+    LaxNoSign
+}
+
+pub fn Policy.signs(p: Policy) -> bool { p is .StrictSign | .LaxSign }
+
+/// How message IDs are made. All peers of a topic must agree: the three implementations differ by
+/// default, which costs nothing for messages pushed through the mesh but makes gossip (IHAVE,
+/// IWANT, IDONTWANT) useless between them.
+pub enum IdScheme {
+    /// The spec's default, and Go's: `from` and `seqno` joined. SHA-256 of the data when the
+    /// message carries neither, which is JavaScript's scheme for unsigned messages.
+    Origin
+    /// Rust's default: `from` in base58, then `seqno` in decimal.
+    OriginRust
+    /// JavaScript's default: the author's public key message, then `seqno`.
+    OriginJs
+    /// SHA-256 of the data.
+    DataSha256
+    Custom(fn(Message) -> Vec<u8>)
+}
+
+/// Why a message breaks the policy.
+@derive(Copy, Eq, Show)
+pub enum MessageFault {
+    Missing
+    Unexpected
+    BadAuthor
+    BadSeqno
+    BadKey
+    BadSignature
+}
+
+/// As go-libp2p-pubsub names it in traces.
+priv fn fault_reason(f: MessageFault) -> str {
+    match f {
+        .Missing => "missing signature"
+        .Unexpected => "unexpected auth info"
+        _ => "invalid signature"
+    }
+}
+
+priv const SIGN_PREFIX: str = "libp2p-pubsub:"
+
+/// The bytes signed for a message.
+pub fn Message.signing_bytes(m: Message) -> Vec<u8> {
+    let body = m.encode_unsigned()
+    let out = std.bytes.Bytes.with_capacity(SIGN_PREFIX.len() + body.len())
+    out.push_str(SIGN_PREFIX)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Signs a message whose `author` and `seqno` are set. `key` is attached only when the peer ID
+/// does not already hold it, as Go and Rust do.
+pub fn Message.sign(mut m: Message, key: p2p.peer.Keypair) fails { p2p.peer.KeyError } {
+    m.signature = .None
+    m.key = .None
+    m.signature = .Some(key.sign(m.signing_bytes())?)
+    if key.peer_id().public_key().is_none() { m.key = .Some(key.public_key().to_proto()) }
+}
+
+/// The key a message must be signed with.
+priv fn signer(author: p2p.peer.PeerId, key: Option<Vec<u8>>) -> p2p.peer.PublicKey fails { MessageFault } {
+    let found: Option<p2p.peer.PublicKey> = match key {
+        .Some(raw) => (try p2p.peer.PublicKey.from_proto(raw)).ok(),
+        .None => author.public_key(),
+    }
+    let .Some(k) = found else { fail .BadKey }
+    if k.peer_id() != author { fail .BadKey }
+    k
+}
+
+/// Checks the authorship fields and the signature against a policy.
+pub fn Message.check(m: Message, policy: Policy) fails { MessageFault } {
+    if policy == .StrictNoSign {
+        if m.author.is_some() || m.seqno.is_some() || m.signature.is_some() || m.key.is_some() { fail .Unexpected }
+        return
+    }
+    if policy == .StrictSign && (m.author.is_none() || m.seqno.is_none() || m.signature.is_none()) { fail .Missing }
+    if m.seqno is .Some(n) && n.len() != 8 { fail .BadSeqno }
+    let author: Option<p2p.peer.PeerId> = .None
+    if m.author is .Some(raw) {
+        author = (try p2p.peer.PeerId.from_bytes(raw)).ok()
+        if author.is_none() { fail .BadAuthor }
+    }
+    let .Some(signature) = m.signature else { return }
+    let .Some(who) = author else { fail .BadAuthor }
+    let key = signer(who, m.key)?
+    if !key.verify(m.signing_bytes(), signature) { fail .BadSignature }
+}
+
+priv fn sha256_id(data: [u8]) -> Vec<u8> {
+    let d: [u8; 32] = std.crypto.sha256(data)
+    d.to_vec()
+}
+
+/// The ID of a message under a scheme.
+pub fn IdScheme.of(s: IdScheme, m: Message) -> Vec<u8> {
+    if s is .Custom(f) { return f(m).clone() }
+    if s is .DataSha256 { sha256_id(m.payload()) } else { origin_id(s, m) }
+}
+
+priv fn origin_id(s: IdScheme, m: Message) -> Vec<u8> {
+    if m.author.is_none() && m.seqno.is_none() { return sha256_id(m.payload()) }
+    let author: Vec<u8> = m.author.clone() ?? []
+    let seqno: Vec<u8> = m.seqno.clone() ?? []
+    let out = std.bytes.Bytes.new()
+    if s is .OriginRust {
+        // rust-libp2p stands in the identity multihash of one zero byte for a missing author.
+        out.push_str(if author.is_empty() { p2p.multi.base58_encode([0, 1, 0]) } else { p2p.multi.base58_encode(author) })
+        out.push_u64(if seqno.len() == 8 { std.bytes.load_u64_be(seqno, 0) } else { 0 })
+        return out.into_vec()
+    }
+    if s is .OriginJs {
+        author = m.key.clone() ?? author
+        if (try p2p.peer.PeerId.from_bytes(m.author.clone() ?? [])).ok() is .Some(who) && who.public_key() is .Some(k) {
+            author = k.to_proto()
+        }
+    }
+    out.push_bytes(author)
+    out.push_bytes(seqno)
+    out.into_vec()
+}

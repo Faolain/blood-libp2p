@@ -1,0 +1,154 @@
+/// The application's own word on each connection, for what the lists of `access.blood` can't say: ask it first, go on
+/// when it has answered. Whatever waits for an answer holds up nothing else.
+namespace p2p.swarm
+
+/// When to ask, for [[Node.judge_first]]
+@derive(Copy, Eq)
+pub struct JudgeWhen {
+    /// Before an address is dialed, once it is known where a name leads
+    pub dial: bool = false
+    /// When somebody has connected to us, before any of it is read. Over QUIC, WebTransport and WebRTC the handshake is
+    /// over by then.
+    pub accept: bool = false
+    /// When the peer has proven who it is, whoever dialed
+    pub proven: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum JudgeStage { Dial, Accept, Proven }
+
+@derive(Copy, Eq, Show)
+pub struct AskId { priv raw: u64 }
+
+/// A connection that waits for the application's word
+pub struct Candidate {
+    pub ask: AskId
+    pub stage: JudgeStage
+    pub side: Side
+    /// Where it leads or comes from. In a relayed address, the IP address is the relay's.
+    pub addr: p2p.multi.Multiaddr
+    /// Proven at the stage `Proven`. Before a dial, who should be there
+    pub peer: Option<p2p.peer.PeerId>
+}
+
+priv enum JudgeWhat {
+    Dial { dial: u64, target: Target }
+    Conn(ConnId)
+}
+
+priv struct Asked { id: u64, what: JudgeWhat, until: u64, answer: Option<bool> }
+
+priv struct Judging { when: JudgeWhen, asked: Vec<Asked> }
+
+/// From now on, asks with [[Event.Judge]] at these stages, and waits for [[Node.judge]]. Without an answer within
+/// `Config.stage_timeout_ns` it is a no. Whom the lists of [[Node.block]] forbid isn't asked about. Nor are clients of our web server.
+pub fn Node.judge_first(mut n: Node, when: JudgeWhen) {
+    assert has_sockets()
+    if !is_judged(n) { n.judging.push(Judging { when, asked: [] }) } else { n.judging[0].when = when }
+}
+
+/// Answers an [[Event.Judge]]. A no ends the dial to that address, or the connection, with `Blocked`. False if nobody waits for it any more.
+pub fn Node.judge(mut n: Node, ask: AskId, yes: bool) -> bool {
+    if !is_judged(n) { return false }
+    let .Some(i) = n.judging[0].asked.find_index({ a => a.id == ask.raw }) else { return false }
+    if n.judging[0].asked[i].answer is .Some(_) { return false }
+    n.judging[0].asked[i].answer = .Some(yes)
+    if n.judging[0].asked[i].what is .Conn(conn) { wake(mut n, conn.raw & SLOT_MASK) }
+    true
+}
+
+priv fn ask_app(mut n: Node, move what: JudgeWhat, stage: JudgeStage, side: Side, addr: p2p.multi.Multiaddr, peer: Option<p2p.peer.PeerId>) {
+    let id: u64 = next_id(mut n)
+    n.judging[0].asked.push(Asked { id, what: move what, until: n.now.saturating_add(n.cfg.stage_timeout_ns), answer: .None })
+    n.events.push_back(.Judge(Candidate { ask: AskId { raw: id }, stage, side, addr: addr.clone(), peer: peer.clone() }))
+}
+
+// Dials
+
+/// Whether an address waits for the application now. A name is looked up first.
+priv fn hold_dial(mut n: Node, dial: u64, t: Target, side: Side) -> bool {
+    if !is_judged(n) || !n.judging[0].when.dial || t.addr.host() is .Some(.Name { .. }) { return false }
+    ask_app(mut n, .Dial { dial, target: t.clone() }, .Dial, side, t.addr, t.expect)
+    true
+}
+
+/// How many places among the attempts they take
+priv fn dials_asked(n: Node) -> u64 {
+    if !is_judged(n) { return 0 }
+    let count: u64 = 0
+    for a in n.judging[0].asked { if a.what is .Dial { .. } { count += 1 } }
+    count
+}
+
+/// Goes on with the dials that have an answer, or have waited for too long.
+priv fn run_judged(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    if !is_judged(n) { return }
+    let i: u64 = 0
+    while i < n.judging[0].asked.len() {
+        let over: bool = match n.judging[0].asked[i].what {
+            .Dial { .. } => n.judging[0].asked[i].answer is .Some(_) || n.now >= n.judging[0].asked[i].until
+            .Conn(conn) => is_over(n, conn)
+        }
+        if !over {
+            i += 1
+            continue
+        }
+        let .Ok(a) = try n.judging[0].asked.remove(i) else { return }
+        if a.what is .Dial { dial, target } { dial_judged(mut n, dial, target, a.answer ?? false) }
+    }
+}
+
+priv fn dial_judged(mut n: Node, dial: u64, target: Target, yes: bool) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    if !yes || bars_target(n, target) { return dial_failed(mut n, dial, target.addr, .Blocked) }
+    if try_address(mut n, dial, target) is .Some(why) { dial_failed(mut n, dial, target.addr, why) }
+}
+
+priv fn is_over(n: Node, conn: ConnId) -> bool {
+    let c: u64 = conn.raw & SLOT_MASK
+    conn_id(n, c) != conn || !(n.conns[c].state is .Upgrading)
+}
+
+/// The dial has ended.
+priv fn forget_asked(mut n: Node, dial: u64) {
+    if !is_judged(n) { return }
+    n.judging[0].asked.retain { a => !(a.what is .Dial { dial: d, .. } && d == dial) }
+}
+
+/// When a dial has waited for long enough. Connections have timers of their own.
+priv fn judged_due(n: Node) -> u64 {
+    let due: u64 = std.u64.MAX
+    if !is_judged(n) { return due }
+    for a in n.judging[0].asked { if a.what is .Dial { .. } { due = std.num.min(due, a.until) } }
+    due
+}
+
+// Connections
+
+/// What the application says of a connection, as [[SockCalls.upgrade_gate]] would: 1 to go on, -1 to end it, 0 to wait.
+priv fn conn_judged(mut n: Node, c: u64, first: bool) -> i32 {
+    if !is_judged(n) { return 1 }
+    let when: JudgeWhen = n.judging[0].when
+    let id: ConnId = conn_id(n, c)
+    if n.judging[0].asked.find_index({ a => a.what is .Conn(x) && x == id }) is .Some(i) {
+        if n.judging[0].asked[i].answer is .None && n.now < n.judging[0].asked[i].until { return 0 }
+        let .Ok(a) = try n.judging[0].asked.remove(i) else { return -1 }
+        if !(a.answer ?? false) { return -1 }
+        n.conns[c].link.go_on(n.now)
+        return 1
+    }
+    let known: Option<p2p.peer.PeerId> = n.conns[c].peer.clone()
+    // One question is enough about a peer that is known when it comes.
+    let wanted: bool = if first { when.accept && n.conns[c].side is .Listener && !(when.proven && known is .Some(_)) } else { when.proven }
+    if !wanted { return 1 }
+    ask_app(mut n, .Conn(id), if first { .Accept } else { .Proven }, n.conns[c].side, n.conns[c].addr, known)
+    0
+}
+
+/// Leaves a connection alone until there is an answer. What the peer sends meanwhile stays in the system's buffers.
+priv fn hold_conn(mut n: Node, c: u64) needs { std.sys.Poll, Quic } {
+    tally(mut n, c)
+    watch(mut n, c, 0)
+    let until: u64 = n.conns[c].upgrade_by
+    if n.judging[0].asked.find_index({ a => a.what is .Conn(x) && x == conn_id(n, c) }) is .Some(i) { until = std.num.min(until, n.judging[0].asked[i].until) }
+    n.timers.set(c, .Some(until))
+}

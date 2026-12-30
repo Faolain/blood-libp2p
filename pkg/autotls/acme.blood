@@ -1,0 +1,154 @@
+/// The messages of ACME (RFC 8555) and of the broker, and where they go. Nothing that comes in is trusted: its size is
+/// limited before it gets here, and a link has to lead back to the authority it came from.
+namespace p2p.autotls
+
+priv const MAX_URL: u64 = 1024
+/// What a server may have us repeat: a nonce, a token, cookies
+priv const MAX_ECHO: u64 = 512
+priv const MAX_COOKIES: u64 = 4096
+/// What is kept of an error's name
+priv const MAX_KIND: u64 = 64
+
+/// Something at a server, which is always asked over TLS
+@derive(Eq)
+priv struct Place { host: str, port: u16, target: str }
+
+/// Reads a URL. `https` only, and with a name or an IPv4 address.
+priv fn place_of(text: str) -> Option<Place> {
+    if text.is_empty() || text.len() > MAX_URL || !is_plain(text) { return .None }
+    let url: std.url.Url = (try std.url.parse(text)).ok()?
+    let port: u16 = url.port ?? 443
+    if url.scheme != "https" || !url.userinfo.is_empty() || port == 0 || !is_host(url.host) { return .None }
+    let query: str = if url.query is .Some(q) { "?$q" } else { "" }
+    let path: str = if url.path.is_empty() { "/" } else { url.path.clone() }
+    .Some(Place { host: std.text.ascii_lower_str(url.host), port, target: "$path$query" })
+}
+
+/// Only characters that can go into a header without changing its meaning
+priv fn is_plain(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) <= ' ' || text.byte(i) >= 0x7f { return false } }
+    true
+}
+
+priv fn is_host(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_alnum(text.byte(i)) && text.byte(i) != '-' && text.byte(i) != '.' { return false } }
+    !text.is_empty() && text.len() <= 253
+}
+
+/// What tokens and nonces are made of. Neither may be empty.
+priv fn is_base64url(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_alnum(text.byte(i)) && text.byte(i) != '-' && text.byte(i) != '_' { return false } }
+    !text.is_empty() && text.len() <= MAX_ECHO
+}
+
+/// What to ask. `headers` end in a line break each, and `kind` is that of the body.
+priv struct Question { method: str = "GET", headers: str = "", kind: str = "", body: str = "" }
+
+priv fn request(at: Place, agent: str, q: Question) -> Vec<u8> {
+    let host: str = if at.port == 443 { at.host.clone() } else { "${at.host}:${at.port}" }
+    let what: str = if q.kind.is_empty() { "" } else { "Content-Type: ${q.kind}\r\n" }
+    let size: str = if q.method == "GET" { "" } else { "Content-Length: ${q.body.len()}\r\n" }
+    std.bytes.of_str("${q.method} ${at.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: $agent\r\nConnection: close\r\n${q.headers}$what$size\r\n${q.body}")
+}
+
+/// Where the authority takes requests
+priv struct Directory { nonce: str, account: str, order: str }
+
+priv fn read_directory(body: [u8], ca: Place) -> Option<Directory> {
+    let c = std.json.Cursor.new(body)
+    .Some(Directory { nonce: link(c, "newNonce", ca)?, account: link(c, "newAccount", ca)?, order: link(c, "newOrder", ca)? })
+}
+
+@derive(Copy, Eq, Show)
+priv enum Status { Pending, Ready, Processing, Valid, Invalid }
+
+priv fn status_of(c: std.json.Cursor) -> Option<Status> {
+    match text_at(c, "status")? {
+        "pending" => .Some(.Pending)
+        "ready" => .Some(.Ready)
+        "processing" => .Some(.Processing)
+        "valid" => .Some(.Valid)
+        "invalid" | "deactivated" | "expired" | "revoked" => .Some(.Invalid)
+        _ => .None
+    }
+}
+
+priv struct Order { status: Status, authorization: str, finalize: str, certificate: Option<str> }
+
+/// An order for one name has one authorization.
+priv fn read_order(body: [u8], ca: Place) -> Option<Order> {
+    let c = std.json.Cursor.new(body)
+    let status: Status = status_of(c)?
+    let .Ok(.Some(list)) = try c.opt_field("authorizations") else { return .None }
+    let .Ok(raw) = try list.raw() else { return .None }
+    if raw.len() > 4 * MAX_URL { return .None }
+    let all: Vec<str> = (try list.decode<Vec<str>>()).ok()?
+    if all.len() != 1 { return .None }
+    let certificate: Option<str> = if status == .Valid { .Some(link(c, "certificate", ca)?) } else { .None }
+    .Some(Order { status, authorization: own_link(all[0], ca)?, finalize: link(c, "finalize", ca)?, certificate })
+}
+
+/// The challenge over DNS of an authorization, and why it has failed if it has
+priv struct Authorization { status: Status, challenge: str, token: str, why: str }
+
+/// `name` is what the certificate is for, without the `*.`.
+priv fn read_authorization(body: [u8], ca: Place, name: str) -> Option<Authorization> {
+    let c = std.json.Cursor.new(body)
+    let status: Status = status_of(c)?
+    let .Ok(.Some(who)) = try c.opt_field("identifier") else { return .None }
+    if !std.text.eq_ignore_ascii_case(text_at(who, "value")?, name) { return .None }
+    let .Ok(.Some(list)) = try c.opt_field("challenges") else { return .None }
+    (try find_challenge(list, status, ca)).ok() ?? Option<Authorization>.None
+}
+
+priv fn find_challenge(move list: std.json.Cursor, status: Status, ca: Place) -> Option<Authorization> fails { std.json.Bad } {
+    while list.next_elem()? is .Some(one) {
+        if text_at(one, "type") == .Some("dns-01") { return read_challenge(one, status, ca) }
+    }
+    .None
+}
+
+priv fn read_challenge(c: std.json.Cursor, status: Status, ca: Place) -> Option<Authorization> {
+    let token: str = text_at(c, "token")?
+    if !is_base64url(token) { return .None }
+    let why: str = if (try c.opt_field("error")) is .Ok(.Some(e)) { kind_of_error(e) } else { "" }
+    let challenge: str = link(c, "url", ca)?
+    .Some(Authorization { status, challenge, token, why })
+}
+
+/// The last part of an error's name, such as `rateLimited`. The rest of an error is text for people.
+priv fn read_problem(body: [u8]) -> str { kind_of_error(std.json.Cursor.new(body)) }
+
+priv fn kind_of_error(c: std.json.Cursor) -> str {
+    let .Some(name) = text_at(c, "type") else { return "" }
+    let .Ok(kind) = try name.strip_prefix("urn:ietf:params:acme:error:") else { return "" }
+    if kind.len() > MAX_KIND || !is_base64url(kind) { "" } else { kind.clone() }
+}
+
+/// A short text in an object
+priv fn text_at(c: std.json.Cursor, name: str) -> Option<str> {
+    let .Ok(.Some(raw)) = try c.opt_str_raw(name) else { return .None }
+    if raw.len() > MAX_URL { return .None }
+    (try c.opt_str(name)).ok() ?? .None
+}
+
+priv fn link(c: std.json.Cursor, name: str, ca: Place) -> Option<str> { own_link(text_at(c, name)?, ca) }
+
+/// `text` if it is a URL at the authority itself. RFC 8555 would let it send us anywhere, but none does.
+priv fn own_link(text: str, ca: Place) -> Option<str> {
+    let at: Place = place_of(text)?
+    if at.host == ca.host && at.port == ca.port { .Some(text.clone()) } else { .None }
+}
+
+/// The cookies that an answer sets, for the next request to the same place. Whatever isn't plain is left out.
+priv fn cookies_of(r: p2p.h1.Reader) -> str {
+    let out: str = ""
+    for h in r.headers {
+        if h.0 != "set-cookie" { continue }
+        let pair: str = h.1.split(";")[0].trim()
+        if !is_plain(pair) || !pair.contains("=") || out.len() + pair.len() > MAX_COOKIES { continue }
+        if !out.is_empty() { out.push("; ") }
+        out.push(pair)
+    }
+    out
+}

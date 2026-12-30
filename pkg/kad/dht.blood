@@ -1,0 +1,711 @@
+/// The DHT node: routing table, stores, server side and running queries, without any I/O.
+///
+/// Call `tick` with the current time before other calls when time has moved, and again no later
+/// than `deadline`. After any call, drain `poll`. Every `SendRequest` must end in exactly one of
+/// `response`, `delivered` or `failed`, or in a `Cancel` event.
+namespace p2p.kad
+
+priv const SECOND: u64 = 1_000_000_000
+
+pub struct Config {
+    /// Answer other peers' requests. A client only asks.
+    pub server: bool = true
+    /// Results per lookup, copies per record and peers per bucket.
+    pub k: u64 = 20
+    /// A browser without a listener can announce its ID alone.
+    pub id_only_provider: bool = false
+    /// Namespaces whose records the caller judges, even one that has a validator here. Records in them come in and go
+    /// out only through [[Dht.to_judge]], [[Dht.keep]] and [[Dht.held]], and a `start_get_value` finds none: look at the answers.
+    pub outside_names: Vec<str> = []
+    /// Requests a query has open at once.
+    pub alpha: u64 = 10
+    pub request_timeout_ns: u64 = 10_000_000_000
+    /// A query ends with what it has found after this long.
+    pub query_timeout_ns: u64 = 60_000_000_000
+    pub max_queries: u64 = 64
+    /// 0 turns the periodic refresh off; `start_bootstrap` still works.
+    pub bootstrap_interval_ns: u64 = 600_000_000_000
+    /// How long the first refresh waits
+    pub first_refresh_ns: u64 = 0
+    /// The deepest bucket of the table, which also has all nearer peers
+    pub max_depth: u64 = 255
+    /// Signs of life asked for at once, and how long each may take. 0 for `alpha` and `request_timeout_ns`.
+    pub pings: u64 = 0
+    pub ping_timeout_ns: u64 = 0
+    /// How often this node's own provider entries are announced again. 0 for never.
+    pub provide_interval_ns: u64 = 79_200_000_000_000
+    /// Repeated announcements under way at once. They never fill more than half of `max_queries`.
+    pub provides: u64 = 32
+    /// Ignore peers' private, loopback and otherwise unroutable IP addresses. Turn this on for the
+    /// public network, or other peers can have this node dial hosts on its own LAN.
+    pub public_only: bool = false
+    /// The opposite, for a DHT of the local network: only private addresses, and those in the networks of [[Dht.set_nets]].
+    /// Names aren't among them, nor loopback addresses unless `loopback` is set, so that nobody can have this node dial its
+    /// own machine.
+    pub lan_only: bool = false
+    pub loopback: bool = false
+    /// Take note of what changes, for [[Dht.changes]].
+    pub keep_changes: bool = false
+    /// Accept and return records whose key has no validator. go-libp2p and js-libp2p never do.
+    pub allow_unvalidated: bool = false
+    /// After `start_get_value`, give the best record to peers that had a worse one or none, as the specification
+    /// says. Turn this off for a node that must only read.
+    pub correct_others: bool = true
+    pub max_addrs: u64 = 16
+    /// Peers from one IPv4 /16 or IPv6 /32 in a bucket of the table, and in all of it. go-libp2p has the same
+    /// numbers. Private addresses don't count unless `public_only` is set. For a network of your own whose
+    /// public addresses are close together, raise both.
+    pub range_per_bucket: u64 = 2
+    pub range_per_table: u64 = 3
+    /// Connected peers tracked.
+    pub max_peers: u64 = 4096
+    /// Providers collected by one query.
+    pub max_found: u64 = 1000
+    /// Closer peers and addresses are left out of answers that would be longer than this.
+    pub max_answer: u64 = 16_384
+    /// For the namespaces besides `/pk/`.
+    pub validators: Vec<Validator> = []
+    /// For [[Dht.announce]]
+    pub announce: AnnounceLimits = AnnounceLimits {}
+    /// Whether `start_provide` ends early, once three quarters of the peers that are probably the nearest have been told,
+    /// and finishes the rest unseen: see `optimistic.blood`.
+    pub optimistic_provide: bool = false
+    pub store: StoreLimits = StoreLimits {}
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Send `bytes` to `peer` on a kad stream, behind a varint length, dialing if need be. When
+    /// `reply` is set pass the answer to `response`; otherwise close the stream and call
+    /// `delivered`. `addrs` can be empty, and were often supplied by third parties.
+    SendRequest { query: u64, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, bytes: Vec<u8>, reply: bool }
+    /// Like `SendRequest` without a `reply`, but with several messages for one stream, each behind its length already.
+    SendBatch { query: u64, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>, frames: Vec<u8> }
+    /// The answer is no longer wanted: reset the stream or stop dialing.
+    Cancel { query: u64, peer: p2p.peer.PeerId }
+    /// `start_find_closest` is over: the nearest peers that answered, nearest first.
+    Closest { query: u64, key: Vec<u8>, peers: Vec<Contact> }
+    /// `start_find_peer` is over. `addrs` is empty if nobody knew the peer.
+    PeerFound { query: u64, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
+    /// `start_get_value` is over. `seen` peers had a valid record.
+    Value { query: u64, key: Vec<u8>, value: Option<Vec<u8>>, seen: u64 }
+    /// `start_put_value` is over: these peers confirmed the record.
+    Stored { query: u64, key: Vec<u8>, peers: Vec<p2p.peer.PeerId> }
+    /// `start_get_providers` found more; the query goes on.
+    ProvidersFound { query: u64, key: Vec<u8>, providers: Vec<Contact> }
+    /// `start_get_providers` is over: everything it found.
+    Providers { query: u64, key: Vec<u8>, providers: Vec<Contact> }
+    /// `start_provide` is over: these peers were told.
+    Provided { query: u64, key: Vec<u8>, peers: Vec<p2p.peer.PeerId> }
+    /// None of the keys given to `announce` are waiting any more. So many have been announced since this was last reported.
+    Announced { keys: u64 }
+    /// A bootstrap, started by hand or by the timer, is over. `peers` are now in the table.
+    Bootstrapped { query: u64, peers: u64 }
+}
+
+/// The number of the query that an event is about, or 0 for `Announced`
+pub fn Event.query(e: Event) -> u64 {
+    match e {
+        .SendRequest { query, .. } | .SendBatch { query, .. } | .Cancel { query, .. } | .Closest { query, .. } | .PeerFound { query, .. } | .Value { query, .. } | .Stored { query, .. } => query
+        .ProvidersFound { query, .. } | .Providers { query, .. } | .Provided { query, .. } | .Bootstrapped { query, .. } => query
+        .Announced { .. } => 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StartError {
+    /// `max_queries` are running.
+    Busy
+    /// An empty key, or a provider key over 80 bytes.
+    BadKey
+    /// No validator accepts the record.
+    InvalidRecord
+    /// This node holds a better record for the key.
+    Outdated
+    /// This node has no address to announce; see `set_addrs`.
+    NoAddress
+    /// The local store has no room for it.
+    StoreFull
+}
+
+/// Why a request gets no answer. Reset its stream.
+@derive(Copy, Eq, Show)
+pub enum RequestError {
+    /// This node is a client.
+    NotServing
+    Malformed(MessageError)
+    BadKey
+    /// `PUT_VALUE` without a record, or with one for another key.
+    BadRecord
+    /// The record's validator refused it, or there is none.
+    InvalidRecord
+    /// This node holds a better record.
+    Outdated
+    StoreFull
+}
+
+priv enum Goal {
+    Closest
+    FindPeer(p2p.peer.PeerId)
+    Get
+    Put
+    Providers
+    Provide { quiet: bool }
+    /// One lookup of the running bootstrap.
+    Refresh
+    /// Asks table members for a sign of life.
+    Ping
+    /// Gives the best record to peers that lacked it.
+    Correct
+    /// Finds peers for `announce`.
+    Survey
+    /// A `start_provide` that ends early, and its messages to some of the peers. Those have the number of the first.
+    Hasty
+    Tell(u64)
+}
+
+/// Requests to a fixed set of peers.
+priv struct Fan {
+    /// Farthest first.
+    todo: Vec<Contact>
+    waiting: Vec<(Contact, u64)> = []
+    done: Vec<p2p.peer.PeerId> = []
+}
+
+priv struct Query {
+    id: u64
+    goal: Goal
+    key: Vec<u8>
+    /// The encoded request of the current stage.
+    ask: Vec<u8>
+    lookup: Lookup
+    /// Set once the lookup is over and its peers are being written to.
+    fan: Option<Fan> = .None
+    until_ns: u64
+    /// Get: valid answers to stop at, 0 for all. Providers: likewise.
+    want: u64 = 0
+    /// The record to store, or the best one found.
+    value: Option<Vec<u8>> = .None
+    seen: u64 = 0
+    /// Get: peers with a worse record, and peers with none.
+    worse: Vec<Contact> = []
+    lacking: Vec<Contact> = []
+    /// Get: peers that hold `value`.
+    holders: Vec<Contact> = []
+    found: Vec<Found> = []
+    index: std.SecureMap<Vec<u8>, u64>
+    /// Answers that named providers.
+    sources: u64 = 0
+}
+
+/// A peer that answers have named, and who named it first.
+priv struct Found {
+    peer: p2p.peer.PeerId
+    addrs: Vec<Named>
+    source: u64
+}
+
+priv struct Refresh {
+    id: u64
+    began_ns: u64
+    todo: Vec<Vec<u8>>
+}
+
+priv struct Announced {
+    key: Vec<u8>
+    next_ns: u64
+}
+
+/// A connected peer: what it says of itself, and where it is unless it came through relays only
+priv struct Linked { contact: Contact, seen: Option<std.sys.IpAddr> }
+
+pub struct Dht {
+    priv me: p2p.peer.PeerId
+    priv cfg: Config
+    priv addrs: Vec<p2p.multi.Multiaddr>
+    priv rng: p2p.multi.Prng
+    priv map_key: std.crypto.SipKey
+    priv start_ns: u64
+    priv start_unix_s: u64
+    priv now_ns: u64
+    priv table: Table
+    priv store: Store
+    /// Connected peers, clients too.
+    priv links: std.SecureMap<Vec<u8>, Linked>
+    priv seeds: Vec<Contact>
+    priv seed_version: u64 = 0
+    priv queries: Vec<Query>
+    priv pace: Pace
+    priv next_id: u64
+    priv events: std.VecDeque<Event>
+    priv refresh: Option<Refresh>
+    priv refresh_ns: u64
+    priv sweep_ns: u64
+    priv announced: Vec<Announced>
+    priv announcer: Announcer
+    priv hasty: Vec<HastyProvide>
+    priv reaches: Reaches
+    priv scope: Scope
+    priv keep: Keep
+    priv tally: Tally
+}
+
+/// go-libp2p-kad-dht's limit on content keys.
+priv const MAX_PROVIDER_KEY: u64 = 80
+priv const MAX_SEEDS: u64 = 256
+/// A bucket member heard from this recently keeps its place unasked.
+priv const QUIET_NS: u64 = 60_000_000_000
+/// Buckets deeper than this are left to the lookup of this node's own ID.
+priv const MAX_REFRESH_PREFIX: u64 = 12
+
+/// A node for `me`. `unix_s` is the wall time at `now_ns`; from then on only `tick` moves time.
+///
+/// Call `tick` with the current time before every other call. A query started by an old clock has
+/// its first requests overdue as soon as the clock is put right.
+pub fn Dht.new(me: p2p.peer.PeerId, move config: Config, seed: [u8; 32], now_ns: u64, unix_s: u64) -> Dht {
+    let table = Table.new(Key.of(me.to_bytes()), config.k, QUIET_NS)
+    table.limit_ranges(config.range_per_bucket, config.range_per_table)
+    table.limit_depth(config.max_depth)
+    let rng = p2p.multi.Prng.new(seed)
+    let raw: [u8; 16] = [0; 16]
+    rng.fill(mut raw)
+    let map_key = std.crypto.SipKey.from_bytes(raw)
+    config.validators.push(Validator.public_keys())
+    config.k = std.num.max(config.k, 1)
+    config.alpha = std.num.max(config.alpha, 1)
+    if config.pings == 0 { config.pings = config.alpha }
+    if config.ping_timeout_ns == 0 { config.ping_timeout_ns = config.request_timeout_ns }
+    let limits = config.store
+    let first_refresh = config.first_refresh_ns
+    let announcer = Announcer { limits: config.announce }
+    let scope: Scope = if config.lan_only { .Lan { nets: [], loopback: config.loopback } } else if config.public_only { .Public } else { .All }
+    let store = Store.new(limits, map_key, me)
+    store.notes.on = config.keep_changes
+    Dht {
+        me: me.clone(),
+        table,
+        cfg: config,
+        addrs: [],
+        rng,
+        map_key,
+        start_ns: now_ns,
+        start_unix_s: unix_s,
+        now_ns,
+        store,
+        links: std.SecureMap.with_key(map_key),
+        seeds: [],
+        queries: [],
+        pace: Pace {},
+        next_id: 1,
+        events: std.VecDeque.new(),
+        refresh: .None,
+        refresh_ns: now_ns.saturating_add(first_refresh),
+        sweep_ns: now_ns.saturating_add(limits.sweep_ns),
+        announced: [],
+        announcer,
+        hasty: [],
+        reaches: Reaches {},
+        scope,
+        keep: Keep { saved: std.SecureMap.with_key(map_key), table_ns: now_ns.saturating_add(TABLE_FIRST_NS) },
+        tally: Tally {},
+    }
+}
+
+priv fn unix_now(d: Dht) -> u64 { d.start_unix_s.saturating_add(d.now_ns.saturating_sub(d.start_ns) / SECOND) }
+
+/// The next thing to do. Drain this after every call.
+pub fn Dht.poll(mut d: Dht) -> Option<Event> {
+    if d.announcer.awake && has_announcing() { announce_step(mut d) }
+    d.events.pop_front()
+}
+
+/// This node's own addresses, given out when it provides content and when a peer looks for it.
+pub fn Dht.set_addrs(mut d: Dht, addrs: [p2p.multi.Multiaddr]) {
+    let id = d.me.to_bytes()
+    let raw: Vec<Vec<u8>> = [a.to_bytes() for a in addrs]
+    d.addrs = clean_addrs(raw, id, own_scope(d), d.cfg.max_addrs)
+}
+
+/// Those of them that go to others.
+pub fn Dht.own_addrs(d: Dht) -> Vec<p2p.multi.Multiaddr> { d.addrs.clone() }
+
+/// With `lan_only`, the networks that this machine is on. Who has a public address in one of them is on the local network too.
+pub fn Dht.set_nets(mut d: Dht, nets: Vec<Subnet>) {
+    if d.cfg.lan_only { d.scope = .Lan { nets: nets.clone(), loopback: d.cfg.loopback } }
+}
+
+/// Whether whoever has this address can be in this DHT.
+pub fn Dht.covers(d: Dht, ip: std.sys.IpAddr) -> bool {
+    match d.scope {
+        .All => true
+        .Public => p2p.proto.addr.is_public_ip(ip)
+        // Another program on this machine is as near as can be, even if its address is of no use to others.
+        .Lan { nets, .. } => is_near(ip, nets, true)
+    }
+}
+
+/// What the user says about addresses holds, except that a DHT of the local network has no others.
+priv fn own_scope(d: Dht) -> Scope { if d.cfg.lan_only { d.scope.clone() } else { .All } }
+
+/// Numbers queries from here on, so that those of two DHTs can be told apart. Call this before the first one.
+pub fn Dht.count_from(mut d: Dht, first: u64) { d.next_id = std.num.max(first, 1) }
+
+/// Starts or stops serving. The caller also starts or stops offering the protocol to peers.
+pub fn Dht.set_server(mut d: Dht, server: bool) { d.cfg.server = server }
+
+pub fn Dht.is_server(d: Dht) -> bool { d.cfg.server }
+
+pub fn Dht.in_table(d: Dht, peer: p2p.peer.PeerId) -> bool { d.table.get(peer) is .Some(_) }
+
+pub fn Dht.table_len(d: Dht) -> u64 { d.table.len() }
+
+/// The servers that a search can begin with, in a number that changes when they do
+pub fn Dht.known_version(d: Dht) -> u64 { d.table.version() + d.seed_version }
+
+pub fn Dht.known(d: Dht) -> Vec<p2p.peer.PeerId> {
+    let out: Vec<p2p.peer.PeerId> = d.table.members()
+    for s in d.seeds { if d.table.get(s.peer) is .None { out.push(s.peer.clone()) } }
+    out
+}
+
+/// Whether a request only asks a member of the table for a sign of life. The caller may ask in another way, and pass any valid
+/// message as the answer.
+pub fn Dht.is_ping(d: Dht, query: u64) -> bool {
+    let .Some(i) = query_at(d, query) else { return false }
+    d.queries[i].goal is .Ping
+}
+
+/// Forgets a peer that doesn't work or no longer serves the DHT.
+pub fn Dht.forget(mut d: Dht, peer: p2p.peer.PeerId) {
+    let _ = d.links.remove(peer.to_bytes())
+    d.table.remove(peer)
+    let before = d.seeds.len()
+    d.seeds.retain { s => s.peer != peer }
+    if d.seeds.len() != before { d.seed_version += 1 }
+}
+
+/// The servers that a search can begin with: the table and the seeds that aren't in it.
+pub fn Dht.known_len(d: Dht) -> u64 {
+    let n = d.table.len()
+    for s in d.seeds { if d.table.get(s.peer) is .None { n += 1 } }
+    n
+}
+
+/// The known DHT servers nearest to `key`, without asking anyone.
+pub fn Dht.known_closest(d: Dht, key: [u8], n: u64) -> Vec<Contact> { d.table.closest(Key.of(key), n, .None) }
+
+pub fn Dht.running(d: Dht) -> u64 { d.queries.len() }
+
+/// Adds a bootstrap peer to begin searches from while the table has fewer than `k` peers.
+pub fn Dht.add_seed(mut d: Dht, peer: p2p.peer.PeerId, addrs: [p2p.multi.Multiaddr]) {
+    if peer == d.me { return }
+    let c = trusted_contact(d, peer, addrs)
+    d.seeds.retain { s => s.peer != peer }
+    if d.seeds.len() < MAX_SEEDS { d.seeds.push(c) }
+    d.seed_version += 1
+}
+
+priv fn trusted_contact(d: Dht, peer: p2p.peer.PeerId, addrs: [p2p.multi.Multiaddr]) -> Contact {
+    let raw: Vec<Vec<u8>> = [a.to_bytes() for a in addrs]
+    let id = peer.to_bytes()
+    Contact { peer: peer.clone(), addrs: clean_addrs(raw, id, own_scope(d), d.cfg.max_addrs) }
+}
+
+/// Identify finished on a connection to `peer`, or it announced a change. `supports_kad` says
+/// whether it offers this DHT's protocol ID, which only servers do. `seen` is the address at the other end of
+/// the connection, or `.None` for one through a relay. No peer enters the table before one has been given.
+pub fn Dht.peer_identified(mut d: Dht, peer: p2p.peer.PeerId, addrs: [p2p.multi.Multiaddr], supports_kad: bool, seen: Option<std.sys.IpAddr>) {
+    if peer == d.me { return }
+    let id = peer.to_bytes()
+    let raw: Vec<Vec<u8>> = [a.to_bytes() for a in addrs]
+    let c = Contact { peer: peer.clone(), addrs: clean_addrs(raw, id, d.scope, d.cfg.max_addrs) }
+    let at: Option<std.sys.IpAddr> = seen
+    if at is .None { if d.links.get_view(id) is .Some(l) { at = l.seen } }
+    if d.links.len() < d.cfg.max_peers || d.links.contains(id) { d.links.insert(id, Linked { contact: c.clone(), seen: at }) }
+    let known = !c.addrs.is_empty()
+    if supports_kad { note_alive(mut d, move c, at) } else { d.table.remove(peer) }
+    if known { end_find_peer(mut d, peer) }
+}
+
+/// A search for a peer is over once that peer has told us where it is. On the public network this takes a
+/// tenth of the time of asking all of the nearest peers. go-libp2p does the same.
+priv fn end_find_peer(mut d: Dht, peer: p2p.peer.PeerId) {
+    let ids: Vec<u64> = [q.id for q in d.queries if q.goal is .FindPeer(sought) && sought == peer]
+    for id in ids {
+        let .Some(i) = query_at(d, id) else { continue }
+        d.queries[i].lookup.finish()
+        drive(mut d, id)
+    }
+}
+
+/// A connected peer has no place in this DHT: it's neither asked nor put into the table, whatever others say of it.
+pub fn Dht.leave_out(mut d: Dht, peer: p2p.peer.PeerId) {
+    let _ = d.links.remove(peer.to_bytes())
+    d.table.remove(peer)
+}
+
+/// The last connection to `peer` closed.
+pub fn Dht.disconnected(mut d: Dht, peer: p2p.peer.PeerId) {
+    let _ = d.links.remove(peer.to_bytes())
+    d.table.set_connected(peer, false)
+}
+
+/// Where a peer is, if that counts towards the limits of the table
+priv fn range_of(d: Dht, ip: std.sys.IpAddr) -> Option<IpRange> {
+    if d.cfg.public_only || !d.cfg.lan_only && p2p.proto.addr.is_public_ip(ip) { .Some(IpRange.of(ip)) } else { .None }
+}
+
+/// An answer from a peer
+priv fn note_answer(mut d: Dht, move c: Contact) {
+    let seen: Option<std.sys.IpAddr> = .None
+    if d.links.get_view(c.peer.to_bytes()) is .Some(l) { seen = l.seen }
+    note_alive(mut d, move c, seen)
+}
+
+/// Puts a working server into the table, or asks the member it would replace for a sign of life. One that
+/// nobody has `seen` can only stay there.
+priv fn note_alive(mut d: Dht, move c: Contact, seen: Option<std.sys.IpAddr>) {
+    let id = c.peer.to_bytes()
+    let connected = d.links.contains(id)
+    // What it says of itself is worth more than what others said.
+    if d.links.get_view(id) is .Some(l) && !l.contact.addrs.is_empty() { c.addrs = l.contact.addrs.clone() }
+    let now = d.now_ns
+    let .Some(ip) = seen else {
+        let _ = d.table.again(move c, connected, now)
+        return
+    }
+    let range: Option<IpRange> = range_of(d, ip)
+    if d.table.heard(move c, range, connected, now) is .Check(old) { start_ping(mut d, [old]) }
+}
+
+/// Pings run outside `max_queries`: there is at most one per bucket, plus two per refresh.
+priv fn start_ping(mut d: Dht, move peers: Vec<Contact>) {
+    let key = d.me.to_bytes()
+    let ask = Message { kind: .FindNode, key: key.clone() }.encode()
+    let q = new_query(mut d, .Ping, move key, move ask, [])
+    q.fan = .Some(Fan { todo: peers })
+    let _ = launch(mut d, move q)
+}
+
+priv fn new_query(mut d: Dht, move goal: Goal, move key: Vec<u8>, move ask: Vec<u8>, move seeds: Vec<Contact>) -> Query {
+    let id = d.next_id
+    d.next_id += 1
+    let most = d.cfg.max_addrs
+    let lookup = Lookup { max_addrs: most, ..Lookup.new(Key.of(key), d.me, d.cfg.k, d.cfg.alpha, d.cfg.request_timeout_ns, move seeds) }
+    Query {
+        id,
+        goal,
+        key,
+        ask,
+        lookup,
+        until_ns: d.now_ns.saturating_add(d.cfg.query_timeout_ns),
+        index: std.SecureMap.with_key(d.map_key),
+    }
+}
+
+/// Adds the query and sends its first requests. It may be over at once.
+priv fn launch(mut d: Dht, move q: Query) -> u64 {
+    let id = q.id
+    d.queries.push(q)
+    drive(mut d, id)
+    id
+}
+
+/// The peers a search for `key` begins with. More than it asks, unless many are gone: then even the answers may not
+/// name enough others. Those that failed their last request only come in if there are too few.
+priv fn seeds_for(d: Dht, key: [u8]) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    add_nearest(d.table, Key.of(key), d.cfg.k * 3, .None, false, mut out)
+    if out.len() < d.cfg.k { add_nearest(d.table, Key.of(key), d.cfg.k, .None, true, mut out) }
+    if out.len() < d.cfg.k {
+        for s in d.keep.old { out.push(s.clone()) }
+        for s in d.seeds { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn start_lookup(mut d: Dht, move goal: Goal, key: [u8], kind: Kind) -> Query {
+    let owned = key.to_vec()
+    let ask = Message { kind, key: owned.clone() }.encode()
+    let seeds = seeds_for(d, key)
+    new_query(mut d, move goal, move owned, move ask, move seeds)
+}
+
+priv fn room(d: Dht) fails { StartError } {
+    if d.queries.len() >= d.cfg.max_queries { fail .Busy }
+}
+
+/// Finds the `k` peers nearest to `key`, which can be any bytes. Ends in `Closest`.
+pub fn Dht.start_find_closest(mut d: Dht, key: [u8]) -> u64 fails { StartError } {
+    room(d)?
+    if key.is_empty() { fail .BadKey }
+    let q = start_lookup(mut d, .Closest, key, .FindNode)
+    launch(mut d, move q)
+}
+
+/// Finds a peer's addresses. Ends in `PeerFound`, at once when the peer itself has been reached.
+pub fn Dht.start_find_peer(mut d: Dht, peer: p2p.peer.PeerId) -> u64 fails { StartError } {
+    room(d)?
+    let q = start_lookup(mut d, .FindPeer(peer.clone()), peer.to_bytes(), .FindNode)
+    if d.links.get_view(peer.to_bytes()) is .Some(l) && !l.contact.addrs.is_empty() {
+        q.lookup.finish()
+    }
+    launch(mut d, move q)
+}
+
+/// Finds the record for `key`. Ends in `Value`. A record held here counts as one answer, and by the
+/// spec is enough for quorums 0 and 1. Otherwise the search stops after `quorum` valid answers, or
+/// for 0 when the `k` nearest peers have been asked.
+pub fn Dht.start_get_value(mut d: Dht, key: [u8], quorum: u64) -> u64 fails { StartError } {
+    room(d)?
+    if key.is_empty() { fail .BadKey }
+    let q = start_lookup(mut d, .Get, key, .GetValue)
+    q.want = quorum
+    if !is_outside(d, key) && held_record(d, key) is .Some(h) {
+        q.value = .Some(h.0)
+        q.seen = 1
+        if quorum <= 1 { q.lookup.finish() }
+    }
+    launch(mut d, move q)
+}
+
+/// Stores a record here and on the `k` nearest peers. Ends in `Stored`.
+pub fn Dht.start_put_value(mut d: Dht, key: [u8], value: [u8]) -> u64 fails { StartError } {
+    room(d)?
+    if key.is_empty() { fail .BadKey }
+    let me = d.me.clone()
+    keep_record(mut d, me, key, value) catch {
+        RequestError.Outdated => { fail StartError.Outdated },
+        RequestError.StoreFull => { fail StartError.StoreFull },
+        _ => { fail StartError.InvalidRecord },
+    }
+    let q = start_lookup(mut d, .Put, key, .FindNode)
+    q.value = .Some(value.to_vec())
+    launch(mut d, move q)
+}
+
+/// Gives a record to these peers alone. Ends in `Stored`.
+pub fn Dht.start_correct(mut d: Dht, key: [u8], value: [u8], peers: [p2p.peer.PeerId]) -> u64 fails { StartError } {
+    room(d)?
+    if key.is_empty() { fail .BadKey }
+    let q = new_query(mut d, .Put, key.to_vec(), put_request(key, value), [])
+    q.value = .Some(value.to_vec())
+    q.fan = .Some(Fan { todo: [Contact { peer: p.clone() } for p in peers] })
+    launch(mut d, move q)
+}
+
+/// Finds providers of `key`, a content multihash. Emits `ProvidersFound` as it goes and ends in
+/// `Providers` once `want` are found, or for 0 when the `k` nearest peers have been asked.
+pub fn Dht.start_get_providers(mut d: Dht, key: [u8], want: u64) -> u64 fails { StartError } {
+    room(d)?
+    if key.is_empty() || key.len() > MAX_PROVIDER_KEY { fail .BadKey }
+    let q = start_lookup(mut d, .Providers, key, .GetProviders)
+    q.want = want
+    let here = providers_here(d, key)
+    let _ = add_found(mut q, 0, here, d.cfg.max_found, d.cfg.max_addrs)
+    if !q.found.is_empty() {
+        d.events.push_back(.ProvidersFound { query: q.id, key: key.to_vec(), providers: found_contacts(q, d.cfg.max_addrs) })
+        if want > 0 && q.found.len() >= want { q.lookup.finish() }
+    }
+    launch(mut d, move q)
+}
+
+/// Tells the `k` nearest peers that this node provides `key`, a content multihash, and keeps
+/// telling them until `stop_providing`. Ends in `Provided`.
+pub fn Dht.start_provide(mut d: Dht, key: [u8]) -> u64 fails { StartError } {
+    room(d)?
+    if key.is_empty() || key.len() > MAX_PROVIDER_KEY { fail .BadKey }
+    if d.addrs.is_empty() && !d.cfg.id_only_provider { fail .NoAddress }
+    let now = d.now_ns
+    let own = Contact { peer: d.me.clone(), addrs: d.addrs.clone() }
+    d.store.add_provider(key, own, now) catch { _ => { fail StartError.StoreFull } }
+    let owned = key.to_vec()
+    d.announced.retain { a => a.key != owned }
+    d.announced.push(Announced { key: owned, next_ns: now.saturating_add(d.cfg.provide_interval_ns) })
+    note_key(mut d.store, key, now.saturating_add(d.cfg.provide_interval_ns))
+    let q = start_lookup(mut d, .Provide { quiet: false }, key, .FindNode)
+    if d.cfg.optimistic_provide && d.network_size() is .Some(_) { make_hasty(mut d, mut q) }
+    launch(mut d, move q)
+}
+
+/// Stops announcing `key`. Entries already on other peers expire by themselves.
+pub fn Dht.stop_providing(mut d: Dht, key: [u8]) {
+    let owned = key.to_vec()
+    d.announced.retain { a => a.key != owned }
+    let me = d.me.clone()
+    d.store.remove_provider(key, me)
+    note_key(mut d.store, key, STOPPED)
+}
+
+/// Looks up this node's own ID and one random key per bucket in use, which fills and checks the
+/// table. Ends in `Bootstrapped`. If one is running already this gives its ID.
+pub fn Dht.start_bootstrap(mut d: Dht) -> u64 {
+    if d.refresh is .Some(r) { return r.id }
+    let id = d.next_id
+    d.next_id += 1
+    let quiet = d.table.stale(d.now_ns, std.num.max(d.cfg.bootstrap_interval_ns, QUIET_NS))
+    d.refresh_ns = d.now_ns.saturating_add(d.cfg.bootstrap_interval_ns)
+    d.refresh = .Some(Refresh { id, began_ns: d.now_ns, todo: [] })
+    if !quiet.is_empty() { start_ping(mut d, move quiet) }
+    let own = d.me.to_bytes()
+    let q = start_lookup(mut d, .Refresh, own, .FindNode)
+    // The random keys are picked after this first lookup, when more buckets are in use.
+    q.want = 1
+    let _ = launch(mut d, move q)
+    id
+}
+
+/// Ends a query without a result event. Unknown IDs are ignored.
+pub fn Dht.cancel(mut d: Dht, query: u64) {
+    drop_hasty(mut d, query)
+    let .Some(i) = query_at(d, query) else { return }
+    release(mut d, i)
+    let _ = d.queries.try_remove(i)
+}
+
+/// A peer ID whose key shares exactly `prefix` leading bits with this node's.
+priv fn random_id_at(mut d: Dht, prefix: u64) -> Option<Vec<u8>> {
+    let me = Key.of(d.me.to_bytes())
+    let tries: u64 = 16u64 << prefix
+    for _ in 0..tries {
+        // A sha2-256 multihash with a random digest has the form of a peer ID.
+        let id: Vec<u8> = b"\x12\x20"
+        id.push_bytes(d.rng.next_seed())
+        if me.common_prefix(Key.of(id)) == prefix { return .Some(id) }
+    }
+    .None
+}
+
+/// Starts the running bootstrap's next lookup, or ends it.
+priv fn continue_refresh(mut d: Dht, first_done: bool) {
+    let .Some(r) = std.mem.replace(mut d.refresh, .None) else { return }
+    if first_done && d.table.deepest() is .Some(deep) {
+        for p in 0..std.num.min(deep, MAX_REFRESH_PREFIX) + 1 {
+            if random_id_at(mut d, p) is .Some(id) { r.todo.push(id) }
+        }
+    }
+    let .Some(id) = r.todo.try_pop() else {
+        // Its lookups have found out who doesn't answer, and pass those by from now on. A second failure drops them.
+        // But when nobody answers the fault may be on our side.
+        let silent = d.table.suspects()
+        if !silent.is_empty() && d.table.any_since(r.began_ns) { start_ping(mut d, move silent) }
+        settled(mut d)
+        d.events.push_back(.Bootstrapped { query: r.id, peers: d.table.len() })
+        return
+    }
+    d.refresh = .Some(r)
+    let q = start_lookup(mut d, .Refresh, id, .FindNode)
+    let _ = launch(mut d, move q)
+}
+
+/// How many entries each list has, and how many bytes others' records and provider entries count for, by
+/// name. For whoever watches memory.
+pub fn Dht.counts(d: Dht) -> Vec<(str, u64)> {
+    [
+        ("kad.links", d.links.len()), ("kad.table", d.table_len()), ("kad.seeds", d.seeds.len()), ("kad.queries", d.queries.len()), ("kad.events", d.events.len())
+        ("kad.announced", d.announced.len()), ("kad.records", d.store.records.len()), ("kad.provider_keys", d.store.providers.len())
+        ("kad.owners", d.store.record_shelf.peers.len() + d.store.provider_shelf.peers.len()), ("kad.store_bytes", d.store.record_shelf.bytes + d.store.provider_shelf.bytes)
+        ("kad.announce", d.announcer.keys.len()), ("kad.announce_waiting", d.announcer.waiting.len()), ("kad.announce_known", d.announcer.known.peers.len())
+        ("kad.keep", d.store.notes.marks.len() + d.keep.taken.len() + d.keep.saved.len() + d.keep.old.len())
+    ]
+}

@@ -1,0 +1,185 @@
+/// Two links joined back to back in memory.
+namespace p2p.swarm
+
+priv fn test_key(n: u8) -> p2p.peer.Keypair {
+    let seed: [u8; 32] = [n; 32]
+    p2p.peer.Keypair.ed25519(seed)
+}
+
+priv fn test_link(side: Side, n: u8, expect: Option<p2p.peer.PeerId>) -> Link { secure_link(side, n, expect, p2p.noise.PROTOCOL_ID) }
+
+priv fn secure_link(side: Side, n: u8, expect: Option<p2p.peer.PeerId>, security: str) -> Link {
+    let seed: [u8; 32] = [n + 100; 32]
+    let identity: Option<p2p.tls.Identity> = (try p2p.tls.Identity.generate(test_key(n), [n + 50; 32], 0)).ok()
+    Link.new(side, LinkConfig { key: test_key(n), expect: expect.clone(), security: [security.clone()], identity }, seed, 0)
+}
+
+/// Moves at most `chunk` bytes each way per round until nothing moves.
+priv fn shuttle(mut a: Link, mut b: Link, chunk: u64) {
+    loop {
+        let n: u64 = carry(mut a, mut b, chunk) + carry(mut b, mut a, chunk)
+        if n == 0 { break }
+    }
+}
+
+priv fn carry(mut a: Link, mut b: Link, chunk: u64) -> u64 {
+    a.advance(1, 0)
+    let n: u64 = std.num.min(a.tx.pending(), chunk)
+    if n > 0 {
+        b.rx.push_bytes(a.tx.data.view_range(a.tx.from, a.tx.from + n))
+        a.tx.sent(n)
+        b.advance(1, 0)
+    }
+    n
+}
+
+test "two links open with noise and early muxer, one byte at a time" {
+    let a: Link = test_link(.Dialer, 1, .Some(test_key(2).peer_id()))
+    let b: Link = test_link(.Listener, 2, .None)
+    shuttle(mut a, mut b, 1)
+    assert a.is_open() && b.is_open()
+    assert a.early_muxer() && b.early_muxer()
+    assert a.peer() == .Some(test_key(2).peer_id())
+    assert b.peer() == .Some(test_key(1).peer_id())
+    let id: u32 = a.open()?
+    assert a.write(id, b"hello")? == 5
+    a.flush()
+    shuttle(mut a, mut b, 7)
+    assert b.poll() == .Some(p2p.yamux.Event.Opened(id))
+    assert b.poll() == .Some(p2p.yamux.Event.Readable(id))
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert b.read(id, mut got, 100)? == 5
+    assert got.to_str()? == "hello"
+}
+
+test "a TLS link opens, carries a stream, and closes with a goodbye" {
+    let a: Link = secure_link(.Dialer, 1, .Some(test_key(2).peer_id()), p2p.tls.PROTOCOL)
+    let b: Link = secure_link(.Listener, 2, .None, p2p.tls.PROTOCOL)
+    shuttle(mut a, mut b, 3)
+    assert a.is_open() && b.is_open()
+    assert a.early_muxer() && b.early_muxer() && a.security() == p2p.tls.PROTOCOL
+    assert a.peer() == .Some(test_key(2).peer_id())
+    assert b.peer() == .Some(test_key(1).peer_id())
+    let id: u32 = a.open()?
+    assert a.write(id, b"hello")? == 5
+    a.say_goodbye()
+    shuttle(mut a, mut b, 7)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert b.read(id, mut got, 100)? == 5
+    assert b.is_peer_closed() && !a.is_peer_closed()
+}
+
+test "TLS refuses the wrong peer too" {
+    let a: Link = secure_link(.Dialer, 1, .Some(test_key(3).peer_id()), p2p.tls.PROTOCOL)
+    let b: Link = secure_link(.Listener, 2, .None, p2p.tls.PROTOCOL)
+    shuttle(mut a, mut b, 1000)
+    assert a.error() is .Some(LinkError.Tls(_))
+    assert !b.is_open()
+}
+
+test "the wrong peer ID fails the handshake" {
+    let a: Link = test_link(.Dialer, 1, .Some(test_key(3).peer_id()))
+    let b: Link = test_link(.Listener, 2, .None)
+    shuttle(mut a, mut b, 1000)
+    assert a.stage() is .Failed
+    assert !b.is_open()
+    assert a.error() == .Some(LinkError.Noise(p2p.noise.Error.PeerMismatch))
+}
+
+test "a silent peer runs into the limit of the first stage" {
+    let a: Link = test_link(.Listener, 1, .None)
+    assert a.advance(9_999_999_999, 0)
+    assert a.deadline() == 10_000_000_000
+    assert !a.advance(10_000_000_000, 0)
+    assert a.error() == .Some(LinkError.TimedOut(.Security))
+}
+
+priv fn web_link(side: Side, n: u8, web: p2p.ws.Config) -> Link {
+    Link.new(side, LinkConfig { key: test_key(n), security: [p2p.noise.PROTOCOL_ID], ws: .Some(web.clone()) }, [n + 100; 32], 0)
+}
+
+/// [[shuttle]] for the outside of two WebSockets.
+priv fn web_shuttle(mut a: Link, mut b: Link, chunk: u64) {
+    loop {
+        a.advance(1, 0)
+        b.advance(1, 0)
+        let (n, m): (u64, u64) = (std.num.min(a.outer_tx.pending(), chunk), std.num.min(b.outer_tx.pending(), chunk))
+        if n + m == 0 { break }
+        b.outer_rx.push_bytes(a.outer_tx.data.view_range(a.outer_tx.from, a.outer_tx.from + n))
+        a.outer_tx.sent(n)
+        a.outer_rx.push_bytes(b.outer_tx.data.view_range(b.outer_tx.from, b.outer_tx.from + m))
+        b.outer_tx.sent(m)
+    }
+}
+
+test "a link over a WebSocket opens, carries a stream, and closes with a goodbye" {
+    for chunk in [1u64, 13, 100_000] {
+        let a: Link = web_link(.Dialer, 1, p2p.ws.Config { host: "example.org" })
+        let b: Link = web_link(.Listener, 2, p2p.ws.Config {})
+        assert a.outer_tx.data.view_of()[0..4] == b"GET " && b.outer_tx.pending() == 0
+        web_shuttle(mut a, mut b, chunk)
+        assert a.is_open() && b.is_open() && a.peer() == .Some(test_key(2).peer_id())
+        let id: u32 = a.open()?
+        assert a.write(id, [5u8; 5000])? == 5000
+        a.say_goodbye()
+        web_shuttle(mut a, mut b, chunk)
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert b.read(id, mut got, 10_000)? == 5000
+        assert b.is_peer_closed()
+    }
+}
+
+test "a WebSocket dialer that meets plain TCP, and the other way round, fails cleanly" {
+    let a: Link = web_link(.Dialer, 1, p2p.ws.Config { host: "example.org" })
+    let plain: Link = test_link(.Listener, 2, .None)
+    a.outer_rx.push_bytes(plain.tx.data)
+    assert !a.advance(1, 0)
+    assert a.error() is .Some(LinkError.WebSocket(_))
+    let b: Link = web_link(.Listener, 2, p2p.ws.Config {})
+    let c: Link = test_link(.Dialer, 1, .None)
+    b.outer_rx.push_bytes(c.tx.data)
+    assert !b.advance(1, 0)
+    // It still says why, in HTTP.
+    assert b.outer_tx.data.view_of()[0..9] == b"HTTP/1.1 "
+    let silent: Link = web_link(.Listener, 3, p2p.ws.Config {})
+    assert !silent.advance(10_000_000_000, 0)
+    assert silent.error() == .Some(LinkError.TimedOut(.WebSocket))
+}
+
+/// Carries bytes between the outsides of two wrapped links.
+priv fn carry_outer(mut a: Link, mut b: Link, chunk: u64) -> u64 {
+    a.advance(1, 0)
+    let n: u64 = std.num.min(a.outer_tx.pending(), chunk)
+    if n > 0 {
+        b.outer_rx.push_bytes(a.outer_tx.data.view_range(a.outer_tx.from, a.outer_tx.from + n))
+        a.outer_tx.sent(n)
+        b.advance(1, 0)
+    }
+    n
+}
+
+priv fn net_link(side: Side, n: u8, key: u8, web: bool) -> Link {
+    let ws: Option<p2p.ws.Config> = if web { .Some(p2p.ws.Config { host: "a" }) } else { .None }
+    Link.new(side, LinkConfig { key: test_key(n), security: [p2p.noise.PROTOCOL_ID], psk: .Some(p2p.pnet.Psk.new([key; 32])), ws }, [n + 100; 32], 0)
+}
+
+test "links in a private network open with the same key, below a WebSocket or not, and with no other" {
+    for web in [false, true] {
+        for chunk in [1u64, 1000] {
+            let (a, b): (Link, Link) = (net_link(.Dialer, 1, 7, web), net_link(.Listener, 2, 7, web))
+            while carry_outer(mut a, mut b, chunk) + carry_outer(mut b, mut a, chunk) > 0 {}
+            assert a.is_open() && b.is_open() && a.tx.pending() == 0
+            let id: u32 = a.open()?
+            assert a.write(id, b"hello")? == 5
+            a.say_goodbye()
+            while carry_outer(mut a, mut b, chunk) + carry_outer(mut b, mut a, chunk) > 0 {}
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert b.read(id, mut got, 100)? == 5 && got.to_str()? == "hello"
+        }
+        let (a, b): (Link, Link) = (net_link(.Dialer, 1, 7, web), net_link(.Listener, 2, 8, web))
+        while carry_outer(mut a, mut b, 50) + carry_outer(mut b, mut a, 50) > 0 {}
+        a.advance(20_000_000_000, 0)
+        b.advance(20_000_000_000, 0)
+        assert a.error().is_some() && b.error().is_some() && a.peer() is .None && b.peer() is .None
+    }
+}

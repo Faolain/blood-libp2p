@@ -1,0 +1,192 @@
+namespace p2p.h3
+
+fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for c in std.bytes.of_str(text) {
+        if c == ' ' { continue }
+        let v = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if half is .Some(h) {
+            out.push(h * 16 + v)
+            half = .None
+        } else {
+            half = .Some(v)
+        }
+    }
+    out
+}
+
+fn unpacked(coded: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    if !unhuffman(hex(coded), 1000, mut out) { return "bad" }
+    out.to_str()?
+}
+
+test "Huffman: the examples of RFC 7541 appendix C" {
+    assert unpacked("f1e3 c2e5 f23a 6ba0 ab90 f4ff")? == "www.example.com"
+    assert unpacked("a8eb 1064 9cbf")? == "no-cache"
+    assert unpacked("25a8 49e9 5ba9 7d7f")? == "custom-key"
+    assert unpacked("25a8 49e9 5bb8 e8b4 bf")? == "custom-value"
+    assert unpacked("6402")? == "302"
+    assert unpacked("aec3 771a 4b")? == "private"
+    assert unpacked("d07a be94 1054 d444 a820 0595 040b 8166 e082 a62d 1bff")? == "Mon, 21 Oct 2013 20:13:21 GMT"
+    assert unpacked("9d29 ad17 1863 c78f 0b97 c8e9 ae82 ae43 d3")? == "https://www.example.com"
+    assert unpacked("640e ff")? == "307"
+    assert unpacked("9bd9 ab")? == "gzip"
+    assert unpacked("94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07")?
+        == "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"
+}
+
+test "Huffman: padding of a whole byte, of zeros, and a coded end are refused" {
+    let out = std.bytes.Bytes.new()
+    assert unhuffman([], 10, mut out)
+    // '0' is 00000 and then three bits of padding.
+    assert unhuffman([0x07], 10, mut out)
+    assert !unhuffman([0x00], 10, mut out)
+    assert !unhuffman([0x07, 0xff], 10, mut out)
+    assert !unhuffman([0xff, 0xff, 0xff, 0xff], 10, mut out)
+    assert !unhuffman([0xff, 0xff, 0xff, 0xfc], 10, mut out)
+}
+
+test "Huffman: every symbol decodes, and the output is bounded" {
+    // Each symbol's code follows from the two tables, as in the decoder.
+    let code: u64 = 0
+    let index: u64 = 0
+    for bits in 1..31u64 {
+        code = code * 2
+        for _ in 0..HUFFMAN_COUNTS[bits] {
+            let symbol = HUFFMAN_SYMBOLS[index]
+            // The code at the top of 5 bytes, with ones behind it.
+            let word = code << (40 - bits) | (1u64 << (40 - bits)) - 1
+            let n = (bits + 7) / 8
+            let coded: Vec<u8> = []
+            for k in 0..n { coded.push((word >> (32 - 8 * k) & 0xff).to_u8()) }
+            let out = std.bytes.Bytes.new()
+            assert unhuffman(coded, 1, mut out) == (symbol != 256)
+            if symbol != 256 { assert out.view_of()[0] == symbol.to_u8() }
+            assert !unhuffman(coded, 0, mut std.bytes.Bytes.new())
+            code += 1
+            index += 1
+        }
+    }
+    assert index == 257
+    assert code == 1 << 30
+}
+
+fn text(fields: [Field]) -> str {
+    let out = ""
+    for f in fields { out.push("${f.name}=${f.value};") }
+    out
+}
+
+test "a field section of RFC 9204 appendix B.1" {
+    let fields = decode_fields(hex("0000 510b 2f69 6e64 6578 2e68 746d 6c"), 1000)?
+    assert text(fields) == ":path=/index.html;"
+    let out = std.bytes.Bytes.new()
+    encode_fields(fields, mut out)
+    assert out.view_of() == hex("0000 510b 2f69 6e64 6578 2e68 746d 6c").view_of()
+}
+
+test "sections that use a dynamic table are refused" {
+    // RFC 9204 appendix B.2 and B.4, and each kind of line that names the table
+    for section in ["0381 1011", "0500 80 c1 81", "0000 80", "0000 10", "0000 40 00", "0000 00 00", "0080 c1"] {
+        let r: Result<Vec<Field>, QpackError> = try decode_fields(hex(section), 1000)
+        assert r.err() is .Some(.Broken)
+    }
+}
+
+test "fields survive the way there and back" {
+    let long = "x".repeat(300)
+    let fields = [
+        field(":method", "CONNECT"), field(":protocol", "webtransport"), field(":path", "/.well-known/x?type=noise"),
+        field("x-frame-options", "sameorigin"), field("user-agent", long), field(long, ""),
+    ]
+    let out = std.bytes.Bytes.new()
+    encode_fields(fields, mut out)
+    let back = decode_fields(out.view_of(), 4000)?
+    assert back.view_of() == fields
+    let small: Result<Vec<Field>, QpackError> = try decode_fields(out.view_of(), 700)
+    assert small.err() is .Some(.TooLarge)
+}
+
+test "the static table: index 98 is the last" {
+    assert text(decode_fields(hex("0000 c0 c1 ff23"), 1000)?) == ":authority=;:path=/;x-frame-options=sameorigin;"
+    let past: Result<Vec<Field>, QpackError> = try decode_fields(hex("0000 ff24"), 1000)
+    assert past.err() is .Some(.Broken)
+}
+
+test "a short section cannot stand for a lot of text" {
+    // One byte each for a field of over 100 bytes
+    let b: Vec<u8> = [0, 0]
+    for _ in 0..8000u64 { b.push(0xff); b.push(0x16) }
+    let r: Result<Vec<Field>, QpackError> = try decode_fields(b, MAX_FIELDS)
+    assert r.err() is .Some(.TooLarge)
+}
+
+test "lengths past the end, and numbers without one, are refused" {
+    for section in ["", "00", "0000 51", "0000 510b 2f", "0000 51ff ffff ffff ffff", "0000 27ff ffff ffff ff01", "0000 ff80 8080 8080 8001", "ff"] {
+        let r: Result<Vec<Field>, QpackError> = try decode_fields(hex(section), 1000)
+        assert r.err() is .Some(.Broken)
+    }
+}
+
+/// A small xorshift generator
+@derive(Copy)
+struct Rand { x: u64 }
+
+fn Rand.next(mut r: Rand) -> u64 {
+    r.x = r.x ^ (r.x >> 12)
+    r.x = r.x ^ (r.x << 25)
+    r.x = r.x ^ (r.x >> 27)
+    r.x >> 16
+}
+
+fn Rand.below(mut r: Rand, n: u64) -> u64 { r.next() % n }
+
+test "random sections never trap" {
+    let r = Rand { x: 7 }
+    let good: u64 = 0
+    for _ in 0..3000u64 {
+        let b: Vec<u8> = [0, 0]
+        for _ in 0..r.below(200) { b.push((r.next() & 0xff).to_u8()) }
+        let fields: Result<Vec<Field>, QpackError> = try decode_fields(b, MAX_FIELDS)
+        if fields is .Ok(_) { good += 1 }
+        let out = std.bytes.Bytes.new()
+        let _ = unhuffman(b, 50, mut out)
+        assert out.len() <= 50
+    }
+    assert good < 300
+}
+
+fn request_ok(more: [Field]) -> bool {
+    let fields: Vec<Field> = [field(":method", "CONNECT"), field(":protocol", "webtransport"), field(":scheme", "https"), field(":authority", "a"), field(":path", "/")]
+    for f in more { fields.push(f.clone()) }
+    let r: Result<Request, Malformed> = try read_request(fields)
+    r.is_ok()
+}
+
+test "requests must follow the rules for fields" {
+    assert request_ok([])
+    assert request_ok([field("origin", "https://x"), field("te", "trailers")])
+    for f in [
+        field(":path", "/"), field(":status", "200"), field(":x", ""), field("Origin", "x"), field("", "x"), field("a b", "x"),
+        field("connection", "close"), field("upgrade", "x"), field("te", "gzip"), field("x", "a\nb"), field("x", " a"),
+    ] { assert !request_ok([f.clone()]) }
+    assert !request_ok([field("a", "b"), field(":x", "")])
+    let bad: [[Field]; 4] = [
+        [], [field(":method", "GET"), field(":scheme", "https"), field(":path", "/"), field(":protocol", "x")],
+        [field(":method", "CONNECT"), field(":authority", "a"), field(":path", "/")], [field(":method", "GET")],
+    ]
+    for fields in bad {
+        let r: Result<Request, Malformed> = try read_request(fields)
+        assert r.is_err()
+    }
+}
+
+test "a response needs a status of three digits" {
+    assert read_response([field(":status", "200"), field("server", "x")])? == 200
+    for s in ["", "20", "2000", "2x0", "099", "+20"] {
+        let r: Result<u16, Malformed> = try read_response([field(":status", s)])
+        assert r.is_err()
+    }
+}

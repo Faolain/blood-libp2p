@@ -1,0 +1,86 @@
+/// Bulk transfer between two sessions in memory: framing, flow control and copies, no sockets.
+namespace p2p.yamux
+
+/// Sends `total` bytes over one stream, `chunk` at a time, and reads them on the other side.
+priv fn transfer(d: Role, total: u64, chunk: [u8], cfg: Config) -> u64 fails { Error } {
+    let a: Session = Session.new(d, cfg)
+    let b: Session = Session.new(if d is .Dialer { .Listener } else { .Dialer }, cfg)
+    let to_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let to_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let id: u32 = a.open(mut to_b)?
+    let sent: u64 = 0
+    let got: u64 = 0
+    let sum: u64 = 0
+    while got < total {
+        while sent < total && to_b.len() < 262_144 {
+            let n: u64 = a.write(id, chunk[..std.num.min(chunk.len(), total - sent)], mut to_b)?
+            sent += n
+            if n == 0 { break }
+        }
+        b.receive(mut to_b, mut to_a)?
+        while b.poll() is .Some(e) {
+            if e is .Readable(at) {
+                into.clear()
+                got += b.read(at, mut into, std.u64.MAX, mut to_a)?
+                // Look at the result, so the copies can't be optimised away.
+                let last: u8 = into.byte(into.len() - 1)
+                sum = sum.wrapping_add(last.black_box().to_u64())
+            }
+        }
+        a.receive(mut to_a, mut to_b)?
+        while a.poll() is .Some(_) {}
+    }
+    sum.black_box()
+    got
+}
+
+/// Each step moves 64 MiB. Divide by the time for the throughput.
+pub fn bench_bulk_64mib(mut b: std.perf.Bencher) -> u64 {
+    let chunk: Vec<u8> = Vec.zeroed_u8(65_536)
+    let moved: u64 = 0
+    while b.step() { moved = moved.wrapping_add(transfer(.Dialer, 67_108_864, chunk, Config.default()) ?? 0) }
+    moved
+}
+
+/// Each step moves 1 MiB in 64-byte writes, so headers and bookkeeping dominate.
+pub fn bench_small_writes_1mib(mut b: std.perf.Bencher) -> u64 {
+    let chunk: Vec<u8> = Vec.zeroed_u8(64)
+    let moved: u64 = 0
+    while b.step() { moved = moved.wrapping_add(transfer(.Dialer, 1_048_576, chunk, Config.default()) ?? 0) }
+    moved
+}
+
+/// Each step opens, answers and closes 200 streams.
+pub fn bench_open_close_200(mut b: std.perf.Bencher) -> u64 {
+    let done: u64 = 0
+    while b.step() { done = done.wrapping_add(churn(200) ?? 0) }
+    done
+}
+
+priv fn churn(n: u64) -> u64 fails { Error } {
+    let a: Session = Session.new(.Dialer, Config.default())
+    let b: Session = Session.new(.Listener, Config.default())
+    let to_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let to_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..n {
+        let id: u32 = a.open(mut to_b)?
+        a.write(id, b"ping", mut to_b)?
+        a.close_write(id, mut to_b)?
+    }
+    b.receive(mut to_b, mut to_a)?
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    while b.poll() is .Some(e) {
+        if e is .Readable(id) {
+            into.clear()
+            b.read(id, mut into, 64, mut to_a)?
+            b.write(id, into, mut to_a)?
+            b.close_write(id, mut to_a)?
+        }
+    }
+    a.receive(mut to_a, mut to_b)?
+    while a.poll() is .Some(e) {
+        if e is .Readable(id) { a.read(id, mut into, 64, mut to_b)? }
+    }
+    n - a.stream_count() - b.stream_count()
+}

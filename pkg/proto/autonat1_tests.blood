@@ -1,0 +1,153 @@
+namespace p2p.proto.autonat1
+
+priv fn at(text: str) -> p2p.multi.Multiaddr { (try p2p.multi.Multiaddr.parse(text)).ok() ?? p2p.multi.Multiaddr.empty() }
+
+priv fn id(n: u8) -> p2p.peer.PeerId { p2p.peer.Keypair.ed25519([n; 32]).peer_id() }
+
+priv fn buf() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+priv const FROM: str = "/ip4/1.1.1.1/tcp/999"
+
+// Field numbers from autonat/autonat-v1.md, written out by hand.
+test "the messages on the wire" {
+    let dial = Message.Dial { peer: [7], addrs: [[8]] }
+    let raw: Vec<u8> = [0x08, 0, 0x12, 8, 0x0a, 6, 0x0a, 1, 7, 0x12, 1, 8]
+    assert dial.encode() == raw && Message.decode(raw)? == dial
+    let answer = Message.Response { status: 100, text: "no", addr: .Some([9]) }
+    let raw2: Vec<u8> = [0x08, 1, 0x1a, 9, 0x08, 100, 0x12, 2, 0x6e, 0x6f, 0x1a, 1, 9]
+    assert answer.encode() == raw2 && Message.decode(raw2)? == answer
+    let lone: Vec<u8> = [0x08, 1]
+    assert (try Message.decode(lone)) is .Err(_)
+}
+
+test "a reachable client learns its address, whatever the split" {
+    let wire = buf()
+    Client.start(id(1), [at("/ip4/1.1.1.1/tcp/4001")], mut wire, 0, TIMEOUT_NS)
+    for cut in 0..=wire.len() {
+        let n = Server.new(Config {})
+        let none = buf()
+        let c = Client.start(id(1), [], mut none, 0, TIMEOUT_NS)
+        let s = Serve.new(id(1), at(FROM), 0)
+        let up = buf()
+        let down = buf()
+        up.push_bytes(wire.view_range(0, cut))
+        s.receive(mut n, mut up, mut down, 1)
+        up.push_bytes(wire.view_range(cut, wire.len()))
+        s.receive(mut n, mut up, mut down, 1)
+        let .Some(.Dial { peer, addrs, until_ns }) = s.poll() else { fail p2p.proto.Error.BadMessage }
+        assert peer == id(1) && addrs == [at("/ip4/1.1.1.1/tcp/4001")] && until_ns == 1 + DIAL_TIMEOUT_NS
+        s.dialed(.Some(addrs[0].clone()), mut down)
+        assert s.next() is .Done
+        c.receive(mut down, mut up, 2)
+        let .Some(.Reachable(where)) = c.poll() else { fail p2p.proto.Error.BadMessage }
+        assert where == .Some(at("/ip4/1.1.1.1/tcp/4001")) && c.next() is .Done
+    }
+}
+
+priv fn serve(mut n: Server, peer: p2p.peer.PeerId, from: str, addrs: [str]) -> (Option<ServeEvent>, Option<i32>) {
+    let up = buf()
+    let down = buf()
+    let list: Vec<p2p.multi.Multiaddr> = []
+    for t in addrs { list.push(at(t)) }
+    let raw: Vec<Vec<u8>> = [a.to_bytes() for a in list]
+    p2p.multi.put_frame(mut up, Message.Dial { peer: peer.to_bytes(), addrs: raw }.encode())
+    let s = Serve.new(id(1), at(from), 0)
+    s.receive(mut n, mut up, mut down, 1)
+    let status: Option<i32> = .None
+    if (try p2p.multi.take_frame(mut down, MAX_MESSAGE)) is .Ok(.Some(body)) {
+        if (try Message.decode(body)) is .Ok(.Response { status: got, .. }) { status = .Some(got) }
+    }
+    (s.poll(), status)
+}
+
+test "a server dials only the IP address the client comes from" {
+    let n = Server.new(Config {})
+    let r = serve(mut n, id(1), FROM, ["/ip4/8.8.8.8/tcp/53", "/ip4/10.0.0.1/tcp/4001", "/ip4/9.9.9.9/tcp/53", "/ip6/2607::1/tcp/7", "/dns4/victim.example/tcp/1", "/ip4/1.1.1.1/tcp/1/p2p-circuit"])
+    let .Some(.Dial { addrs, .. }) = r.0 else { fail p2p.proto.Error.BadMessage }
+    assert addrs == [at("/ip4/1.1.1.1/tcp/53"), at("/ip4/1.1.1.1/tcp/4001"), at("/ip4/1.1.1.1/tcp/7")]
+}
+
+test "a server refuses private, relayed and lying clients" {
+    let n = Server.new(Config {})
+    assert serve(mut n, id(1), "/ip4/192.168.0.7/tcp/1", ["/ip4/1.1.1.1/tcp/1"]).1 == .Some(101)
+    assert serve(mut n, id(1), "/ip4/127.0.0.1/tcp/1", ["/ip4/1.1.1.1/tcp/1"]).1 == .Some(101)
+    assert serve(mut n, id(1), "/ip4/3.3.3.3/tcp/1/p2p-circuit", ["/ip4/1.1.1.1/tcp/1"]).1 == .Some(101)
+    assert serve(mut n, id(1), FROM, []).1 == .Some(101)
+    let other = serve(mut n, id(2), FROM, ["/ip4/1.1.1.1/tcp/1"])
+    assert other.0 == .Some(.Declined(.BadRequest)) && other.1 == .Some(200)
+    for _ in 0..3 { assert serve(mut n, id(1), FROM, ["/ip4/1.1.1.1/tcp/1"]).0 is .Some(.Dial { .. }) }
+    assert serve(mut n, id(1), FROM, ["/ip4/1.1.1.1/tcp/1"]).1 == .Some(101)
+}
+
+test "a failed dial is told only when it would have timed out" {
+    let n = Server.new(Config {})
+    let up = buf()
+    let down = buf()
+    let c = Client.start(id(1), [at("/ip4/1.1.1.1/tcp/4001")], mut up, 0, TIMEOUT_NS)
+    let s = Serve.new(id(1), at(FROM), 0)
+    s.receive(mut n, mut up, mut down, 0)
+    s.remote_closed()
+    s.dialed(.None, mut down)
+    s.receive(mut n, mut up, mut down, DIAL_TIMEOUT_NS - 1)
+    assert down.is_empty() && s.deadline() == DIAL_TIMEOUT_NS && !s.expired(DIAL_TIMEOUT_NS)
+    s.receive(mut n, mut up, mut down, DIAL_TIMEOUT_NS)
+    assert s.next() is .Done
+    c.receive(mut down, mut up, DIAL_TIMEOUT_NS)
+    assert c.poll() is .Some(.Unreachable)
+}
+
+test "refusals, ends and silence" {
+    let up = buf()
+    let down = buf()
+    let c = Client.start(id(1), [], mut up, 0, 10)
+    p2p.multi.put_frame(mut down, Message.Response { status: 101, text: "", addr: .None }.encode())
+    c.receive(mut down, mut up, 1)
+    assert c.poll() is .Some(.Refused(.DialRefused))
+    let d = Client.start(id(1), [], mut up, 0, 10)
+    d.remote_closed()
+    assert d.poll() is .Some(.Failed(.Closed))
+    let e = Client.start(id(1), [], mut up, 0, 10)
+    assert !e.expired(9) && e.expired(10) && e.next() is .Reset
+    let s = Serve.new(id(1), at(FROM), 0)
+    assert s.expired(READ_TIMEOUT_NS) && s.poll() == .Some(.Failed(.TimedOut))
+}
+
+// rust-libp2p takes no request longer than 1024 bytes.
+test "a request never grows too long" {
+    let many: Vec<p2p.multi.Multiaddr> = [at("/dns4/a-rather-long-name-for-a-host-somewhere-in-the-world-${i}.example.org/tcp/4001") for i in 0..60]
+    let tx = buf()
+    Client.start(id(1), many, mut tx, 0, 10)
+    assert tx.len() > 500 && tx.len() <= 1_026
+}
+
+test "damaged messages never trap" {
+    let good: Vec<u8> = Message.Dial { peer: id(1).to_bytes(), addrs: [at(FROM).to_bytes()] }.encode()
+    let rng = p2p.multi.Prng.new([3; 32])
+    let refused: u64 = 0
+    for _ in 0..400 {
+        let raw: Vec<u8> = good.clone()
+        for _ in 0..2 { raw[rng.below(good.len())] = rng.below(256).to_u8() }
+        raw.truncate(rng.below(good.len() + 1))
+        let n = Server.new(Config {})
+        let up = buf()
+        let down = buf()
+        p2p.multi.put_frame(mut up, raw)
+        let s = Serve.new(id(1), at(FROM), 0)
+        s.receive(mut n, mut up, mut down, 1)
+        if s.next() is .Reset { refused += 1 }
+    }
+    assert refused > 0
+}
+
+test "a server in a hurry waits less for the question and for the dials" {
+    let n = Server.new(Config {})
+    let (up, down) = (buf(), buf())
+    let quiet = Serve.new(id(1), at(FROM), 0)
+    quiet.hurry(0, 50)
+    assert !quiet.expired(49) && quiet.expired(50)
+    let _ = Client.start(id(1), [at("/ip4/1.1.1.1/tcp/4001")], mut up, 0, TIMEOUT_NS)
+    let s = Serve.new(id(1), at(FROM), 0)
+    s.hurry(0, 50)
+    s.receive(mut n, mut up, mut down, 10)
+    assert s.poll() is .Some(.Dial { until_ns: 60, .. })
+}

@@ -1,0 +1,17 @@
+#!/bin/bash
+# Runs in the VM, from `send`: builds the Blood peer, then the reference peers. `build blood` does only
+# the first. Everything lands in the folder above this one.
+set -u
+here=$(cd "$(dirname "$0")" && pwd); root=$(dirname "$here"); rc=0
+[ "$(uname -s)" = Linux ] || { echo "the reference stacks run only in the VM" >&2; exit 2; }
+export PATH=$HOME/.blood/bin:/usr/local/go/bin:/usr/local/cargo/bin:/opt/node/bin:$PATH RUSTUP_HOME=/usr/local/rustup
+export CARGO_BUILD_JOBS=${JOBS:-3} GOMAXPROCS=${JOBS:-3} BLOOD_JOBS=${JOBS:-3} PLAYWRIGHT_BROWSERS_PATH=$root/browsers
+mkdir -p "$root/bin"
+step() { name=$1; shift; if (cd "$1" && shift && eval "$*") >"$root/build-$name.log" 2>&1; then echo "$name built"; else rc=1; echo "$name failed"; tail -30 "$root/build-$name.log"; fi; }
+step blood "$root/blood" 'blood pkg lock && blood build p2p.webrtc_peer.main -o ../bin/peer'
+[ "${1:-}" = blood ] && exit $rc
+step go "$here/go" 'go build -o peer .'
+step rust "$here/rust" 'cargo build --release --locked'
+step js "$here/js" 'npm ci --no-audit --no-fund'
+step browser "$here/browser" 'npm ci --no-audit --no-fund && npx esbuild page.js --bundle --format=esm --outfile=bundle.js'
+exit $rc

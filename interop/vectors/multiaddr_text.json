@@ -1,0 +1,845 @@
+{
+ "about": "Multiaddr texts (the case name). bytes is null when the text is rejected.",
+ "agreed_by": {
+  "/dns/example.com/tcp/443": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/dns4/example.com/tcp/443": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/dns6/example.com/tcp/443": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/dnsaddr/bootstrap.libp2p.io": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/0.0.0.0/udp/0": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/01.2.3.4": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/-1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/080": {
+   "text": [
+    "go",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/443/http": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/443/https": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/443/tls/sni/example.com/ws": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/443/tls/ws": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/443/ws": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/443/wss": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/65536": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/tcp/http": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/udp/443/quic": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/udp/443/quic-v1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/udp/9/quic-v1/webtransport": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/udp/9/quic-v1/webtransport/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/udp/9/webrtc-direct": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/1.2.3.4/udp/9/webrtc-direct/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/10.0.0.0/ipcidr/8": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/127.0.0.1/tcp/4001": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/127.0.0.1/tcp/4001/": {
+   "text": [
+    "go",
+    "js"
+   ]
+  },
+  "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit/p2p/QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip4/256.0.0.1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip6/2001:DB8:0:0:0:0:0:1/tcp/1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip6/2001:db8::1/udp/4001/quic-v1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip6/::1/tcp/4001": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip6/:::1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip6/::ffff:1.2.3.4/tcp/1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip6/fe80::1%eth0": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ip6zone/eth0/ip6/fe80::1/tcp/1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/ipfs/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/memory/1234": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/nonsense/1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/p2p": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/p2p-circuit": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ],
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/p2p/notapeer": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "/unix/tmp%2Fp2p.sock": {
+   "text": [
+    "go",
+    "js",
+    "rust"
+   ]
+  },
+  "ip4/127.0.0.1": {
+   "bytes": [
+    "go",
+    "js",
+    "rust"
+   ]
+  }
+ },
+ "cases": {
+  "": {},
+  "/": {},
+  "/dns/": {},
+  "/dns/example.com/tcp/443": {
+   "bytes": "350b6578616d706c652e636f6d0601bb",
+   "text": "/dns/example.com/tcp/443"
+  },
+  "/dns4//tcp/1": {},
+  "/dns4/example.com/tcp/443": {
+   "bytes": "360b6578616d706c652e636f6d0601bb",
+   "text": "/dns4/example.com/tcp/443"
+  },
+  "/dns6/example.com/tcp/443": {
+   "bytes": "370b6578616d706c652e636f6d0601bb",
+   "text": "/dns6/example.com/tcp/443"
+  },
+  "/dnsaddr/bootstrap.libp2p.io": {
+   "bytes": "3813626f6f7473747261702e6c69627032702e696f",
+   "text": "/dnsaddr/bootstrap.libp2p.io"
+  },
+  "/ip4": {
+   "bytes": null
+  },
+  "/ip4/": {
+   "bytes": null
+  },
+  "/ip4/0.0.0.0/udp/0": {
+   "bytes": "040000000091020000",
+   "text": "/ip4/0.0.0.0/udp/0"
+  },
+  "/ip4/01.2.3.4": {
+   "bytes": null
+  },
+  "/ip4/1.2.3": {
+   "bytes": null
+  },
+  "/ip4/1.2.3.4/tcp": {
+   "bytes": null
+  },
+  "/ip4/1.2.3.4/tcp/+80": {},
+  "/ip4/1.2.3.4/tcp/-1": {
+   "bytes": null
+  },
+  "/ip4/1.2.3.4/tcp/080": {
+   "text": "/ip4/1.2.3.4/tcp/80"
+  },
+  "/ip4/1.2.3.4/tcp/443/http": {
+   "bytes": "04010203040601bbe003",
+   "text": "/ip4/1.2.3.4/tcp/443/http"
+  },
+  "/ip4/1.2.3.4/tcp/443/https": {
+   "bytes": "04010203040601bbbb03",
+   "text": "/ip4/1.2.3.4/tcp/443/https"
+  },
+  "/ip4/1.2.3.4/tcp/443/tls/sni/example.com/ws": {
+   "bytes": "04010203040601bbc003c1030b6578616d706c652e636f6ddd03",
+   "text": "/ip4/1.2.3.4/tcp/443/tls/sni/example.com/ws"
+  },
+  "/ip4/1.2.3.4/tcp/443/tls/ws": {
+   "bytes": "04010203040601bbc003dd03",
+   "text": "/ip4/1.2.3.4/tcp/443/tls/ws"
+  },
+  "/ip4/1.2.3.4/tcp/443/ws": {
+   "bytes": "04010203040601bbdd03",
+   "text": "/ip4/1.2.3.4/tcp/443/ws"
+  },
+  "/ip4/1.2.3.4/tcp/443/wss": {
+   "bytes": "04010203040601bbde03",
+   "text": "/ip4/1.2.3.4/tcp/443/wss"
+  },
+  "/ip4/1.2.3.4/tcp/65536": {
+   "bytes": null
+  },
+  "/ip4/1.2.3.4/tcp/http": {
+   "bytes": null
+  },
+  "/ip4/1.2.3.4/udp/443/quic": {
+   "bytes": "0401020304910201bbcc03",
+   "text": "/ip4/1.2.3.4/udp/443/quic"
+  },
+  "/ip4/1.2.3.4/udp/443/quic-v1": {
+   "bytes": "0401020304910201bbcd03",
+   "text": "/ip4/1.2.3.4/udp/443/quic-v1"
+  },
+  "/ip4/1.2.3.4/udp/9/certhash/zzz": {},
+  "/ip4/1.2.3.4/udp/9/quic-v1/webtransport": {
+   "bytes": "040102030491020009cd03d103",
+   "text": "/ip4/1.2.3.4/udp/9/quic-v1/webtransport"
+  },
+  "/ip4/1.2.3.4/udp/9/quic-v1/webtransport/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g": {
+   "bytes": "040102030491020009cd03d103d203221220c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
+   "text": "/ip4/1.2.3.4/udp/9/quic-v1/webtransport/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g"
+  },
+  "/ip4/1.2.3.4/udp/9/webrtc-direct": {
+   "bytes": "0401020304910200099802",
+   "text": "/ip4/1.2.3.4/udp/9/webrtc-direct"
+  },
+  "/ip4/1.2.3.4/udp/9/webrtc-direct/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g": {
+   "bytes": "0401020304910200099802d203221220c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
+   "text": "/ip4/1.2.3.4/udp/9/webrtc-direct/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g"
+  },
+  "/ip4/10.0.0.0/ipcidr/8": {
+   "bytes": "040a0000002b08",
+   "text": "/ip4/10.0.0.0/ipcidr/8"
+  },
+  "/ip4/127.0.0.1//tcp/4001": {},
+  "/ip4/127.0.0.1/tcp/4001": {
+   "bytes": "047f000001060fa1",
+   "text": "/ip4/127.0.0.1/tcp/4001"
+  },
+  "/ip4/127.0.0.1/tcp/4001/": {
+   "text": "/ip4/127.0.0.1/tcp/4001"
+  },
+  "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": "047f000001060fa1a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+   "text": "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5"
+  },
+  "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit": {
+   "bytes": "047f000001060fa1a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5ca202",
+   "text": "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit"
+  },
+  "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit/p2p/QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE": {
+   "bytes": "047f000001060fa1a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5ca202a503221220ff6411214402e7c0b3dd3b1095b53b4eb2202f7fd3e84df88268a531b0a61a1d",
+   "text": "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5/p2p-circuit/p2p/QmfXbAwNjJLXfesgztEHe8HwgVDCMMpZ9Eax1HYq6hn9uE"
+  },
+  "/ip4/256.0.0.1": {
+   "bytes": null
+  },
+  "/ip6/2001:DB8:0:0:0:0:0:1/tcp/1": {
+   "bytes": "2920010db8000000000000000000000001060001",
+   "text": "/ip6/2001:db8::1/tcp/1"
+  },
+  "/ip6/2001:db8::1/udp/4001/quic-v1": {
+   "bytes": "2920010db800000000000000000000000191020fa1cd03",
+   "text": "/ip6/2001:db8::1/udp/4001/quic-v1"
+  },
+  "/ip6/::1/tcp/4001": {
+   "bytes": "2900000000000000000000000000000001060fa1",
+   "text": "/ip6/::1/tcp/4001"
+  },
+  "/ip6/:::1": {
+   "bytes": null
+  },
+  "/ip6/::ffff:1.2.3.4/tcp/1": {
+   "bytes": "2900000000000000000000ffff01020304060001"
+  },
+  "/ip6/fe80::1%eth0": {
+   "bytes": null
+  },
+  "/ip6zone/eth0/ip6/fe80::1/tcp/1": {
+   "bytes": "2a046574683029fe800000000000000000000000000001060001",
+   "text": "/ip6zone/eth0/ip6/fe80::1/tcp/1"
+  },
+  "/ipfs/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": "a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+   "text": "/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5"
+  },
+  "/memory/1234": {
+   "text": "/memory/1234"
+  },
+  "/nonsense/1": {
+   "bytes": null
+  },
+  "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234": {
+   "bytes": "bd03adadec040be047f9658668b11a504f3155001f231a37f54c4476c07fb4cc139ed7e30304d2",
+   "text": "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234"
+  },
+  "/p2p": {
+   "bytes": null
+  },
+  "/p2p-circuit": {
+   "bytes": "a202",
+   "text": "/p2p-circuit"
+  },
+  "/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5": {
+   "bytes": "a503260024080112208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+   "text": "/p2p/12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5"
+  },
+  "/p2p/bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe": {},
+  "/p2p/notapeer": {
+   "bytes": null
+  },
+  "/unix/a/b/c": {},
+  "/unix/tmp%2Fp2p.sock": {
+   "text": "/unix/tmp%2Fp2p.sock"
+  },
+  "ip4/127.0.0.1": {
+   "bytes": null
+  }
+ },
+ "disagree": {
+  "": {
+   "bytes": {
+    "go": null,
+    "js": "",
+    "rust": ""
+   },
+   "text": {
+    "js": "/",
+    "rust": ""
+   }
+  },
+  "/": {
+   "bytes": {
+    "go": null,
+    "js": "",
+    "rust": null
+   }
+  },
+  "/dns/": {
+   "bytes": {
+    "go": null,
+    "js": null,
+    "rust": "3500"
+   }
+  },
+  "/dns4//tcp/1": {
+   "bytes": {
+    "go": null,
+    "js": null,
+    "rust": "3600060001"
+   }
+  },
+  "/ip4/1.2.3.4/tcp/+80": {
+   "bytes": {
+    "go": null,
+    "js": null,
+    "rust": "0401020304060050"
+   }
+  },
+  "/ip4/1.2.3.4/tcp/080": {
+   "bytes": {
+    "go": "0401020304060050",
+    "js": null,
+    "rust": "0401020304060050"
+   }
+  },
+  "/ip4/1.2.3.4/udp/9/certhash/zzz": {
+   "bytes": {
+    "go": null,
+    "js": "040102030491020009d203020d23",
+    "rust": null
+   }
+  },
+  "/ip4/127.0.0.1//tcp/4001": {
+   "bytes": {
+    "go": null,
+    "js": "047f000001060fa1",
+    "rust": null
+   }
+  },
+  "/ip4/127.0.0.1/tcp/4001/": {
+   "bytes": {
+    "go": "047f000001060fa1",
+    "js": "047f000001060fa1",
+    "rust": null
+   }
+  },
+  "/ip6/::ffff:1.2.3.4/tcp/1": {
+   "text": {
+    "go": "/ip6/::ffff:1.2.3.4/tcp/1",
+    "js": "/ip6/::ffff:102:304/tcp/1",
+    "rust": "/ip6/::ffff:1.2.3.4/tcp/1"
+   }
+  },
+  "/memory/1234": {
+   "bytes": {
+    "go": "890600000000000004d2",
+    "js": "89060431323334",
+    "rust": "890600000000000004d2"
+   }
+  },
+  "/p2p/bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe": {
+   "bytes": {
+    "go": "a5032212209dff3b17d74cf4d38a50d8b6383e92d181a10395a5e73a726dcccbd21bf6f0b9",
+    "js": "a5032212209dff3b17d74cf4d38a50d8b6383e92d181a10395a5e73a726dcccbd21bf6f0b9",
+    "rust": null
+   },
+   "text": {
+    "go": "/p2p/QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N",
+    "js": "/p2p/bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe"
+   }
+  },
+  "/unix/a/b/c": {
+   "bytes": {
+    "go": "9003062f612f622f63",
+    "js": null,
+    "rust": null
+   }
+  },
+  "/unix/tmp%2Fp2p.sock": {
+   "bytes": {
+    "go": "90030f2f746d702532467032702e736f636b",
+    "js": "90030c746d702f7032702e736f636b",
+    "rust": "90030e746d702532467032702e736f636b"
+   }
+  }
+ },
+ "single": {
+  "/": {
+   "text": {
+    "js": "/"
+   }
+  },
+  "/dns/": {
+   "text": {
+    "rust": "/dns/"
+   }
+  },
+  "/dns4//tcp/1": {
+   "text": {
+    "rust": "/dns4//tcp/1"
+   }
+  },
+  "/ip4/1.2.3.4/tcp/+80": {
+   "text": {
+    "rust": "/ip4/1.2.3.4/tcp/80"
+   }
+  },
+  "/ip4/1.2.3.4/udp/9/certhash/zzz": {
+   "text": {
+    "js": "/ip4/1.2.3.4/udp/9/certhash/zzz"
+   }
+  },
+  "/ip4/127.0.0.1//tcp/4001": {
+   "text": {
+    "js": "/ip4/127.0.0.1/tcp/4001"
+   }
+  },
+  "/unix/a/b/c": {
+   "text": {
+    "go": "/unix/a/b/c"
+   }
+  }
+ },
+ "status": "disagreeing",
+ "versions": {
+  "go": "go-libp2p v0.55.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.20.0",
+  "js": "libp2p 3.6.1, @libp2p/noise 17.0.15, @libp2p/tls 3.1.19, @libp2p/yamux 8.0.15, @libp2p/gossipsub 17.2.9, @libp2p/kad-dht 16.4.16, @libp2p/circuit-relay-v2 4.2.22, @chainsafe/libp2p-quic 2.1.7",
+  "rust": "libp2p 0.57.1 (crates.io)"
+ }
+}

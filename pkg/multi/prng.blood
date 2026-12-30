@@ -1,0 +1,58 @@
+/// A deterministic byte generator: the ChaCha20 keystream of a 32-byte seed.
+namespace p2p.multi
+
+/// The same seed always gives the same bytes. The output is as secret as the seed.
+pub struct Prng {
+    priv key: [u8; 32]
+    priv block: [u8; 64]
+    priv used: u64
+    priv counter: u64
+}
+
+pub fn Prng.new(seed: [u8; 32]) -> Prng {
+    Prng { key: seed, block: [0; 64], used: 64, counter: 0 }
+}
+
+/// Fills all of `out`.
+pub fn Prng.fill(mut p: Prng, mut out: [u8]) {
+    for slot in mut out {
+        if p.used == 64 { Prng.refill(mut p) }
+        slot = p.block[p.used]
+        p.block[p.used] = 0
+        p.used += 1
+    }
+}
+
+pub fn Prng.next_u64(mut p: Prng) -> u64 {
+    let raw: [u8; 8] = [0; 8]
+    p.fill(mut raw)
+    std.bytes.load_u64_le(raw, 0)
+}
+
+/// A fresh 32 bytes, to seed another generator or state machine.
+pub fn Prng.next_seed(mut p: Prng) -> [u8; 32] {
+    let raw: [u8; 32] = [0; 32]
+    p.fill(mut raw)
+    raw
+}
+
+/// A uniform value in `0..n`, without modulo bias. `below(0)` is 0.
+pub fn Prng.below(mut p: Prng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    // 2^64 mod n: refusing that many low values leaves a whole number of copies of 0..n.
+    let skip: u64 = (std.u64.MAX % n + 1) % n
+    loop {
+        let x: u64 = p.next_u64()
+        if x >= skip { return x % n }
+    }
+}
+
+/// The low 32 bits of the block number are ChaCha20's counter and the rest start its nonce.
+priv fn Prng.refill(mut p: Prng) {
+    let nonce: [u8; 12] = [0; 12]
+    let high: u64 = p.counter >> 32
+    for i in 0..4 { nonce[i] = ((high >> (8 * i)) & 255).to_u8() }
+    std.crypto.chacha20_block(p.key, (p.counter & 0xffff_ffff).to_u32(), nonce, mut p.block)
+    p.counter += 1
+    p.used = 0
+}

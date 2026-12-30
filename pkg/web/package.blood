@@ -1,0 +1,22 @@
+Package {
+    name: "p2p.web"
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random, .Fs]
+    ffi: Ffi {
+        symbols: ["web_*"]
+        linux: Link { c_sources: ["native_guard.c"] }
+        macos: Link { c_sources: ["native_guard.c"] }
+    }
+    deps: [
+        Dep { name: "p2p.proto", caps: [.Fs] }
+        Dep { name: "p2p.gossipsub", caps: [.Fs] }
+        Dep { name: "p2p.kad", caps: [.Fs] }
+        Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.webtransport", caps: [.Fs] }
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.noise", caps: [.Fs] }
+        Dep { name: "p2p.yamux" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Net, .Random, .Fs], allow_ffi: true }
+    ]
+}

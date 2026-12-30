@@ -1,0 +1,20 @@
+/// `p2p.lanlab`: one node with two DHTs for the closed networks of interop/lan.
+Package {
+    name: "p2p.lanlab"
+    version: "0.1.0"
+    entry: "p2p.lanlab.main"
+    // For the C calls of `p2p.engines` and `p2p.swarm`, which `main` provides.
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.kad", caps: [.Fs] }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.proto", caps: [.Fs] }
+        Dep { name: "p2p.quic", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.engines", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }
+        Dep { name: "p2p.keep", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+    ]
+}

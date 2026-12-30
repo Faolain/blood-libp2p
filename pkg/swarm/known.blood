@@ -1,0 +1,262 @@
+/// The peers a node has met, with their addresses, keys and protocols, to go back to later, also after a restart.
+namespace p2p.swarm
+
+pub struct KnownLimits {
+    /// Peers kept. One that we have dialed is never given up for one that has only dialed us, however many come.
+    pub peers: u64 = 1024
+    /// Addresses and protocols of one, and what all of it together may take
+    pub addrs: u64 = 16
+    pub protocols: u64 = 64
+    pub bytes: u64 = 4096
+    /// How long one is kept after it was last seen
+    pub age_s: u64 = 604_800
+}
+
+/// An address, without the peer's ID, and whether we have reached the peer there. Otherwise it's only what the peer says.
+@derive(Eq, Show)
+pub struct KnownAddr {
+    pub addr: p2p.multi.Multiaddr
+    pub reached: bool
+}
+
+pub struct KnownPeer {
+    pub peer: p2p.peer.PeerId
+    pub key: Option<p2p.peer.PublicKey>
+    pub addrs: Vec<KnownAddr>
+    pub protocols: Vec<str>
+    pub agent: str
+    /// Unix time to the hour, more or less
+    pub seen_unix_s: u64
+}
+
+priv struct KnownBook {
+    limits: KnownLimits
+    peers: std.SecureMap<Vec<u8>, KnownPeer>
+    /// Those that have changed, if somebody wants to know
+    notes: bool = false
+    marks: std.SecureMap<Vec<u8>, ()>
+    lost: bool = false
+    /// When to look for old ones
+    sweep_s: u64 = 0
+}
+
+priv const HOUR_S: u64 = 3600
+priv const MAX_AGENT: u64 = 128
+
+/// Begins to remember peers. [[Node.state_changes]] has what's new about them, if `keep_changes` is set.
+/// A build for browsers leaves this out and remembers nobody.
+pub fn Node.start_known(mut n: Node, move limits: KnownLimits, keep_changes: bool) {
+    let key = sip_key(mut n.rng)
+    n.known = [KnownBook { limits, peers: std.SecureMap.with_key(key), notes: keep_changes, marks: std.SecureMap.with_key(key) }]
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Open && n.conns[c].info.clone() is .Some(info) { known_met(mut n, c, info) }
+    }
+}
+
+pub fn Node.known(n: Node, peer: p2p.peer.PeerId) -> Option<KnownPeer> { if n.known.is_empty() { .None } else { n.known[0].peers.get_cloned(peer.to_bytes()) } }
+
+pub fn Node.known_peers(n: Node) -> Vec<p2p.peer.PeerId> { if n.known.is_empty() { [] } else { [p.peer.clone() for p in n.known[0].peers.values_view()] } }
+
+pub fn Node.forget_known(mut n: Node, peer: p2p.peer.PeerId) {
+    if !n.known.is_empty() { drop_known(mut n, peer.to_bytes()) }
+}
+
+/// Dials a peer where it was reached before, and elsewhere only on the public internet, as [[Node.dial_public]] does.
+pub fn Node.dial_known(mut n: Node, peer: p2p.peer.PeerId) -> DialId fails { Error } {
+    let .Some(k) = n.known(peer) else { fail .BadAddress }
+    let reached = [a.addr.clone() for a in k.addrs if a.reached]
+    let named = [a.addr.clone() for a in k.addrs if !a.reached]
+    if reached.is_empty() { return n.dial_public(peer, named)? }
+    let id = n.dial_peer(peer, reached)?
+    if !named.is_empty() { n.dial_public(peer, named)? } else { id }
+}
+
+/// The peer at the other end of connection `c` has said who it is.
+priv fn known_met(mut n: Node, c: u64, info: p2p.proto.identify.Info) {
+    if !has_sockets() || n.known.is_empty() { return }
+    let id = info.peer.to_bytes()
+    let old = n.known[0].peers.get_cloned(id)
+    let limits = n.known[0].limits.clone()
+    let fresh = KnownPeer {
+        peer: info.peer.clone()
+        key: info.public_key.clone()
+        addrs: known_addrs(n, c, info, if old is .Some(k) { k.addrs.clone() } else { [] })
+        protocols: []
+        agent: ""
+        seen_unix_s: n.unix_s
+    }
+    if info.agent_version is .Some(a) { fresh.agent = a[0..a.floor_char_boundary(std.num.min(a.len(), MAX_AGENT))].clone() }
+    for p in info.protocols { if fresh.protocols.len() < limits.protocols && !fresh.protocols.contains(p) { fresh.protocols.push(p.clone()) } }
+    trim_known(mut fresh, limits.bytes)
+    if old is .Some(k) {
+        if n.unix_s < k.seen_unix_s.saturating_add(HOUR_S) && same_known(k, fresh) { return }
+    } else if !known_room(mut n, is_proven(fresh)) {
+        return
+    }
+    n.known[0].peers.insert(id.clone(), move fresh)
+    mark_known(mut n, move id)
+}
+
+/// Where we have reached it comes first, then what it says, and nothing twice.
+priv fn known_addrs(n: Node, c: u64, info: p2p.proto.identify.Info, old: Vec<KnownAddr>) -> Vec<KnownAddr> {
+    let most = n.known[0].limits.addrs
+    let out: Vec<KnownAddr> = []
+    if n.conns[c].side is .Dialer && n.conns[c].via is .None { out.push(KnownAddr { addr: bare(n.conns[c].addr), reached: true }) }
+    for a in old { if a.reached && !out.any({ x => x.addr == a.addr }) { out.push(a.clone()) } }
+    // A few that worked are enough, and leave room for new ones.
+    out.truncate(std.num.max(most / 4, 1))
+    for a in info.listen_addrs {
+        let addr = bare(a)
+        if out.len() < most && !p2p.proto.addr.is_relayed(addr) && !out.any({ x => x.addr == addr }) { out.push(KnownAddr { addr, reached: false }) }
+    }
+    out
+}
+
+priv fn bare(a: p2p.multi.Multiaddr) -> p2p.multi.Multiaddr { a.split_peer().0.clone() }
+
+priv fn is_proven(k: KnownPeer) -> bool { k.addrs.any({ a => a.reached }) }
+
+priv fn same_known(a: KnownPeer, b: KnownPeer) -> bool { a.addrs == b.addrs && a.protocols == b.protocols && a.agent == b.agent }
+
+priv fn known_size(k: KnownPeer) -> u64 {
+    let size = k.agent.len() + (if k.key is .Some(key) { key.data().len() } else { 0 })
+    for a in k.addrs { size += a.addr.view_bytes().len() + 2 }
+    for p in k.protocols { size += p.len() + 2 }
+    size
+}
+
+/// Leaves protocols out, then addresses, until the rest fits.
+priv fn trim_known(mut k: KnownPeer, most: u64) {
+    while known_size(k) > most {
+        if k.protocols.try_pop() is .None && k.addrs.try_pop() is .None { return }
+    }
+}
+
+/// Makes room for one more: the peer that was seen longest ago goes, but none that is connected, and none that we have dialed for one that
+/// we haven't.
+priv fn known_room(mut n: Node, proven: bool) -> bool {
+    if n.known[0].peers.len() < n.known[0].limits.peers { return true }
+    let worst: Option<(bool, u64, Vec<u8>)> = .None
+    n.known[0].peers.for_each { id, k =>
+        let own = is_proven(k)
+        let later = if worst is .Some(w) { w.0 != own && own || w.0 == own && k.seen_unix_s >= w.1 } else { false }
+        if later || own && !proven || n.peers.contains(id) { return }
+        worst = .Some((own, k.seen_unix_s, id.clone()))
+    }
+    let .Some(w) = worst else { return false }
+    drop_known(mut n, w.2)
+    true
+}
+
+priv fn drop_known(mut n: Node, id: Vec<u8>) {
+    if n.known[0].peers.remove(id) is .Some(_) { mark_known(mut n, id.clone()) }
+}
+
+priv fn mark_known(mut n: Node, move id: Vec<u8>) {
+    if !n.known[0].notes { return }
+    // Nobody has asked for a long time.
+    if n.known[0].marks.len() >= std.num.max(n.known[0].limits.peers * 4, 4096) {
+        n.known[0].marks.clear()
+        n.known[0].lost = true
+    }
+    n.known[0].marks.insert(move id, ())
+}
+
+/// The last connection to `peer` is gone.
+priv fn known_left(mut n: Node, peer: p2p.peer.PeerId) {
+    if has_sockets() && !n.known.is_empty() { known_seen(mut n, peer.to_bytes()) }
+}
+
+priv fn known_seen(mut n: Node, id: Vec<u8>) {
+    let .Some(k) = n.known[0].peers.get_cloned(id) else { return }
+    if n.unix_s < k.seen_unix_s.saturating_add(HOUR_S) { return }
+    k.seen_unix_s = n.unix_s
+    n.known[0].peers.insert(id.clone(), move k)
+    mark_known(mut n, id.clone())
+}
+
+/// Forgets who hasn't been seen for too long. Who is connected still is.
+priv fn sweep_known(mut n: Node) {
+    if n.unix_s < n.known[0].sweep_s { return }
+    n.known[0].sweep_s = n.unix_s.saturating_add(HOUR_S)
+    let age = n.known[0].limits.age_s
+    let quiet = [id.clone() for id in n.known[0].peers.keys_view()]
+    for id in quiet {
+        if n.peers.contains(id) { known_seen(mut n, id) }
+        let old = n.known[0].peers.get_view(id) is .Some(k) && k.seen_unix_s.saturating_add(age) <= n.unix_s
+        if old { drop_known(mut n, id) }
+    }
+}
+
+priv const KNOWN_VERSION: u8 = 1
+
+priv fn known_entry(id: [u8], k: Option<KnownPeer>) -> p2p.kad.Change {
+    let key: Vec<u8> = [KNOWN_VERSION]
+    key.push_bytes(id)
+    let .Some(p) = k else { return p2p.kad.Change { key, value: .None } }
+    let out = std.bytes.Bytes.new()
+    p2p.multi.put_uvarint(mut out, p.seen_unix_s)
+    let proto: Vec<u8> = if p.key is .Some(x) { x.to_proto() } else { Vec.new() }
+    p2p.multi.put_frame(mut out, proto)
+    p2p.multi.put_frame(mut out, std.bytes.of_str(p.agent))
+    p2p.multi.put_uvarint(mut out, p.addrs.len())
+    for a in p.addrs {
+        out.push_byte(if a.reached { 1 } else { 0 })
+        p2p.multi.put_frame(mut out, a.addr.view_bytes())
+    }
+    for x in p.protocols { p2p.multi.put_frame(mut out, std.bytes.of_str(x)) }
+    p2p.kad.Change { key, value: .Some(out.into_vec()) }
+}
+
+priv fn take_num(raw: [u8], mut at: u64) -> Option<u64> {
+    let v = (try p2p.multi.read_uvarint(raw, at)).ok()?
+    at = v.next
+    .Some(v.value)
+}
+
+priv fn take_part(raw: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let f = (p2p.multi.peek_frame(raw, at, raw.len()) ?? .None)?
+    at = f.to
+    .Some(raw[f.from..f.to].to_vec())
+}
+
+/// Reads an entry as strictly as if the peer had sent it. Which addresses were reached is taken on trust: whoever can write the file
+/// can have this node dial.
+priv fn read_known(n: Node, id: [u8], raw: [u8]) -> Option<KnownPeer> {
+    let limits = n.known[0].limits
+    let peer = (try p2p.peer.PeerId.from_bytes(id)).ok()?
+    if peer == n.me { return .None }
+    let at: u64 = 0
+    let seen = std.num.min(take_num(raw, mut at)?, n.unix_s)
+    if seen.saturating_add(limits.age_s) <= n.unix_s { return .None }
+    let proto = take_part(raw, mut at)?
+    let key: Option<p2p.peer.PublicKey> = if proto.is_empty() { .None } else { .Some((try p2p.peer.PublicKey.from_proto(proto)).ok()?) }
+    if key is .Some(k) && k.peer_id() != peer { return .None }
+    let agent = (try std.text.from_utf8(take_part(raw, mut at)?)).ok()?
+    let k = KnownPeer { peer, key, addrs: [], protocols: [], agent, seen_unix_s: seen }
+    let many = take_num(raw, mut at)?
+    if k.agent.len() > MAX_AGENT || many > limits.addrs { return .None }
+    for _ in 0..many {
+        if at >= raw.len() || raw[at] > 1 { return .None }
+        let reached = raw[at] == 1
+        at += 1
+        let addr = (try p2p.multi.Multiaddr.from_bytes(take_part(raw, mut at)?)).ok()?
+        if addr.parts().is_empty() || addr.peer_id_bytes() is .Some(_) || p2p.proto.addr.is_relayed(addr) { return .None }
+        if !k.addrs.any({ x => x.addr == addr }) { k.addrs.push(KnownAddr { addr, reached }) }
+    }
+    while at < raw.len() {
+        let name = (try std.text.from_utf8(take_part(raw, mut at)?)).ok()?
+        if !p2p.mss.valid_name(name) || k.protocols.len() >= limits.protocols { return .None }
+        k.protocols.push(name)
+    }
+    if known_size(k) > limits.bytes { .None } else { .Some(k) }
+}
+
+priv fn restore_known(mut n: Node, key: [u8], raw: [u8]) -> bool {
+    if n.known.is_empty() || key.len() < 2 || key[0] != KNOWN_VERSION { return false }
+    let id = key[1..].to_vec()
+    if n.known[0].peers.contains(id) || n.known[0].peers.len() >= n.known[0].limits.peers { return false }
+    let .Some(k) = read_known(n, id, raw) else { return false }
+    n.known[0].peers.insert(id, k)
+    true
+}

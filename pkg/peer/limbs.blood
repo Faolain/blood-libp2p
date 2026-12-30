@@ -1,0 +1,162 @@
+/// Little-endian 64-bit limb arithmetic for secret numbers. No branch, bound or memory address
+/// here depends on the value of a limb; lengths are public. Callers wipe their own scratch.
+namespace p2p.peer
+
+/// `(low, carry)` of `acc + a * b + carry`. It always fits: (2^64-1)^2 + 2(2^64-1) = 2^128-1.
+@inline(always)
+@overflow(wrap)
+priv fn limb_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let prod = a.mul_wide(b)
+    let (s, c1) = std.u64.carrying_add(prod.lo, acc, false)
+    let (lo, c2) = std.u64.carrying_add(s, carry, false)
+    let (h, _) = std.u64.carrying_add(prod.hi, 0u64, c1)
+    let (hi, _) = std.u64.carrying_add(h, 0u64, c2);
+    (lo, hi)
+}
+
+/// `a - b - borrow` and the borrow out, for a borrow of 0 or 1.
+@inline(always)
+priv fn limb_sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (lo, out) = std.u64.borrowing_sub(a, b, borrow != 0)
+    let (bit, _) = std.u64.carrying_add(0u64, 0u64, out);
+    (lo, bit)
+}
+
+/// `-1 / n mod 2^64` for an odd `n`: five Newton steps from three correct bits.
+priv fn limb_n0inv(n: u64) -> u64 {
+    let x: u64 = n
+    for _ in 0u64..5 { x = x.wrapping_mul(2u64.wrapping_sub(n.wrapping_mul(x))) }
+    0u64.wrapping_sub(x)
+}
+
+/// Loads big-endian bytes, zero-extended. `be` must fit in `out`.
+priv fn limbs_load(mut out: [u64], be: [u8]) requires be.len <= 8 * out.len {
+    for w in mut out { w = 0 }
+    for i in 0..be.len {
+        out[i / 8] = out[i / 8] | (be[be.len - 1 - i].to_u64() << (8 * (i % 8)))
+    }
+}
+
+/// Stores the low `out.len` bytes, big-endian.
+priv fn limbs_store(x: [u64], mut out: [u8]) requires out.len <= 8 * x.len {
+    for i in 0..out.len { out[out.len - 1 - i] = (x[i / 8] >> (8 * (i % 8))).to_u8() }
+}
+
+/// 1 when every limb is zero.
+priv fn limbs_zero(x: [u64]) -> u64 {
+    let acc: u64 = 0
+    for i in 0..x.len { acc = acc | x[i] }
+    std.crypto.ct_is_zero_u64(acc)
+}
+
+/// 1 when `a == b`.
+priv fn limbs_same(a: [u64], b: [u64]) -> u64 requires a.len == b.len {
+    let acc: u64 = 0
+    for i in 0..a.len { acc = acc | (a[i] ^ b[i]) }
+    std.crypto.ct_is_zero_u64(acc)
+}
+
+/// 1 when `a < b`.
+priv fn limbs_less(a: [u64], b: [u64]) -> u64 requires a.len == b.len {
+    let borrow: u64 = 0
+    for i in 0..a.len {
+        let (_, out) = limb_sbb(a[i], b[i], borrow)
+        borrow = out
+    }
+    borrow
+}
+
+/// `x += y * mask`, answering the carry out.
+priv fn limbs_add_masked(mut x: [u64], y: [u64], mask: u64) -> u64 requires x.len == y.len {
+    let carry: u64 = 0
+    for i in 0..x.len {
+        let (s, out) = std.crypto.ct_add_carry_u64(x[i], y[i] & mask, carry)
+        x[i] = s
+        carry = out
+    }
+    carry
+}
+
+/// `x = x - y mod n`, for `x` and `y` below `n`.
+priv fn limbs_sub_mod(mut x: [u64], y: [u64], n: [u64]) requires x.len == y.len && x.len == n.len {
+    let borrow: u64 = 0
+    for i in 0..x.len {
+        let (d, out) = limb_sbb(x[i], y[i], borrow)
+        x[i] = d
+        borrow = out
+    }
+    let _ = limbs_add_masked(mut x, n, std.crypto.ct_mask_u64(borrow))
+}
+
+/// Brings `x + 2^(64k) * top`, which is below `2n`, below `n`.
+priv fn limbs_trim(mut x: [u64], top: u64, n: [u64]) requires x.len == n.len {
+    let borrow: u64 = 0
+    for i in 0..x.len {
+        let (_, out) = limb_sbb(x[i], n[i], borrow)
+        borrow = out
+    }
+    let (_, under) = limb_sbb(top, 0, borrow)
+    let take = std.crypto.ct_mask_u64(under ^ 1)
+    borrow = 0
+    for i in 0..x.len {
+        let (d, out) = limb_sbb(x[i], n[i] & take, borrow)
+        x[i] = d
+        borrow = out
+    }
+}
+
+/// `x = x + y mod n`, for `x` and `y` below `n`.
+priv fn limbs_add_mod(mut x: [u64], y: [u64], n: [u64]) requires x.len == y.len && x.len == n.len {
+    let top = limbs_add_masked(mut x, y, 0xffff_ffff_ffff_ffff)
+    limbs_trim(mut x, top, n)
+}
+
+/// Montgomery product `out = a * b / 2^(64k) mod n`, reduced, for odd `n` of `k` limbs and at least
+/// one of `a`, `b` below `n`. `t` is scratch of `k + 2` limbs, and `out` may not alias `a` or `b`.
+priv fn mont_mul(mut out: [u64], a: [u64], b: [u64], n: [u64], n0inv: u64, mut t: [u64])
+    requires a.len == n.len && b.len == n.len && out.len == n.len && t.len == n.len + 2 {
+    let k = n.len
+    for w in mut t { w = 0 }
+    for i in 0..k {
+        let carry: u64 = 0
+        let bi = b[i]
+        for j in 0..k {
+            let (lo, hi) = limb_mac(t[j], a[j], bi, carry)
+            t[j] = lo
+            carry = hi
+        }
+        let (s, over) = std.crypto.ct_add_carry_u64(t[k], carry, 0)
+        t[k] = s
+        t[k + 1] = over
+        let q = t[0].wrapping_mul(n0inv)
+        let (_, first) = limb_mac(t[0], q, n[0], 0)
+        carry = first
+        for j in 1..k {
+            let (lo, hi) = limb_mac(t[j], q, n[j], carry)
+            t[j - 1] = lo
+            carry = hi
+        }
+        let (s2, over2) = std.crypto.ct_add_carry_u64(t[k], carry, 0)
+        t[k - 1] = s2
+        t[k] = t[k + 1].wrapping_add(over2)
+    }
+    for i in 0..k { out[i] = t[i] }
+    limbs_trim(mut out, t[k], n)
+}
+
+/// `2^(128k) mod n`, which moves a number into Montgomery form: 1 doubled 128k times.
+priv fn mont_rr(mut out: [u64], n: [u64]) requires out.len == n.len {
+    for w in mut out { w = 0 }
+    out[0] = 1
+    for _ in 0..128 * n.len {
+        let top: u64 = 0
+        for w in mut out {
+            let high = w >> 63
+            w = (w << 1) | top
+            top = high
+        }
+        limbs_trim(mut out, top, n)
+    }
+}
+
+priv fn limbs_wipe(mut x: [u64]) { std.mem.volatile_zero_slice(mut x) }

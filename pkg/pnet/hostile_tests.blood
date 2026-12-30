@@ -1,0 +1,96 @@
+/// Every other value at every byte of a key file and a nonce, and every truncation. A trap fails the test.
+namespace p2p.pnet
+
+/// How many changed or shortened files parse to a key that isn't 32 honest bytes: checked by
+/// writing the parsed key out and reading it back.
+priv fn unstable(file: [u8]) -> u64 {
+    let count: u64 = 0
+    let bad = std.slice.to_vec(file)
+    for i in 0..file.len() {
+        for x in 0..256 {
+            // Value 0 stands for the cut.
+            let r = if x == 0 { try Psk.parse(file[0..i]) } else {
+                bad[i] = file[i] ^ x.to_u8()
+                try Psk.parse(bad)
+            }
+            if r is .Ok(psk) {
+                let again = try Psk.parse(psk.to_key_file())
+                let same = if again is .Ok(copy) { copy.equals(psk) } else { false }
+                if !same { count += 1 }
+            }
+        }
+        bad[i] = file[i]
+    }
+    count
+}
+
+test "key files: every byte value and every cut" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = (i * 7).to_u8() }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("/key/swarm/psk/1.0.0/\r\n/bin/\n")
+    raw.push_bytes(key)
+    let text = std.enc.base64_str(key, .Standard)
+    assert unstable(raw) == 0
+    assert unstable("/key/swarm/psk/1.0.0/\n/base64/\n$text\n") == 0
+    assert unstable(Psk.new(key).to_key_file()) == 0
+}
+
+test "key files made of line endings and nothing else" {
+    for file in ["\n", "\r", "\r\n", "\n\n\n", "\r\n\r\n\r\n", "\r\r\r\n\r\r\n"] {
+        assert parse_error(file).is_some()
+    }
+}
+
+test "remote nonces and text: every byte value" {
+    let a = Channel.new(Psk.new([9; 32]), [1; 32])
+    let own = std.bytes.Bytes.new()
+    a.start(mut own)?
+    // Our own nonce with any one byte changed is a fine remote nonce; unchanged it is not.
+    let wrong: u64 = 0
+    for i in 0..24 {
+        for x in 0..256 {
+            let rx = own.clone()
+            let at = rx.slice_mut(i, i + 1)
+            at[0] = at[0] ^ x.to_u8()
+            rx.push_byte(x.to_u8())
+            let side = a.clone()
+            let out = std.bytes.Bytes.new()
+            let r = error_of(try side.open(mut rx, mut out))
+            let good = if x == 0 { r == .Some(Error.ReflectedNonce) } else { r.is_none() && out.len() == 1 }
+            if !good { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}
+
+test "random pieces with a changed byte garble that byte alone, and a changed nonce everything" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let ends: Vec<Channel> = [Channel.new(Psk.new([9; 32]), [1; 32]), Channel.new(Psk.new([9; 32]), [2; 32])]
+    let wires: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let rx: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let out: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let sent: Vec<Vec<u8>> = [[], []]
+    let passed: [u64; 2] = [0; 2]
+    for i in 0u64..2 { ends[i].start(mut wires[1 - i])? }
+    let bad = if rng.below(4) == 0 { rng.below(24) } else { 24 + rng.below(20_000) }
+    for round in 0u64..300 {
+        let i = rng.below(2)
+        if round < 280 {
+            let words = std.rand.stream_bytes(rng.next(), rng.below([3u64, 100, 3000][rng.below(3)]))
+            ends[i].seal(words, mut wires[1 - i])?
+            sent[i].push_bytes(words)
+        }
+        let k = std.num.min(wires[i].len(), 1 + rng.below([3u64, 100, 100_000][rng.below(3)]))
+        let start = rx[i].len()
+        rx[i].push_bytes(wires[i].view_range(0, k))
+        wires[i].consume(k)
+        if i == 1 && bad >= passed[1] && bad < passed[1] + k { rx[1].set(start + bad - passed[1], rx[1].byte(start + bad - passed[1]) ^ 0x40) }
+        passed[i] += k
+        ends[i].open(mut rx[i], mut out[i])?
+    }
+    assert out[0].len() == passed[0] - 24 && std.bytes.eq(out[0], sent[1][0..out[0].len()])
+    let wrong: u64 = 0
+    for i in 0..out[1].len() { if out[1].byte(i) != sent[0][i] { wrong += 1 } }
+    if bad >= 24 { assert wrong == (if bad < passed[1] { 1u64 } else { 0 }) } else { assert wrong * 10 >= out[1].len() * 9 }
+}

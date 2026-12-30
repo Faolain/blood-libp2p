@@ -1,0 +1,18 @@
+/// `p2p.webrtc_peer`: a small WebRTC peer on the command line, for trials of `p2p.webrtc` against
+/// other implementations. Its options and output follow interop/README.md.
+Package {
+    name: "p2p.webrtc_peer"
+    version: "0.1.0"
+    entry: "p2p.webrtc_peer.main"
+    // For the C calls of `p2p.webrtc` and `p2p.swarm`, which `main` provides.
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "p2p.ice", caps: [.Fs] }
+        Dep { name: "p2p.mss" }
+        Dep { name: "p2p.multi" }
+        Dep { name: "p2p.peer", caps: [.Fs] }
+        Dep { name: "p2p.swarm", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "p2p.webrtc", caps: [.Fs], allow_ffi: true }
+    ]
+}

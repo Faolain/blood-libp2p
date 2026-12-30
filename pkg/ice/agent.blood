@@ -1,0 +1,794 @@
+/// The agent for one connection: finds a path to the peer among its candidates and ours, and then makes
+/// sure that the peer still wants to hear from us there.
+///
+/// The loop: after any call, [[Agent.transmit]] until `.None` and [[Agent.poll]] until `.None`. Then
+/// sleep until [[Agent.deadline]] and call [[Agent.tick]].
+///
+/// Everything here can be steered by the peer: the candidates are its words, and it signs checks. So the
+/// numbers of candidates, of checks to each, and of checks per second are all bounded.
+namespace p2p.ice
+
+/// Checks of one path without an answer before we give up on it.
+priv const TRIES: u64 = 8
+/// Pause between checks of one path, at most.
+priv const PAUSE_MAX: u64 = 2_000_000_000
+/// How long an answer still counts.
+priv const CHECK_LIFE: u64 = 10_000_000_000
+priv const CHECKS_MAX: u64 = 128
+/// Questions to a STUN server, the first pause between them, and how many servers and addresses of ours.
+priv const ASK_TRIES: u64 = 5
+priv const ASK_FIRST: u64 = 500_000_000
+priv const SERVERS_MAX: u64 = 4
+priv const BASES_MAX: u64 = 16
+
+/// Preferences for each kind of candidate (RFC 8445 §5.1.2.1).
+priv const PREFER_HOST: u32 = 126
+priv const PREFER_LEARNED: u32 = 110
+priv const PREFER_REFLEXIVE: u32 = 100
+priv const PREFER_RELAYED: u32 = 0
+
+/// How long to look for another path before telling that the one in use is quiet, and before giving up when it is
+/// certain that it won't come back.
+priv const LOOK_ROUND: u64 = 1_000_000_000
+priv const LAST_LOOK: u64 = 3_000_000_000
+
+pub const NEVER: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// We made the offer, and so choose the path.
+    pub controlling: bool
+    /// Check private addresses too. A peer could otherwise look into our own network.
+    pub private_addrs: bool = false
+    /// Candidates to take from the peer. As many again may be learned from its checks.
+    pub max_remotes: u64 = 16
+    /// Between any two checks for this connection, and before the first repeat of one, which grows by half
+    /// each time.
+    pub pace_ns: u64 = 50_000_000
+    pub check_ns: u64 = 200_000_000
+    /// How long the controlling side waits for a better path once one works.
+    pub settle_ns: u64 = 300_000_000
+    /// The same if the path that works leads over a TURN server.
+    pub relay_settle_ns: u64 = 1_000_000_000
+    /// Between checks of the path in use, give or take a fifth, and how long to go on without an answer
+    /// (RFC 7675 §5.1).
+    pub keepalive_ns: u64 = 5_000_000_000
+    pub consent_ns: u64 = 30_000_000_000
+    /// Between checks of the path in use while one waits for its answer, and how long without an answer or any other
+    /// word from the peer makes the path quiet. Then the others are tried again.
+    pub doubt_ns: u64 = 500_000_000
+    pub quiet_ns: u64 = 2_500_000_000
+}
+
+/// One address of ours. Several can belong to one socket, as with one that listens on `0.0.0.0`.
+@derive(Copy, Eq, Show)
+pub struct Base {
+    /// What datagrams of the socket carry as their local address
+    pub socket: std.sys.SocketAddr
+    /// What peers on the same network reach it at
+    pub addr: std.sys.SocketAddr
+    /// What others reach it at, if known, as from identify
+    pub outside: Option<std.sys.SocketAddr> = .None
+}
+
+/// Which socket to send from, and where to
+@derive(Copy, Eq, Show)
+pub struct Route {
+    pub socket: std.sys.SocketAddr
+    pub remote: std.sys.SocketAddr
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// A candidate of ours, for the peer
+    Candidate(Candidate)
+    /// The peer has checked us from here for the first time. It may send data from here next, even before it
+    /// knows of the path that will be used.
+    Heard(std.sys.SocketAddr)
+    /// The path to use from now on. May come again with another.
+    Selected(Route)
+    /// The path in use has gone quiet, and no other has been found so far. The search goes on, but if there is a way to
+    /// talk to the peer, this is the time for [[Agent.restart]].
+    Quiet
+    /// The peer no longer answers on the path in use. Nothing more may be sent.
+    Lost
+}
+
+/// Why something is sent. Answers to the numbers carry them again.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    /// To a host that has just sent us a signed check
+    Answer
+    /// A check of a path
+    Check([u8; 12])
+    /// A check of the path in use, where the peer has answered lately
+    Keep([u8; 12])
+    /// To a STUN server we were told to use
+    Question([u8; 12])
+}
+
+pub struct Packet {
+    pub route: Route
+    pub purpose: Purpose
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Remote {
+    addr: std.sys.SocketAddr
+    priority: u32
+    /// From a check and not from the peer's list
+    learned: bool
+    /// The peer has checked us from here.
+    heard: bool
+    /// It is at a TURN server, says the peer.
+    relayed: bool
+}
+
+@derive(Copy, Eq)
+priv enum State { Waiting, Trying, Good, Dead }
+
+/// A socket of ours and an address of the peer
+@derive(Copy)
+priv struct Pair {
+    socket: u64
+    remote: u64
+    state: State
+    tries: u64
+    /// When to try again
+    at: u64
+    /// The peer has just checked this path, so it is likely to work.
+    urgent: bool
+    /// The peer chose it before we knew that it works.
+    nominated: bool
+}
+
+@derive(Copy)
+priv struct Check { id: [u8; 12], pair: u64, sent: u64, chosen: bool, controlling: bool }
+
+priv struct Asked { socket: u64, server: std.sys.SocketAddr, id: [u8; 12], at: u64, tries: u64 }
+
+/// The path in use
+@derive(Copy)
+priv struct Road {
+    pair: u64
+    /// The last sign of the peer there
+    heard: u64
+    /// When it is over unless the peer answers a check
+    until: u64
+    check_at: u64
+    /// Since when a check has waited for its answer
+    asked: u64 = NEVER
+    /// Since when it has been quiet, and whether that has been told
+    quiet: u64 = NEVER
+    told: bool = false
+}
+
+pub struct Agent {
+    priv cfg: Config
+    priv rng: p2p.multi.Prng
+    priv ufrag: Vec<u8>
+    priv pwd: Vec<u8>
+    priv peer_ufrag: Vec<u8>
+    priv peer_pwd: Vec<u8>
+    priv controlling: bool
+    priv tie: u64
+    /// Sockets, by their local address, and the addresses they are known by
+    priv sockets: Vec<std.sys.SocketAddr>
+    priv bases: Vec<Base>
+    /// Those of the sockets that are really addresses at a TURN server, and how far each comes behind others
+    priv relays: Vec<(std.sys.SocketAddr, u64)>
+    /// Those that are gone
+    priv dropped: Vec<std.sys.SocketAddr>
+    /// Addresses the peer has been told
+    priv told: Vec<std.sys.SocketAddr>
+    priv asked: Vec<Asked>
+    priv remotes: Vec<Remote>
+    priv pairs: Vec<Pair>
+    priv checks: Vec<Check>
+    /// The pair whose choice is on its way to the peer
+    priv nominee: Option<u64>
+    /// When a path first worked
+    priv good_at: u64
+    /// When the next check may go
+    priv pace_at: u64
+    priv road: Option<Road>
+    priv lost: bool
+    priv out: std.VecDeque<Packet>
+    priv events: std.VecDeque<Event>
+}
+
+/// An agent for one connection. `servers` are STUN servers to ask for our outside address; without any, we
+/// know only what `bases` says. `seed` is 32 fresh random bytes.
+pub fn Agent.new(cfg: Config, bases: [Base], servers: [std.sys.SocketAddr], seed: [u8; 32], now: u64) -> Agent {
+    let rng = p2p.multi.Prng.new(seed)
+    let ufrag = ice_random(mut rng, 16)
+    let pwd = ice_random(mut rng, 32)
+    let tie = rng.next_u64()
+    let a = Agent {
+        cfg, rng, ufrag, pwd, peer_ufrag: [], peer_pwd: [], controlling: cfg.controlling, tie
+        sockets: [], bases: [], relays: [], dropped: [], told: [], asked: [], remotes: [], pairs: [], checks: [], nominee: .None, good_at: NEVER, pace_at: 0
+        road: .None, lost: false, out: std.VecDeque.new(), events: std.VecDeque.new()
+    }
+    for b in bases {
+        if a.bases.len() == BASES_MAX { break }
+        if !a.sockets.contains(b.socket) { a.sockets.push(b.socket) }
+        let i = a.bases.len()
+        a.bases.push(b)
+        a.announce(b.addr, .Host, i, "host")
+        if b.outside is .Some(seen) { a.announce(seen, .Reflexive, i, "known") }
+    }
+    for i in 0..a.sockets.len() {
+        for server in servers {
+            if a.asked.len() >= SERVERS_MAX * a.sockets.len() || !matching(a.sockets[i], server) { continue }
+            let id: [u8; 12] = [0; 12]
+            a.rng.fill(mut id)
+            a.asked.push(Asked { socket: i, server, id, at: now, tries: 0 })
+        }
+    }
+    a.tick(now)
+    a
+}
+
+/// The agent for an ICE restart (RFC 8445 §9): another name and password, and addresses that may have changed, but the
+/// same role. Exchange descriptions and candidates again. Until the new agent has `Selected`, the old one goes on, so
+/// that its path stays good if the restart comes to nothing. Then let the old one go, and with it all that was signed
+/// with the old passwords.
+pub fn Agent.restart(a: Agent, bases: [Base], servers: [std.sys.SocketAddr], seed: [u8; 32], now: u64) -> Agent {
+    let cfg = a.cfg
+    cfg.controlling = a.controlling
+    Agent.new(cfg, bases, servers, seed, now)
+}
+
+/// The peer's name, or nothing before [[Agent.set_remote]].
+pub fn Agent.peer_ufrag(a: Agent) -> Vec<u8> { a.peer_ufrag.clone() }
+
+/// Our name for this connection. The peer's checks begin with it.
+pub fn Agent.ufrag(a: Agent) -> Vec<u8> { a.ufrag.clone() }
+
+pub fn Agent.pwd(a: Agent) -> Vec<u8> { a.pwd.clone() }
+
+/// The path in use.
+pub fn Agent.route(a: Agent) -> Option<Route> {
+    let r = a.road?
+    .Some(a.route_of(r.pair))
+}
+
+/// Whether the peer has answered a check of ours to this address, and so really is there. What it sent from
+/// somewhere proves nothing, as anybody can write a false address on a datagram.
+pub fn Agent.has_reached(a: Agent, remote: std.sys.SocketAddr) -> bool {
+    a.pairs.any({ p => p.state == State.Good && a.remotes[p.remote].addr == remote })
+}
+
+/// Whether the peer has checked us from this address.
+pub fn Agent.has_heard(a: Agent, remote: std.sys.SocketAddr) -> bool { a.remotes.any({ r => r.heard && r.addr == remote }) }
+
+/// Whether the path in use has answered the last check, or may still do so.
+pub fn Agent.is_sound(a: Agent, now: u64) -> bool { a.road is .Some(r) && (r.asked == NEVER || now < r.asked + a.cfg.doubt_ns) }
+
+/// Data has come from the peer on the path in use, so that way at least works.
+pub fn Agent.alive(mut a: Agent, now: u64) {
+    let .Some(r) = a.road else { return }
+    r.heard = std.num.max(r.heard, now)
+    a.road = .Some(r)
+}
+
+/// What the peer should have confirmed is late. Has the path in use checked now and not when it is its turn.
+pub fn Agent.doubt(mut a: Agent, now: u64) {
+    let .Some(r) = a.road else { return }
+    // Not twice in a row, or a lost check would cost more than waiting for it.
+    if r.asked != NEVER || r.check_at == NEVER || r.check_at <= now { return }
+    r.check_at = now
+    a.road = .Some(r)
+    a.tick(now)
+}
+
+pub fn Agent.transmit(mut a: Agent) -> Option<Packet> { a.out.pop_front() }
+
+pub fn Agent.poll(mut a: Agent) -> Option<Event> { a.events.pop_front() }
+
+// ---- what the peer says ----
+
+/// The peer's name and password from its description. `lite`: it only answers checks, so we choose the
+/// path. False if they make no sense or came before.
+pub fn Agent.set_remote(mut a: Agent, ufrag: [u8], pwd: [u8], lite: bool, now: u64) -> bool {
+    if !a.peer_pwd.is_empty() || !is_ice(ufrag, 4) || !is_ice(pwd, 22) { return false }
+    a.peer_ufrag = ufrag.to_vec()
+    a.peer_pwd = pwd.to_vec()
+    if lite { a.controlling = true }
+    a.tick(now)
+    true
+}
+
+/// A candidate the peer sent. False if it is not to be checked: against the rules of [[may_check]], of
+/// another session, known already, or one too many.
+pub fn Agent.add_remote(mut a: Agent, c: Candidate, now: u64) -> bool {
+    if !may_check(c.addr, a.cfg.private_addrs) { return false }
+    if !c.ufrag.is_empty() && !a.peer_ufrag.is_empty() && !std.bytes.eq(std.bytes.of_str(c.ufrag), a.peer_ufrag) { return false }
+    if a.remote_at(c.addr) is .Some(r) {
+        // What we learned from a check is only a guess (RFC 8838 §11.4).
+        if !a.remotes[r].learned { return false }
+        a.remotes[r].learned = false
+        a.remotes[r].priority = c.priority
+        a.remotes[r].relayed = c.kind is .Relayed
+        return true
+    }
+    let named: u64 = 0
+    for r in a.remotes { if !r.learned { named += 1 } }
+    if named >= a.cfg.max_remotes { return false }
+    let r = a.remote_add(c.addr, c.priority, false)
+    a.remotes[r].relayed = c.kind is .Relayed
+    for s in 0..a.sockets.len() { let _ = a.pair_of(s, r) }
+    a.tick(now)
+    true
+}
+
+priv fn Agent.remote_at(a: Agent, addr: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..a.remotes.len() { if a.remotes[i].addr == addr { return .Some(i) } }
+    .None
+}
+
+priv fn Agent.remote_add(mut a: Agent, addr: std.sys.SocketAddr, priority: u32, learned: bool) -> u64 {
+    a.remotes.push(Remote { addr, priority, learned, heard: false, relayed: false })
+    a.remotes.len() - 1
+}
+
+// ---- our candidates ----
+
+/// Another address of ours, at a TURN server that sees our `socket` at `outside`. From now on it stands for a socket: the
+/// caller sends and receives over the server what has it as the local end of its route. The best path without
+/// a TURN server is preferred to the best one with. Of two at TURN servers the one with the smaller `behind`, 1000 at
+/// most, is preferred.
+pub fn Agent.add_relay(mut a: Agent, addr: std.sys.SocketAddr, socket: std.sys.SocketAddr, outside: Option<std.sys.SocketAddr>, now: u64, behind: u64 = 0) {
+    if a.lost || a.sockets.contains(addr) || a.bases.len() >= 2 * BASES_MAX { return }
+    // It has told us what a STUN server would.
+    if outside is .Some(seen) { a.seen_at(socket, seen, "relay's") }
+    let s = a.sockets.len()
+    a.sockets.push(addr)
+    a.relays.push((addr, std.num.min(behind, 1000)))
+    let i = a.bases.len()
+    a.bases.push(Base { socket: addr, addr, outside })
+    a.announce(addr, .Relayed, i, "relay")
+    for r in 0..a.remotes.len() { let _ = a.pair_of(s, r) }
+    a.tick(now)
+}
+
+/// An address of [[Agent.add_relay]] is gone, and with it every path from there. If one was in use, the others get a
+/// last chance.
+pub fn Agent.drop_relay(mut a: Agent, addr: std.sys.SocketAddr, now: u64) {
+    a.relays.retain { x => x.0 != addr }
+    if a.sockets.contains(addr) && !a.dropped.contains(addr) { a.dropped.push(addr) }
+    for k in 0..a.pairs.len() {
+        if a.sockets[a.pairs[k].socket] != addr { continue }
+        a.pairs[k].state = .Dead
+        a.pairs[k].urgent = false
+        a.pairs[k].tries = TRIES
+        if a.nominee == .Some(k) { a.nominee = .None }
+    }
+    if a.road is .Some(was) && a.sockets[a.pairs[was.pair].socket] == addr && was.check_at != NEVER {
+        let r = was
+        r.check_at = NEVER
+        r.until = std.num.min(r.until, now + LAST_LOOK)
+        a.road = .Some(r)
+        a.fall_quiet(now)
+    }
+    for _ in 0..a.out.len() { if a.out.pop_front() is .Some(p) { if p.route.socket != addr { a.out.push_back(p) } } }
+}
+
+/// Tells the peer of an address. `origin` tells sources apart whose candidates may fare differently.
+priv fn Agent.announce(mut a: Agent, addr: std.sys.SocketAddr, kind: Kind, base: u64, origin: str) {
+    if addr.port() == 0 || a.told.contains(addr) { return }
+    a.told.push(addr)
+    let own = a.bases[base].addr
+    let prefer = match kind {
+        .Host => PREFER_HOST
+        .Relayed => PREFER_RELAYED
+        _ => PREFER_REFLEXIVE
+    }
+    // What a TURN server's address stands for is where that server sees us (RFC 8839 §5.1).
+    let behind = if kind is .Relayed { a.bases[base].outside ?? own } else { own }
+    a.events.push_back(.Candidate(Candidate {
+        foundation: "${std.hash.crc32(std.bytes.of_str("$origin ${own.ip()}"))}"
+        priority: priority_of(prefer, base + a.behind(a.bases[base].addr)), addr, kind, related: if kind is .Host { .None } else { .Some(behind) }
+        ufrag: std.text.from_utf8_lossy(a.ufrag)
+    }))
+}
+
+/// The earlier of our addresses are the better ones. The last byte is for a single component.
+priv fn priority_of(prefer: u32, base: u64) -> u32 { (prefer << 24) | ((65_535 - base.to_u32()) << 8) | 255 }
+
+/// Whether a socket can reach an address at all.
+priv fn matching(socket: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> bool {
+    if socket.is_v4() != remote.is_v4() { return false }
+    let any = std.sys.SocketAddr.from_ip(socket.ip(), 0) == (if socket.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) })
+    any || is_loopback(socket) == is_loopback(remote)
+}
+
+priv fn is_loopback(a: std.sys.SocketAddr) -> bool { p2p.proto.addr.is_loopback(p2p.multi.Multiaddr.from_ip(a.ip())) }
+
+/// Asks STUN servers. One that doesn't answer is let go.
+priv fn Agent.ask(mut a: Agent, now: u64) {
+    a.asked.retain { q => q.at > now || q.tries < ASK_TRIES }
+    for q in mut a.asked {
+        if q.at > now { continue }
+        q.at = now + (ASK_FIRST << q.tries)
+        q.tries += 1
+        a.out.push_back(Packet { route: Route { socket: a.sockets[q.socket], remote: q.server }, purpose: .Question(q.id), bytes: stun_question(q.id) })
+    }
+}
+
+/// Whether this was a STUN server's answer.
+priv fn Agent.told_by_server(mut a: Agent, socket: u64, from: std.sys.SocketAddr, id: [u8; 12], m: Stun) -> bool {
+    for i in 0..a.asked.len() {
+        if a.asked[i].id != id || a.asked[i].server != from || a.asked[i].socket != socket { continue }
+        let _ = try a.asked.swap_remove(i)
+        let .Some(seen) = m.mapped else { return true }
+        a.seen_at(a.sockets[socket], seen, "seen by ${from.ip()}")
+        return true
+    }
+    false
+}
+
+/// A server says that it sees `socket` at `seen`.
+priv fn Agent.seen_at(mut a: Agent, socket: std.sys.SocketAddr, seen: std.sys.SocketAddr, origin: str) {
+    for b in 0..a.bases.len() {
+        if a.bases[b].socket == socket && a.bases[b].addr.is_v4() == seen.is_v4() { return a.announce(seen, .Reflexive, b, origin) }
+    }
+}
+
+// ---- pairs ----
+
+/// The pair of a socket and an address of the peer, made if need be. `.None` if they don't go together.
+priv fn Agent.pair_of(mut a: Agent, socket: u64, remote: u64) -> Option<u64> {
+    for k in 0..a.pairs.len() { if a.pairs[k].socket == socket && a.pairs[k].remote == remote { return .Some(k) } }
+    if !matching(a.sockets[socket], a.remotes[remote].addr) || a.dropped.contains(a.sockets[socket]) { return .None }
+    a.pairs.push(Pair { socket, remote, state: .Waiting, tries: 0, at: 0, urgent: false, nominated: false })
+    .Some(a.pairs.len() - 1)
+}
+
+priv fn Agent.route_of(a: Agent, k: u64) -> Route { Route { socket: a.sockets[a.pairs[k].socket], remote: a.remotes[a.pairs[k].remote].addr } }
+
+/// What our end of a pair counts as.
+priv fn Agent.own_base(a: Agent, k: u64) -> u64 {
+    let socket = a.sockets[a.pairs[k].socket]
+    for i in 0..a.bases.len() { if a.bases[i].socket == socket { return i } }
+    0
+}
+
+/// The pair's priority, the same on both sides (RFC 8445 §6.1.2.3). It fits, for ours is below 2^31.
+priv fn Agent.rank(a: Agent, k: u64) -> u64 {
+    let ours = priority_of(if a.is_relay(k) { PREFER_RELAYED } else { PREFER_HOST }, a.own_base(k) + a.behind(a.sockets[a.pairs[k].socket])).to_u64()
+    let theirs = a.remotes[a.pairs[k].remote].priority.to_u64()
+    let (g, d) = if a.controlling { (ours, theirs) } else { (theirs, ours) }
+    (std.num.min(g, d) << 32) + 2 * std.num.max(g, d) + (if g > d { 1 } else { 0 })
+}
+
+/// Whether our end of a pair is at a TURN server.
+priv fn Agent.is_relay(a: Agent, k: u64) -> bool {
+    let socket = a.sockets[a.pairs[k].socket]
+    a.relays.any({ x => x.0 == socket })
+}
+
+/// How far an address of ours comes behind others of its kind.
+priv fn Agent.behind(a: Agent, addr: std.sys.SocketAddr) -> u64 {
+    for x in a.relays { if x.0 == addr { return x.1 } }
+    0
+}
+
+/// The best pair in this state.
+priv fn Agent.best(a: Agent, state: State) -> Option<u64> {
+    let found: Option<u64> = .None
+    let top: u64 = 0
+    for k in 0..a.pairs.len() {
+        if a.pairs[k].state != state { continue }
+        let rank = a.rank(k)
+        if found is .None || rank > top {
+            found = .Some(k)
+            top = rank
+        }
+    }
+    found
+}
+
+/// When the controlling side may settle for the best path that works: at once if both ends are hosts and
+/// nothing better is being tried, and else after a while.
+priv fn Agent.settle_at(a: Agent) -> u64 {
+    if !a.controlling { return NEVER }
+    let .Some(k) = a.best(.Good) else { return NEVER }
+    if a.is_relay(k) || a.remotes[a.pairs[k].remote].relayed { return a.good_at + a.cfg.relay_settle_ns }
+    let late = a.good_at + a.cfg.settle_ns
+    if a.remotes[a.pairs[k].remote].priority >> 24 < PREFER_HOST { return late }
+    for i in 0..a.pairs.len() { if a.pairs[i].state is .Waiting | .Trying && a.rank(i) > a.rank(k) { return late } }
+    a.good_at
+}
+
+// ---- checks out ----
+
+pub fn Agent.tick(mut a: Agent, now: u64) {
+    if a.lost { return }
+    a.ask(now)
+    a.checks.retain { c => now < c.sent + CHECK_LIFE }
+    if a.road is .Some(was) {
+        let r = was
+        if now >= r.until { return a.lose() }
+        if now >= r.check_at {
+            r.check_at = now + a.cfg.doubt_ns
+            r.asked = std.num.min(r.asked, now)
+            a.road = .Some(r)
+            // Says who chose this path once more, in case we have moved and the peer finds us at another address.
+            a.check(r.pair, a.controlling, now)
+        }
+        if r.quiet == NEVER && now >= a.quiet_at(r) { a.fall_quiet(now) }
+        a.tell_quiet(now)
+        if a.lost { return }
+    }
+    if now < a.pace_at || a.peer_pwd.is_empty() { return }
+    let .Some((k, chosen)) = a.next_check(now) else { return }
+    a.pace_at = now + a.cfg.pace_ns
+    a.check(k, chosen, now)
+}
+
+priv fn Agent.lose(mut a: Agent) {
+    a.lost = true
+    a.events.push_back(.Lost)
+}
+
+/// When the path in use counts as quiet if nothing comes. Data shows only that the way from the peer is open, so it
+/// doesn't put that off forever. If the peer has chosen another path that works, less will do.
+priv fn Agent.quiet_at(a: Agent, r: Road) -> u64 {
+    if r.asked == NEVER { return NEVER }
+    let patience = if a.successor() is .Some(_) { 2 * a.cfg.doubt_ns } else { a.cfg.quiet_ns }
+    std.num.min(std.num.max(r.asked, r.heard) + patience, r.asked + 4 * a.cfg.quiet_ns)
+}
+
+/// The best path that the peer has chosen since and that works, for the side that follows.
+priv fn Agent.successor(a: Agent) -> Option<u64> {
+    if a.controlling { return .None }
+    let found: Option<u64> = .None
+    for k in 0..a.pairs.len() {
+        if !a.pairs[k].nominated || a.pairs[k].state != State.Good || a.is_road(k) { continue }
+        if found is .Some(old) && a.rank(old) >= a.rank(k) { continue }
+        found = .Some(k)
+    }
+    found
+}
+
+priv fn Agent.is_road(a: Agent, k: u64) -> bool { a.road is .Some(r) && r.pair == k }
+
+/// Has every other path tried again. NATs may have forgotten them, so what worked once has to show it anew.
+priv fn Agent.fall_quiet(mut a: Agent, now: u64) {
+    if a.successor() is .Some(k) { return a.choose(k, now) }
+    let .Some(r) = a.road else { return }
+    r.quiet = now
+    a.road = .Some(r)
+    a.nominee = .None
+    a.good_at = NEVER
+    for k in 0..a.pairs.len() {
+        a.pairs[k].urgent = false
+        a.pairs[k].tries = 0
+        // `answered` brings the one in use back.
+        a.pairs[k].state = if k == r.pair || a.dropped.contains(a.sockets[a.pairs[k].socket]) { .Dead } else { .Waiting }
+    }
+    a.tell_quiet(now)
+}
+
+/// Tells once that there is no other path, or that the search takes long, and gives up if nothing can come of it.
+priv fn Agent.tell_quiet(mut a: Agent, now: u64) {
+    let .Some(r) = a.road else { return }
+    if r.quiet == NEVER || a.lost { return }
+    let hope = a.pairs.any({ p => p.state != State.Dead })
+    if !hope && r.check_at == NEVER { return a.lose() }
+    if r.told || (hope && now < r.quiet + LOOK_ROUND) { return }
+    r.told = true
+    a.road = .Some(r)
+    a.events.push_back(.Quiet)
+}
+
+/// The next check to send, and whether it tells the peer that we have chosen.
+priv fn Agent.next_check(mut a: Agent, now: u64) -> Option<(u64, bool)> {
+    for k in 0..a.pairs.len() { if a.pairs[k].urgent { return .Some((k, a.nominee == .Some(k))) } }
+    if a.road is .Some(r) && r.quiet == NEVER { return .None }
+    for k in 0..a.pairs.len() {
+        // The nominee keeps the state it had, so it is let go here too.
+        let due = a.pairs[k].state == State.Trying || a.nominee == .Some(k)
+        if due && a.pairs[k].at <= now && a.pairs[k].tries >= TRIES {
+            a.pairs[k].state = .Dead
+            if a.nominee == .Some(k) { a.nominee = .None }
+        }
+    }
+    if a.nominee is .Some(k) { return if a.pairs[k].at <= now { .Some((k, true)) } else { .None } }
+    if a.settle_at() <= now {
+        a.nominee = a.best(.Good)
+        let k = a.nominee?
+        a.pairs[k].tries = 0
+        return .Some((k, true))
+    }
+    if a.best(.Waiting) is .Some(k) { return .Some((k, false)) }
+    for k in 0..a.pairs.len() { if a.pairs[k].state == State.Trying && a.pairs[k].at <= now { return .Some((k, false)) } }
+    .None
+}
+
+priv fn Agent.check(mut a: Agent, k: u64, chosen: bool, now: u64) {
+    let id: [u8; 12] = [0; 12]
+    a.rng.fill(mut id)
+    let user = a.peer_ufrag.clone()
+    user.push_byte(':')
+    user.push_bytes(a.ufrag)
+    let claim = Claim { controlling: a.controlling, tiebreak: a.tie, priority: priority_of(PREFER_LEARNED, a.own_base(k)), use_candidate: chosen }
+    if a.checks.len() == CHECKS_MAX { a.checks.drop_front(1) }
+    a.checks.push(Check { id, pair: k, sent: now, chosen, controlling: a.controlling })
+    a.out.push_back(Packet { route: a.route_of(k), purpose: if a.is_road(k) { .Keep(id) } else { .Check(id) }, bytes: stun_check(id, user, a.peer_pwd, claim) })
+    let pause = loop (w: u64 = a.cfg.check_ns, i: u64 = 0) {
+        if i >= a.pairs[k].tries || w >= PAUSE_MAX { break std.num.min(w, PAUSE_MAX) }
+        continue(w + w / 2, i + 1)
+    }
+    a.pairs[k].urgent = false
+    if a.is_road(k) { return }
+    if a.pairs[k].state == State.Waiting || a.pairs[k].state == State.Dead { a.pairs[k].state = .Trying }
+    a.pairs[k].tries += 1
+    a.pairs[k].at = now + pause
+}
+
+/// When [[Agent.tick]] next has something to do.
+pub fn Agent.deadline(a: Agent) -> u64 {
+    if a.lost { return NEVER }
+    let at = NEVER
+    for q in a.asked { at = std.num.min(at, q.at) }
+    let settled = false
+    if a.road is .Some(r) {
+        at = std.num.min(at, std.num.min(r.check_at, r.until))
+        settled = r.quiet == NEVER
+        if settled { at = std.num.min(at, a.quiet_at(r)) } else if !r.told { at = std.num.min(at, r.quiet + LOOK_ROUND) }
+    }
+    if a.peer_pwd.is_empty() { return at }
+    let next = NEVER
+    for k in 0..a.pairs.len() {
+        if a.pairs[k].urgent { next = 0 }
+        if settled { continue }
+        if a.nominee is .Some(n) {
+            if n == k { next = std.num.min(next, a.pairs[k].at) }
+        } else if a.pairs[k].state == State.Waiting { next = 0 } else if a.pairs[k].state == State.Trying { next = std.num.min(next, a.pairs[k].at) }
+    }
+    if !settled && a.nominee is .None { next = std.num.min(next, a.settle_at()) }
+    std.num.min(at, std.num.max(next, a.pace_at))
+}
+
+// ---- STUN in ----
+
+/// Takes a STUN message that came to `socket`. What isn't signed by the peer is ignored.
+pub fn Agent.receive(mut a: Agent, b: [u8], socket: std.sys.SocketAddr, from: std.sys.SocketAddr, now: u64) {
+    if a.lost { return }
+    let .Some(m) = stun_read(b) else { return }
+    let .Some(s) = place(a.sockets, socket) else { return }
+    if a.dropped.contains(socket) { return }
+    match m.kind {
+        STUN_REQUEST => a.on_request(b, m, s, from, now)
+        STUN_SUCCESS => if !a.told_by_server(s, from, stun_id(b), m) { a.on_success(b, m, s, from, now) }
+        STUN_FAILURE => if !a.told_by_server(s, from, stun_id(b), m) { a.on_failure(b, m, s, from) }
+        _ => ()
+    }
+    a.tick(now)
+}
+
+priv fn place(all: Vec<std.sys.SocketAddr>, one: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..all.len() { if all[i] == one { return .Some(i) } }
+    .None
+}
+
+/// Whether a check is meant for us and comes from the peer. Before its description has come, we don't know
+/// its name yet, but only the peer has been told our password.
+priv fn Agent.is_from_peer(a: Agent, b: [u8], m: Stun) -> bool {
+    let user = b[m.user_from..m.user_to]
+    let n = a.ufrag.len()
+    if user.len() <= n || !std.bytes.eq(user[..n], a.ufrag) || user[n] != ':' { return false }
+    if !a.peer_ufrag.is_empty() && !std.bytes.eq(user[n + 1..], a.peer_ufrag) { return false }
+    stun_signed(b, m, a.pwd)
+}
+
+priv fn Agent.on_request(mut a: Agent, b: [u8], m: Stun, s: u64, from: std.sys.SocketAddr, now: u64) {
+    if !a.is_from_peer(b, m) || !may_check(from, a.cfg.private_addrs) { return }
+    let id = stun_id(b)
+    let route = Route { socket: a.sockets[s], remote: from }
+    let clash = if a.controlling { m.controlling } else { m.controlled }
+    if clash is .Some(tie) {
+        // The larger number chooses the path (RFC 8445 §7.3.1.1).
+        if a.controlling == (a.tie >= tie) {
+            a.out.push_back(Packet { route, purpose: .Answer, bytes: stun_conflict(id, a.pwd) })
+            return
+        }
+        a.controlling = !a.controlling
+        a.nominee = .None
+    }
+    let known = a.remote_at(from)
+    if known is .None && a.remotes.len() >= 2 * a.cfg.max_remotes { return }
+    a.out.push_back(Packet { route, purpose: .Answer, bytes: stun_answer(id, from, a.pwd) })
+    let r = known ?? a.remote_add(from, m.priority ?? priority_of(PREFER_LEARNED, 0), true)
+    if !a.remotes[r].heard {
+        a.remotes[r].heard = true
+        a.events.push_back(.Heard(from))
+    }
+    let .Some(k) = a.pair_of(s, r) else { return }
+    if a.is_road(k) { a.alive(now) }
+    if m.use_candidate && !a.controlling && !a.is_road(k) {
+        a.pairs[k].nominated = true
+        if a.pairs[k].state == State.Good { a.accept(k, now) }
+    }
+    // The way here is open, so the way there may be as well now, whatever we found before.
+    if a.is_road(k) {
+        if a.road is .Some(r) && r.quiet != NEVER { a.pairs[k].urgent = true }
+    } else if a.pairs[k].state != State.Good {
+        if a.pairs[k].state == State.Dead { a.pairs[k].tries = 0 }
+        a.pairs[k].urgent = true
+    }
+}
+
+/// The check that this answers. It has to come from where the check went, signed by the peer.
+priv fn Agent.answered(mut a: Agent, b: [u8], m: Stun, s: u64, from: std.sys.SocketAddr) -> Option<Check> {
+    let id = stun_id(b)
+    for i in 0..a.checks.len() {
+        if a.checks[i].id != id { continue }
+        let c = a.checks[i]
+        if a.route_of(c.pair) != (Route { socket: a.sockets[s], remote: from }) || !stun_signed(b, m, a.peer_pwd) { return .None }
+        let _ = try a.checks.remove(i)
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn Agent.on_success(mut a: Agent, b: [u8], m: Stun, s: u64, from: std.sys.SocketAddr, now: u64) {
+    let .Some(c) = a.answered(b, m, s, from) else { return }
+    let k = c.pair
+    let searching = if a.road is .Some(r) { r.quiet != NEVER } else { true }
+    if a.pairs[k].state != State.Good {
+        a.pairs[k].state = .Good
+        a.pairs[k].urgent = false
+        if !a.is_road(k) { a.good_at = std.num.min(a.good_at, now) }
+    }
+    if a.is_road(k) {
+        a.nominee = .None
+        a.road = .Some(a.road_on(k, now))
+    } else if a.controlling {
+        if c.chosen && searching { a.choose(k, now) }
+    } else if a.pairs[k].nominated {
+        a.accept(k, now)
+    }
+}
+
+/// The peer has our role and keeps it. Nothing else it could complain about matters.
+priv fn Agent.on_failure(mut a: Agent, b: [u8], m: Stun, s: u64, from: std.sys.SocketAddr) {
+    if m.error != ROLE_CONFLICT { return }
+    let .Some(c) = a.answered(b, m, s, from) else { return }
+    if a.controlling == c.controlling {
+        a.controlling = !c.controlling
+        a.nominee = .None
+        a.tie = a.rng.next_u64()
+    }
+    if a.pairs[c.pair].tries < TRIES { a.pairs[c.pair].urgent = true }
+}
+
+/// The peer, who chooses, settles for `k`. Of several choices the best one counts, or a worse one if the
+/// path in use has gone quiet.
+priv fn Agent.accept(mut a: Agent, k: u64, now: u64) {
+    if a.road is .Some(r) {
+        if r.pair == k { return }
+        if r.quiet == NEVER && a.rank(k) < a.rank(r.pair) && now < r.heard + 2 * a.cfg.keepalive_ns {
+            // It will be, if the old one doesn't answer soon.
+            a.doubt(now)
+            return
+        }
+    }
+    a.choose(k, now)
+}
+
+/// The path over `k`, where the peer has just answered.
+priv fn Agent.road_on(mut a: Agent, k: u64, now: u64) -> Road {
+    let fifth = a.cfg.keepalive_ns / 5
+    Road { pair: k, heard: now, until: now + a.cfg.consent_ns, check_at: now + 4 * fifth + a.rng.below(2 * fifth + 1) }
+}
+
+priv fn Agent.choose(mut a: Agent, k: u64, now: u64) {
+    a.nominee = .None
+    a.road = .Some(a.road_on(k, now))
+    for p in mut a.pairs { p.nominated = false }
+    a.events.push_back(.Selected(a.route_of(k)))
+}

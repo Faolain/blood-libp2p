@@ -1,0 +1,288 @@
+/// Whole nodes, over real loopback sockets and over the simulated network.
+namespace p2p.swarm
+
+priv const MS: u64 = 1_000_000
+
+priv fn test_seed(n: u8) -> [u8; 32] { [n; 32] }
+
+priv fn test_node(n: u8) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(n)) }, test_seed(n + 50))?
+}
+
+priv fn loopback() -> p2p.multi.Multiaddr fails { p2p.multi.AddrError } { p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0")? }
+
+/// Short lines about everything that happened, in order.
+priv fn note(mut log: Vec<str>, e: Event) {
+    log.push(match e {
+        .Connected(c) => if c.side is .Dialer { "connected out" } else { "connected in" }
+        .Judge(c) => "judge ${c.stage} ${c.side} ${c.peer.is_some()}"
+        .Disconnected { why, .. } => "disconnected $why"
+        .DialFailed { failures, .. } => "dial failed ${failures.len()} ${if failures.is_empty() { "" } else { "${failures[0].why}" }}"
+        .StreamOpened { protocol, side, .. } => "opened $protocol $side"
+        .StreamFailed(_) => "stream failed"
+        .Readable(_) => "readable"
+        .Writable(_) => "writable"
+        .RemoteClosed(_) => "remote closed"
+        .StreamReset(_) => "reset"
+        .Identified { info, .. } => "identified ${info.agent_version ?? "?"} ${info.protocols.len()} ${info.certified}"
+        .IdentifyFailed { why, .. } => "identify failed $why"
+        .Pong { .. } => "pong"
+        .PingFailed { why, .. } => "ping failed $why"
+        .PerfDone { report, .. } => "perf ${report.uploaded} ${report.downloaded}"
+        .PerfFailed { why, .. } => "perf failed $why"
+        .GossipMessage { message, .. } => "message ${message.topic} ${std.text.from_utf8_lossy(message.payload())}"
+        .GossipValidate { message, .. } => "validate ${message.topic}"
+        .GossipSubscribed { topic, .. } => "subscribed $topic"
+        .GossipMet(_) | .GossipGrafted { .. } | .GossipPruned { .. } | .GossipHeartbeat => "mesh"
+        .GossipUnsubscribed { topic, .. } => "unsubscribed $topic"
+        .Kad(k) => "kad $k"
+        .RelayReserved { addrs, .. } => "reserved ${addrs.len()}"
+        .Punched { .. } => "punched"
+        .PunchFailed { .. } => "punch failed"
+        .CallRestarted { .. } => "call restarted"
+        .Reach { reachable, verdict, .. } => "reach $reachable $verdict"
+        .ReachUnknown { .. } => "reach unknown"
+        .AddressesChanged => "addresses changed"
+        .PeerFound { addrs, .. } => "found ${addrs.len()}"
+        .PeerExpired { addrs, .. } => "expired ${addrs.len()}"
+        .RelayLost { why, .. } => "slot lost $why"
+        .GossipPartial { partial, .. } => "partial ${partial.topic} ${(partial.parts ?? []).len()} ${(partial.metadata ?? []).len()}"
+        .GossipTest { .. } => "test extension"
+        .GossipHosted { .. } => "rpc for a guest"
+        .GossipPeer { addrs, .. } => "peer ${addrs.len()}"
+        .PortMapped(m) => "mapped ${m.port.number} ${m.external.text()}"
+        .PortUnmapped(m) => "unmapped ${m.port.number} ${m.external.text()}"
+        .NoPortMapping(_) => "no port mapping"
+        .CertificateObtained { .. } => "certificate"
+        .CertificateRenewed { .. } => "new certificate"
+        .CertificateFailed { why, .. } => "no certificate: $why"
+        .CertificateExpired => "certificate gone"
+        .SaveCertificate(_) => "save certificate"
+        .Http(_) => "http"
+        .Datagram { .. } => "datagram"
+        .DatagramLost { .. } => "datagram lost"
+        .FetchAsked { prefix, key, .. } => "asked $prefix ${std.text.from_utf8_lossy(key)}"
+        .Fetched { answer, .. } => match answer {
+            .Found(v) => "fetched ${std.text.from_utf8_lossy(v)}"
+            .NotFound => "fetched nothing"
+            .Error(text) => "fetch error ${std.text.from_utf8_lossy(text)}"
+        }
+        .FetchFailed { why, .. } => "fetch failed $why"
+        .RendezvousRegistered { ns, ttl_s, .. } => "registered $ns $ttl_s"
+        .RendezvousFailed { ns, why, retry_ns, .. } => "not registered $ns $why ${retry_ns.is_some()}"
+        .RendezvousFound { peers, .. } => "found peers ${peers.len()}"
+        .KadJudge { .. } => "kad judge"
+        .KadMet { .. } => "kad met"
+        .KadPeers(k) => "kad peers $k"
+        .SearchFailed { why, retry_ns, .. } => "search failed $why ${retry_ns.is_some()}"
+    })
+}
+
+/// Polls both nodes in turn until `a` and `b` have logged `want_a` and `want_b` (empty: anything), or the turns run out.
+priv fn run_until(mut a: Node, mut b: Node, mut log_a: Vec<str>, mut log_b: Vec<str>, want_a: str, want_b: str) -> bool
+    needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..4000 {
+        if a.poll(.Some(MS))? is .Some(e) { note(mut log_a, e) }
+        if b.poll(.Some(MS))? is .Some(e) { note(mut log_b, e) }
+        if (want_a.is_empty() || log_a.contains(want_a)) && (want_b.is_empty() || log_b.contains(want_b)) { return true }
+    }
+    false
+}
+
+test "two nodes identify and ping each other over loopback TCP" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = test_node(1)?
+        let b: Node = test_node(2)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        assert at.port() != .Some(0)
+        a.dial_peer(b.peer_id(), [at])?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 3 true", "identified blood-libp2p/0.1.0 3 false")?
+        assert la[0] == "connected out" && lb[0] == "connected in"
+        a.ping(a.connections(b.peer_id())[0])?
+        b.ping(b.connections(a.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "pong", "pong")?
+        a.disconnect(a.connections(b.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "disconnected Reason.Local", "disconnected Reason.Remote")?
+        assert a.connection_count() == 0 && b.connection_count() == 0
+        a.kill()
+        b.kill()
+    }
+}
+
+test "two nodes that speak only TLS identify and ping each other" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(1)), security: [p2p.tls.PROTOCOL] }, test_seed(51))?
+        // The other one prefers Noise and takes TLS.
+        let b: Node = test_node(2)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        a.dial_peer(b.peer_id(), [at])?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 3 true", "identified blood-libp2p/0.1.0 3 false")?
+        assert a.conns[0].link.security() == p2p.tls.PROTOCOL
+        a.ping(a.connections(b.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "pong", "")?
+        a.disconnect(a.connections(b.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "disconnected Reason.Local", "disconnected Reason.Remote")?
+        a.kill()
+        b.kill()
+    }
+}
+
+test "two nodes talk over a WebSocket" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = test_node(1)?
+        let b: Node = test_node(2)?
+        let at: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/ws")?)?
+        assert at.to_text().ends_with("/ws") && b.addresses()[0] == at
+        a.dial_peer(b.peer_id(), [at])?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 3 true", "identified blood-libp2p/0.1.0 3 false")?
+        assert b.conns[0].addr.transport() is .Ws
+        a.ping(a.connections(b.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "pong", "")?
+        // Closing is told, not just a lost connection.
+        a.disconnect(a.connections(b.peer_id())[0])?
+        assert run_until(mut a, mut b, mut la, mut lb, "disconnected Reason.Local", "disconnected Reason.Remote")?
+        a.kill()
+        b.kill()
+    }
+}
+
+/// One end of streams that send and receive at once
+priv struct Both { streams: Vec<StreamId>, sent: Vec<u64>, got: u64 }
+
+/// Sends up to `each` bytes on every stream and takes what has come.
+priv fn Both.go(mut x: Both, mut n: Node, each: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        let .Some(e) = n.poll(.Some(0))? else { break }
+        if e is .StreamOpened { stream, protocol, .. } && protocol == "/both/1" {
+            x.streams.push(stream)
+            x.sent.push(0)
+        }
+    }
+    let data: Vec<u8> = [7 for _ in 0..65536]
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..x.streams.len() {
+        let more: u64 = std.num.min(each - x.sent[i], data.len())
+        if more > 0 { x.sent[i] += n.write(x.streams[i], data[0..more]) ?? 0 }
+        x.got += n.read(x.streams[i], mut into, std.u64.MAX) ?? 0
+        into.clear()
+    }
+}
+
+/// Real sockets, because simulated ones take any amount. More is allowed on its way here than they hold.
+test "two nodes that both send much go on reading" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        for form in ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0/ws"] {
+            let (a, b): (Node, Node) = (test_node(1)?, test_node(2)?)
+            b.handle("/both/1")?
+            let at: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse(form)?)?
+            a.dial_peer(b.peer_id(), [at])?
+            let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+            assert run_until(mut a, mut b, mut la, mut lb, "identified blood-libp2p/0.1.0 4 true", "identified blood-libp2p/0.1.0 3 false")?
+            for _ in 0..64 { let _ = a.open_stream(b.peer_id(), ["/both/1"])? }
+            let (xa, xb): (Both, Both) = (Both { streams: [], sent: [], got: 0 }, Both { streams: [], sent: [], got: 0 })
+            let end: u64 = std.sys.Clock.now() + 20_000 * MS
+            let all: u64 = 64 * 1_048_576
+            while (xa.got < all || xb.got < all) && std.sys.Clock.now() < end {
+                xa.go(mut a, 1_048_576)?
+                xb.go(mut b, 1_048_576)?
+            }
+            assert (xa.got, xb.got) == (all, all)
+            a.kill()
+            b.kill()
+        }
+    }
+}
+
+test "two nodes that both send much through a relay go on reading" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let (relay, a, b): (Node, Node, Node) = (test_node(3)?, test_node(1)?, test_node(2)?)
+        relay.serve_relay(p2p.proto.relay.Config { allow_private: true, limit: p2p.proto.relay.Limit { duration_s: 0, data: 0 } })?
+        let at: p2p.multi.Multiaddr = relay.listen(loopback()?)?
+        b.handle("/both/1")?
+        b.dial_peer(relay.peer_id(), [at])?
+        let nobody: Both = Both { streams: [], sent: [], got: 0 }
+        let (xa, xb): (Both, Both) = (Both { streams: [], sent: [], got: 0 }, Both { streams: [], sent: [], got: 0 })
+        let end: u64 = std.sys.Clock.now() + 20_000 * MS
+        let stage: u64 = 0
+        let all: u64 = 64 * 131_072
+        while (xa.got < all || xb.got < all) && std.sys.Clock.now() < end {
+            nobody.go(mut relay, 0)?
+            xa.go(mut a, 131_072)?
+            xb.go(mut b, 131_072)?
+            if stage == 0 && (try b.reserve(relay.peer_id())).is_ok() { stage = 1 }
+            if stage == 1 && !b.held.is_empty() && !b.held[0].addrs.is_empty() {
+                a.dial(b.held[0].addrs[0].clone())?
+                stage = 2
+            }
+            if stage == 2 && !a.connections(b.peer_id()).is_empty() {
+                for _ in 0..64 { let _ = a.open_stream(b.peer_id(), ["/both/1"])? }
+                stage = 3
+            }
+        }
+        assert stage == 3
+        assert (xa.got, xb.got) == (all, all)
+        relay.kill()
+        a.kill()
+        b.kill()
+    }
+}
+
+test "a listener with another identity is refused" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = test_node(1)?
+        let b: Node = test_node(2)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        let other: p2p.peer.PeerId = p2p.peer.Keypair.ed25519(test_seed(9)).peer_id()
+        a.dial_peer(other, [at])?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut b, mut la, mut lb, "dial failed 1 Reason.Link { 0: LinkError.Noise { 0: Error.PeerMismatch } }", "")?
+        assert la.len() == 1
+        assert la[0] == "dial failed 1 Reason.Link { 0: LinkError.Noise { 0: Error.PeerMismatch } }"
+        assert lb.is_empty()
+        a.kill()
+        b.kill()
+    }
+}
+
+test "a dial tries QUIC and TCP first and relays last, whatever order the addresses come in" {
+    let d: Dial = Dial { id: 1, peer: .None, queue: std.VecDeque.new(), running: 0, names: 0, next_at: 0, deadline: 0, helps: false, asks: false, dropped: false, failures: [], reached: false, calls: [], relayed_too: false, quiet: false, side: .Dialer, back: .None }
+    let relay: str = "/ip4/1.2.3.4/tcp/1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit"
+    let texts: Vec<str> = [relay, "/ip4/5.5.5.5/tcp/443/wss", "/ip4/5.5.5.5/tcp/1", "/ip4/5.5.5.5/udp/1/quic-v1/webtransport", "/ip4/5.5.5.5/tcp/2", "/ip4/5.5.5.5/udp/1/quic-v1"]
+    for t in texts { enqueue(mut d, [p2p.multi.Multiaddr.parse(t)?], Named {}) }
+    let got: Vec<str> = []
+    while d.queue.pop_front() is .Some(t) { got.push(t.addr.to_text()) }
+    assert got == [texts[i].clone() for i in [5u64, 2, 4, 1, 3, 0]]
+}
+
+test "yamux and Noise take the settings of the application" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        for (theirs, good) in [("one", true), ("two", false)] {
+            let (a, b): (Node, Node) = (sim_node(1, Limits {})?, sim_node(2, Limits {})?)
+            a.handle("/x/1")?
+            b.handle("/x/1")?
+            b.set_yamux(p2p.yamux.Config { max_inbound: 2, max_outbound: 1_000_000 })
+            a.set_noise(p2p.noise.Options { prologue: std.bytes.of_str("one") })
+            b.set_noise(p2p.noise.Options { prologue: std.bytes.of_str(theirs) })
+            a.dial(b.listen(loopback()?)?.with_peer(b.peer_id().to_bytes())?)?
+            settle_pair(mut a, mut b)?
+            assert (a.connection_count() == 1) == good
+            if !good { continue }
+            assert b.conns[0].link.cfg.yamux.max_outbound == Limits {}.streams
+            for _ in 0..4 { let _ = a.open_stream(b.peer_id(), ["/x/1"])? }
+            settle_pair(mut a, mut b)?
+            assert b.conns[0].live <= 2
+        }
+    }
+}
+
+priv fn settle_pair(mut a: Node, mut b: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    for _ in 0..50 {
+        while a.poll(.Some(0))? is .Some(_) {}
+        while b.poll(.Some(0))? is .Some(_) {}
+        std.sim.Env.advance_ns(10 * MS)
+    }
+}

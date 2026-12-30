@@ -1,0 +1,363 @@
+/// Which connections matter: some are protected, others have a weight, and when there are too many those with the least go
+/// first. Nothing that a peer does by itself protects it.
+namespace p2p.swarm
+
+/// When there are more than `high` connections, some are closed until `low` are left. Protected ones aren't counted
+/// and aren't closed, and neither are those younger than `grace_ns`: so many strangers who all come at once push out nobody
+/// who has been here for longer.
+///
+/// The first to go are the peers with the least weight, then connections without streams, those that the other side opened, those with fewer
+/// streams, and the youngest. `Limits` still hold, and refuse those who are too many before this gets to choose, so `high` belongs below them.
+@derive(Copy, Eq)
+pub struct Watermarks {
+    pub low: u64 = 160
+    pub high: u64 = 192
+    pub grace_ns: u64 = 60_000_000_000
+    pub every_ns: u64 = 10_000_000_000
+}
+
+/// Part of a peer's weight. A negative one lets it go before peers that nobody knows.
+@derive(Copy, Eq)
+pub struct Tag {
+    pub value: i64
+    /// The value halves in this time, or stays as it is for 0. It never becomes 0 by that, so use `ttl_ns` for an end.
+    pub half_ns: u64 = 0
+    pub ttl_ns: u64 = 0
+}
+
+priv struct Tagged { name: str, value: f64, at: u64, half_ns: u64, until: u64 }
+
+/// A peer to stay connected to
+priv struct Kept {
+    peer: p2p.peer.PeerId
+    addrs: Vec<p2p.multi.Multiaddr>
+    /// When to dial, or to give up on the dial under way. The end of time while there is a connection.
+    at: u64
+    dialing: bool = false
+    wait_ns: u64 = KEEP_FIRST_NS
+    since: u64 = 0
+}
+
+priv struct Rank {
+    /// Why each is protected
+    guarded: Listed<Vec<str>>
+    tags: std.SecureMap<Vec<u8>, Vec<Tagged>>
+    marks: Option<Watermarks>
+    trim_at: u64
+    kept: Vec<Kept>
+    /// `Conn.guarded` has to be set again.
+    stale: bool
+}
+
+/// The weight of what peers are for the node's own protocols. Unlike in go, these protect nobody: a stranger can come into any
+/// of these places. With delivered messages it is the score that decides who stays in the mesh.
+priv const MESH_WEIGHT: i64 = 20
+priv const SLOT_WEIGHT: i64 = 10
+priv const DHT_WEIGHT: i64 = 5
+
+/// Peers with tags, beyond which those that aren't connected are forgotten
+priv const MAX_TAGGED: u64 = 4096
+/// Large enough for any order, and small enough to add up
+priv const MAX_WEIGHT: f64 = 1_000_000_000_000.0
+
+priv const KEEP_FIRST_NS: u64 = 1_000_000_000
+priv const KEEP_MOST_NS: u64 = 600_000_000_000
+/// A connection that lasts this long was a good one, and the next dial comes soon again.
+priv const KEEP_GOOD_NS: u64 = 60_000_000_000
+/// Addresses of a kept peer, those where we have reached it included
+priv const KEEP_ADDRS: u64 = 16
+priv const KEEP_WHY: str = "kept"
+
+priv fn ranking(mut n: Node) {
+    assert has_sockets()
+    if is_ranked(n) { return }
+    let key: std.crypto.SipKey = sip_key(mut n.rng)
+    n.rank.push(Rank { guarded: Listed.new(key), tags: std.SecureMap.with_key(key), marks: .None, trim_at: std.u64.MAX, kept: [], stale: false })
+}
+
+// Protection
+
+/// Never closes connections of this peer for being idle or to make room for others. Give each use its own `why`: the protection lasts until
+/// all of them are taken back. It lasts over a reconnect too, but doesn't bring one about: see [[Node.keep]].
+///
+/// For addresses, connections from there are also spared the limits `inbound`, `upgrading`, `per_ip` and `upgrading_per_ip`. A
+/// peer that is only known by its ID can't be, because nobody knows that it is the one before the handshake.
+///
+/// A connection can still end for breaking a protocol, for [[Node.block]], and for the memory it holds.
+pub fn Node.protect(mut n: Node, who: Who, why: str) {
+    ranking(mut n)
+    let all: Vec<str> = n.rank[0].guarded.get(who) ?? []
+    if all.contains(why) { return }
+    all.push(why.clone())
+    n.rank[0].guarded.put(who, move all)
+    n.rank[0].stale = true
+}
+
+/// Takes one reason back, and answers whether others remain.
+pub fn Node.unprotect(mut n: Node, who: Who, why: str) -> bool {
+    if !is_ranked(n) { return false }
+    let .Some(all) = n.rank[0].guarded.get(who) else { return false }
+    let left: Vec<str> = [x.clone() for x in all if x != why]
+    if left.len() == all.len() { return true }
+    n.rank[0].stale = true
+    if left.is_empty() {
+        n.rank[0].guarded.drop(who)
+        return false
+    }
+    n.rank[0].guarded.put(who, move left)
+    true
+}
+
+/// Whether [[Node.protect]] or [[Node.keep]] protects this peer.
+pub fn Node.is_protected(n: Node, peer: p2p.peer.PeerId) -> bool { is_ranked(n) && n.rank[0].guarded.has_peer(peer) }
+
+/// Whether a client may pass the limits on strangers
+priv fn is_guest(n: Node, ip: Option<std.sys.IpAddr>) -> bool { is_ranked(n) && ip is .Some(at) && n.rank[0].guarded.has_ip(at) }
+
+/// Whether that is worth finding out
+priv fn has_guests(n: Node) -> bool { is_ranked(n) && !n.rank[0].guarded.sizes.is_empty() }
+
+priv fn conn_guarded(n: Node, c: u64) -> bool { n.conns[c].peer is .Some(peer) && n.is_protected(peer) || has_guests(n) && is_guest(n, conn_ip(n, c)) }
+
+// Weight
+
+/// Gives a peer a tag, in place of the one with this name. The weight of a peer is the sum of its tags, and of what it is to our own
+/// protocols: a member of a mesh of ours, a holder of a slot at us as a relay, or a server in our DHT table. Tags outlast connections. Beyond 4096 peers,
+/// those that aren't connected are forgotten.
+pub fn Node.tag(mut n: Node, peer: p2p.peer.PeerId, name: str, tag: Tag) {
+    ranking(mut n)
+    let all: Vec<Tagged> = live_tags(n, peer)
+    all.retain { t => t.name != name }
+    let until: u64 = if tag.ttl_ns == 0 { std.u64.MAX } else { n.now.saturating_add(tag.ttl_ns) }
+    all.push(Tagged { name: name.clone(), value: limited(tag.value.to_f64()), at: n.now, half_ns: tag.half_ns, until })
+    put_tags(mut n, peer, move all)
+}
+
+/// Adds to a tag what is left of it, as for each useful thing a peer does, but not beyond `most`. Its times stay as [[Node.tag]] has set them; without such a
+/// tag there is a new one that stays.
+pub fn Node.bump(mut n: Node, peer: p2p.peer.PeerId, name: str, by: i64, most: i64) {
+    ranking(mut n)
+    let all: Vec<Tagged> = live_tags(n, peer)
+    let i: u64 = all.find_index({ t => t.name == name }) ?? all.len()
+    if i == all.len() { all.push(Tagged { name: name.clone(), value: 0.0, at: n.now, half_ns: 0, until: std.u64.MAX }) }
+    all[i].value = limited(std.num.min(faded(all[i], n.now) + by.to_f64(), most.to_f64()))
+    all[i].at = n.now
+    put_tags(mut n, peer, move all)
+}
+
+/// False if there was none.
+pub fn Node.untag(mut n: Node, peer: p2p.peer.PeerId, name: str) -> bool {
+    if !is_ranked(n) { return false }
+    let all: Vec<Tagged> = live_tags(n, peer)
+    let count: u64 = all.len()
+    all.retain { t => t.name != name }
+    let had: bool = all.len() < count
+    put_tags(mut n, peer, move all)
+    had
+}
+
+/// The weight of a peer as of the last [[Node.poll]], see [[Node.tag]].
+pub fn Node.weight(n: Node, peer: p2p.peer.PeerId) -> i64 { tag_weight(n, peer) + own_weight(n, peer, mesh_of(n)) }
+
+priv fn limited(value: f64) -> f64 { std.num.max(-MAX_WEIGHT, std.num.min(MAX_WEIGHT, value)) }
+
+/// What is left of a tag
+priv fn faded(t: Tagged, now: u64) -> f64 {
+    if t.half_ns == 0 { return t.value }
+    let age: u64 = now.saturating_sub(t.at)
+    let halves: u64 = age / t.half_ns
+    if halves > 60 { return 0.0 }
+    // Straight lines between the halves are close enough.
+    let part: f64 = (age % t.half_ns).to_f64() / t.half_ns.to_f64()
+    t.value / (1u64 << halves).to_f64() * (1.0 - part / 2.0)
+}
+
+priv fn live_tags(n: Node, peer: p2p.peer.PeerId) -> Vec<Tagged> {
+    let .Some(i) = n.rank[0].tags.index_of_slice_opt(peer.view_bytes()) else { return [] }
+    [t.clone() for t in n.rank[0].tags.values_view()[i] if n.now < t.until]
+}
+
+priv fn put_tags(mut n: Node, peer: p2p.peer.PeerId, move all: Vec<Tagged>) {
+    if all.is_empty() {
+        let _ = n.rank[0].tags.remove(peer.to_bytes())
+        return
+    }
+    n.rank[0].tags.insert(peer.to_bytes(), move all)
+    if n.rank[0].tags.len() <= std.num.max(MAX_TAGGED, 2 * n.cfg.limits.connections) { return }
+    let gone: Vec<Vec<u8>> = [k.clone() for k in n.rank[0].tags.keys_view() if !n.peers.contains(k) && k != peer.to_bytes()]
+    for k in gone { let _ = n.rank[0].tags.remove(k) }
+}
+
+priv fn tag_weight(n: Node, peer: p2p.peer.PeerId) -> i64 {
+    if !is_ranked(n) { return 0 }
+    let sum: f64 = 0.0
+    for t in live_tags(n, peer) { sum += faded(t, n.now) }
+    limited(sum).to_i64()
+}
+
+priv fn mesh_of(n: Node) -> Set<p2p.peer.PeerId> {
+    let out: Set<p2p.peer.PeerId> = Set.new()
+    if n.gossip.is_empty() { return out }
+    for topic in n.gossip[0].router.topics() { for p in n.gossip[0].router.mesh_peers(topic) { let _ = out.insert(p.clone()) } }
+    out
+}
+
+priv fn own_weight(n: Node, peer: p2p.peer.PeerId, mesh: Set<p2p.peer.PeerId>) -> i64 {
+    let sum: i64 = 0
+    if mesh.contains(peer) { sum += MESH_WEIGHT }
+    if !n.relay.is_empty() && n.relay[0].has_slot(peer, n.unix_s) { sum += SLOT_WEIGHT }
+    if !n.kad.is_empty() && n.kad[0].dht.in_table(peer) || has_two(n) && n.lan.kad[0].dht.in_table(peer) { sum += DHT_WEIGHT }
+    sum
+}
+
+/// Peers that the node itself can't do without, by its own choice: relays that keep a slot for us, and those we have an agreement with to pass on messages
+priv fn is_needed(n: Node, peer: p2p.peer.PeerId) -> bool { find_held(n, peer) is .Some(_) || !n.gossip.is_empty() && n.gossip[0].router.is_explicit(peer) }
+
+// Watermarks
+
+/// Closes connections when there are too many, or no longer with `.None`. The reason is then `Trimmed`.
+pub fn Node.trim_at(mut n: Node, marks: Option<Watermarks>) {
+    if !is_ranked(n) && marks is .None { return }
+    ranking(mut n)
+    n.rank[0].marks = marks
+    n.rank[0].trim_at = if marks is .Some(_) { n.now } else { std.u64.MAX }
+}
+
+/// What decides who goes first, the smallest being the first
+@derive(Copy, Eq, Ord)
+priv struct Worth { weight: i64, busy: bool, ours: bool, streams: u64, age: u64, slot: u64 }
+
+priv fn worth(n: Node, c: u64, weight: i64) -> Worth {
+    Worth { weight, busy: n.conns[c].live > 0, ours: n.conns[c].side is .Dialer, streams: n.conns[c].live, age: n.now - n.conns[c].opened_at, slot: c }
+}
+
+priv fn trim(mut n: Node, marks: Watermarks) {
+    let open: u64 = 0
+    let old: Vec<u64> = []
+    for c in 0..n.conns.len() {
+        if !(n.conns[c].state is .Open) || n.conns[c].hidden || n.conns[c].guarded { continue }
+        let .Some(peer) = n.conns[c].peer.clone() else { continue }
+        if is_needed(n, peer) { continue }
+        open += 1
+        if n.now >= n.conns[c].opened_at.saturating_add(marks.grace_ns) { old.push(c) }
+    }
+    if open <= marks.high || old.len() <= marks.low { return }
+    let mesh: Set<p2p.peer.PeerId> = mesh_of(n)
+    let order: Vec<Worth> = []
+    for c in old {
+        if n.conns[c].peer.clone() is .Some(peer) { order.push(worth(n, c, tag_weight(n, peer) + own_weight(n, peer, mesh))) }
+    }
+    order.sort()
+    for i in 0..order.len() - marks.low { start_drain(mut n, order[i].slot, .Trimmed) }
+}
+
+// Staying connected
+
+/// Stays connected to a peer: protects it, dials it now and whenever the last connection is gone, whoever closed that. After a failure or a
+/// connection that didn't last, the next try comes later, from one second up to ten minutes. `addrs` can be empty if the peer comes to us; an address where a dial of
+/// ours has reached it is tried too. A dial that fails shows as [[Event.DialFailed]]. Calling this again replaces the addresses.
+pub fn Node.keep(mut n: Node, peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr>) fails { Error } {
+    if n.down { fail .Shutdown }
+    if peer == n.me || !addrs.all({ a => p2p.proto.addr.leads_to(a, peer) }) { fail .BadAddress }
+    n.protect(.Peer(peer.clone()), KEEP_WHY)
+    let first: Vec<p2p.multi.Multiaddr> = addrs.slice(0, std.num.min(addrs.len(), KEEP_ADDRS))
+    let at: u64 = if n.connections(peer).is_empty() { n.now } else { std.u64.MAX }
+    n.rank[0].kept.retain { k => k.peer != peer }
+    n.rank[0].kept.push(Kept { peer: peer.clone(), addrs: first, at, since: n.now })
+}
+
+/// Lets it go. The connection stays until something else ends it. False if it wasn't kept.
+pub fn Node.unkeep(mut n: Node, peer: p2p.peer.PeerId) -> bool {
+    let .Some(_) = kept_at(n, peer) else { return false }
+    n.rank[0].kept.retain { k => k.peer != peer }
+    let _ = n.unprotect(.Peer(peer.clone()), KEEP_WHY)
+    true
+}
+
+priv fn kept_at(n: Node, peer: p2p.peer.PeerId) -> Option<u64> { if !is_ranked(n) { .None } else { n.rank[0].kept.find_index({ k => k.peer == peer }) } }
+
+/// Some time in the second half of the wait, so that two that lose each other don't dial in step for ever
+priv fn try_later(mut n: Node, i: u64) {
+    let wait: u64 = n.rank[0].kept[i].wait_ns
+    n.rank[0].kept[i].dialing = false
+    n.rank[0].kept[i].at = n.now.saturating_add(wait / 2 + n.rng.below(wait / 2 + 1))
+    n.rank[0].kept[i].wait_ns = std.num.min(wait * 2, KEEP_MOST_NS)
+}
+
+priv fn dial_kept(mut n: Node, i: u64) {
+    let (peer, addrs): (p2p.peer.PeerId, Vec<p2p.multi.Multiaddr>) = (n.rank[0].kept[i].peer.clone(), n.rank[0].kept[i].addrs.clone())
+    if !n.connections(peer).is_empty() || addrs.is_empty() {
+        n.rank[0].kept[i].dialing = false
+        n.rank[0].kept[i].at = std.u64.MAX
+        return
+    }
+    // A dial ends in time, but another one may be waiting for it.
+    n.rank[0].kept[i].dialing = true
+    n.rank[0].kept[i].at = n.now.saturating_add(2 * n.cfg.dial_timeout_ns)
+    if (try dial_from(mut n, peer, addrs, Named {})).is_err() { try_later(mut n, i) }
+}
+
+/// Some who were blocked may not be any more.
+priv fn keep_again(mut n: Node) {
+    if !is_ranked(n) { return }
+    for i in 0..n.rank[0].kept.len() {
+        if n.rank[0].kept[i].at != std.u64.MAX && !n.rank[0].kept[i].dialing { n.rank[0].kept[i].at = n.now }
+    }
+}
+
+// What the rest of the node tells
+
+/// A connection has opened.
+priv fn rank_met(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    n.conns[c].opened_at = n.now
+    if !is_ranked(n) { return }
+    n.conns[c].guarded = conn_guarded(n, c)
+    let .Some(i) = kept_at(n, peer) else { return }
+    if n.connections(peer).len() == 1 { n.rank[0].kept[i].since = n.now }
+    n.rank[0].kept[i].dialing = false
+    n.rank[0].kept[i].at = std.u64.MAX
+    let at: p2p.multi.Multiaddr = n.conns[c].addr.clone()
+    let ours: bool = n.conns[c].side is .Dialer && n.conns[c].via is .None && !p2p.proto.addr.is_relayed(at)
+    if ours && n.rank[0].kept[i].addrs.len() < KEEP_ADDRS && !n.rank[0].kept[i].addrs.any({ a => a.split_peer().0 == at }) { n.rank[0].kept[i].addrs.push(at) }
+}
+
+/// The last connection to `peer` is gone.
+priv fn rank_left(mut n: Node, peer: p2p.peer.PeerId) {
+    let .Some(i) = kept_at(n, peer) else { return }
+    if n.now >= n.rank[0].kept[i].since.saturating_add(KEEP_GOOD_NS) { n.rank[0].kept[i].wait_ns = KEEP_FIRST_NS }
+    try_later(mut n, i)
+}
+
+/// A dial is over without a connection.
+priv fn rank_unreached(mut n: Node, peer: Option<p2p.peer.PeerId>) {
+    if !is_ranked(n) || peer is .None { return }
+    let .Some(who) = peer else { return }
+    if kept_at(n, who) is .Some(i) && n.rank[0].kept[i].dialing && n.connections(who).is_empty() { try_later(mut n, i) }
+}
+
+/// Does what is due. At the beginning of a round, so that what the application has just said counts in it.
+priv fn run_rank(mut n: Node) {
+    if !is_ranked(n) || n.down { return }
+    if n.rank[0].stale {
+        n.rank[0].stale = false
+        for c in 0..n.conns.len() {
+            if !(n.conns[c].state is .Open) { continue }
+            let (was, is): (bool, bool) = (n.conns[c].guarded, conn_guarded(n, c))
+            n.conns[c].guarded = is
+            // Its idle timer is another now.
+            if was != is { wake(mut n, c) }
+        }
+    }
+    if n.now >= n.rank[0].trim_at && n.rank[0].marks is .Some(marks) {
+        n.rank[0].trim_at = n.now.saturating_add(std.num.max(marks.every_ns, 1))
+        trim(mut n, marks)
+    }
+    for i in 0..n.rank[0].kept.len() { if n.now >= n.rank[0].kept[i].at { dial_kept(mut n, i) } }
+}
+
+priv fn rank_due(n: Node) -> u64 {
+    if !is_ranked(n) || n.down { return std.u64.MAX }
+    let due: u64 = n.rank[0].trim_at
+    for k in n.rank[0].kept { due = std.num.min(due, k.at) }
+    due
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Build the three reference peers inside the VM, one after another and on JOBS CPUs (default 2),
+# because the VM is shared. Locks are honoured. All are release builds with each tool's defaults.
+set -u
+cd "$(dirname "$0")/peers" || exit 1
+[ "$(uname -s)" = Linux ] || { echo "the reference stacks run only in the VM" >&2; exit 2; }
+logs=${TMPDIR:-/tmp}/interop-build; mkdir -p "$logs"
+JOBS=${JOBS:-2}; export CARGO_BUILD_JOBS="$JOBS" GOMAXPROCS="$JOBS"
+rc=0
+(cd go && mkdir -p bin && go build -o bin/ ./cmd/...) >"$logs/go" 2>&1 || { rc=1; echo "go failed"; tail -30 "$logs/go"; }
+(cd rust && cargo build --release --locked) >"$logs/rust" 2>&1 || { rc=1; echo "rust failed"; grep -A14 '^error' "$logs/rust" | head -100; }
+(cd js && npm ci --ignore-scripts --no-audit --no-fund) >"$logs/js" 2>&1 || { rc=1; echo "js failed"; tail -30 "$logs/js"; }
+[ $rc = 0 ] && echo built
+exit $rc

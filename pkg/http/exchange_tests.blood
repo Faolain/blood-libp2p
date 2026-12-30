@@ -1,0 +1,313 @@
+namespace p2p.http
+
+/// Both ends of a stream
+priv struct Pair {
+    client: Exchange
+    server: Exchange
+    /// Waiting to be sent, by the client and by the server
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    /// Arrived, at the server and at the client
+    up_in: std.bytes.Bytes
+    down_in: std.bytes.Bytes
+    now: u64
+    /// Bytes that the stream carries at a time
+    step: u64
+}
+
+/// What an end has seen
+priv struct Log { asked: str, status: u16, headers: Vec<(str, str)>, body: std.bytes.Bytes, ended: bool, writable: u64, failed: Option<Fault> }
+
+priv fn log() -> Log { Log { asked: "", status: 0, headers: [], body: std.bytes.Bytes.new(), ended: false, writable: 0, failed: .None } }
+
+priv fn pair(method: str, target: str, move body: Send, step: u64) -> Pair fails { Error } {
+    let up: std.bytes.Bytes = std.bytes.Bytes.new()
+    let client: Exchange = Exchange.ask(Limits {}, method, target, "x.test", [("A", "b")], move body, mut up, 0)?
+    Pair { client, server: Exchange.serve(Limits {}, 0), up, down: std.bytes.Bytes.new(), up_in: std.bytes.Bytes.new(), down_in: std.bytes.Bytes.new(), now: 0, step }
+}
+
+priv fn carry(mut from: std.bytes.Bytes, mut to: std.bytes.Bytes, step: u64) {
+    let count: u64 = std.num.min(step, from.len())
+    to.push_bytes(from.view_range(0, count))
+    from.consume(count)
+}
+
+priv fn note(mut l: Log, e: Event) {
+    match e {
+        .Asked(r) => {
+            l.asked = "${r.method} ${r.target}"
+            l.headers = r.headers.clone()
+        }
+        .Answered(a) => {
+            l.status = a.status
+            l.headers = a.headers.clone()
+        }
+        .Ended => l.ended = true
+        .Writable => l.writable += 1
+        .Failed(why) => l.failed = .Some(why)
+        .Readable => {}
+    }
+}
+
+/// Gets smaller with every byte that moves
+priv fn left(p: Pair) -> u64 { 2 * (p.up.len() + p.down.len()) + p.up_in.len() + p.down_in.len() }
+
+/// Moves everything as far as it goes. The server takes requests of up to `most` bytes, and reads as it comes.
+priv fn run(mut p: Pair, mut at_server: Log, mut at_client: Log, most: u64) {
+    loop (quiet: u64 = 0) {
+        let before: u64 = left(p)
+        carry(mut p.up, mut p.up_in, p.step)
+        carry(mut p.down, mut p.down_in, p.step)
+        p.server.receive(mut p.up_in, mut p.down, p.client.is_said() && p.up.is_empty(), p.now)
+        while p.server.poll() is .Some(e) {
+            note(mut at_server, e)
+            if e is .Asked(_) && (try p.server.admit(most, mut p.down)) is .Err(why) { at_server.failed = .Some(why) }
+        }
+        let _ = p.server.read(mut p.up_in, mut p.down, mut at_server.body, 1000)
+        p.client.receive(mut p.down_in, mut p.up, p.server.is_over() && p.down.is_empty(), p.now)
+        while p.client.poll() is .Some(e) { note(mut at_client, e) }
+        let _ = p.client.read(mut p.down_in, mut p.up, mut at_client.body, 1000)
+        let after: u64 = left(p)
+        // Nothing has moved for two rounds.
+        if before == after && quiet == 2 { break }
+        continue(if before == after { quiet + 1 } else { 0 })
+    }
+}
+
+priv fn letters(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count { out.push('a' + (i % 26).to_u8()) }
+    out
+}
+
+test "a request and its answer with bodies of every kind, over streams of every width" {
+    let d: Vec<u8> = letters(3000)
+    for step in [1u64, 7, 100_000] {
+        for kind in 0u64..3 {
+            let send: Send = if kind == 0 { .Whole(d.clone()) } else if kind == 1 { .Sized(d.len()) } else { .Pieces }
+            let p: Pair = pair("POST", "/a?b", move send, step)?
+            let (s, c): (Log, Log) = (log(), log())
+            if kind > 0 {
+                assert p.client.write(d[..1000], mut p.up)? == 1000
+                run(mut p, mut s, mut c, 3000)
+                assert !s.ended && s.body.len() == 1000
+                assert p.client.write(d[1000..], mut p.up)? == 2000
+                p.client.finish(mut p.up)?
+            }
+            run(mut p, mut s, mut c, 3000)
+            assert s.asked == "POST /a?b" && s.ended && s.body.view_of() == d && s.failed is .None && c.status == 0
+            assert p2p.h1.header(s.headers, "host") == .Some("x.test") && p2p.h1.header(s.headers, "a") == .Some("b") && p2p.h1.header(s.headers, "connection") == .Some("close")
+            let back: Send = if kind == 0 { .Whole(d.clone()) } else if kind == 1 { .Sized(d.len()) } else { .Pieces }
+            p.server.answer(201, [("X-Y", "z")], move back, mut p.down)?
+            if kind > 0 {
+                assert p.server.write(d, mut p.down)? == 3000
+                p.server.finish(mut p.down)?
+            }
+            run(mut p, mut s, mut c, 3000)
+            assert c.status == 201 && c.ended && c.body.view_of() == d && c.failed is .None && p2p.h1.header(c.headers, "x-y") == .Some("z")
+            assert p.server.is_over() && p.client.is_over() && !p.client.is_broken()
+        }
+    }
+}
+
+test "a body that doesn't fit in waits for the other side, and memory stays small" {
+    let d: Vec<u8> = letters(1_000_000)
+    let p: Pair = pair("PUT", "/", .Pieces, 10_000)?
+    let (s, c): (Log, Log) = (log(), log())
+    let sent: u64 = 0
+    for _ in 0..200 {
+        if sent == d.len() { break }
+        let took: u64 = p.client.write(d[sent..], mut p.up)?
+        assert p.up.len() <= 65_536 + 20 && (took > 0 || p.up.len() >= 65_536)
+        sent += took
+        run(mut p, mut s, mut c, 1_000_000)
+    }
+    p.client.finish(mut p.up)?
+    p.server.answer(200, [], .Whole(d.clone()), mut p.down)?
+    assert p.down.len() < 1000
+    run(mut p, mut s, mut c, 1_000_000)
+    assert s.body.view_of() == d && c.body.view_of() == d && c.writable > 10 && c.ended && p.client.is_over()
+}
+
+/// What the server answers to these bytes, all at once, when it takes up to 10 bytes and says 200 to whatever is good.
+priv fn answer_to(text: str, limits: Limits) -> str {
+    let (x, rx, tx, l) = (Exchange.serve(limits, 0), std.bytes.Bytes.from_vec(std.bytes.of_str(text)), std.bytes.Bytes.new(), log())
+    for _ in 0..3 {
+        x.receive(mut rx, mut tx, true, 0)
+        while x.poll() is .Some(e) {
+            note(mut l, e)
+            if e is .Asked(_) && (try x.admit(10, mut tx)) is .Err(_) { x.refuse(413, mut tx) }
+            if e is .Ended { x.answer(200, [], .Whole(std.bytes.of_str("ok")), mut tx) catch { _ => {} } }
+        }
+        let _ = x.read(mut rx, mut tx, mut l.body, 100)
+    }
+    if x.is_broken() { return "reset" }
+    let out: str = std.text.from_utf8_lossy(tx)
+    if out.is_empty() { "" } else { assert x.is_over() }
+    let lines: Vec<str> = out.split("\r\n")
+    lines[0].clone()
+}
+
+test "an application that leaves something behind isn't told of it again" {
+    let (x, rx, tx, into) = (Exchange.serve(Limits {}, 0), std.bytes.Bytes.from_vec(std.bytes.of_str("PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabcd")), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    x.receive(mut rx, mut tx, false, 0)
+    x.admit(5, mut tx)?
+    x.receive(mut rx, mut tx, false, 0)
+    assert x.poll() is .Some(.Asked(_)) && x.poll() is .Some(.Readable) && x.poll() is .None
+    for most in [0u64, 3, 0] {
+        let _ = x.read(mut rx, mut tx, mut into, most)
+        x.receive(mut rx, mut tx, false, 0)
+        assert x.poll() is .None
+    }
+    assert x.read(mut rx, mut tx, mut into, 9) == 1
+    x.receive(mut rx, mut tx, false, 0)
+    assert x.poll() is .None
+    rx.push_byte('e')
+    x.receive(mut rx, mut tx, false, 0)
+    assert x.poll() is .Some(.Readable)
+}
+
+test "a request that can't be served is told why, and the exchange is over" {
+    let post: str = "POST / HTTP/1.1\r\nHost: x\r\n"
+    let long: str = "GET /"
+    while long.len() < 17_000 { long.push("a") }
+    let all: Vec<(str, str)> = [
+        ("${post}Content-Length: 2\r\n\r\nab", "HTTP/1.1 200 OK"), ("${post}Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n", "HTTP/1.1 200 OK"), ("GET / HTTP/1.0\r\n\r\n", "HTTP/1.1 200 OK")
+        ("${post}Content-Length: 11\r\n\r\n", "HTTP/1.1 413 Content Too Large"), ("${post}Transfer-Encoding: chunked\r\n\r\nb\r\n", "HTTP/1.1 413 Content Too Large"), ("${post}Transfer-Encoding: chunked\r\n\r\nx\r\n", "HTTP/1.1 400 Bad Request")
+        ("${post}Transfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n", "HTTP/1.1 400 Bad Request")
+        ("${post}Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 400 Bad Request"), ("GET / HTTP/2.0\r\n\r\n", "HTTP/1.1 505 HTTP Version Not Supported"), (long, "HTTP/1.1 431 Request Header Fields Too Large")
+        ("", "reset"), ("GET / HTTP/1.1\r\n", "reset"), ("${post}Content-Length: 2\r\n\r\na", "reset")
+    ]
+    for a in all { assert answer_to(a.0, Limits {}) == a.1 }
+}
+
+test "answers without a body have none, whatever the application says" {
+    for kind in 0u64..3 {
+        for method in ["HEAD", "GET"] {
+            let p: Pair = pair(method, "/", .None, 1000)?
+            let (s, c): (Log, Log) = (log(), log())
+            run(mut p, mut s, mut c, 0)
+            let body: Send = if kind == 0 { .Whole(letters(5)) } else if kind == 1 { .Sized(5) } else { .Pieces }
+            p.server.answer(if method == "HEAD" { 200 } else { 204 }, [], move body, mut p.down)?
+            if kind > 0 {
+                assert p.server.write(letters(5), mut p.down)? == 5
+                p.server.finish(mut p.down)?
+            }
+            run(mut p, mut s, mut c, 0)
+            assert c.ended && c.body.is_empty() && p.client.is_over() && p.server.is_over()
+            assert p2p.h1.header(c.headers, "content-length").is_some() == (method == "HEAD" && kind < 2)
+        }
+    }
+}
+
+test "a client that waits to be told may go on, and never sees that as the answer" {
+    let (x, rx, tx) = (Exchange.serve(Limits {}, 0), std.bytes.Bytes.from_vec(std.bytes.of_str("PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-Continue\r\nContent-Length: 2\r\n\r\n")), std.bytes.Bytes.new())
+    x.receive(mut rx, mut tx, false, 0)
+    assert tx.is_empty()
+    x.admit(2, mut tx)?
+    assert tx.to_str()? == "HTTP/1.1 100 Continue\r\n\r\n"
+    let up: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: Exchange = Exchange.ask(Limits {}, "GET", "/", "", [], .None, mut up, 0)?
+    let down: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 \r\n\r\nhi"))
+    c.receive(mut down, mut up, true, 0)
+    let l: Log = log()
+    while c.poll() is .Some(e) { note(mut l, e) }
+    assert l.status == 200 && c.read(mut down, mut up, mut l.body, 9) == 2
+    c.receive(mut down, mut up, true, 0)
+    assert c.is_over()
+}
+
+/// How it ends for the client if the server sends this
+priv fn fate(text: str, ended: bool) -> (Option<Fault>, bool) fails { Error } {
+    let (up, down, l) = (std.bytes.Bytes.new(), std.bytes.Bytes.from_vec(std.bytes.of_str(text)), log())
+    let c: Exchange = Exchange.ask(Limits {}, "GET", "/", "", [], .None, mut up, 0)?
+    for _ in 0..3 {
+        c.receive(mut down, mut up, ended, 0)
+        let _ = c.read(mut down, mut up, mut l.body, 100)
+        while c.poll() is .Some(e) { note(mut l, e) }
+    }
+    (l.failed, c.is_over())
+}
+
+test "an answer that is cut short or broken is never taken for a whole one" {
+    let head: str = "HTTP/1.1 200 OK\r\n"
+    let all: Vec<(str, bool, Option<Fault>, bool)> = [
+        ("$head\r\nabc", true, .None, true), ("$head\r\nabc", false, .None, false), ("${head}Content-Length: 3\r\n\r\nabc", false, .None, true), ("${head}Content-Length: 4\r\n\r\nabc", true, .Some(.Closed), false)
+        ("${head}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", true, .Some(.Closed), false), ("${head}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nz", false, .None, false), ("${head}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nz\r\n", false, .Some(.Malformed), false)
+        ("", true, .Some(.Closed), false), (head.clone(), true, .Some(.Closed), false), ("nonsense\r\n\r\n", false, .Some(.Malformed), false), ("HTTP/1.1 101 Switching Protocols\r\n\r\n", false, .Some(.Malformed), false)
+        ("${head}Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc", false, .Some(.Malformed), false)
+    ]
+    for a in all { assert fate(a.0, a.1)? == (a.2, a.3) }
+}
+
+test "whoever takes too long is given up, and a slow handler isn't" {
+    let (second, rx, tx) = (1_000_000_000u64, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    // A byte a second doesn't buy more time for the head.
+    let slow: Exchange = Exchange.serve(Limits {}, 0)
+    for t in 0u64..=10 {
+        rx.push_byte('G')
+        slow.receive(mut rx, mut tx, false, t * second)
+        assert slow.is_broken() == (t == 10)
+    }
+    // Neither does a body forever.
+    let text: Vec<u8> = std.bytes.of_str("PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n")
+    let (body, in2, l): (Exchange, std.bytes.Bytes, Log) = (Exchange.serve(Limits {}, 0), std.bytes.Bytes.from_vec(text.clone()), log())
+    let t: u64 = 0
+    while !body.is_broken() {
+        body.receive(mut in2, mut tx, false, t * second)
+        while body.poll() is .Some(e) { if e is .Asked(_) { body.admit(100, mut tx)? } }
+        let _ = body.read(mut in2, mut tx, mut l.body, 100)
+        in2.push_byte('x')
+        t += 50
+    }
+    assert t == 650
+    // Nothing for a minute
+    let (idle, in3): (Exchange, std.bytes.Bytes) = (Exchange.serve(Limits {}, 0), std.bytes.Bytes.from_vec(text.clone()))
+    idle.receive(mut in3, mut tx, false, 0)
+    idle.admit(100, mut tx)?
+    idle.receive(mut in3, mut tx, false, second)
+    assert idle.deadline() == 60 * second || idle.deadline() == 61 * second
+    idle.receive(mut in3, mut tx, false, 62 * second)
+    assert idle.is_broken()
+    // The application may think for as long as the whole may take.
+    let (mine, in4): (Exchange, std.bytes.Bytes) = (Exchange.serve(Limits {}, 0), std.bytes.Bytes.from_vec(std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")))
+    tx.clear()
+    for u in 0u64..=12 {
+        mine.receive(mut in4, mut tx, false, u * 50 * second)
+        if mine.poll() is .Some(.Asked(_)) { mine.admit(0, mut tx)? }
+        assert mine.is_broken() == (u == 12)
+    }
+    // A client that doesn't take our answer
+    let (deaf, in5): (Exchange, std.bytes.Bytes) = (Exchange.serve(Limits {}, 0), std.bytes.Bytes.from_vec(std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")))
+    deaf.receive(mut in5, mut tx, false, 0)
+    deaf.answer(200, [], .Whole(letters(100_000)), mut tx)?
+    deaf.receive(mut in5, mut tx, false, second)
+    deaf.receive(mut in5, mut tx, false, 60 * second)
+    assert !deaf.is_broken()
+    deaf.receive(mut in5, mut tx, false, 61 * second)
+    assert deaf.is_broken()
+}
+
+test "what an application gets wrong is refused before a byte of it is sent" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bad: Vec<(str, str, str, Vec<(str, str)>)> = [
+        ("G T", "/", "x", []), ("", "/", "x", []), ("GET", "", "x", []), ("GET", "a", "x", []), ("GET", "/a b", "x", []), ("GET", "/a\r\nb: c", "x", []), ("GET", "/a#b", "x", []), ("GET", "/é", "x", []), ("GET", "/", "x\r\na: b", [])
+        ("GET", "/", "x", [("a b", "c")]), ("GET", "/", "x", [("a", "b\r\nc: d")]), ("GET", "/", "x", [("a", "b\nc")]), ("GET", "/", "x", [("Content-Length", "3")]), ("GET", "/", "x", [("transfer-encoding", "chunked")]), ("GET", "/", "x", [("host", "y")])
+    ]
+    for b in bad { assert (try Exchange.ask(Limits {}, b.0, b.1, b.2, b.3, .None, mut tx, 0)) is .Err(.BadHead) }
+    assert tx.is_empty()
+    let p: Pair = pair("GET", "/", .Sized(3), 1000)?
+    assert (try p.server.answer(200, [], .None, mut p.down)) is .Err(.NotNow)
+    assert (try p.client.write(b"abcd", mut p.up)) is .Err(.WrongSize)
+    assert (try p.client.finish(mut p.up)) is .Err(.WrongSize)
+    let _ = p.client.write(b"abc", mut p.up)?
+    p.client.finish(mut p.up)?
+    assert (try p.client.write(b"a", mut p.up)) is .Err(.NotNow)
+    let (s, c): (Log, Log) = (log(), log())
+    run(mut p, mut s, mut c, 3)
+    assert (try p.server.answer(100, [], .None, mut p.down)) is .Err(.BadHead) && (try p.server.answer(200, [("Connection", "x")], .None, mut p.down)) is .Err(.BadHead)
+    p.server.answer(200, [], .None, mut p.down)?
+    assert (try p.server.answer(200, [], .None, mut p.down)) is .Err(.NotNow)
+}
+
+test "dates are as HTTP wants them" { assert http_date(784_111_777) == "Sun, 06 Nov 1994 08:49:37 GMT" }

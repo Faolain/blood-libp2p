@@ -1,0 +1,81 @@
+/// The DTLS certificate of an endpoint, and addresses that carry its hash:
+/// `/ip4/192.0.2.1/udp/4001/webrtc-direct/certhash/uEi...`.
+namespace p2p.webrtc
+
+/// A self-signed certificate and its key. Addresses contain the certificate's hash, so keep it over
+/// restarts for them to stay good.
+pub struct Certificate {
+    priv der: Vec<u8>
+    priv key: Vec<u8>
+}
+
+priv const DAY: i64 = 86_400
+
+/// Makes a certificate, valid from the day before `unix_s` for ten years. libp2p sets no limit, and
+/// nobody checks the dates. The key is drawn from the system's randomness by OpenSSL.
+pub fn Certificate.generate(unix_s: u64) -> Certificate needs { Native } fails { Error } {
+    let now = std.num.min(unix_s, 100_000_000_000).to_i64()
+    let der = std.bytes.Bytes.zeroed(2048)
+    let key = std.bytes.Bytes.zeroed(2048)
+    let der_len = std.ffi.CSize.from_u64(0)
+    let key_len = std.ffi.CSize.from_u64(0)
+    if Native.cert_new(now - DAY, now + 3650 * DAY, mut der.slice_mut(0, 2048), mut key.slice_mut(0, 2048), mut der_len, mut key_len) != RC_OK {
+        fail .Native
+    }
+    der.truncate(der_len.to_u64())
+    key.truncate_zeroize(key_len.to_u64())
+    Certificate { der: der.into_vec(), key: key.into_vec() }
+}
+
+/// One that was kept: the certificate and its PKCS #8 key, both in DER. [[Endpoint.new]] checks them.
+pub fn Certificate.from_der(der: [u8], key: [u8]) -> Certificate { Certificate { der: der.to_vec(), key: key.to_vec() } }
+
+/// The certificate and its secret key, in DER.
+pub fn Certificate.to_der(c: Certificate) -> (Vec<u8>, Vec<u8>) { (c.der.clone(), c.key.clone()) }
+
+/// The value of the `/certhash` in our addresses: a SHA-256 multihash.
+pub fn Certificate.certhash(c: Certificate) -> Vec<u8> { p2p.multi.Multihash.sha256(c.der).to_bytes() }
+
+pub fn Certificate.wipe(mut c: Certificate) { c.key.zeroize() }
+
+/// Our address at `at`, for others to dial. `/p2p` with our ID is still to be added.
+pub fn listen_address(at: std.sys.SocketAddr, certhash: [u8]) -> p2p.multi.Multiaddr fails { p2p.multi.AddrError } {
+    p2p.multi.Multiaddr.from_ip(at.ip()).with_udp(at.port())
+        .with(p2p.multi.P_WEBRTC_DIRECT, b"")?
+        .with(p2p.multi.P_CERTHASH, certhash)?
+}
+
+/// Where a `/webrtc-direct` address leads, and the hashes of the certificates it allows.
+@derive(Eq, Show)
+pub struct Target {
+    pub remote: std.sys.SocketAddr
+    pub certhashes: Vec<Vec<u8>>
+}
+
+/// `.None` for an address of another transport, without an IP address, or without a `/certhash`.
+pub fn dial_target(address: p2p.multi.Multiaddr) -> Option<Target> {
+    if address.transport() != p2p.multi.Transport.WebRtcDirect { return .None }
+    let remote = address.socket_addr()?
+    let certhashes: Vec<Vec<u8>> = []
+    for part in address.parts() { if part.code == p2p.multi.P_CERTHASH { certhashes.push(part.value.clone()) } }
+    if certhashes.is_empty() { .None } else { .Some(Target { remote, certhashes }) }
+}
+
+/// The SHA-256 hashes among some multihashes. Others can't be checked and don't count.
+priv fn sha256_hashes(certhashes: [Vec<u8>]) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for h in certhashes {
+        if h.len() != 34 || h[0] != 0x12 || h[1] != 32 { continue }
+        let digest: [u8; 32] = [0; 32]
+        for i in 0..32 { digest[i] = h[2 + i] }
+        out.push(digest)
+    }
+    out
+}
+
+/// Whether a datagram on a shared UDP socket is for this transport and not for QUIC (RFC 9443).
+pub fn is_ours(datagram: [u8]) -> bool { !datagram.is_empty() && (is_stun(datagram[0]) || is_dtls(datagram[0])) }
+
+priv fn is_stun(first: u8) -> bool { first < 4 }
+
+priv fn is_dtls(first: u8) -> bool { first >= 20 && first < 64 }

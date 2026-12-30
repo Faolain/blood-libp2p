@@ -1,0 +1,168 @@
+/// The loop: wait for sockets and timers, give each connection concerned a turn, report one event.
+namespace p2p.swarm
+
+/// Runs the node until it has an event to report, or for `timeout_ns` if it has none. `.None` as
+/// the timeout waits without end. The node makes progress only in here, so call it all the time.
+pub fn Node.poll(mut n: Node, timeout_ns: Option<u64>) -> Option<Event> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError } {
+    read_clock(mut n)
+    let until: u64 = if timeout_ns is .Some(ns) { n.now.saturating_add(ns) } else { std.u64.MAX }
+    loop {
+        settle(mut n)
+        if n.events.pop_front() is .Some(e) {
+            saw_event(mut n, e)
+            return .Some(e)
+        }
+        if n.down && n.connection_count() == 0 && n.router.is_empty() { return .None }
+        std.sys.Poll.wait(mut n.poller, mut n.ready, wait_ns(n, until))?
+        read_clock(mut n)
+        for i in 0..n.ready.len() {
+            let e: std.sys.PollEvent = n.ready[i]
+            on_ready(mut n, e)
+        }
+        while n.timers.pop_due(n.now) is .Some(c) { wake(mut n, c) }
+        resume_listeners(mut n)
+        if is_gossiping(n) { gossip_tick(mut n) }
+        kad_tick(mut n)
+        if has_transports() { relay_tick(mut n) }
+        if !n.punches.is_empty() && has_punching() { punch_tick(mut n) }
+        // It asks about addresses that the other transports give us.
+        if !n.reach.is_empty() && has_autonat() && has_transports() { reach_tick(mut n) }
+        look_around(mut n)
+        mdns_tick(mut n)
+        portmap_tick(mut n)
+        autotls_tick(mut n)
+        webs_tick(mut n)
+        if !n.errands.is_empty() && has_rendezvous() { errands_tick(mut n) }
+        scrapes_tick(mut n)
+        push_changes(mut n)
+        tidy(mut n)
+        if n.now >= until {
+            settle(mut n)
+            let .Some(e) = n.events.pop_front() else { return .None }
+            saw_event(mut n, e)
+            return .Some(e)
+        }
+    }
+}
+
+priv fn wait_ns(n: Node, until: u64) -> Option<u64> needs { Quic } {
+    if n.udp_busy || !n.due.is_empty() { return .Some(0) }
+    let next: u64 = std.num.min(until, std.num.min(n.timers.next() ?? std.u64.MAX, std.num.min(dials_due(n), std.num.min(engines_due(n), std.num.min(kad_due(n), relay_due(n))))))
+    for l in n.listeners {
+        if l.resume_at != 0 { next = std.num.min(next, l.resume_at) }
+    }
+    if !n.gossip.is_empty() { next = std.num.min(next, n.gossip[0].next_tick) }
+    next = std.num.min(next, std.num.min(std.num.min(n.look_at, mdns_due(n)), std.num.min(std.num.min(punches_due(n), reach_due(n)), portmap_due(n))))
+    next = std.num.min(next, std.num.min(std.num.min(std.num.min(autotls_due(n), restarts_due(n)), webs_due(n)), errands_due(n)))
+    next = std.num.min(next, std.num.min(judged_due(n), rank_due(n)))
+    next = std.num.min(next, scrapes_due(n))
+    if n.changed { next = std.num.min(next, n.push_at) }
+    if n.count_at != 0 { next = std.num.min(next, n.count_at) }
+    if next == std.u64.MAX { .None } else { .Some(next.saturating_sub(n.now)) }
+}
+
+/// Carries out queued work: connections that have something to do, then dials.
+priv fn settle(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    sweep_access(mut n)
+    run_rank(mut n)
+    if !n.udp.is_empty() && has_transports() { run_engines(mut n) }
+    let batch: Vec<u64> = std.mem.replace(mut n.due, [])
+    if is_crewed() && !batch.is_empty() { turns(mut n, batch) } else { for c in batch { turn(mut n, c) } }
+    if has_transports() {
+        run_joining(mut n)
+        run_calls(mut n)
+    }
+    if !n.restarts.is_empty() && has_restarting() { run_restarts(mut n) }
+    count_quic(mut n)
+    enforce_memory(mut n)
+    run_judged(mut n)
+    if !n.dials.is_empty() || !n.attempts.is_empty() || !n.lookups.is_empty() { run_dials(mut n) }
+    if is_gossiping(n) && !n.gossip[0].keyless.is_empty() { gossip_keys(mut n) }
+    run_webs(mut n)
+    kad_resume(mut n)
+    n.udp_busy = false
+    if !n.udp.is_empty() && has_transports() {
+        send_udp(mut n)
+        close_own(mut n)
+        // Reading and closing make events too.
+        run_engines(mut n)
+    }
+    run_lines(mut n)
+}
+
+priv fn on_ready(mut n: Node, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+    let raw: u64 = e.token.raw & 0xff_ffff_ffff_ffff
+    let kind: u64 = e.token.raw >> 56
+    if kind == TOKEN_LISTENER {
+        accept_all(mut n, raw)
+    } else if kind == TOKEN_ATTEMPT {
+        on_attempt(mut n, raw)
+    } else if kind == TOKEN_UDP {
+        if raw < n.udp.len() && has_transports() { receive_udp(mut n, raw) }
+    } else if kind == TOKEN_DNS {
+        on_dns(mut n, raw)
+    } else if kind == TOKEN_MDNS {
+        on_mdns(mut n, raw)
+    } else if kind == TOKEN_ROUTER {
+        on_router(mut n, raw)
+    } else if kind == TOKEN_SCRAPE {
+        on_scrape(mut n, raw)
+    } else if kind == TOKEN_WEB {
+        on_web(mut n, raw)
+    } else if kind == TOKEN_TURN {
+        on_line(mut n, raw, e)
+    } else if kind == TOKEN_CONN {
+        let c: u64 = raw & SLOT_MASK
+        // An earlier event of this batch may have closed it, and even reused the slot.
+        if c >= n.conns.len() || conn_id(n, c).raw != raw || n.conns[c].state is .Free { return }
+        if e.readable || e.hangup || e.error { if is_crewed() { thirst(mut n, c, e.hangup || e.error) } else { fill(mut n, c, e.hangup || e.error) } }
+        wake(mut n, c)
+    }
+}
+
+/// Stops listening and dialing, and asks every connection to finish. Keep calling `poll` while
+/// [[Node.is_busy]], or [[Node.kill]] the rest.
+pub fn Node.shutdown(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    if n.down { return }
+    n.down = true
+    mdns_stop(mut n)
+    portmap_stop(mut n)
+    autotls_stop(mut n)
+    webs_stop(mut n)
+    scrapes_stop(mut n)
+    for i in 0..n.listeners.len() {
+        if n.listeners[i].resume_at == 0 { std.sys.Poll.deregister(mut n.poller, n.listeners[i].fd) ?? () }
+        sock_close(n.listeners[i].fd)
+    }
+    n.listeners = []
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    for id in [n.wss_own, n.wss_roots] { if id != 0 { SockCalls.wss_close(id, mut rest) } }
+    n.wss_own = 0
+    n.wss_roots = 0
+    let ids: Vec<u64> = [d.id for d in n.dials]
+    for id in ids { end_dial(mut n, id) }
+    for c in 0..n.conns.len() {
+        match n.conns[c].state {
+            .Open => start_drain(mut n, c, .Local)
+            .Upgrading => close_conn(mut n, c, .Local)
+            .Free | .Draining => {}
+        }
+    }
+}
+
+/// Whether there are connections left, peers that have yet to hear that theirs is closed, or ports that the router
+/// has yet to close. After
+/// [[Node.shutdown]], go on calling `poll` for as long as this is true, which is a few seconds at most.
+pub fn Node.is_busy(n: Node) -> bool needs { Quic } {
+    n.connection_count() > 0 || !n.router.is_empty() || n.udp.any({ s => Quic.is_closing(s.engine) })
+}
+
+/// Closes everything at once. A port that the router passes on to us stays open there until its time is up, unless
+/// [[Node.shutdown]] has taken it back.
+pub fn Node.kill(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    n.shutdown()
+    for c in 0..n.conns.len() { close_conn(mut n, c, .Local) }
+    if !n.udp.is_empty() && has_transports() { close_udp(mut n) }
+    portmap_close(mut n)
+    std.sys.Poll.close(mut n.poller) ?? ()
+}

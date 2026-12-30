@@ -1,0 +1,271 @@
+/// The file under damage, crashes and full disks, and a node that comes back out of it.
+namespace p2p.keep
+
+priv const S: u64 = 1_000_000_000
+
+priv fn seal_of(n: u8) -> Seal { new_seal([n; 16]) }
+
+priv fn entry(key: str, move value: Option<Vec<u8>>) -> p2p.kad.Change { p2p.kad.Change { key: std.bytes.of_str(key), value } }
+
+priv fn file_of(seal: Seal, all: Vec<p2p.kad.Change>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let secret: [u8; 16] = [0; 16]
+    out.push_bytes(header_of(secret))
+    for c in all { put_entry(mut out, seal, c) }
+    out
+}
+
+priv fn read_all(seal: Seal, raw: [u8]) -> (Vec<str>, Reader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/f", raw.to_vec())?
+    let fd = std.sys.Fs.open("/f", .Read)?
+    let r = new_reader(seal, raw.len())
+    let got = try read_keys(mut r, fd)
+    std.sys.Fs.close(move fd)?
+    (got?, r)
+}
+
+priv fn read_keys(mut r: Reader, fd: std.os.Fd) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    while next_entry(mut r, fd)? is .Some(e) { out.push(std.text.from_utf8_lossy(e.key)) }
+    out
+}
+
+test "frames come back in order, and whatever one byte does, the others do" {
+    provide { std.sys.MemFs() } {
+        let seal = seal_of(1)
+        let all: Vec<p2p.kad.Change> = [entry("a", .Some([1, 2, 3])), entry("b", .None), entry("", .Some([])), entry("long", .Some(Vec.filled(3000, 7u8))), entry("e", .Some([9]))]
+        let raw = file_of(seal, all)
+        let (keys, r) = read_all(seal, raw)?
+        assert keys == ["a", "b", "", "long", "e"] && r.good == raw.len() && r.bad == 0
+        for at in HEADER..raw.len() {
+            if at > 200 && at + 100 < raw.len() && at % 97 != 0 { continue }
+            let bent = raw.view_of().to_vec()
+            bent[at] ^= 0x40
+            let (left, _) = read_all(seal, bent)?
+            assert left.len() == 4
+            let (cut, c) = read_all(seal, raw.view_of()[0..at])?
+            assert cut.len() < 5 && c.good <= at && c.bad <= 1
+        }
+        // Another file's secret opens nothing.
+        let (none, _) = read_all(seal_of(2), raw)?
+        assert none.is_empty()
+    }
+}
+
+test "a frame inside a value isn't taken for one after damage" {
+    provide { std.sys.MemFs() } {
+        let theirs = std.bytes.Bytes.new()
+        put_entry(mut theirs, seal_of(5), entry("forged", .Some([1])))
+        let ours = seal_of(1)
+        // Even one that knows the mark
+        let marked = std.bytes.Bytes.new()
+        put_entry(mut marked, Seal { mark: ours.mark, ..seal_of(5) }, entry("forged", .Some([1])))
+        let value = theirs.view_of().to_vec()
+        value.push_bytes(marked)
+        let raw = file_of(ours, [entry("a", .Some(value)), entry("b", .Some([1]))]).view_of().to_vec()
+        raw[HEADER + 9] ^= 1
+        let (keys, _) = read_all(ours, raw)?
+        assert keys == ["b"]
+    }
+}
+
+test "rubbish of any kind is read to an end" {
+    provide { std.sys.MemFs() } {
+        let rng = p2p.multi.Prng.new([3; 32])
+        for round in 0u64..60 {
+            let seal = seal_of((round % 3).to_u8())
+            let raw = std.bytes.Bytes.new()
+            for _ in 0..rng.below(3000) {
+                if rng.below(40) == 0 {
+                    raw.push_u32_le(seal.mark)
+                    raw.push_u32_le(rng.below(if round % 2 == 0 { 300 } else { 0xffff_ffff }).to_u32())
+                } else { raw.push_byte(rng.below(256).to_u8()) }
+            }
+            let (keys, r) = read_all(seal, raw)?
+            assert keys.is_empty() && r.bad <= MAX_BAD
+        }
+    }
+}
+
+priv fn any_record(_key: [u8], value: [u8], _unix_s: u64) -> bool { !value.is_empty() }
+priv fn longer(_key: [u8], old: [u8], new: [u8]) -> bool { new.len() > old.len() }
+
+priv fn a_node() -> p2p.swarm.Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, p2p.swarm.Error } {
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([1; 32]) }, [2; 32])?
+    n.start_kad("/test/kad/1.0.0", p2p.kad.Config { keep_changes: true, bootstrap_interval_ns: 0, validators: [p2p.kad.Validator { name: "t", check: any_record, better: longer }] }, true)?
+    n
+}
+
+priv fn a_file() -> Config { Config { path: "/d/state", every_ns: 0, chunk: 200 } }
+
+/// Record `i` with a value of `size` bytes; a longer one is a later one.
+priv fn put(mut n: p2p.swarm.Node, i: u64, size: u64) {
+    let id: Option<u64> = try n.ask_kad(.Put { key: std.bytes.of_str("/t/$i"), value: Vec.filled(size, 5u8) })
+    assert id is .Some(_)
+}
+
+priv fn size_of(n: p2p.swarm.Node, i: u64) -> u64 { if n.kad_held(std.bytes.of_str("/t/$i")) is .Some(v) { v.len() } else { 0 } }
+
+priv fn opened(mut n: p2p.swarm.Node) -> Keeper needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    Keeper.open(mut n, a_file()) catch {
+        Error.Io(e) => { fail e }
+        _ => { fail std.sys.IoError { kind: .WouldBlock, path: "in use" } }
+    }
+}
+
+test "what one run writes the next one has, and two can't have the file" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/d")?
+        let n = a_node()?
+        let k = opened(mut n)?
+        assert (try std.sys.Fs.read("/d/state")).is_ok()
+        for i in 0u64..20 {
+            put(mut n, i, 1 + i)
+            k.turn(mut n)?
+        }
+        assert k.size() > HEADER + 20 * 60
+        let other = a_node()?
+        let second = try Keeper.open(mut other, a_file())
+        match second {
+            .Ok(x) => {
+                assert false
+                x.close(mut other)?
+            }
+            .Err(e) => { assert e is .InUse }
+        }
+        put(mut n, 3, 50)
+        k.close(mut n)?
+        let m = a_node()?
+        let again = opened(mut m)?
+        assert again.loaded() == Loaded { entries: 20, taken: 20, damaged: 0 }
+        for i in 0u64..20 { assert size_of(m, i) == if i == 3 { 50 } else { 1 + i } }
+        // What it has just read isn't news.
+        let size = again.size()
+        again.turn(mut m)?
+        assert again.size() == size
+        again.close(mut m)?
+        // Something else in its place is moved, not lost.
+        std.sys.Fs.write("/d/state", std.bytes.of_str("a letter to somebody dear"))?
+        let fresh = a_node()?
+        let k3 = opened(mut fresh)?
+        assert k3.loaded().entries == 0 && std.sys.Fs.read_text("/d/state.bad")? == "a letter to somebody dear"
+        k3.close(mut fresh)?
+    }
+}
+
+test "a file that has grown is written anew, with all that is left" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/d")?
+        let n = a_node()?
+        let k = opened(mut n)?
+        let most: u64 = 0
+        for round in 1u64..400 {
+            for i in 0u64..4 { put(mut n, i, round * 100) }
+            k.turn(mut n)?
+            most = std.num.max(most, k.size())
+            std.sim.Env.advance_ns(PACE_NS)
+        }
+        // 32 MB went in; never were there more than the growth allowed and what came while the new file was written.
+        assert most < MIN_GROWTH + 1_000_000 && k.size() < most && !std.sys.Fs.exists("/d/state.new")?
+        k.close(mut n)?
+        let m = a_node()?
+        let again = opened(mut m)?
+        assert again.loaded().taken == 4 && size_of(m, 0) == 39_900
+        again.close(mut m)?
+    }
+}
+
+test "a full disk costs nothing but time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk(), std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let n = a_node()?
+        let k = opened(mut n)?
+        put(mut n, 0, 100)
+        k.turn(mut n)?
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 600 })
+        for i in 1u64..10 { put(mut n, i, 100) }
+        let failed: u64 = 0
+        for _ in 0u64..4 {
+            if (try k.turn(mut n)).is_err() { failed += 1 }
+            std.sim.Env.advance_ns(S)
+        }
+        // It waits before it tries again.
+        assert failed == 1
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.sim.Env.advance_ns(RETRY_NS)
+        for _ in 0u64..30 {
+            k.turn(mut n)?
+            std.sim.Env.advance_ns(S)
+        }
+        // Without a last word
+        let Keeper { lock, file: _ } = k
+        std.sys.Fs.close(std.os.from_raw(lock))?
+        let m = a_node()?
+        let again = opened(mut m)?
+        assert again.loaded() == Loaded { entries: 10, taken: 10, damaged: 0 }
+        again.close(mut m)?
+    }
+}
+
+priv fn sim_node() -> p2p.swarm.Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    a_node() catch {
+        std.sys.IoError { kind, path } => { fail std.sys.IoError { kind, path } }
+        e => { fail std.sys.IoError { kind: .NotFound, path: "$e" } }
+    }
+}
+
+/// Opens the file, stores `count` records of `size` bytes, with a new file halfway if `renew`, and closes.
+priv fn write_some(count: u64, size: u64, renew: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let n = sim_node()?
+    let k = opened(mut n)?
+    let done = try write_with(mut k, mut n, count, size, renew)
+    // Whoever loses its power doesn't close anything.
+    if done is .Err(e) {
+        let Keeper { lock, file: _ } = k
+        let _ = try std.sys.Fs.close(std.os.from_raw(lock))
+        fail e
+    }
+    k.close(mut n)?
+}
+
+priv fn write_with(mut k: Keeper, mut n: p2p.swarm.Node, count: u64, size: u64, renew: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for i in 0..count {
+        put(mut n, i, size)
+        if renew && i == 2 { k.file.redo = true }
+        k.file.next_ns = 0
+        k.turn(mut n)?
+    }
+}
+
+/// A run with changes and a new file, over what an earlier run has left
+layer OneRun: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.sync_dir_os(os("/"))?
+        write_some(6, 10, false)?
+    }
+    fn run() fails { std.sys.IoError } { write_some(8, 20, true)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let n = sim_node()?
+        let k = opened(mut n)?
+        let ok = true
+        for i in 0u64..6 { ok = ok && (size_of(n, i) == 10 || size_of(n, i) == 20) }
+        for i in 6u64..8 { ok = ok && (size_of(n, i) == 0 || size_of(n, i) == 20) }
+        // And it goes on from there.
+        put(mut n, 9, 5)
+        k.close(mut n)?
+        let m = sim_node()?
+        let last = opened(mut m)?
+        ok = ok && size_of(m, 9) == 5 && size_of(m, 0) >= 10
+        last.close(mut m)?
+        ok
+    }
+}
+
+test "whenever the power goes, what an earlier run has left is there, or something newer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk(), std.sys.SimFs, OneRun } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed() && sweep.edges() > 15 && sweep.checks() > 100
+    }
+}

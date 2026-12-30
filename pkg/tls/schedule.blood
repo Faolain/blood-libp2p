@@ -1,0 +1,68 @@
+/// The TLS 1.3 key schedule (RFC 8446 §7.1) without a pre-shared key, over Anomaly's HKDF.
+/// Secrets are plain byte vectors, so a connection stays droppable; owners zero them when done.
+namespace p2p.tls
+
+/// Fills `out` with secret bytes for one purpose from a connection's seed.
+priv fn expand_seed(seed: [u8; 32], label: str, mut out: [u8]) {
+    tls.hkdf_expand_label(tls.HashAlg.Sha256, seed, label, "", mut out)
+}
+
+/// A P-256 private scalar from the seed. One try in 2^32 is out of range, so 256 never all are.
+priv fn expand_scalar(seed: [u8; 32], label: str, mut out: [u8; 32]) {
+    for i in 0..256 {
+        let tries: u64 = i
+        tls.hkdf_expand_label(tls.HashAlg.Sha256, seed, label, [tries.to_u8()], mut out)
+        if tls.p256_scalar_valid(out) { return }
+    }
+}
+
+priv fn hash_of(hash: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(hash.len())
+    tls.hash_into(hash, data, mut out)
+    out
+}
+
+/// Derive-Secret(secret, label, Messages), given Transcript-Hash(Messages).
+priv fn derive(hash: tls.HashAlg, secret: [u8], label: str, transcript_hash: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(hash.len())
+    tls.derive_secret(hash, secret, label, transcript_hash, mut out)
+    out
+}
+
+/// The next stage's secret: HKDF-Extract(Derive-Secret(secret, "derived", ""), ikm).
+priv fn next_stage(hash: tls.HashAlg, secret: [u8], ikm: [u8]) -> Vec<u8> {
+    let salt = derive(hash, secret, "derived", hash_of(hash, ""))
+    let out = Vec.zeroed_u8(hash.len())
+    tls.hkdf_extract(hash, salt, ikm, mut out)
+    salt.zeroize()
+    out
+}
+
+/// The Handshake Secret for an (EC)DHE result.
+priv fn handshake_secret(hash: tls.HashAlg, shared: [u8]) -> Vec<u8> {
+    let zeros = Vec.zeroed_u8(hash.len())
+    let early = Vec.zeroed_u8(hash.len())
+    tls.hkdf_extract(hash, zeros, zeros, mut early)
+    next_stage(hash, early, shared)
+}
+
+priv fn master_secret(hash: tls.HashAlg, handshake: [u8]) -> Vec<u8> {
+    next_stage(hash, handshake, Vec.zeroed_u8(hash.len()))
+}
+
+/// The verify_data of a Finished (§4.4.4) under its sender's handshake traffic secret.
+priv fn finished_mac(hash: tls.HashAlg, traffic: [u8], transcript_hash: [u8]) -> Vec<u8> {
+    let key = Vec.zeroed_u8(hash.len())
+    tls.hkdf_expand_label(hash, traffic, "finished", "", mut key)
+    let out = Vec.zeroed_u8(hash.len())
+    tls.hmac_into(hash, key, transcript_hash, mut out)
+    key.zeroize()
+    out
+}
+
+/// application_traffic_secret_N+1 (§7.2).
+priv fn updated_secret(hash: tls.HashAlg, secret: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(hash.len())
+    tls.hkdf_expand_label(hash, secret, "traffic upd", "", mut out)
+    out
+}

@@ -1,0 +1,149 @@
+namespace p2p.web
+
+priv fn parse_addr(data: [u8], binary: bool) -> Option<p2p.multi.Multiaddr> {
+    if data.len() > 1024 { return .None }
+    if binary { return (try p2p.multi.Multiaddr.from_bytes(data)).ok() }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { return .None }
+    (try p2p.multi.Multiaddr.parse(text)).ok()
+}
+
+priv fn parse_peer(data: [u8], binary: bool) -> Option<p2p.peer.PeerId> {
+    if data.len() > 93 { return .None }
+    if binary { return (try p2p.peer.PeerId.from_bytes(data)).ok() }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { return .None }
+    (try p2p.peer.PeerId.parse(text)).ok()
+}
+
+/// A public key on P-256 takes 91 bytes, and the shortest RSA key that we accept 294.
+priv fn spki_kind(data: [u8]) -> p2p.peer.KeyType { if data.len() == 91 { .Ecdsa } else { .Rsa } }
+
+@export("web_codec")
+pub fn codec(op: u32, data: [u8], message: [u8]) -> i32 needs { Host } {
+    if op == 27 { return check_gossip(data) }
+    if op >= 18 { return helper(op, data, message) }
+    if op == 16 || op == 17 {
+        let .Some(a) = parse_addr(data, true) else { return -1 }
+        return if private_host(a) || (op == 16 && denied(a)) { 1 } else { 0 }
+    }
+    if op <= 1 {
+        let .Some(a) = parse_addr(data, op == 1) else { return -1 }
+        Host.result(a.view_bytes())
+        emit(a.to_text())
+        for p in a.parts() { emit("${p.code}${p.to_text()}") }
+    } else if op <= 3 {
+        let .Some(p) = parse_peer(data, op == 3) else { return -1 }
+        Host.result(p.view_bytes())
+        emit(p.to_text())
+        emit(p.to_cid_text())
+        if p.public_key() is .Some(k) { Host.result(k.data()) }
+    } else if op == 4 || op == 5 {
+        if data.len() != 32 || !p2p.peer.has_ed25519() { return -1 }
+        let seed: [u8; 32] = [0; 32]
+        for i in 0..32 { seed[i] = data[i] }
+        let pair = p2p.peer.Keypair.ed25519(seed)
+        defer pair.zeroize()
+        std.mem.volatile_zero_slice(mut seed)
+        if op == 4 {
+            Host.result(pair.public_key().data())
+            Host.result(pair.peer_id().view_bytes())
+        } else {
+            let .Ok(sig) = try pair.sign(message) else { return -1 }
+            Host.result(sig)
+        }
+    } else if op == 6 && data.len() == 96 && p2p.peer.has_ed25519() {
+        let .Ok(k) = try p2p.peer.PublicKey.from_data(.Ed25519, data[0..32]) else { return -1 }
+        return if k.verify(message, data[32..96]) { 1 } else { 0 }
+    } else if op == 8 || op == 9 {
+        let .Ok(pair) = try p2p.peer.Keypair.from_data(.Secp256k1, data) else { return -1 }
+        defer pair.zeroize()
+        if op == 8 {
+            Host.result(pair.public_key().data())
+            Host.result(pair.peer_id().view_bytes())
+        } else {
+            let .Ok(sig) = try pair.sign(message) else { return -1 }
+            Host.result(sig)
+        }
+    } else if op == 10 && data.len() > 33 && data.len() <= 106 {
+        let .Ok(k) = try p2p.peer.PublicKey.from_data(.Secp256k1, data[0..33]) else { return -1 }
+        return if k.verify(message, data[33..data.len()]) { 1 } else { 0 }
+    } else if (op == 11 || op == 12 || op == 13) && data.len() <= 4096 {
+        // A P-256 key takes 121 bytes, and the shortest RSA key that we accept over a thousand.
+        let kind: p2p.peer.KeyType = if data.len() == 32 { .Secp256k1 } else if data.len() == 64 { .Ed25519 } else if data.len() <= 256 { .Ecdsa } else { .Rsa }
+        // Only a key that signs has its numbers checked.
+        let parsed = if op == 11 { try p2p.peer.Keypair.vouched_proto(data) } else if op == 12 { try p2p.peer.Keypair.vouched_data(kind, data) } else { try p2p.peer.Keypair.from_data(kind, data) }
+        let .Ok(pair) = parsed else { return -1 }
+        defer pair.zeroize()
+        if op == 13 {
+            let .Ok(sig) = try pair.sign(message) else { return -1 }
+            Host.result(sig)
+        } else {
+            let raw = pair.to_data()
+            let proto = pair.to_proto()
+            Host.result(raw)
+            Host.result(proto)
+            Host.result(pair.public_key().to_proto())
+            raw.zeroize()
+            proto.zeroize()
+        }
+    } else if op == 14 && data.len() <= 4096 {
+        let kind: p2p.peer.KeyType = if data.len() == 32 { .Ed25519 } else if data.len() == 33 { .Secp256k1 } else { spki_kind(data) }
+        let .Ok(k) = try p2p.peer.PublicKey.from_data(kind, data) else { return -1 }
+        Host.result(k.to_proto())
+    } else if op == 15 && data.len() <= 4096 && data.len() > 4 {
+        let split = data[0].to_u64() * 256 + data[1].to_u64() + 2
+        if split > data.len() { return -1 }
+        let .Ok(k) = try p2p.peer.PublicKey.from_data(spki_kind(data[2..split]), data[2..split]) else { return -1 }
+        return if k.verify(message, data[split..]) { 1 } else { 0 }
+    } else if op == 7 && data.len() <= 4096 {
+        let .Ok(key) = try p2p.peer.PublicKey.from_proto(data) else { return -1 }
+        Host.result(key.peer_id().view_bytes())
+        Host.result(key.data())
+        emit("${key.key_type().code()}")
+    } else { return -1 }
+    0
+}
+
+test "refuse bad addresses and IDs" {
+    assert parse_addr(b"/ip4/256.1.2.3", false).is_none()
+    assert parse_peer(b"1", false).is_none()
+    assert parse_addr(b"/ip4/127.0.0.1/tcp/80/ws", false).is_some()
+}
+
+@export("web_rtc")
+pub fn rtc(op: u32, data: [u8], extra: [u8]) -> i32 needs { Host } {
+    if data.len() > 65536 || !p2p.swarm.has_transports() { return -1 }
+    frame(op, data, extra)
+}
+
+priv fn frame(op: u32, data: [u8], extra: [u8]) -> i32 needs { Host } {
+    if op == 9 || op == 10 {
+        let .Some(addr) = parse_addr(extra, true) else { return -1 }
+        let .Ok(offer) = try std.text.from_utf8_slice(data) else { return -1 }
+        let .Some((answer, prologue, local)) = p2p.webrtc.browser_answer(offer, addr, op == 10) else { return -1 }
+        emit(answer)
+        Host.result(prologue)
+        emit(local)
+    } else if op == 8 {
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(data)
+        let .Ok(f) = try p2p.webrtc.browser_read(mut rx) else { return -1 }
+        let .Some((kind, payload, credit)) = f else { return 0 }
+        Host.result([kind.to_u8()])
+        Host.result(payload)
+        if credit is .Some(n) { emit("$n") }
+        return (data.len() - rx.len()).to_i32()
+    } else if op == 4 {
+        let most: u64 = if extra.len() == 2 { std.num.max(std.bytes.load_u16_be(extra, 0).to_u64(), 1) } else { 4091 }
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min(at + most, data.len())
+            let .Some(frame) = p2p.webrtc.browser_frame(op, data[at..end]) else { return -1 }
+            Host.result(frame)
+            at = end
+        }
+    } else {
+        let .Some(frame) = p2p.webrtc.browser_frame(op, data) else { return -1 }
+        Host.result(frame)
+    }
+    1
+}

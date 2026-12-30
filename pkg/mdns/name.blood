@@ -1,0 +1,132 @@
+/// Domain names: text, wire form, comparison (RFC 1035 sections 3.1 and 4.1.4).
+namespace p2p.mdns
+
+/// What can be wrong with a DNS message or name.
+@derive(Copy, Eq, Show)
+pub enum DnsError {
+    /// The message ends in the middle of something.
+    Truncated
+    /// A label is empty or longer than 63 bytes, or a name longer than 255.
+    BadName
+    /// A compression pointer that doesn't point backwards, or a reserved label type.
+    BadPointer
+    /// A record whose data doesn't fit its type or length.
+    BadRecord
+    /// Too long to encode.
+    TooLong
+}
+
+/// A domain name as its labels, without the root. Labels are arbitrary bytes and keep their case.
+@derive(Show)
+pub struct Name { pub labels: Vec<Vec<u8>> }
+
+pub const MAX_LABEL: u64 = 63
+/// Longest name on the wire, with the length bytes and the root.
+pub const MAX_NAME: u64 = 255
+
+/// Reads `a.b.c`, with or without a final dot. There is no escaping.
+pub fn Name.parse(text: str) -> Name fails { DnsError } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0 && raw[raw.len() - 1] == '.' { raw.truncate(raw.len() - 1) }
+    let labels: Vec<Vec<u8>> = []
+    let label: Vec<u8> = []
+    let size: u64 = 1
+    for i in 0..=raw.len() {
+        if i < raw.len() && raw[i] != '.' {
+            label.push(raw[i])
+            continue
+        }
+        if label.is_empty() || label.len() > MAX_LABEL { fail .BadName }
+        size += label.len() + 1
+        labels.push(std.mem.replace(mut label, []))
+    }
+    if size > MAX_NAME { fail .BadName }
+    Name { labels }
+}
+
+/// For logs: bytes other than printable ASCII, and dots inside a label, come out as `?`.
+pub fn Name.to_text(n: Name) -> str {
+    let out: Vec<u8> = []
+    for l in n.labels {
+        if !out.is_empty() { out.push('.') }
+        for b in l { out.push(if b > 0x20 && b < 0x7f && b != '.' { b } else { '?' }) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b | 0x20 } else { b } }
+
+/// Equality as DNS has it: ASCII case doesn't matter.
+pub fn Name.same(a: Name, b: Name) -> bool {
+    if a.labels.len() != b.labels.len() { return false }
+    for i in 0..a.labels.len() {
+        let x: view Vec<u8> = a.labels[i]
+        let y: view Vec<u8> = b.labels[i]
+        if x.len() != y.len() { return false }
+        for j in 0..x.len() { if lower(x[j]) != lower(y[j]) { return false } }
+    }
+    true
+}
+
+priv fn u16_at(d: [u8], at: u64) -> u16 fails { DnsError } {
+    if at >= d.len() || d.len() - at < 2 { fail .Truncated }
+    (d[at].to_u16() << 8) | d[at + 1].to_u16()
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u32 fails { DnsError } {
+    if at >= d.len() || d.len() - at < 4 { fail .Truncated }
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+priv fn put_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+priv fn put_u32(mut out: Vec<u8>, v: u32) {
+    put_u16(mut out, (v >> 16).to_u16())
+    put_u16(mut out, (v & 0xffff).to_u16())
+}
+
+/// Reads the name at `start`. Gives it and the offset after it.
+///
+/// Every pointer has to point before the place the last one led to, so following them ends.
+priv fn read_name(d: [u8], start: u64) -> (Name, u64) fails { DnsError } {
+    let labels: Vec<Vec<u8>> = []
+    let at = start
+    let floor = start
+    let after: Option<u64> = .None
+    let size: u64 = 1
+    loop {
+        if at >= d.len() { fail .Truncated }
+        let len = d[at].to_u64()
+        if len == 0 { return (Name { labels }, after ?? at + 1) }
+        if len >= 0xc0 {
+            if at + 1 >= d.len() { fail .Truncated }
+            let to = ((len & 0x3f) << 8) | d[at + 1].to_u64()
+            if to >= floor { fail .BadPointer }
+            if after.is_none() { after = .Some(at + 2) }
+            floor = to
+            at = to
+            continue
+        }
+        if len > MAX_LABEL { fail .BadPointer }
+        if d.len() - at - 1 < len { fail .Truncated }
+        size += len + 1
+        if size > MAX_NAME { fail .BadName }
+        labels.push(d[at + 1..at + 1 + len].to_vec())
+        at += len + 1
+    }
+}
+
+priv fn write_name(mut out: Vec<u8>, n: Name) fails { DnsError } {
+    let size: u64 = 1
+    for l in n.labels {
+        if l.is_empty() || l.len() > MAX_LABEL { fail .BadName }
+        size += l.len() + 1
+        if size > MAX_NAME { fail .BadName }
+        out.push(l.len().to_u8())
+        out.push_bytes(l)
+    }
+    out.push(0)
+}

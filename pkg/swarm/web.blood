@@ -1,0 +1,325 @@
+/// Connections of web servers and to them: TLS over TCP, and one request with its answer on each. [[p2p.autotls]] asks for certificates over
+/// them, and HTTP for the application goes over them to those that have no libp2p. What is said is for whoever uses one: it reads
+/// `rx`, writes `tx` and sets `stirred`.
+namespace p2p.swarm
+
+/// For connecting to one address of a server
+priv const WEB_CONNECT_NS: u64 = 10_000_000_000
+/// How long the other side may take to see the end of what we say, and to close
+priv const WEB_LINGER_NS: u64 = 2_000_000_000
+/// Encrypted bytes that wait for the socket before more are encrypted
+priv const WEB_BACKLOG: u64 = 65_536
+
+@derive(Copy, Eq)
+priv enum WebUse { AutoTls, Http }
+
+@derive(Copy, Eq)
+priv enum WebState {
+    /// Nothing has been done yet.
+    New
+    Naming
+    Connecting
+    Shaking
+    Open
+    /// Nobody uses it any more. What is in `tx` still has to go.
+    Closing
+    /// The same, and we have said goodbye.
+    Bye
+    /// Nothing of it is worth sending.
+    Dead
+}
+
+priv struct WebLink {
+    id: u64
+    /// Who uses it, and the number of the request there
+    use: WebUse
+    job: u64
+    /// Whom the server's certificate has to be for
+    host: str
+    port: u16
+    /// The lookup of its name, and the addresses that are left to try, the last one first
+    lookup: u64
+    ips: Vec<std.sys.IpAddr>
+    /// Where it comes from, if it isn't ours
+    at: Option<std.sys.IpAddr>
+    from: Option<Origin>
+    inbound: bool
+    state: WebState
+    /// When to give up on what `state` says
+    due: u64
+    fd: i32
+    watched: bool
+    /// Its TLS at [[SockCalls]]
+    tls: u64
+    wire_rx: std.bytes.Bytes
+    wire_tx: Outbox
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    /// Nothing more will come, and whether the other side has said so itself: anybody could cut the connection.
+    over: bool
+    clean: bool
+    stirred: bool
+}
+
+/// Sends `tx` to a web server. `host` is a name or an IP address, unless `ip` says where the server is.
+priv fn open_web(mut n: Node, use: WebUse, job: u64, host: str, port: u16, ip: Option<std.sys.IpAddr>, move tx: std.bytes.Bytes) -> u64 {
+    let ips: Vec<std.sys.IpAddr> = if ip is .Some(at) { [at] } else if (try std.sys.IpAddr.parse(host)) is .Ok(at) { [at] } else { [] }
+    add_web(mut n, WebLink { id: 0, use, job, host: host.clone(), port, lookup: 0, ips, at: .None, from: .None, inbound: false, state: .New, due: std.u64.MAX, fd: -1, watched: false, tls: 0, wire_rx: std.bytes.Bytes.new(), wire_tx: Outbox {}, rx: std.bytes.Bytes.new(), tx, over: false, clean: false, stirred: true })
+}
+
+priv fn add_web(mut n: Node, move w: WebLink) -> u64 {
+    w.id = next_id(mut n)
+    let id: u64 = w.id
+    n.webs.push(w)
+    id
+}
+
+priv fn web_at(n: Node, id: u64) -> Option<u64> { n.webs.find_index({ w => w.id == id }) }
+
+/// Lets go of a connection. Unless it is `broken`, all that is in `tx` still goes out.
+priv fn leave_web(mut n: Node, id: u64, broken: bool) {
+    let .Some(k) = web_at(n, id) else { return }
+    n.webs[k].state = if broken || !(n.webs[k].state is .Open) { .Dead } else { .Closing }
+    n.webs[k].due = n.now.saturating_add(WEB_LINGER_NS)
+    n.webs[k].stirred = true
+}
+
+// Servers
+
+/// Starts on a connection to our web server. The caller has seen to its limits.
+priv fn accept_web(mut n: Node, fd: i32, at: Option<std.sys.IpAddr>, from: Option<Origin>) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let .Some(seed) = fresh_seed() else { return sock_close(fd) }
+    let tls: u64 = SockCalls.wss_accept(n.wss_own, seed) ?? 0
+    if tls == 0 { return sock_close(fd) }
+    let id: u64 = add_web(mut n, WebLink { id: 0, use: .Http, job: 0, host: "", port: 0, lookup: 0, ips: [], at, from, inbound: true, state: .Shaking, due: std.u64.MAX, fd, watched: false, tls, wire_rx: std.bytes.Bytes.new(), wire_tx: Outbox {}, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), over: false, clean: false, stirred: false })
+    let k: u64 = n.webs.len() - 1
+    n.webs[k].job = http_admit(mut n, .Web(id))
+    watch_web(mut n, k)
+}
+
+// Clients
+
+priv fn begin_web(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !n.webs[k].ips.is_empty() { return next_address(mut n, k) }
+    let lookup: u64 = next_id(mut n)
+    n.webs[k].lookup = lookup
+    n.webs[k].state = .Naming
+    let host: str = n.webs[k].host.clone()
+    if !look_up(mut n, lookup, host, [DNS_A, DNS_AAAA]) { lose_web(mut n, k, false) }
+}
+
+/// A name of ours that isn't for a dial has been looked up.
+priv fn name_found(mut n: Node, l: Lookup) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let .Some(k) = n.webs.find_index({ w => w.lookup == l.id && w.state is .Naming }) else { return texts_found(mut n, l.id, l.texts) }
+    // Taken from the end: IPv4 first, because a machine with a broken IPv6 would have to wait.
+    let ips: Vec<std.sys.IpAddr> = []
+    for four in [false, true] { for ip in l.ips { if (ip is .V4(_)) == four { ips.push(ip) } } }
+    n.webs[k].ips = ips
+    next_address(mut n, k)
+}
+
+/// Connects to the next address of the server, or gives up.
+priv fn next_address(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    hush_web(mut n, k)
+    while (try n.webs[k].ips.pop()) is .Ok(ip) {
+        if has_lists(n) && ip_blocked(n.access[0], ip) { continue }
+        let at: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(ip, n.webs[k].port)
+        let .Ok(start) = try std.sys.Net.connect_start(at) else { continue }
+        // The poller tells of one that is connected already, too.
+        n.webs[k].fd = match move start {
+            .Connected { fd } => std.os.into_raw(move fd)
+            .InProgress { fd } => std.os.into_raw(move fd)
+        }
+        n.webs[k].state = .Connecting
+        n.webs[k].due = n.now.saturating_add(WEB_CONNECT_NS)
+        watch_web(mut n, k)
+        if n.webs[k].watched { return }
+        hush_web(mut n, k)
+    }
+    lose_web(mut n, k, false)
+}
+
+/// There will be no answer.
+priv fn lose_web(mut n: Node, k: u64, untrusted: bool) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let (use, job): (WebUse, u64) = (n.webs[k].use, n.webs[k].job)
+    end_web(mut n, k)
+    match use {
+        .AutoTls => autotls_unreached(mut n, job, untrusted)
+        .Http => http_unreached(mut n, job, untrusted)
+    }
+}
+
+// Both
+
+/// Closes the socket, if there is one.
+priv fn hush_web(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    let (fd, tls): (i32, u64) = (n.webs[k].fd, n.webs[k].tls)
+    if tls != 0 { SockCalls.wss_close(tls, mut n.webs[k].wire_tx.data) }
+    n.webs[k].tls = 0
+    if fd < 0 { return }
+    if n.webs[k].watched { std.sys.Poll.deregister(mut n.poller, fd) ?? () }
+    sock_close(fd)
+    n.webs[k].watched = false
+    n.webs[k].fd = -1
+}
+
+priv fn end_web(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    hush_web(mut n, k)
+    let id: u64 = n.webs[k].id
+    n.webs.retain { w => w.id != id }
+}
+
+/// Has the poller watch for what can go on. Whoever doesn't read what has come isn't sent more.
+priv fn watch_web(mut n: Node, k: u64) needs { std.sys.Poll } {
+    let (fd, tag): (i32, std.sys.Token) = (n.webs[k].fd, token(TOKEN_WEB, n.webs[k].id))
+    let write: bool = n.webs[k].state is .Connecting || n.webs[k].wire_tx.pending() > 0
+    let read: bool = !(n.webs[k].state is .Connecting) && !n.webs[k].over && n.webs[k].rx.len() < READ_CHUNK
+    if !write && !read {
+        if n.webs[k].watched { std.sys.Poll.deregister(mut n.poller, fd) ?? () }
+        n.webs[k].watched = false
+        return
+    }
+    let want: std.sys.Interest = std.sys.Interest.of(if read { .Readable } else { .Writable })
+    if write { want = want.with(.Writable) }
+    let done: Result<(), std.sys.IoError> = if n.webs[k].watched { try std.sys.Poll.modify(mut n.poller, fd, tag, want) } else { try std.sys.Poll.register(mut n.poller, fd, tag, want) }
+    n.webs[k].watched = done.is_ok()
+}
+
+priv fn on_web(mut n: Node, id: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    let .Some(k) = web_at(n, id) else { return }
+    if n.webs[k].state is .Connecting {
+        if !sock_connected(n.webs[k].fd) { return next_address(mut n, k) }
+        match (try wss_client(mut n, n.webs[k].host.clone(), ["http/1.1"])) {
+            .Ok(tls) => {
+                n.webs[k].tls = tls
+                n.webs[k].state = .Shaking
+            }
+            .Err(why) => return lose_web(mut n, k, why == .NoRoots)
+        }
+    } else if !n.webs[k].over && n.webs[k].rx.len() < READ_CHUNK {
+        match sock_recv(n.webs[k].fd, mut n.webs[k].wire_rx, READ_CHUNK) {
+            .Moved(_) | .Blocked => {}
+            .Ended | .Failed => n.webs[k].over = true
+        }
+    }
+    web_turn(mut n, k)
+}
+
+/// Decrypts what has come, has it read, and sends what there is to say.
+priv fn web_turn(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    let id: u64 = n.webs[k].id
+    if n.webs[k].state is .Shaking | .Open {
+        let done: Result<WssState, WssFault> = try SockCalls.wss_run(n.webs[k].tls, mut n.webs[k].wire_rx, mut n.webs[k].rx, mut n.webs[k].wire_tx.data)
+        if done is .Ok(.Closed) { n.webs[k].clean = true }
+        if !(done is .Ok(.Shaking | .Open)) { n.webs[k].over = true }
+        if n.webs[k].state is .Shaking {
+            if done is .Ok(.Open | .Closed) { n.webs[k].state = .Open } else if n.webs[k].over {
+                // The other side may want to know what we don't like.
+                let _ = send_web(mut n, k)
+                return lose_web(mut n, k, done is .Err(.Certificate(_)))
+            }
+        }
+    }
+    loop {
+        let .Some(i) = web_at(n, id) else { return }
+        if n.webs[i].state is .Open { match n.webs[i].use {
+            .AutoTls => autotls_heard(mut n, i)
+            .Http => http_web(mut n, i)
+        } }
+        let .Some(now) = web_at(n, id) else { return }
+        // Room for more of an answer, which may be ready.
+        let before: u64 = n.webs[now].tx.len()
+        flush_web(mut n, now)
+        let .Some(then) = web_at(n, id) else { return }
+        if n.webs[then].tx.len() == before || !(n.webs[then].state is .Open) { break }
+    }
+    if web_at(n, id) is .Some(last) { watch_web(mut n, last) }
+}
+
+/// Encrypts and sends what it can, and closes the connection when that is all.
+priv fn flush_web(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if n.webs[k].state is .Dead { return end_web(mut n, k) }
+    // First what waits already. Either the socket is full after that and says when it isn't any more, or there is room to encrypt.
+    let _ = send_web(mut n, k)
+    if n.webs[k].state is .Open | .Closing && !n.webs[k].tx.is_empty() && n.webs[k].wire_tx.pending() < WEB_BACKLOG {
+        if (try SockCalls.wss_seal(n.webs[k].tls, n.webs[k].tx, mut n.webs[k].wire_tx.data)).is_err() { n.webs[k].over = true }
+        n.webs[k].tx.clear()
+    }
+    if n.webs[k].state is .Closing && n.webs[k].tx.is_empty() {
+        SockCalls.wss_close(n.webs[k].tls, mut n.webs[k].wire_tx.data)
+        n.webs[k].tls = 0
+        n.webs[k].state = .Bye
+    }
+    let sent: bool = send_web(mut n, k)
+    if n.webs[k].state is .Bye {
+        n.webs[k].wire_rx.clear()
+        n.webs[k].rx.clear()
+        // To close while the other side still sends would throw away what is on its way there.
+        if !sent || n.webs[k].over || (!n.webs[k].inbound && n.webs[k].wire_tx.pending() == 0) { end_web(mut n, k) }
+        return
+    }
+    if !sent && !n.webs[k].over {
+        n.webs[k].over = true
+        n.webs[k].stirred = true
+    }
+}
+
+/// Sends what the socket takes. False if the socket is broken.
+priv fn send_web(mut n: Node, k: u64) -> bool needs { std.sys.Net } {
+    while n.webs[k].wire_tx.pending() > 0 {
+        match sock_send(n.webs[k].fd, n.webs[k].wire_tx.data, n.webs[k].wire_tx.from) {
+            .Moved(count) => n.webs[k].wire_tx.sent(count)
+            .Blocked | .Ended => return true
+            .Failed => return false
+        }
+    }
+    true
+}
+
+/// Goes on with every connection that its user has touched.
+priv fn run_webs(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    while n.webs.find_index({ w => w.stirred }) is .Some(k) {
+        n.webs[k].stirred = false
+        match n.webs[k].state {
+            .New => begin_web(mut n, k)
+            .Dead => end_web(mut n, k)
+            .Naming | .Connecting | .Shaking => {}
+            .Open | .Closing | .Bye => web_turn(mut n, k)
+        }
+    }
+}
+
+priv fn webs_due(n: Node) -> u64 {
+    if !has_sockets() { return std.u64.MAX }
+    let at: u64 = std.u64.MAX
+    for w in n.webs { at = std.num.min(at, if w.stirred { n.now } else { std.num.min(w.due, if w.use is .Http { http_due(n, w.job) } else { std.u64.MAX }) }) }
+    at
+}
+
+priv fn webs_tick(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    if n.now < webs_due(n) { return }
+    let ids: Vec<u64> = [w.id for w in n.webs]
+    for id in ids {
+        let .Some(k) = web_at(n, id) else { continue }
+        match n.webs[k].state {
+            .Connecting => if n.now >= n.webs[k].due { next_address(mut n, k) }
+            .Closing | .Bye => if n.now >= n.webs[k].due { end_web(mut n, k) }
+            _ => {}
+        }
+        let .Some(now) = web_at(n, id) else { continue }
+        if n.webs[now].use is .Http && n.now >= http_due(n, n.webs[now].job) { http_web(mut n, now) }
+    }
+    run_webs(mut n)
+}
+
+priv fn webs_stop(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    while !n.webs.is_empty() {
+        let (use, job): (WebUse, u64) = (n.webs[0].use, n.webs[0].job)
+        end_web(mut n, 0)
+        if use is .Http { http_unreached(mut n, job, false) }
+    }
+}

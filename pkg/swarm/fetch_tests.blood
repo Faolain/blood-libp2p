@@ -1,0 +1,165 @@
+/// Fetch between whole nodes over the simulated network.
+namespace p2p.swarm
+
+/// Nodes that listen and know nothing of each other yet
+priv fn plain_crowd(count: u64) -> Crowd needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+    for i in 0..count {
+        let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+        w.at.push(n.listen(loopback()?)?)
+        w.nodes.push(move n)
+        w.seen.push(new_watch())
+    }
+    w
+}
+
+/// Runs both nodes, and answers what node 0 is asked: "yes" for a key that ends in `+`, an error for `!`, nothing for `-`, and
+/// no answer at all for anything else.
+priv fn run_lookups_of(mut w: Crowd, ms: u64) -> Vec<StreamId> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error } {
+    let open: Vec<StreamId> = []
+    for _ in 0..ms / 10 {
+        for i in 0..w.nodes.len() {
+            while w.nodes[i].poll(.Some(0))? is .Some(e) {
+                if e is .FetchAsked { ask, key, .. } {
+                    match key[key.len() - 1] {
+                        '+' => w.nodes[i].answer_fetch(ask, .Found(b"yes".to_vec()))?
+                        '-' => w.nodes[i].answer_fetch(ask, .NotFound)?
+                        '!' => w.nodes[i].answer_fetch(ask, .Error(b"broken".to_vec()))?
+                        _ => open.push(ask)
+                    }
+                }
+                note(mut w.seen[i].log, e)
+            }
+            assert sound(w.nodes[i]) == "ok"
+        }
+        std.sim.Env.advance_ns(10 * MS)
+    }
+    open
+}
+
+test "a peer gets the values that the application looks up, for the prefixes it names" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(1)
+        let w: Crowd = plain_crowd(2)?
+        let server: p2p.peer.PeerId = w.nodes[0].peer_id()
+        assert (try w.nodes[1].fetch(server, b"/a/+", 100)) is .Err(.NotConnected)
+        w.join(1, 0)?
+        w.run(500)?
+        // It is off unless asked for.
+        w.nodes[1].fetch(server, b"/a/+", 100)?
+        w.run(500)?
+        assert w.count(1, "fetch failed Error.Closed") == 1
+        w.nodes[0].serve_fetch(FetchConfig { prefixes: ["/a/", "/a/b/"] })
+        for key in ["/a/+", "/a/-", "/a/!", "/a/b/+", "/c/+", "/a", ""] { w.nodes[1].fetch(server, std.bytes.of_str(key), 100)? }
+        run_lookups_of(mut w, 1000)?
+        assert w.count(1, "fetched yes") == 2 && w.count(1, "fetch error broken") == 1 && w.count(1, "fetched nothing") == 4
+        // The longest prefix counts, and nobody is asked about others.
+        assert w.count(0, "asked /a/ /a/+") == 1 && w.count(0, "asked /a/b/ /a/b/+") == 1
+        assert w.count(0, "asked /a/ /c/+") == 0 && w.nodes[0].fetch[0].asks.is_empty()
+        w.nodes[0].stop_fetch()
+        w.nodes[1].fetch(server, b"/a/+", 100)?
+        run_lookups_of(mut w, 500)?
+        assert w.count(1, "fetch failed Error.Closed") == 2
+        assert w.nodes[0].conns[0].live == 0 && w.nodes[1].conns[0].live == 0
+    }
+}
+
+test "large values pass up to the limits of both sides" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(2)
+        let w: Crowd = plain_crowd(2)?
+        w.join(1, 0)?
+        w.nodes[0].serve_fetch(FetchConfig { prefixes: [""], max_value: 1_000_000 })
+        w.run(500)?
+        let server: p2p.peer.PeerId = w.nodes[0].peer_id()
+        for (max, want) in [(1_000_000u64, true), (999_900, false)] {
+            let asked: StreamId = w.nodes[1].fetch(server, b"big", max)?
+            let open: Vec<StreamId> = run_lookups_of(mut w, 300)?
+            assert open.len() == 1
+            assert (try w.nodes[0].answer_fetch(open[0], .Found([7u8; 1_000_001].to_vec()))) is .Err(.Limit)
+            w.nodes[0].answer_fetch(open[0], .Found([7u8; 1_000_000].to_vec()))?
+            let (good, bad): (bool, bool) = (false, false)
+            for _ in 0..300 {
+                spin(mut w.nodes[0], mut w.seen[0])?
+                while w.nodes[1].poll(.Some(0))? is .Some(e) {
+                    if e is .Fetched { fetch, answer } { good = fetch == asked && answer is .Found(v) && v.len() == 1_000_000 && v[999_999] == 7 }
+                    if e is .FetchFailed { fetch, .. } { bad = fetch == asked }
+                }
+                assert sound(w.nodes[1]) == "ok"
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert good == want && bad == !want
+        }
+        assert (try w.nodes[1].fetch(server, [1u8; 16_380], 100)) is .Err(.Limit)
+        assert (try w.nodes[1].fetch(server, b"k", std.u64.MAX)) is .Err(.Limit)
+    }
+}
+
+test "questions that nobody answers run out, and too many at once are turned away" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = plain_crowd(3)?
+        w.nodes[0].serve_fetch(FetchConfig { prefixes: [""], waiting: 3, per_peer: 5 })
+        w.join(1, 0)?
+        w.join(2, 0)?
+        w.run(500)?
+        let server: p2p.peer.PeerId = w.nodes[0].peer_id()
+        for _ in 0..8 { w.nodes[1].fetch(server, b"slow", 100)? }
+        let open: Vec<StreamId> = run_lookups_of(mut w, 500)?
+        // Three wait for the application, and the streams beyond five were refused.
+        assert open.len() == 3 && w.count(1, "fetch error busy") >= 2
+        w.nodes[2].fetch(server, b"x+", 100)?
+        run_lookups_of(mut w, 500)?
+        assert w.count(2, "fetch error busy") == 1
+        // The peer's time runs out, or it leaves, and then there is room for others.
+        run_lookups_of(mut w, 11_000)?
+        assert w.count(1, "fetch failed Error.TimedOut") + w.count(1, "fetch failed Error.Closed") + w.count(1, "fetch error busy") == 8
+        assert (try w.nodes[0].answer_fetch(open[0], .NotFound)) is .Err(.NoStream)
+        w.nodes[2].fetch(server, b"x+", 100)?
+        run_lookups_of(mut w, 500)?
+        assert w.count(2, "fetched yes") == 1
+    }
+}
+
+test "damaged questions and answers end only their own stream" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = plain_crowd(2)?
+        w.nodes[0].serve_fetch(FetchConfig { prefixes: [""] })
+        w.join(1, 0)?
+        w.run(500)?
+        let server: p2p.peer.PeerId = w.nodes[0].peer_id()
+        let rng = p2p.multi.Prng.new(test_seed(77))
+        for size in [0u64, 1, 2, 5, 40, 3000, 20_000] {
+            for _ in 0..4 {
+                let junk: Vec<u8> = [rng.below(256).to_u8() for _ in 0..size]
+                let s: StreamId = w.nodes[1].open_stream(server, [p2p.proto.fetch.PROTOCOL])?
+                let _ = w.nodes[1].write(s, junk)?
+                w.nodes[1].close_write(s)?
+                run_lookups_of(mut w, 100)?
+            }
+        }
+        // One that claims to be longer than any question may be
+        let s: StreamId = w.nodes[1].open_stream(server, [p2p.proto.fetch.PROTOCOL])?
+        w.nodes[1].write(s, [0xff, 0xff, 0xff, 0xff, 0x0f])?
+        run_lookups_of(mut w, 100)?
+        assert w.count(1, "reset") + w.count(1, "stream failed") > 20
+        // And the other way round: a server that sends junk, or nothing
+        w.nodes[1].handle(p2p.proto.fetch.PROTOCOL)?
+        w.run(1500)?
+        let client: p2p.peer.PeerId = w.nodes[1].peer_id()
+        for junk in [Vec.new<u8>(), [0xffu8, 0xff, 0xff, 0xff, 0x0f].to_vec(), [3u8, 8, 7, 1].to_vec()] {
+            w.nodes[0].fetch(client, b"k", 100)?
+            let from: u64 = w.seen[1].streams.len()
+            w.run(300)?
+            assert w.seen[1].streams.len() == from + 1
+            if !junk.is_empty() { w.nodes[1].write(w.seen[1].streams[from], junk)? }
+            w.run(11_000)?
+        }
+        assert w.count(0, "fetch failed Error.TimedOut") == 1
+        assert [l.clone() for l in w.seen[0].log if l.starts_with("fetch failed")].len() == 3
+        w.nodes[1].fetch(server, b"x+", 100)?
+        run_lookups_of(mut w, 500)?
+        assert w.count(1, "fetched yes") == 1
+    }
+}

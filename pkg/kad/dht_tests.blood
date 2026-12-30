@@ -1,0 +1,710 @@
+/// One node driven by hand.
+namespace p2p.kad
+
+priv fn next_request(mut d: Dht) -> Option<(u64, p2p.peer.PeerId, bool)> {
+    while d.poll() is .Some(ev) {
+        if ev is .SendRequest { query, peer, reply, .. } { return .Some((query, peer.clone(), reply)) }
+    }
+    .None
+}
+
+test "a search with nobody to ask ends at once" {
+    let p = a_pair(Config {})
+    let q = p.d.start_find_closest(b"x")?
+    assert p.d.poll() == .Some(.Closest { query: q, key: b"x", peers: [] })
+    assert p.d.poll().is_none()
+    assert p.d.running() == 0
+}
+
+test "a silent peer is given up on after its timeout, with a cancellation" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let q = p.d.start_find_closest(b"x")?
+    assert next_request(mut p.d) == .Some((q, them.clone(), true))
+    assert p.d.deadline() == 10 * SECOND / 3
+    p.d.tick(9_999_999_999)
+    assert p.d.deadline() == 10_000_000_000
+    assert p.d.poll().is_none()
+    p.d.tick(10_000_000_000)
+    assert p.d.poll() == .Some(.Cancel { query: q, peer: them.clone() })
+    assert p.d.poll() is .Some(.Closest { peers, .. }) && peers.is_empty()
+}
+
+test "an answer of the wrong type or from a stranger does not count" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    let stranger = random_peer(mut p.rng)
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let q = p.d.start_get_value(b"/n/x", 1)?
+    let good = Message { kind: .GetValue, record: .Some(Record { key: b"/n/x", value: [1] }) }.encode()
+    p.d.response(q, stranger, good)
+    p.d.response(q + 100, them, good)
+    assert p.d.running() == 1
+    p.d.response(q, them, Message { kind: .FindNode }.encode())
+    assert p.d.running() == 0
+}
+
+test "invalid records and records for another key are not values" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let bad = [Record { key: b"/n/x", value: [201] }, Record { key: b"/n/y", value: [1] }]
+    for r in bad {
+        let q = p.d.start_get_value(b"/n/x", 1)?
+        assert next_request(mut p.d).is_some()
+        p.d.response(q, them, Message { kind: .GetValue, record: .Some(r.clone()) }.encode())
+        assert p.d.poll() is .Some(.Value { value: .None, seen: 0, .. })
+    }
+}
+
+test "a quorum ends the search early, cancels the rest and corrects the worse record" {
+    let p = a_pair(Config {})
+    let peers: Vec<p2p.peer.PeerId> = []
+    for i in 0u64..5 {
+        let id = random_peer(mut p.rng)
+        p.d.peer_identified(id, [addr_of(i)], true, near_by())
+        peers.push(id)
+    }
+    let q = p.d.start_get_value(b"/n/x", 2)?
+    while p.d.poll().is_some() {}
+    let one = Message { kind: .GetValue, record: .Some(Record { key: b"/n/x", value: [1] }) }.encode()
+    let two = Message { kind: .GetValue, record: .Some(Record { key: b"/n/x", value: [2] }) }.encode()
+    p.d.response(q, peers[0], one)
+    assert p.d.poll().is_none()
+    p.d.response(q, peers[1], two)
+    let cancelled: u64 = 0
+    let corrected: Option<p2p.peer.PeerId> = .None
+    let got: Option<Vec<u8>> = .None
+    while p.d.poll() is .Some(ev) {
+        match ev {
+            .Cancel { .. } => cancelled += 1,
+            .Value { value, .. } => got = value.clone(),
+            .SendRequest { peer, bytes, .. } => {
+                corrected = .Some(peer.clone())
+                let m = Message.decode(bytes)?
+                assert m.kind == .PutValue && m.record is .Some(r) && r.value == [2]
+            },
+            _ => { assert false },
+        }
+    }
+    assert cancelled == 3
+    assert got == .Some([2])
+    assert corrected == .Some(peers[0].clone())
+}
+
+test "a search for a peer ends when that peer says where it is" {
+    let p = a_pair(Config {})
+    let (them, silent, sought) = (p.them.clone(), random_peer(mut p.rng), random_peer(mut p.rng))
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    p.d.peer_identified(silent, [addr_of(3)], true, near_by())
+    let q = p.d.start_find_peer(sought)?
+    let closer: Vec<WirePeer> = [wire_peer(Contact { peer: sought.clone(), addrs: [addr_of(4)] }, .Connected)]
+    p.d.response(q, them, Message { kind: .FindNode, closer }.encode())
+    while p.d.poll() is .Some(e) { assert !(e is .PeerFound { .. }) }
+    // Others have named it, but it could be gone. Nor does it help if somebody else turns up, or if it says nothing.
+    p.d.peer_identified(random_peer(mut p.rng), [addr_of(5)], true, near_by())
+    p.d.peer_identified(sought, [], true, near_by())
+    assert p.d.running() == 1
+    p.d.peer_identified(sought, [addr_of(6)], false, near_by())
+    let (cancelled, found): (u64, Vec<p2p.multi.Multiaddr>) = (0, [])
+    while p.d.poll() is .Some(e) {
+        if e is .Cancel { .. } { cancelled += 1 }
+        if e is .PeerFound { query, addrs, .. } && query == q { found = addrs.clone() }
+    }
+    assert cancelled == 2 && p.d.running() == 0
+    assert found == [addr_of(6), addr_of(4)]
+}
+
+test "a node that only reads corrects nobody" {
+    let p = a_pair(Config { correct_others: false })
+    let peers: Vec<p2p.peer.PeerId> = []
+    for i in 0u64..3 {
+        let id = random_peer(mut p.rng)
+        p.d.peer_identified(id, [addr_of(i)], true, near_by())
+        peers.push(id)
+    }
+    let q = p.d.start_get_value(b"/n/x", 0)?
+    while p.d.poll().is_some() {}
+    let one = Message { kind: .GetValue, record: .Some(Record { key: b"/n/x", value: [1] }) }.encode()
+    let two = Message { kind: .GetValue, record: .Some(Record { key: b"/n/x", value: [2] }) }.encode()
+    p.d.response(q, peers[0], one)
+    p.d.response(q, peers[1], two)
+    p.d.response(q, peers[2], Message { kind: .GetValue }.encode())
+    assert p.d.poll() == .Some(.Value { query: q, key: b"/n/x", value: .Some([2]), seen: 2 })
+    assert p.d.poll().is_none() && p.d.running() == 0
+}
+
+test "a value held here satisfies quorums 0 and 1 without asking" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    let _ = p.d.start_put_value(b"/n/x", [3])?
+    while p.d.poll().is_some() {}
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    for quorum in 0u64..2 {
+        let q = p.d.start_get_value(b"/n/x", quorum)?
+        assert p.d.poll() == .Some(.Value { query: q, key: b"/n/x", value: .Some([3]), seen: 1 })
+    }
+    let _ = p.d.start_get_value(b"/n/x", 2)?
+    assert next_request(mut p.d).is_some()
+}
+
+test "put refuses what the validator refuses, and what is outdated" {
+    let p = a_pair(Config {})
+    assert (try p.d.start_put_value(b"/n/x", [250])).err() == .Some(.InvalidRecord)
+    assert (try p.d.start_put_value(b"nothing", [1])).err() == .Some(.InvalidRecord)
+    let _ = p.d.start_put_value(b"/n/x", [9])?
+    assert (try p.d.start_put_value(b"/n/x", [8])).err() == .Some(.Outdated)
+}
+
+test "a peer that echoes another value did not store the record" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let q = p.d.start_put_value(b"/n/x", [9])?
+    assert next_request(mut p.d).is_some()
+    p.d.response(q, them, Message { kind: .FindNode }.encode())
+    assert next_request(mut p.d).is_some()
+    p.d.response(q, them, put_request(b"/n/x", [8]))
+    assert p.d.poll() == .Some(.Stored { query: q, key: b"/n/x", peers: [] })
+}
+
+test "providing sends ADD_PROVIDER without waiting for an answer, and repeats it" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let q = p.d.start_provide(b"cid")?
+    assert next_request(mut p.d) == .Some((q, them.clone(), true))
+    p.d.response(q, them, Message { kind: .FindNode }.encode())
+    let .Some(.SendRequest { bytes, reply, .. }) = p.d.poll() else { assert false; return }
+    assert !reply
+    let m = Message.decode(bytes)?
+    assert m.kind == .AddProvider
+    assert m.providers[0].id == p.me.to_bytes() && m.providers[0].addrs == [addr_of(1).to_bytes()]
+    p.d.delivered(q, them)
+    assert p.d.poll() == .Some(.Provided { query: q, key: b"cid", peers: [them.clone()] })
+    // 22 hours later, by itself
+    p.d.tick(79_200_000_000_000)
+    assert next_request(mut p.d).is_some()
+    p.d.stop_providing(b"cid")
+    assert p.d.announced.is_empty()
+}
+
+test "a node without addresses can't provide" {
+    let p = a_pair(Config {})
+    p.d.set_addrs([])
+    assert (try p.d.start_provide(b"cid")).err() == .Some(.NoAddress)
+}
+
+test "the timer bootstraps once there is someone to ask" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    p.d.tick(1)
+    assert p.d.poll().is_none()
+    p.d.add_seed(them, [addr_of(2)])
+    p.d.tick(2)
+    let .Some(r) = next_request(mut p.d) else { assert false; return }
+    assert r.1 == them
+    p.d.failed(r.0, them)
+    assert p.d.poll() is .Some(.Bootstrapped { peers: 0, .. })
+}
+
+test "a peer that stops serving leaves the table" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    assert p.d.table_len() == 1
+    p.d.peer_identified(them, [addr_of(2)], false, near_by())
+    assert p.d.table_len() == 0
+}
+
+test "queries are bounded, and cancel frees a place" {
+    let p = a_pair(Config { max_queries: 2 })
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let q = p.d.start_find_closest(b"a")?
+    let _ = p.d.start_find_closest(b"b")?
+    assert (try p.d.start_find_closest(b"c")).err() == .Some(.Busy)
+    p.d.cancel(q)
+    let _ = p.d.start_find_closest(b"c")?
+    assert p.d.running() == 2
+}
+
+/// The next request of a query, as (query, peer, addresses).
+priv fn next_sent(mut d: Dht) -> Option<(u64, p2p.peer.PeerId, Vec<p2p.multi.Multiaddr>)> {
+    while d.poll() is .Some(ev) {
+        if ev is .SendRequest { query, peer, addrs, .. } { return .Some((query, peer.clone(), addrs.clone())) }
+    }
+    .None
+}
+
+priv fn a_server(mut p: Pair, n: u64) -> p2p.peer.PeerId {
+    let id = random_peer(mut p.rng)
+    p.d.peer_identified(id, [addr_of(n)], true, near_by())
+    id
+}
+
+test "a liar can't crowd out the addresses of the peer we look for" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let liar = a_server(mut p, 10)
+    let honest = a_server(mut p, 11)
+    let sought = random_peer(mut p.rng)
+    let real = addr_of(77)
+    let q = p.d.start_find_peer(sought)?
+    let bogus: Vec<p2p.multi.Multiaddr> = []
+    for i in 0..16u64 { bogus.push(addr_of(20_000 + i)) }
+    let lie = Message { kind: .FindNode, closer: [wire_peer(Contact { peer: sought.clone(), addrs: bogus }, .Connected)] }
+    let truth = Message { kind: .FindNode, closer: [wire_peer(Contact { peer: sought.clone(), addrs: [real.clone()] }, .Connected)] }
+    p.d.response(q, liar, lie.encode())
+    p.d.response(q, honest, truth.encode())
+    let steps: u64 = 0
+    while p.d.running() > 0 && steps < 10 {
+        steps += 1
+        p.d.tick(steps * 11 * SECOND)
+    }
+    let found: Vec<p2p.multi.Multiaddr> = []
+    while p.d.poll() is .Some(ev) { if ev is .PeerFound { addrs, .. } { found = addrs.clone() } }
+    assert found.contains(real)
+}
+
+test "a liar can't crowd out the real providers" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let liar = a_server(mut p, 10)
+    let honest = a_server(mut p, 11)
+    let real = random_peer(mut p.rng)
+    let q = p.d.start_get_providers(b"content", 0)?
+    let lie = Message { kind: .GetProviders, key: b"content" }
+    for i in 0..1000u64 { lie.providers.push(wire_peer(Contact { peer: random_peer(mut p.rng), addrs: [addr_of(i)] }, .Connected)) }
+    let truth = Message { kind: .GetProviders, key: b"content", providers: [wire_peer(Contact { peer: real.clone(), addrs: [addr_of(77)] }, .Connected)] }
+    p.d.response(q, liar, lie.encode())
+    p.d.response(q, honest, truth.encode())
+    let named = false
+    while p.d.poll() is .Some(ev) {
+        if ev is .ProvidersFound { providers, .. } { for c in providers { if c.peer == real { named = true } } }
+    }
+    assert named
+}
+
+test "a liar can't hide an honest peer behind a wrong address" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0, alpha: 2 })
+    let liar = a_server(mut p, 10)
+    let honest = a_server(mut p, 11)
+    let key = b"some key"
+    let q = p.d.start_find_closest(key)?
+    // The victim is a server that is nearest to the key, and so must be asked. Two others keep both
+    // slots busy, so that it hasn't been asked by the time the second answer comes.
+    let target = Key.of(key)
+    let some: Vec<Contact> = []
+    for _ in 0..50 { some.push(Contact { peer: random_peer(mut p.rng), addrs: [addr_of(500)] }) }
+    some.sort_by { a, b => target.nearer(a.key(), b.key()) }
+    let victim = some[2].peer.clone()
+    let real = addr_of(77)
+    let list: Vec<WirePeer> = [wire_peer(some[0], .Connected), wire_peer(some[1], .Connected), wire_peer(Contact { peer: victim.clone(), addrs: [addr_of(20_000)] }, .Connected)]
+    p.d.response(q, liar, Message { kind: .FindNode, closer: list }.encode())
+    p.d.response(q, honest, Message { kind: .FindNode, closer: [wire_peer(Contact { peer: victim.clone(), addrs: [real.clone()] }, .Connected)] }.encode())
+    let asked_at: Vec<p2p.multi.Multiaddr> = []
+    let steps: u64 = 0
+    while steps < 8 {
+        steps += 1
+        while next_sent(mut p.d) is .Some(s) {
+            if s.1 == victim { asked_at = s.2.clone() }
+        }
+        p.d.tick(steps * 5 * SECOND)
+    }
+    assert !asked_at.is_empty()
+    assert asked_at.contains(real)
+}
+
+test "a lookup ends though every answer names a nearer peer" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let key = b"some key"
+    let target = Key.of(key)
+    let all: Vec<Contact> = []
+    for i in 0..20_000u64 { all.push(Contact { peer: random_peer(mut p.rng), addrs: [addr_of(i)] }) }
+    // The farthest first, so that each one is news.
+    all.sort_by { a, b => target.nearer(b.key(), a.key()) }
+    p.d.peer_identified(all[0].peer, all[0].addrs, true, near_by())
+    let q = p.d.start_find_closest(key)?
+    let now: u64 = 0
+    let next: u64 = 1
+    let sent: u64 = 0
+    let over = false
+    while !over && now < 200 * SECOND {
+        let got: Vec<p2p.peer.PeerId> = []
+        while p.d.poll() is .Some(ev) {
+            if ev is .SendRequest { peer, .. } { got.push(peer.clone()) }
+            if ev is .Closest { .. } { over = true }
+        }
+        if over { break }
+        sent += got.len()
+        now += 2_000_000
+        p.d.tick(now)
+        for g in got {
+            let one: Vec<WirePeer> = if next < all.len() { [wire_peer(all[next], .Connected)] } else { [] }
+            next += 1
+            p.d.response(q, g, Message { kind: .FindNode, closer: one }.encode())
+        }
+    }
+    assert sent < 1000 && over && p.d.running() == 0
+}
+
+/// Every kind of query against peers that answer with changed, oversized and invented messages.
+test "any query against random hostile answers ends, within every limit" {
+    let cfg = Config { bootstrap_interval_ns: 30 * SECOND, provide_interval_ns: 50 * SECOND, max_queries: 12, max_found: 60, store: StoreLimits { max_records: 20, max_provider_keys: 20 } }
+    let p = a_pair(move cfg)
+    let now: u64 = 0
+    let ids: Vec<p2p.peer.PeerId> = []
+    for n in 0..60u64 { ids.push(a_server(mut p, n + 10)) }
+    let open: Vec<(u64, p2p.peer.PeerId, bool)> = []
+    let ended: u64 = 0
+    let started: u64 = 0
+    for step in 0..30_000u64 {
+        if p.rng.below(20) == 0 {
+            let key = std.bytes.of_str("/n/key ${p.rng.below(12)}")
+            let who = ids[p.rng.below(ids.len())].clone()
+            let ok = match p.rng.below(6) {
+                0 => (try p.d.start_find_closest(key)).is_ok(),
+                1 => (try p.d.start_find_peer(who)).is_ok(),
+                2 => (try p.d.start_get_value(key, p.rng.below(3))).is_ok(),
+                3 => (try p.d.start_put_value(key, [p.rng.below(250).to_u8()])).is_ok(),
+                4 => (try p.d.start_get_providers(key, p.rng.below(3))).is_ok(),
+                _ => (try p.d.start_provide(key)).is_ok(),
+            }
+            if ok { started += 1 }
+        }
+        while p.d.poll() is .Some(ev) {
+            match ev {
+                .SendRequest { query, peer, reply, .. } => open.push((query, peer.clone(), reply)),
+                .Cancel { .. } => {},
+                .ProvidersFound { .. } => {},
+                .Bootstrapped { .. } => {},
+                _ => ended += 1,
+            }
+        }
+        if !open.is_empty() && open.try_remove(p.rng.below(open.len())) is .Some(o) {
+            let m = Message { kind: .FindNode, key: std.bytes.of_str("/n/key ${p.rng.below(12)}") }
+            m.kind = match p.rng.below(5) { 0 => .GetValue, 1 => .GetProviders, 2 => .PutValue, _ => .FindNode, }
+            for _ in 0..p.rng.below(50) {
+                let who = if p.rng.below(2) == 0 { ids[p.rng.below(ids.len())].clone() } else { random_peer(mut p.rng) }
+                m.closer.push(wire_peer(Contact { peer: who.clone(), addrs: [addr_of(p.rng.below(60_000))] }, .Connected))
+                if p.rng.below(2) == 0 { m.providers.push(wire_peer(Contact { peer: who, addrs: [addr_of(3)] }, .Connected)) }
+            }
+            if p.rng.below(2) == 0 { m.record = .Some(Record { key: m.key.clone(), value: [p.rng.below(250).to_u8()] }) }
+            let raw = m.encode()
+            if p.rng.below(3) == 0 && !raw.is_empty() {
+                let at = p.rng.below(raw.len())
+                raw[at] = p.rng.below(256).to_u8()
+            }
+            match p.rng.below(8) {
+                0 => p.d.failed(o.0, o.1),
+                1 => p.d.delivered(o.0, o.1),
+                2 => {},
+                _ => p.d.response(o.0, o.1, raw),
+            }
+        }
+        if p.rng.below(30) == 0 {
+            let who = ids[p.rng.below(ids.len())].clone()
+            if p.rng.below(2) == 0 { p.d.disconnected(who) } else { p.d.peer_identified(who, [addr_of(7)], p.rng.below(3) > 0, near_by()) }
+        }
+        now += p.rng.below(SECOND / 2)
+        p.d.tick(now)
+        assert p.d.running() <= 12 + 80
+        assert p.d.store.record_count() <= 12 && p.d.store.provider_key_count() <= 12
+        assert p.d.deadline() > 0
+        for b in p.d.table.buckets { assert b.nodes.len() <= 20 }
+        for q in p.d.queries { assert q.found.len() <= 60 && q.lookup.peers.len() <= 512 }
+    }
+    // With no more answers everything is over within two time limits. Only the timers go on.
+    p.d.cfg.bootstrap_interval_ns = 0
+    p.d.cfg.provide_interval_ns = 0
+    for _ in 0..200u64 {
+        now += SECOND
+        p.d.tick(now)
+        while p.d.poll() is .Some(ev) {
+            match ev {
+                .SendRequest { .. } | .Cancel { .. } | .ProvidersFound { .. } | .Bootstrapped { .. } => {},
+                _ => ended += 1,
+            }
+        }
+    }
+    assert started > 1000 && ended >= started
+    assert p.d.running() == 0
+    for b in p.d.table.buckets { assert b.checking.is_none() && b.waiting.is_none() }
+}
+
+test "a peer's own addresses are kept over what others said" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let liar = a_server(mut p, 10)
+    let victim = random_peer(mut p.rng)
+    let q = p.d.start_find_closest(b"some key")?
+    p.d.response(q, liar, Message { kind: .FindNode, closer: [wire_peer(Contact { peer: victim.clone(), addrs: [addr_of(20_000)] }, .Connected)] }.encode())
+    p.d.peer_identified(victim, [addr_of(77)], true, near_by())
+    p.d.response(q, victim, Message { kind: .FindNode }.encode())
+    assert p.d.table.get(victim) == .Some(Contact { peer: victim.clone(), addrs: [addr_of(77)] })
+}
+
+test "nobody enters the table without a direct connection, whatever it answers" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0, public_only: true })
+    let friend = random_peer(mut p.rng)
+    let hidden = random_peer(mut p.rng)
+    let here = must_addr("/ip4/8.8.8.8/tcp/1")
+    p.d.peer_identified(friend, [here.clone()], true, here.ip())
+    // One is known from an answer, the other through a relay.
+    p.d.peer_identified(hidden, [here.clone()], true, .None)
+    assert p.d.table_len() == 1
+    let other = random_peer(mut p.rng)
+    let q = p.d.start_find_closest(b"some key")?
+    p.d.response(q, friend, Message { kind: .FindNode, closer: [wire_peer(Contact { peer: other.clone(), addrs: [here.clone()] }, .Connected), wire_peer(Contact { peer: hidden.clone(), addrs: [here.clone()] }, .Connected)] }.encode())
+    for who in [other.clone(), hidden.clone()] { p.d.response(q, who, Message { kind: .FindNode }.encode()) }
+    assert p.d.poll().is_some() && p.d.running() == 0 && p.d.table_len() == 1
+    // Then a hole is punched. What comes through the relay later doesn't undo that.
+    p.d.peer_identified(hidden, [here.clone()], true, .Some(ip_at("9.9.9.9:1")))
+    p.d.peer_identified(hidden, [here.clone()], true, .None)
+    assert p.d.table_len() == 2
+    // An answer renews a member that isn't connected.
+    p.d.disconnected(friend)
+    let r = p.d.start_find_closest(b"some key")?
+    p.d.response(r, friend, Message { kind: .FindNode }.encode())
+    assert p.d.table_len() == 2
+}
+
+test "one host with a thousand IDs gets three places in the table" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    for i in 0..1000u64 {
+        let id = random_peer(mut p.rng)
+        // It may say what it likes.
+        p.d.peer_identified(id, [must_addr("/ip4/${1 + i % 200}.1.1.1/tcp/1")], true, .Some(ip_at("8.8.4.4:1")))
+        p.d.disconnected(id)
+    }
+    assert p.d.table_len() == 3
+    for i in 0..30u64 {
+        let id = random_peer(mut p.rng)
+        p.d.peer_identified(id, [], true, .Some(ip_at("20.${i}.1.1:1")))
+    }
+    assert p.d.table_len() == 33
+    // On our own network it's only the size of the buckets that counts, unless private addresses are off.
+    for public_only in [false, true] {
+        let q = a_pair(Config { bootstrap_interval_ns: 0, public_only })
+        for _ in 0..20 {
+            let id = random_peer(mut q.rng)
+            q.d.peer_identified(id, [], true, .Some(ip_at("10.0.0.1:1")))
+        }
+        assert q.d.table_len() == (if public_only { 3 } else { 20 })
+    }
+}
+
+test "a peer known only through a relay isn't asked, and a direct address is used alone" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let server = a_server(mut p, 10)
+    let q = p.d.start_find_closest(b"x")?
+    assert next_request(mut p.d) == .Some((q, server.clone(), true))
+    let (hidden, open): (p2p.peer.PeerId, p2p.peer.PeerId) = (random_peer(mut p.rng), random_peer(mut p.rng))
+    let relayed = must_addr("/ip4/10.0.0.9/tcp/4001/p2p/${server.to_text()}/p2p-circuit")
+    let list: Vec<WirePeer> = [wire_peer(Contact { peer: hidden.clone(), addrs: [relayed.clone()] }, .Connected), wire_peer(Contact { peer: open.clone(), addrs: [relayed, addr_of(77)] }, .Connected)]
+    p.d.response(q, server, Message { kind: .FindNode, closer: list }.encode())
+    let .Some(s) = next_sent(mut p.d) else { assert false; return }
+    assert s.1 == open
+    assert s.2 == [addr_of(77)]
+    assert next_sent(mut p.d).is_none()
+}
+
+/// Has `n` new peers identify themselves as servers.
+priv fn meet(mut p: Pair, n: u64) -> Vec<p2p.peer.PeerId> {
+    let out: Vec<p2p.peer.PeerId> = []
+    for i in 0..n {
+        let id = random_peer(mut p.rng)
+        p.d.peer_identified(id, [addr_of(i)], true, near_by())
+        out.push(id)
+    }
+    out
+}
+
+priv fn asked(mut d: Dht) -> Vec<p2p.peer.PeerId> {
+    let out: Vec<p2p.peer.PeerId> = []
+    while d.poll() is .Some(e) { if e is .SendRequest { peer, .. } { out.push(peer.clone()) } }
+    out
+}
+
+test "a record goes to all of its peers at once" {
+    let p = a_pair(Config {})
+    p.d.set_addrs([addr_of(1)])
+    let _ = meet(mut p, 20)
+    let q = p.d.start_provide(b"content")?
+    let left = asked(mut p.d)
+    while left.try_pop() is .Some(peer) {
+        p.d.response(q, peer, Message { kind: .FindNode }.encode())
+        if !left.is_empty() { left.append_move(asked(mut p.d)) }
+    }
+    assert asked(mut p.d).len() == 20
+}
+
+test "a silent peer is slow sooner when the others answer fast, but never at once" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let _ = meet(mut p, 20)
+    let now: u64 = 0
+    // Every answer takes a tenth of a second.
+    for round in 0u8..5 {
+        let q = p.d.start_find_closest([round])?
+        let left = asked(mut p.d)
+        while !left.is_empty() {
+            now += SECOND / 10
+            p.d.tick(now)
+            for peer in left { p.d.response(q, peer, Message { kind: .FindNode }.encode()) }
+            left = asked(mut p.d)
+        }
+        assert p.d.running() == 0
+    }
+    let _ = p.d.start_find_closest(b"x")?
+    assert p.d.deadline() - now == 10 * SECOND / EARLY_PART
+    // Where they take two seconds, so may the next one.
+    let pace = Pace {}
+    for _ in 0..50 { note_pace(mut pace, 2 * SECOND) }
+    assert patience(pace, 10 * SECOND) >= 2 * SECOND && patience(pace, 10 * SECOND) < 3 * SECOND
+    for _ in 0..50 { note_pace(mut pace, 9 * SECOND) }
+    assert patience(pace, 10 * SECOND) == 10 * SECOND / SLOW_PART
+}
+
+test "a peer that stayed silent comes last in the next search, though the first one ended without it" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0, k: 4, alpha: 4 })
+    let all = meet(mut p, 5)
+    let q = p.d.start_find_closest(b"x")?
+    let first = asked(mut p.d)
+    assert first.len() == 4
+    let closer: Vec<WirePeer> = [wire_peer(Contact { peer: x.clone(), addrs: [addr_of(1)] }, .Connected) for x in all]
+    for i in 1..4 { p.d.response(q, first[i], Message { kind: .FindNode, closer: closer.clone() }.encode()) }
+    p.d.tick(4 * SECOND)
+    let more = asked(mut p.d)
+    assert more.len() == 1
+    p.d.response(q, more[0], Message { kind: .FindNode }.encode())
+    assert p.d.running() == 0
+    while p.d.poll().is_some() {}
+    let _ = p.d.start_find_closest(b"x")?
+    assert !asked(mut p.d).contains(first[0])
+}
+
+test "a request that had to wait for its turn gets its whole time" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let peer = meet(mut p, 1)[0].clone()
+    let q = p.d.start_find_closest(b"x")?
+    p.d.tick(4 * SECOND)
+    assert p.d.deadline() == 10 * SECOND
+    p.d.sent_late(q, peer)
+    assert p.d.deadline() == 4 * SECOND + 10 * SECOND / SLOW_PART
+    p.d.tick(13 * SECOND)
+    assert p.d.running() == 1
+    p.d.tick(14 * SECOND)
+    assert p.d.running() == 0
+}
+
+test "a refresh asks those that didn't answer it a second time" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0, k: 4, alpha: 4 })
+    let peers = meet(mut p, 12)
+    let before = p.d.table_len()
+    let _ = p.d.start_bootstrap()
+    for _ in 0..200 {
+        while p.d.poll() is .Some(e) {
+            let .SendRequest { query, peer, .. } = e else { continue }
+            let silent = peers.find_index({ x => x == peer }) is .Some(i) && i % 3 == 0
+            if !silent { p.d.response(query, peer, Message { kind: .FindNode }.encode()) }
+        }
+        if p.d.running() == 0 { break }
+        let next = p.d.deadline()
+        p.d.tick(next)
+    }
+    assert p.d.running() == 0
+    assert p.d.table.suspects().is_empty() && p.d.table_len() < before
+}
+
+test "a search in an outside name passes no value, and corrects those it is told to" {
+    let p = a_pair(Config { outside_names: ["app"], bootstrap_interval_ns: 0 })
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let _ = p.d.keep(p.me, b"/app/x", [9])?
+    let q = p.d.start_get_value(b"/app/x", 0)?
+    assert next_request(mut p.d).is_some()
+    p.d.response(q, them, Message { kind: .GetValue, record: .Some(Record { key: b"/app/x", value: [1] }) }.encode())
+    assert p.d.poll() is .Some(.Value { value: .None, .. })
+    assert p.d.poll().is_none()
+    let fix = p.d.start_correct(b"/app/x", [9], [them.clone()])?
+    let .Some(.SendRequest { bytes, reply, .. }) = p.d.poll() else { assert false; return }
+    assert reply && Message.decode(bytes)?.record == .Some(Record { key: b"/app/x", value: [9] })
+    p.d.response(fix, them, bytes)
+    assert p.d.poll() == .Some(.Stored { query: fix, key: b"/app/x", peers: [them.clone()] })
+}
+
+test "the first refresh waits, and repeated announcements take turns" {
+    let p = a_pair(Config { first_refresh_ns: 5 * SECOND, provides: 1, provide_interval_ns: 1000 * SECOND, bootstrap_interval_ns: 10_000 * SECOND })
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    p.d.tick(1)
+    assert p.d.poll().is_none() && p.d.deadline() == 5 * SECOND
+    p.d.tick(5 * SECOND)
+    let .Some(r) = next_request(mut p.d) else { assert false; return }
+    p.d.failed(r.0, them)
+    for key in [b"a", b"b"] {
+        let q = p.d.start_provide(key)?
+        p.d.cancel(q)
+    }
+    while p.d.poll().is_some() {}
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    p.d.tick(1005 * SECOND)
+    assert p.d.running() == 1
+}
+
+test "seeds count as known until they are in the table" {
+    let p = a_pair(Config {})
+    let them = p.them.clone()
+    p.d.add_seed(them, [addr_of(2)])
+    assert p.d.known_len() == 1 && p.d.table_len() == 0
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    assert p.d.known_len() == 1 && p.d.table_len() == 1
+}
+
+test "every event names its query" {
+    let p = a_pair(Config {})
+    let q = p.d.start_find_closest(b"x")?
+    let first = p.d.poll()
+    assert first is .Some(e) && e.query() == q
+    let provided: Event = .Provided { query: 7, key: b"x", peers: [] }
+    assert provided.query() == 7
+}
+
+test "who is known changes its number, and a peer that is forgotten is gone from both lists" {
+    let p = a_pair(Config { bootstrap_interval_ns: 0 })
+    let (them, seed) = (p.them.clone(), random_peer(mut p.rng))
+    let at: u64 = p.d.known_version()
+    p.d.add_seed(seed, [addr_of(3)])
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    assert p.d.known_version() > at
+    assert p.d.known() == [them.clone(), seed.clone()]
+    let now: u64 = p.d.known_version()
+    // Heard of again
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    assert p.d.known_version() == now
+    p.d.forget(them)
+    assert p.d.known() == [seed.clone()] && !p.d.in_table(them) && p.d.known_version() > now
+    p.d.forget(seed)
+    assert p.d.known().is_empty()
+    p.d.forget(seed)
+}
+
+test "a check of a member can be told from a search" {
+    let p = a_pair(Config { k: 1, bootstrap_interval_ns: 0 })
+    let them = p.them.clone()
+    p.d.peer_identified(them, [addr_of(2)], true, near_by())
+    let q = p.d.start_find_closest(b"x")?
+    assert next_request(mut p.d) == .Some((q, them.clone(), true))
+    assert !p.d.is_ping(q) && !p.d.is_ping(q + 100)
+    p.d.cancel(q)
+    p.d.disconnected(them)
+    p.d.tick(3_600_000_000_000)
+    let checked: u64 = 0
+    // Until one falls into the bucket of the first
+    for i in 3u64..60 { p.d.peer_identified(random_peer(mut p.rng), [addr_of(i)], true, near_by()) }
+    while next_request(mut p.d) is .Some((query, peer, _)) {
+        if peer != them { continue }
+        assert p.d.is_ping(query)
+        checked += 1
+    }
+    assert checked == 1
+}

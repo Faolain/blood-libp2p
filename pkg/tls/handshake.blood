@@ -1,0 +1,540 @@
+/// The libp2p TLS 1.3 handshake, both roles, apart from the record layer: it takes and gives
+/// handshake messages as a byte stream and says when each traffic secret takes over. `Channel`
+/// drives it and is what callers use.
+namespace p2p.tls
+
+@derive(Copy, Eq, Show)
+pub enum Role { Dialer, Listener }
+
+/// What to do next, in order. Order matters: bytes to send go out under the write keys installed
+/// before them, and never under later ones.
+pub enum Event {
+    /// Handshake messages to send.
+    Send { bytes: Vec<u8> }
+    /// The traffic secret for everything sent from now on.
+    WriteSecret { suite: tls.CipherSuite, secret: Vec<u8> }
+    /// The traffic secret for everything received from now on.
+    ReadSecret { suite: tls.CipherSuite, secret: Vec<u8> }
+    /// The peer is authenticated and both Finished messages checked.
+    Done
+}
+
+/// Who this side is: a host key, from which a certificate is made for this one connection, or a
+/// certificate made before.
+pub enum Credential {
+    Host(p2p.peer.Keypair)
+    Ready(Identity)
+}
+
+pub struct Settings {
+    pub credential: Credential
+    /// The peer that must be at the other end. A dialer that knows it must set it.
+    pub expect: Option<p2p.peer.PeerId> = .None
+    /// ALPN names, most preferred first. libp2p always ends with "libp2p".
+    pub alpn: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    Idle
+    ServerHello
+    EncryptedExtensions
+    /// CertificateRequest, or the Certificate of a server that asks for none.
+    RequestOrCertificate
+    Certificate
+    CertificateVerify
+    Finished
+    ClientHello
+    Done
+    Failed
+}
+
+pub struct Handshake {
+    priv dialer: bool
+    priv stage: Stage
+    priv expect: Option<p2p.peer.PeerId>
+    priv offers: Vec<str>
+    /// The host key until a certificate is made with it, which happens only once it is needed.
+    priv host: Option<p2p.peer.Keypair>
+    /// Our certificate; empty until made.
+    priv identity: Identity
+    priv seed: [u8; 32]
+    priv unix_s: u64
+    priv events: Vec<Event>
+    priv inbox: Vec<u8>
+    /// The message just taken changed the read key, so nothing may follow it in the inbox.
+    priv rekeyed: bool
+    /// Every message so far, whole. Kept as bytes until the handshake ends, a few kilobytes, so
+    /// one hash works for every suite and for HelloRetryRequest.
+    priv transcript: Vec<u8>
+    priv suite: Option<tls.CipherSuite>
+    /// The group a HelloRetryRequest asked for, once one was sent or received.
+    priv retry: Option<u16>
+    priv session_id: Vec<u8>
+    /// The first ClientHello's random and suites, which the second must repeat.
+    priv hello_random: Vec<u8>
+    priv hello_suites: Vec<u16>
+    /// Whether the server asked for a certificate.
+    priv requested: bool
+    priv shared_secret: Vec<u8>
+    /// Handshake traffic secrets until the handshake ends, then the application ones.
+    priv read_secret: Vec<u8>
+    priv write_secret: Vec<u8>
+    /// Application secrets already agreed, waiting for the last Finished.
+    priv next_read: Vec<u8>
+    priv next_write: Vec<u8>
+    priv peer: Option<PeerCertificate>
+    priv alpn: Option<str>
+    priv update_asked: bool
+}
+
+/// A handshake with nothing sent yet. `seed` is 32 fresh random bytes, never used twice; every
+/// key, random and certificate of this connection comes from it. `unix_s` judges the peer's
+/// certificate and dates ours.
+pub fn Handshake.new(role: Role, move settings: Settings, seed: [u8; 32], unix_s: u64) -> Handshake {
+    let Settings { credential, expect, alpn: offers } = settings
+    let host: Option<p2p.peer.Keypair> = .None
+    let identity = Identity { der: [], scalar: [0; 32] }
+    match move credential {
+        .Host(key) => { host = .Some(key) }
+        .Ready(id) => { identity = id }
+    }
+    Handshake {
+        dialer: role is .Dialer, stage: .Idle, expect, offers, host, identity, seed, unix_s, events: [], inbox: [],
+        rekeyed: false, transcript: [], suite: .None, retry: .None, session_id: [],
+        hello_random: [], hello_suites: [], requested: false, shared_secret: [], read_secret: [], write_secret: [],
+        next_read: [], next_write: [], peer: .None, alpn: .None, update_asked: false,
+    }
+}
+
+/// Starts: a dialer queues its ClientHello, a listener begins to wait for one.
+pub fn Handshake.start(mut h: Handshake) fails { Error } {
+    if !(h.stage is .Idle) { fail .NotReady }
+    let total: u64 = 0
+    for name in h.offers {
+        if name.len() == 0 || name.len() > 255 { fail .Local }
+        total += 1 + name.len()
+    }
+    // Far under every length field, so no writer below can overflow one.
+    if total > MAX_MESSAGE / 2 { fail .Local }
+    if !h.dialer {
+        h.stage = .ClientHello
+        return
+    }
+    // The middlebox compatibility mode every TCP stack uses (RFC 8446 §D.4).
+    h.session_id = Vec.zeroed_u8(32)
+    expand_seed(h.seed, "p2p session", mut h.session_id)
+    send_client_hello(mut h, X25519, [])
+    h.stage = .ServerHello
+}
+
+/// Takes handshake bytes in order and in pieces of any size. On a
+/// failure the handshake is over; tell the peer with `Error.alert`.
+pub fn Handshake.receive(mut h: Handshake, data: [u8]) fails { Error } {
+    if h.stage is .Failed { fail .Closed }
+    if h.stage is .Idle { fail .NotReady }
+    try { take_messages(mut h, data)? } catch {
+        e => {
+            h.wipe()
+            fail e
+        }
+    }
+}
+
+/// The next thing to do, first come first out.
+pub fn Handshake.poll(mut h: Handshake) -> Option<Event> { h.events.try_remove(0) }
+
+pub fn Handshake.is_done(h: Handshake) -> bool { h.stage is .Done }
+
+/// Whether part of a message has arrived: no other record may come between its pieces.
+pub fn Handshake.is_mid_message(h: Handshake) -> bool { h.inbox.len() > 0 }
+
+/// The authenticated peer, only once the handshake is done.
+pub fn Handshake.remote(h: Handshake) -> Option<p2p.peer.PublicKey> {
+    if !(h.stage is .Done) { return .None }
+    if h.peer is .Some(p) { .Some(p.host.clone()) } else { .None }
+}
+
+/// The ALPN name chosen, only once the handshake is done.
+pub fn Handshake.protocol(h: Handshake) -> Option<str> {
+    if h.stage is .Done { h.alpn.clone() } else { .None }
+}
+
+/// Whether the peer asked for a KeyUpdate that `update_keys` has not answered yet.
+pub fn Handshake.owes_update(h: Handshake) -> bool { h.update_asked }
+
+/// Moves sending to the next key (RFC 8446 §4.6.3), queueing the KeyUpdate and the new secret.
+/// `ask` has the peer do the same.
+pub fn Handshake.update_keys(mut h: Handshake, ask: bool) fails { Error } {
+    if !(h.stage is .Done) { fail .NotReady }
+    let .Some(suite) = h.suite else { fail .NotReady }
+    h.update_asked = false
+    let flag: u8 = if ask { 1 } else { 0 }
+    h.events.push(.Send { bytes: message(HS_KEY_UPDATE, [flag]) })
+    let next = updated_secret(suite.hash(), h.write_secret)
+    h.write_secret.zeroize()
+    h.write_secret = next
+    h.events.push(.WriteSecret { suite, secret: h.write_secret.clone() })
+}
+
+/// Zeroes every secret held here and ends the handshake.
+pub fn Handshake.wipe(mut h: Handshake) {
+    h.stage = .Failed
+    h.read_secret.zeroize()
+    h.write_secret.zeroize()
+    h.next_read.zeroize()
+    h.next_write.zeroize()
+    wipe_ephemeral(mut h)
+}
+
+/// Drops what only the handshake needs.
+priv fn wipe_ephemeral(mut h: Handshake) {
+    std.mem.volatile_zero(mut h.seed)
+    h.shared_secret.zeroize()
+    h.transcript = []
+    h.inbox = []
+    h.identity.wipe()
+    // The key's secret is on the heap, so zeroing the moved handle reaches the only copy.
+    match move std.mem.take(mut h.host) {
+        .Some(key) => key.zeroize()
+        .None => {}
+    }
+}
+
+// ---- both roles ----
+
+priv fn take_messages(mut h: Handshake, data: [u8]) fails { Error } {
+    h.inbox.push_bytes(data)
+    // Consumed once, at the end: each `consume` moves the tail.
+    let at: u64 = 0
+    while h.inbox.len() - at >= 4 {
+        let n = std.bytes.load_u24_be(h.inbox, at + 1).to_u64()
+        if n > MAX_MESSAGE { fail broken(.Decode) }
+        if h.inbox.len() - at < 4 + n { break }
+        let whole = std.slice.to_vec(h.inbox.view_range(at, at + 4 + n))
+        at += 4 + n
+        h.rekeyed = false
+        take_message(mut h, whole)?
+        if h.rekeyed {
+            // What follows would have been sent under the next key (§5.1).
+            if h.inbox.len() > at { fail broken(.KeyBoundary) }
+            break
+        }
+    }
+    h.inbox.consume(at)
+}
+
+priv fn take_message(mut h: Handshake, whole: [u8]) fails { Error } {
+    let kind = whole[0]
+    let body = whole[4..]
+    match h.stage {
+        .ClientHello if kind == HS_CLIENT_HELLO => on_client_hello(mut h, whole)?
+        .ServerHello if kind == HS_SERVER_HELLO => on_server_hello(mut h, whole)?
+        .EncryptedExtensions if kind == HS_ENCRYPTED_EXTENSIONS => {
+            // Without a name there is no early muxer; go-libp2p goes on too.
+            if read_encrypted_extensions(body)? is .Some(name) {
+                h.alpn = .Some(own_name(h.offers, name) ?? fail broken(.IllegalParameter))
+            }
+            h.transcript.push_bytes(whole)
+            h.stage = .RequestOrCertificate
+        }
+        .RequestOrCertificate if kind == HS_CERTIFICATE_REQUEST => {
+            if !read_certificate_request(body)?.contains(ECDSA_P256_SHA256) { fail broken(.NoCommonSignature) }
+            h.requested = true
+            h.transcript.push_bytes(whole)
+            h.stage = .Certificate
+        }
+        .RequestOrCertificate | .Certificate if kind == HS_CERTIFICATE => {
+            let der = read_certificate(body)?
+            let peer = PeerCertificate.verify(der, h.unix_s) catch { fault => fail Error.Certificate { fault } }
+            let expected = match h.expect {
+                .Some(want) => want == peer.peer_id()
+                .None => true
+            }
+            if !expected { fail .PeerMismatch }
+            h.peer = .Some(peer)
+            h.transcript.push_bytes(whole)
+            h.stage = .CertificateVerify
+        }
+        .CertificateVerify if kind == HS_CERTIFICATE_VERIFY => {
+            let v = read_certificate_verify(body)?
+            let .Some(peer) = h.peer.clone() else { fail broken(.InternalError) }
+            peer_check_signature(peer, v.scheme, signed_content(!h.dialer, transcript_hash(h)?), v.signature)?
+            h.transcript.push_bytes(whole)
+            h.stage = .Finished
+        }
+        .Finished if kind == HS_FINISHED => {
+            let want = finished_mac(suite_of(h)?.hash(), h.read_secret, transcript_hash(h)?)
+            if !std.crypto.ct_eq(want, body) { fail broken(.BadFinished) }
+            h.transcript.push_bytes(whole)
+            if h.dialer { client_finish(mut h)? }
+            finish(mut h)?
+        }
+        .Done if kind == HS_KEY_UPDATE => {
+            if body.len() != 1 { fail broken(.Decode) }
+            if body[0] > 1 { fail broken(.IllegalParameter) }
+            if body[0] == 1 { h.update_asked = true }
+            let suite = suite_of(h)?
+            let next = updated_secret(suite.hash(), h.read_secret)
+            h.read_secret.zeroize()
+            h.read_secret = next
+            h.rekeyed = true
+            h.events.push(.ReadSecret { suite, secret: h.read_secret.clone() })
+        }
+        .Done if kind == HS_NEW_SESSION_TICKET && h.dialer => check_ticket(body)?
+        _ => fail broken(.UnexpectedMessage)
+    }
+}
+
+priv fn suite_of(h: Handshake) -> tls.CipherSuite fails { Error } { h.suite ?? fail broken(.InternalError) }
+
+priv fn transcript_hash(h: Handshake) -> Vec<u8> fails { Error } { hash_of(suite_of(h)?.hash(), h.transcript) }
+
+/// Queues `bytes` and adds them to the transcript.
+priv fn send(mut h: Handshake, move bytes: Vec<u8>) {
+    h.transcript.push_bytes(bytes)
+    h.events.push(.Send { bytes })
+}
+
+/// The name of ours that `name` spells.
+priv fn own_name(ours: [str], name: [u8]) -> Option<str> {
+    for o in ours { if std.bytes.eq(o, name) { return .Some(o.clone()) } }
+    .None
+}
+
+/// What a CertificateVerify signs (§4.4.3).
+priv fn signed_content(by_client: bool, transcript: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..64 { out.push(0x20) }
+    out.push_str(if by_client { "TLS 1.3, client CertificateVerify" } else { "TLS 1.3, server CertificateVerify" })
+    out.push(0)
+    out.push_bytes(transcript)
+    out
+}
+
+/// Replaces the first ClientHello by its hash, as a HelloRetryRequest demands (§4.4.1).
+priv fn fold_transcript(mut h: Handshake, hash: tls.HashAlg) {
+    h.transcript = message(HS_MESSAGE_HASH, hash_of(hash, h.transcript))
+}
+
+/// This side's public share for `group`.
+priv fn own_share(h: Handshake, group: u16) -> Vec<u8> {
+    let secret: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut secret)
+    if group == X25519 {
+        expand_seed(h.seed, "p2p x25519", mut secret)
+        return std.slice.to_vec(std.crypto.x25519_public(secret))
+    }
+    expand_scalar(h.seed, "p2p p256", mut secret)
+    let point = Vec.zeroed_u8(65)
+    tls.p256_public_into(secret, mut point)
+    point
+}
+
+/// The (EC)DHE secret with the peer's share (§7.4), refusing a bad point and an all-zero result.
+priv fn agree(h: Handshake, group: u16, theirs: [u8]) -> Vec<u8> fails { Error } {
+    let secret: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut secret)
+    let out = Vec.zeroed_u8(32)
+    if group == X25519 {
+        if theirs.len() != 32 { fail broken(.BadKeyShare) }
+        expand_seed(h.seed, "p2p x25519", mut secret)
+        std.crypto.x25519_shared_into(secret, tls.array32(theirs), mut out) catch { _ => fail broken(.BadKeyShare) }
+        return out
+    }
+    expand_scalar(h.seed, "p2p p256", mut secret)
+    let shared = tls.p256_shared(secret, theirs) catch { _ => fail broken(.BadKeyShare) }
+    let _ = std.slice.copy_bytes(mut out, shared.expose())
+    shared.wipe()
+    out
+}
+
+/// Derives the handshake traffic secrets over ClientHello..ServerHello and installs them.
+priv fn install_handshake_keys(mut h: Handshake, shared: [u8]) fails { Error } {
+    let suite = suite_of(h)?
+    h.shared_secret = handshake_secret(suite.hash(), shared)
+    let digest = transcript_hash(h)?
+    let client = derive(suite.hash(), h.shared_secret, "c hs traffic", digest)
+    let server = derive(suite.hash(), h.shared_secret, "s hs traffic", digest)
+    h.write_secret = if h.dialer { client.clone() } else { server.clone() }
+    h.read_secret = if h.dialer { server } else { client }
+    h.events.push(.WriteSecret { suite, secret: h.write_secret.clone() })
+    h.events.push(.ReadSecret { suite, secret: h.read_secret.clone() })
+    h.rekeyed = true
+}
+
+/// Derives the application secrets over ClientHello..server Finished.
+priv fn agree_application_keys(mut h: Handshake) fails { Error } {
+    let suite = suite_of(h)?
+    let master = master_secret(suite.hash(), h.shared_secret)
+    let digest = transcript_hash(h)?
+    let client = derive(suite.hash(), master, "c ap traffic", digest)
+    let server = derive(suite.hash(), master, "s ap traffic", digest)
+    master.zeroize()
+    h.next_write = if h.dialer { client.clone() } else { server.clone() }
+    h.next_read = if h.dialer { server } else { client }
+}
+
+/// Certificate and CertificateVerify, then Finished, each over what came before it.
+priv fn push_authentication(mut h: Handshake, mut flight: Vec<u8>, with_certificate: bool) fails { Error } {
+    if with_certificate {
+        if h.host is .Some(key) { h.identity = Identity.generate(key, h.seed, h.unix_s)? }
+        let certificate = write_certificate(h.identity.der)
+        h.transcript.push_bytes(certificate)
+        flight.push_bytes(certificate)
+        let signature = identity_sign(h.identity, signed_content(h.dialer, transcript_hash(h)?))?
+        let verify = write_certificate_verify(signature)
+        h.transcript.push_bytes(verify)
+        flight.push_bytes(verify)
+    }
+    let finished = message(HS_FINISHED, finished_mac(suite_of(h)?.hash(), h.write_secret, transcript_hash(h)?))
+    h.transcript.push_bytes(finished)
+    flight.push_bytes(finished)
+}
+
+priv fn install_application_write(mut h: Handshake) fails { Error } {
+    let suite = suite_of(h)?
+    h.write_secret.zeroize()
+    h.write_secret = std.mem.take(mut h.next_write)
+    h.events.push(.WriteSecret { suite, secret: h.write_secret.clone() })
+}
+
+/// Both Finished messages are checked and sent: reading moves to the application keys.
+priv fn finish(mut h: Handshake) fails { Error } {
+    let suite = suite_of(h)?
+    h.read_secret.zeroize()
+    h.read_secret = std.mem.take(mut h.next_read)
+    h.events.push(.ReadSecret { suite, secret: h.read_secret.clone() })
+    h.rekeyed = true
+    h.stage = .Done
+    // The inbox must survive for the key boundary check of `take_messages`.
+    let rest = std.mem.take(mut h.inbox)
+    wipe_ephemeral(mut h)
+    h.inbox = rest
+    h.events.push(.Done)
+}
+
+// ---- dialer ----
+
+priv fn send_client_hello(mut h: Handshake, group: u16, cookie: [u8]) {
+    let random = Vec.zeroed_u8(32)
+    expand_seed(h.seed, "p2p random", mut random)
+    let hello = write_client_hello(random, h.session_id, group, own_share(h, group), h.offers, cookie)
+    send(mut h, hello)
+}
+
+priv fn on_server_hello(mut h: Handshake, whole: [u8]) fails { Error } {
+    let hello = read_server_hello(whole[4..])?
+    if !hello.session_id.view_of().eq(h.session_id) { fail broken(.IllegalParameter) }
+    // Every suite this reads was offered.
+    let suite = tls.CipherSuite.from_code(hello.suite) ?? fail broken(.IllegalParameter)
+    if h.suite is .Some(before) && before != suite { fail broken(.IllegalParameter) }
+    if hello.retry {
+        if h.retry.is_some() { fail broken(.SecondHelloRetry) }
+        // The X25519 share was refused, so only P-256 is a change; a cookie alone keeps the share.
+        let group = X25519
+        if hello.share is .Some(s) {
+            if s.group != P256 { fail broken(.IllegalParameter) }
+            group = P256
+        } else if hello.cookie.len() == 0 {
+            fail broken(.IllegalParameter)
+        }
+        h.suite = .Some(suite)
+        h.retry = .Some(group)
+        fold_transcript(mut h, suite.hash())
+        h.transcript.push_bytes(whole)
+        send_client_hello(mut h, group, hello.cookie)
+        return
+    }
+    let .Some(share) = hello.share else { fail broken(.MissingExtension) }
+    if share.group != (h.retry ?? X25519) { fail broken(.IllegalParameter) }
+    let shared = agree(h, share.group, share.key)?
+    h.suite = .Some(suite)
+    h.transcript.push_bytes(whole)
+    install_handshake_keys(mut h, shared)?
+    shared.zeroize()
+    h.stage = .EncryptedExtensions
+}
+
+/// The server's Finished was good: send ours, with the certificate it asked for.
+priv fn client_finish(mut h: Handshake) fails { Error } {
+    agree_application_keys(mut h)?
+    let flight: Vec<u8> = []
+    push_authentication(mut h, mut flight, h.requested)?
+    h.events.push(.Send { bytes: flight })
+    install_application_write(mut h)?
+}
+
+// ---- listener ----
+
+/// Picks the ALPN name: the client's first choice among ours, "libp2p" only when nothing else
+/// fits, wherever the client put it (go-libp2p does the same).
+priv fn choose_alpn(h: Handshake, offered: Option<Vec<Vec<u8>>>) -> Option<str> fails { Error } {
+    let .Some(names) = offered else {
+        // go-libp2p goes on without a muxer too.
+        return .None
+    }
+    let last: Option<str> = .None
+    for name in names {
+        if own_name(h.offers, name) is .Some(ours) {
+            if ours != "libp2p" { return .Some(ours) }
+            last = .Some(ours)
+        }
+    }
+    if last.is_none() { fail broken(.NoApplicationProtocol) }
+    last
+}
+
+priv fn on_client_hello(mut h: Handshake, whole: [u8]) fails { Error } {
+    let hello = read_client_hello(whole[4..])?
+    let picked: Option<tls.CipherSuite> = .None
+    for s in tls.SUITES { if picked.is_none() && hello.suites.contains(s.code()) { picked = .Some(s) } }
+    let suite = picked ?? fail broken(.NoCommonSuite)
+    if !hello.schemes.contains(ECDSA_P256_SHA256) { fail broken(.NoCommonSignature) }
+    let alpn = choose_alpn(h, hello.alpn)?
+
+    let share: Option<Share> = .None
+    if h.retry is .Some(asked) {
+        // The second hello repeats the first but for its share (§4.1.2).
+        if !hello.random.view_of().eq(h.hello_random) || !hello.session_id.view_of().eq(h.session_id) || hello.suites != h.hello_suites {
+            fail broken(.IllegalParameter)
+        }
+        if hello.shares.len() != 1 || hello.shares[0].group != asked { fail broken(.IllegalParameter) }
+        share = .Some(hello.shares[0].clone())
+    } else {
+        for g in [X25519, P256] {
+            for s in hello.shares { if share.is_none() && s.group == g { share = .Some(s.clone()) } }
+        }
+    }
+    h.suite = .Some(suite)
+    h.alpn = alpn
+    let .Some(theirs) = share else {
+        let group: u16 = if hello.groups.contains(X25519) { X25519 } else if hello.groups.contains(P256) { P256 } else { fail broken(.NoCommonGroup) }
+        h.retry = .Some(group)
+        h.hello_random = hello.random.clone()
+        h.hello_suites = hello.suites.clone()
+        h.session_id = hello.session_id.clone()
+        h.transcript.push_bytes(whole)
+        fold_transcript(mut h, suite.hash())
+        send(mut h, write_server_hello(RETRY_RANDOM, h.session_id, suite, group, ""))
+        return
+    }
+    let shared = agree(h, theirs.group, theirs.key)?
+    h.transcript.push_bytes(whole)
+    h.session_id = hello.session_id.clone()
+    let random = Vec.zeroed_u8(32)
+    expand_seed(h.seed, "p2p random", mut random)
+    send(mut h, write_server_hello(random, h.session_id, suite, theirs.group, own_share(h, theirs.group)))
+    install_handshake_keys(mut h, shared)?
+    shared.zeroize()
+
+    let flight = write_encrypted_extensions(h.alpn)
+    flight.push_bytes(write_certificate_request())
+    h.transcript.push_bytes(flight)
+    push_authentication(mut h, mut flight, true)?
+    h.events.push(.Send { bytes: flight })
+    agree_application_keys(mut h)?
+    install_application_write(mut h)?
+    // Finished from the client is checked with its handshake secret, which `read_secret` holds.
+    h.stage = .Certificate
+}
