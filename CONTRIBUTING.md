@@ -40,3 +40,7 @@ The peers under `interop/` bring in code from Go, crates.io and npm. Build and r
 - Add round trips, malformed input, and input split at every byte. Never weaken a test to make it pass.
 - `tools/iso NAME test pkg/PACKAGE` tests a package in a clean copy; then `check` and `lint`.
 - Say what passes, what wasn't tested, and what is missing. Each package has a short README with its gaps.
+
+## Commits
+
+[Conventional Commits](https://www.conventionalcommits.org), with the package as the scope: `feat(tls): ...`, `fix(kad): ...`, `docs: ...`. The same for the titles of pull requests.
