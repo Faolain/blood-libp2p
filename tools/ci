@@ -29,7 +29,10 @@ GROUPS["core"] = [p for p in PACKAGES if p not in named]
 def iso(name, verb, packages, *flags, **how):
     """`name` is that of the mirror. Runs at the same time need different ones."""
     cmd = ["sh", str(ROOT / "tools/iso"), f"ci-{name}", verb, *(f"pkg/{p}" for p in packages), "--", *flags]
-    return subprocess.run(cmd, env=os.environ | {"BLOOD_NO_VERDICT_CACHE": "1"}, **how)
+    env = os.environ | {"BLOOD_NO_VERDICT_CACHE": "1"}
+    if sys.platform == "darwin":  # Homebrew's libsecp256k1, which the linker doesn't look for by itself
+        env.setdefault("LIBRARY_PATH", "/opt/homebrew/lib")
+    return subprocess.run(cmd, env=env, **how)
 
 
 def declared(package):
