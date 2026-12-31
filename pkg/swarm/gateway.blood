@@ -4,28 +4,61 @@
 /// Linux and macOS both answer in one message on a socket to the kernel: netlink there, a routing socket here.
 namespace p2p.swarm
 
-/// The way out of the network, over IPv4
+/// The way out of the network, over IPv4 or IPv6
 @derive(Copy, Eq, Show)
 pub struct Gateway {
-    pub router: std.sys.Ipv4Addr
-    /// Our address on that way
-    pub own: std.sys.Ipv4Addr
+    /// Without a port. Over IPv6 it is link-local as a rule, and then has a scope.
+    pub router: std.sys.SocketAddr
+    /// Our address on that way. Over IPv6, the one that we keep and not one that is only for our own calls (RFC 8981).
+    pub own: std.sys.IpAddr
 }
 
-/// An address on the internet to ask the way to. It is a DNS root server's, which matters to nobody.
+/// Addresses on the internet to ask the way to. They are a DNS root server's, which matters to nobody.
 priv const FAR: [u8; 4] = [198, 41, 0, 4]
+priv const FAR6: [u8; 16] = [0x20, 1, 5, 3, 0xba, 0x3e, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0x30]
 /// To tell the answer from what the kernel tells everybody
 priv const ROUTE_ASK: u32 = 0x626c_6f6f
 /// Messages looked at for it
 priv const ROUTE_READS: u64 = 64
 
 priv fn find_gateway() -> Option<Gateway> needs { SockSys } {
+    let way: Way = ask_kernel(false)?
+    let (.V4(router), .Some(own)) = (way.router.ip(), way.own) else { return .None }
+    .Some(Gateway { router: std.sys.SocketAddr.v4(router, 0), own: .V4(own) })
+}
+
+/// The kernel names the router, and a socket our address: the table says nothing about which ones we keep.
+priv fn find_gateway6() -> Option<Gateway> needs { SockSys } {
+    let router: std.sys.SocketAddr = ask_kernel(true)?.router
+    let mac: bool = std.os.target() is .MacOs
+    // SOCK_DGRAM
+    let fd: i32 = SockSys.socket(std.os.AF_INET6, 2, 0)
+    if fd < 0 { return .None }
+    defer { let _ = SockSys.close(fd) }
+    // IPV6_PREFER_TEMPADDR turned off, or IPV6_ADDR_PREFERENCES with IPV6_PREFER_SRC_PUBLIC
+    let _ = SockSys.setsockopt(fd, IPPROTO_IPV6, if mac { 63 } else { 72 }, SockNumber { value: if mac { 0 } else { 2 } }, 4)
+    // For UDP this sends nothing. The port is 53, in network order.
+    let far = SockName { words: [0; 32] }
+    far.words[0] = (if mac { 28 | std.os.AF_INET6.to_u32() << 8 } else { std.os.AF_INET6.to_u32() }) | 53 << 24
+    for i in 0..4 { far.words[2 + i] = le32(FAR6, 4 * i) }
+    if SockSys.connect(fd, far, 28) != 0 { return .None }
+    let name = SockName { words: [0; 32] }
+    let len = std.os.SockLen { len: 128 }
+    if SockSys.getsockname(fd, mut name, mut len) != 0 { return .None }
+    .Some(Gateway { router, own: socket_name(name)?.ip() })
+}
+
+/// What the kernel says about a way
+@derive(Copy, Eq, Show)
+priv struct Way { router: std.sys.SocketAddr, own: Option<std.sys.Ipv4Addr> }
+
+priv fn ask_kernel(six: bool) -> Option<Way> needs { SockSys } {
     let mac: bool = std.os.target() is .MacOs
     // PF_ROUTE, or AF_NETLINK with NETLINK_ROUTE, as SOCK_RAW
     let fd: i32 = SockSys.socket(if mac { 17 } else { 16 }, 3, 0)
     if fd < 0 { return .None }
     defer { let _ = SockSys.close(fd) }
-    let ask: std.bytes.Bytes = if mac { mac_question() } else { linux_question() }
+    let ask: std.bytes.Bytes = if mac { mac_question(six) } else { linux_question(six) }
     if SockSys.send(fd, ask, 0) != ask.len().to_i64() { return .None }
     for _ in 0..ROUTE_READS {
         let raw: [u8; 4096] = [0; 4096]
@@ -39,43 +72,46 @@ priv fn find_gateway() -> Option<Gateway> needs { SockSys } {
 }
 
 /// RTM_GETROUTE for one address: `struct nlmsghdr`, `struct rtmsg` and an attribute, in this machine's order of bytes
-priv fn linux_question() -> std.bytes.Bytes {
+priv fn linux_question(six: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    out.push_u32_le(36)
+    let size: u16 = if six { 16 } else { 4 }
+    out.push_u32_le(32 + size.to_u32())
     out.push_u16_le(26)
     out.push_u16_le(1)
     out.push_u32_le(ROUTE_ASK)
     out.push_u32_le(0)
-    out.push_bytes([std.os.AF_INET.to_u8(), 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    out.push_u16_le(8)
+    out.push_bytes([if six { std.os.AF_INET6 } else { std.os.AF_INET }.to_u8(), (8 * size).to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_u16_le(4 + size)
     out.push_u16_le(1)
-    out.push_bytes(FAR)
+    if six { out.push_bytes(FAR6) } else { out.push_bytes(FAR) }
     out
 }
 
 /// `.None` if this isn't the answer, and `.Some(.None)` if there is no router on the way.
-priv fn linux_answer(raw: [u8]) -> Option<Option<Gateway>> {
+priv fn linux_answer(raw: [u8]) -> Option<Option<Way>> {
     if raw.len() < 28 || le32(raw, 8) != ROUTE_ASK { return .None }
     // RTM_NEWROUTE, or else an error
     if le16(raw, 4) != 24 { return .Some(.None) }
     let end: u64 = std.num.min(le32(raw, 0).to_u64(), raw.len())
-    let (router, own): (Option<std.sys.Ipv4Addr>, Option<std.sys.Ipv4Addr>) = (.None, .None)
+    let (router, own, scope): (Option<std.sys.IpAddr>, Option<std.sys.Ipv4Addr>, u32) = (.None, .None, 0)
     let at: u64 = 28
     while at + 4 <= end {
         let size: u64 = le16(raw, at).to_u64()
         if size < 4 || at + size > end { break }
-        // RTA_GATEWAY and RTA_PREFSRC
-        if size == 8 && le16(raw, at + 2) == 5 { router = .Some(v4_at(raw, at + 4)) }
+        // RTA_OIF, RTA_GATEWAY and RTA_PREFSRC
+        if size == 8 && le16(raw, at + 2) == 4 { scope = le32(raw, at + 4) }
+        if size == 8 && le16(raw, at + 2) == 5 { router = .Some(.V4(v4_at(raw, at + 4))) }
+        if size == 20 && le16(raw, at + 2) == 5 { router = .Some(.V6(v6_at(raw, at + 4))) }
         if size == 8 && le16(raw, at + 2) == 7 { own = .Some(v4_at(raw, at + 4)) }
         at += (size + 3) / 4 * 4
     }
-    .Some(both(router, own))
+    .Some(way_by(router, own, scope))
 }
 
-/// RTM_GET for one address: `struct rt_msghdr` and a `struct sockaddr_in`
-priv fn mac_question() -> std.bytes.Bytes {
+/// RTM_GET for one address: `struct rt_msghdr` and a `struct sockaddr_in` or `sockaddr_in6`
+priv fn mac_question(six: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    out.push_u16_le(108)
+    out.push_u16_le(if six { 120 } else { 108 })
     out.push_bytes([5, 4])
     out.push_bytes([0u8; 8])
     // The way there, and the interface with its address
@@ -83,6 +119,12 @@ priv fn mac_question() -> std.bytes.Bytes {
     out.push_u32_le(0)
     out.push_u32_le(ROUTE_ASK)
     out.push_bytes([0u8; 68])
+    if six {
+        out.push_bytes([28, std.os.AF_INET6.to_u8(), 0, 0, 0, 0, 0, 0])
+        out.push_bytes(FAR6)
+        out.push_bytes([0u8; 4])
+        return out
+    }
     out.push_bytes([16, std.os.AF_INET.to_u8(), 0, 0])
     out.push_bytes(FAR)
     out.push_bytes([0u8; 8])
@@ -94,10 +136,12 @@ priv const RTA_IFP: u32 = 16
 priv const RTA_IFA: u32 = 32
 
 /// The same as [[linux_answer]].
-priv fn mac_answer(raw: [u8]) -> Option<Option<Gateway>> {
+priv fn mac_answer(raw: [u8]) -> Option<Option<Way>> {
     if raw.len() < 92 || raw[3] != 4 || le32(raw, 20) != ROUTE_ASK { return .None }
     let end: u64 = std.num.min(le16(raw, 0).to_u64(), raw.len())
-    let (router, own): (Option<std.sys.Ipv4Addr>, Option<std.sys.Ipv4Addr>) = (.None, .None)
+    let (router, own): (Option<std.sys.IpAddr>, Option<std.sys.Ipv4Addr>) = (.None, .None)
+    // The number of the interface
+    let scope: u32 = le16(raw, 4).to_u32()
     let at: u64 = 92
     // One address for each bit that is set, the second being the gateway and the sixth our own
     for bit in 0..8 {
@@ -105,19 +149,35 @@ priv fn mac_answer(raw: [u8]) -> Option<Option<Gateway>> {
         if at + 4 > end { break }
         let size: u64 = raw[at].to_u64()
         if size >= 8 && at + 8 <= end && raw[at + 1].to_i32() == std.os.AF_INET {
-            if bit == 1 { router = .Some(v4_at(raw, at + 4)) }
+            if bit == 1 { router = .Some(.V4(v4_at(raw, at + 4))) }
             if bit == 5 { own = .Some(v4_at(raw, at + 4)) }
+        }
+        if bit == 1 && size >= 24 && at + 24 <= end && raw[at + 1].to_i32() == std.os.AF_INET6 {
+            // Inside the kernel, a link-local address has its interface in the second pair of bytes.
+            let ip: [u8; 16] = v6_at(raw, at + 8).octets()
+            if is_link_local(.V6(v6_at(raw, at + 8))) {
+                ip[2] = 0
+                ip[3] = 0
+            }
+            router = .Some(.V6(std.sys.Ipv6Addr.from_octets(ip)))
         }
         at += if size == 0 { 4 } else { (size + 3) / 4 * 4 }
     }
-    .Some(both(router, own))
+    .Some(way_by(router, own, scope))
 }
 
-priv fn both(router: Option<std.sys.Ipv4Addr>, own: Option<std.sys.Ipv4Addr>) -> Option<Gateway> {
-    let (.Some(r), .Some(o)) = (router, own) else { return .None }
-    .Some(Gateway { router: r, own: o })
+priv fn way_by(router: Option<std.sys.IpAddr>, own: Option<std.sys.Ipv4Addr>, scope: u32) -> Option<Way> {
+    match router? {
+        .V4(ip) => .Some(Way { router: std.sys.SocketAddr.v4(ip, 0), own })
+        .V6(ip) => .Some(Way { router: if is_link_local(.V6(ip)) { std.sys.SocketAddr.v6_scoped(ip, 0, scope) } else { std.sys.SocketAddr.v6(ip, 0) }, own })
+    }
 }
 
 priv fn le16(raw: [u8], at: u64) -> u16 { raw[at].to_u16() | (raw[at + 1].to_u16() << 8) }
 priv fn le32(raw: [u8], at: u64) -> u32 { le16(raw, at).to_u32() | (le16(raw, at + 2).to_u32() << 16) }
 priv fn v4_at(raw: [u8], at: u64) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]) }
+priv fn v6_at(raw: [u8], at: u64) -> std.sys.Ipv6Addr {
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16 { ip[i] = raw[at + i] }
+    std.sys.Ipv6Addr.from_octets(ip)
+}

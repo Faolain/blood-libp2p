@@ -52,7 +52,7 @@ priv fn note(mut log: Vec<str>, e: Event) {
         .GossipPeer { addrs, .. } => "peer ${addrs.len()}"
         .PortMapped(m) => "mapped ${m.port.number} ${m.external.text()}"
         .PortUnmapped(m) => "unmapped ${m.port.number} ${m.external.text()}"
-        .NoPortMapping(_) => "no port mapping"
+        .NoPortMapping { .. } => "no port mapping"
         .CertificateObtained { .. } => "certificate"
         .CertificateRenewed { .. } => "new certificate"
         .CertificateFailed { why, .. } => "no certificate: $why"

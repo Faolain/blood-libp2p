@@ -128,6 +128,9 @@
 #define BQ_NUMBERS                4096u /* p2p: see bq_note_number */
 #define BQ_SKIPPED                16u  /* p2p: see bq_note_number */
 #define BQ_MAX_PEER_CERT          16384u /* p2p */
+/* p2p: of a server whose certificate comes from an authority */
+#define BQ_MAX_PEER_CHAIN         65536u
+#define BQ_MAX_PEER_CHAIN_CERTS   16
 #define BQ_RETRY_TOKEN_LIFE       (10u * NGTCP2_SECONDS) /* p2p */
 
 /* -------------------------------------------------------------------------- */
@@ -382,15 +385,17 @@ static int bq_alpn_select_cb(
 }
 
 /* p2p: replaces OpenSSL's chain validation, which a self-signed certificate cannot pass. Keeps the
- * DER of the peer's certificate for Blood to judge, and insists that there is exactly one. The
- * verdict here only lets the handshake go on to CertificateVerify, which OpenSSL checks. */
+ * DER of the peer's certificate for Blood to judge, and insists that there is exactly one, unless
+ * p2p_quic_conn_client_new was told to take a chain, whose certificates it keeps one after the other.
+ * The verdict here only lets the handshake go on to CertificateVerify, which OpenSSL checks. */
 static int bq_keep_peer_cert_cb(X509_STORE_CTX *store_ctx, void *arg);
 static int bq_client_hello_cb(SSL *ssl, int *alert, void *arg);
 static void bq_web_info_cb(const SSL *ssl, int where, int ret);
 
 /* p2p: replaces upstream's client and server contexts. `certs` holds DER certificates one after
- * the other, ours first, and `key` our private key as unencrypted PKCS#8 DER. libp2p allows exactly
- * one certificate. Tests pass none or two to see the other side refuse.
+ * the other, ours first, and `key` our private key as unencrypted DER. libp2p allows exactly one
+ * certificate, but a WebTransport server may have a chain. Tests pass none or two to see the other
+ * side refuse.
  *
  * `web` makes a context for WebTransport, where only the server has a certificate: with `certs` it is
  * a server's, without them a client's. */
@@ -650,6 +655,7 @@ typedef struct {
     uint8_t *peer_cert;      /* DER, until p2p_quic_conn_accept_peer */
     uint32_t peer_cert_len;
     uint8_t peer_cert_seen;
+    uint8_t peer_chain;      /* a client that takes a whole chain, for Blood to check */
     uint8_t peer_accepted;
     uint8_t scids_changed;
     uint8_t web;             /* speaks HTTP/3 */
@@ -1030,27 +1036,35 @@ static int bq_keep_peer_cert_cb(X509_STORE_CTX *store_ctx, void *arg) {
     ngtcp2_crypto_conn_ref *ref = ssl ? (ngtcp2_crypto_conn_ref *)SSL_get_app_data(ssl) : NULL;
     bq_conn *c = ref ? (bq_conn *)ref->user_data : NULL;
     int problem = X509_V_ERR_UNSPECIFIED;
-    uint8_t *der = NULL;
-    int len = 0;
     if (!c || c->peer_cert_seen) goto refuse;
 
-    /* The chain as the peer sent it, the leaf included (specs/tls/tls.md: exactly one). */
+    /* The chain as the peer sent it, the leaf first (specs/tls/tls.md: exactly one). */
     problem = X509_V_ERR_CERT_CHAIN_TOO_LONG;
-    if (sk_X509_num(X509_STORE_CTX_get0_untrusted(store_ctx)) != 1) goto refuse;
+    STACK_OF(X509) *sent = X509_STORE_CTX_get0_untrusted(store_ctx);
+    int count = sk_X509_num(sent);
+    if (count < 1 || count > (c->peer_chain ? BQ_MAX_PEER_CHAIN_CERTS : 1)) goto refuse;
 
     problem = X509_V_ERR_CERT_REJECTED;
-    len = i2d_X509(sk_X509_value(X509_STORE_CTX_get0_untrusted(store_ctx), 0), &der);
-    if (len <= 0) goto refuse;
-    if ((uint32_t)len <= BQ_MAX_PEER_CERT) {
-        c->peer_cert = (uint8_t *)malloc((size_t)len);
-        if (c->peer_cert) {
-            memcpy(c->peer_cert, der, (size_t)len);
-            c->peer_cert_len = (uint32_t)len;
-            c->peer_cert_seen = 1;
-        }
+    size_t most = c->peer_chain ? BQ_MAX_PEER_CHAIN : BQ_MAX_PEER_CERT;
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        int len = i2d_X509(sk_X509_value(sent, i), NULL);
+        if (len <= 0 || (size_t)len > most - total) goto refuse;
+        total += (size_t)len;
     }
-    OPENSSL_free(der);
-    if (!c->peer_cert_seen) goto refuse;
+    uint8_t *der = (uint8_t *)malloc(total);
+    if (!der) goto refuse;
+    uint8_t *end = der;
+    for (int i = 0; i < count; i++) {
+        if (i2d_X509(sk_X509_value(sent, i), &end) <= 0) break;
+    }
+    if (end != der + total) {
+        free(der);
+        goto refuse;
+    }
+    c->peer_cert = der;
+    c->peer_cert_len = (uint32_t)total;
+    c->peer_cert_seen = 1;
     X509_STORE_CTX_set_error(store_ctx, X509_V_OK);
     return 1;
 
@@ -2626,7 +2640,7 @@ void *p2p_quic_conn_client_new(
     const bq_addr *remote,
     const bq_transport_cfg *cfg,
     uint64_t now_ns,
-    uint32_t web,        /* p2p: speak HTTP/3 */
+    uint32_t web,        /* p2p: speak HTTP/3, and with 2 take a chain of certificates */
     const uint8_t *name, /* p2p: the server name to ask for, or none */
     size_t name_len,
     uint8_t *err_buf,
@@ -2668,6 +2682,7 @@ void *p2p_quic_conn_client_new(
     }
     if (web) {
         c->web = 1;
+        c->peer_chain = web == 2;
         SSL_set_info_callback(c->ssl, bq_web_info_cb);
     }
 

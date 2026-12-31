@@ -32,6 +32,10 @@ pub enum SessionFault {
     Timeout
     /// The certificate isn't one that the address allows, or browsers wouldn't take it.
     Certificate
+    /// The address has no `/certhash`, and the server has no certificate from an authority of `Config.web_roots` that is good for its name.
+    Authority(tls.CertError)
+    /// The address has no `/certhash`, and `Config.web_roots` isn't set, so there is nothing to check the certificate against.
+    NoRoots
     /// The server offers no WebTransport, or not to us, with this HTTP status or 0.
     Refused(u16)
     /// The peer broke the rules of HTTP/3, or left too little room for the handshake.
@@ -271,8 +275,14 @@ pub service Quic {
     /// Takes WebTransport connections from now on. The certificates follow from `secret` and the time. Answers
     /// the hashes for our address, none if there is no WebTransport here.
     fn session_listen(_engine: u64, _secret: [u8; 32], _unix_s: u64) -> Vec<Vec<u8>> { [] }
-    /// `addr` has an IP address, and the hashes that the server's certificate may have.
-    fn session_dial(_engine: u64, _local: std.sys.SocketAddr, _addr: p2p.multi.Multiaddr, _expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> { .None }
+    /// The same with a certificate from an authority: its chain in DER, leaf first, and its key in unencrypted DER. Called again it
+    /// changes them. False if they are of no use, and then nothing changes.
+    fn session_serve(_engine: u64, _chain: Vec<Vec<u8>>, _key: [u8]) -> bool { false }
+    /// The authorities for the servers that [[Quic.session_dial]] checks by name
+    fn session_trust(_engine: u64, _roots: tls.TrustStore) {}
+    /// `addr` has an IP address, and the hashes that the server's certificate may have. If it has none, the certificate has to come from
+    /// an authority and be for the name in `/sni`, or else for the IP address.
+    fn session_dial(_engine: u64, _local: std.sys.SocketAddr, _addr: p2p.multi.Multiaddr, _expect: Option<p2p.peer.PeerId>, _now: u64, _unix_s: u64) -> Option<u64> { .None }
 
     // WebRTC. Its connections have numbers like those of QUIC, and everything above goes for them too.
     /// The host gathers ICE candidates itself and can withhold both endpoint IPs.

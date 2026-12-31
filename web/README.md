@@ -155,7 +155,8 @@ connection.encryption === NOISE_HFS_PROTOCOL_ID  // whether this connection has 
   in `yamux({ streamOptions })`. js-libp2p has the option but doesn't enforce it.
 - `stop()` ends dials at once, and a stopped node refuses new ones.
 - WebTransport dials IP addresses with pinned certificate hashes where the
-  browser provides WebTransport. WebRTC Direct defaults to version 2. Use
+  browser provides WebTransport. As in js-libp2p, an address without a hash
+  isn't dialed. WebRTC Direct defaults to version 2. Use
   `webRTCDirect({ dialerVersion: 1 })` for the tested Rust listener.
 - For relay signaling use `webSockets()`, `circuitRelayTransport()` and
   `webRTC()` in transports. Without `iceServers` in its `rtcConfiguration` a

@@ -394,11 +394,17 @@ pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Nati
             all.list[i].hub.certhashes()
         }
     }
-    fn session_dial(engine: u64, local: std.sys.SocketAddr, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, now: u64) -> Option<u64> {
+    fn session_serve(engine: u64, chain: Vec<Vec<u8>>, key: [u8]) -> bool {
+        cell.with { mut all => if at(all, engine) is .Some(i) { (try all.list[i].hub.serve(mut all.list[i].quic, chain, key)).is_ok() } else { false } }
+    }
+    fn session_trust(engine: u64, roots: tls.TrustStore) {
+        cell.with { mut all => if at(all, engine) is .Some(i) { all.list[i].quic.web_trust(roots) } }
+    }
+    fn session_dial(engine: u64, local: std.sys.SocketAddr, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, now: u64, unix_s: u64) -> Option<u64> {
         cell.with { mut all =>
             let .Some(i) = at(all, engine) else { return .None }
             let .Some(target) = p2p.webtransport.dial_target(addr) else { return .None }
-            let .Ok(no) = try all.list[i].hub.dial(mut all.list[i].quic, local, target, expect, now) else { return .None }
+            let .Ok(no) = try all.list[i].hub.dial(mut all.list[i].quic, local, target, expect, now, unix_s) else { return .None }
             .Some(no << 1)
         }
     }
@@ -547,6 +553,7 @@ priv fn fault_of(r: p2p.quic.Reason) -> p2p.swarm.QuicFault {
         .Certificate { .. } => .Certificate
         .PeerMismatch { .. } => .PeerMismatch
         .CertHash => .Session(.Certificate)
+        .WebCertificate { fault } => .Session(.Authority(fault))
     }
 }
 

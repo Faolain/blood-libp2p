@@ -7,15 +7,15 @@ priv fn hex(text: str) -> Vec<u8> {
     assert (try out.push_hex_decoded(text.replace(" ", ""))).is_ok()
     std.bytes.Bytes.into_vec(move out)
 }
-priv const ROUTER: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 168, 7, 1])
-priv const OWN: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 168, 7, 5])
+priv const ROUTER: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 7, 1]), PMP_PORT)
+priv const OWN: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 168, 7, 5]))
 
 test "NAT-PMP has the layout of RFC 6886, section 3" {
     assert pmp_address() == hex("0000")
     assert pmp_map(Port { protocol: .Udp, number: 4001 }, 5001, 3600) == hex("00 01 0000 0fa1 1389 00000e10")
     assert pmp_map(Port { protocol: .Tcp, number: 4001 }, 5001, 0) == hex("00 02 0000 0fa1 0000 00000000")
     let a = read_answer(hex("00 80 0000 00000102 05060708"))
-    assert a == .Some(Answer { version: 0, op: 0, code: 0, epoch: 258, ip: v4(5, 6, 7, 8) })
+    assert a == .Some(Answer { version: 0, op: 0, code: 0, epoch: 258, ip: .V4(v4(5, 6, 7, 8)) })
     let b = read_answer(hex("00 82 0000 00000102 0fa1 1389 00000e10"))
     assert b == .Some(Answer { version: 0, op: 2, code: 0, epoch: 258, protocol: .Some(.Tcp), internal: 4001, external: 5001, lifetime: 3600 })
     // What a router without PCP says to it
@@ -28,10 +28,14 @@ test "PCP has the layout of RFC 6887, sections 7 and 11" {
     let ask = pcp_map(OWN, nonce, Port { protocol: .Udp, number: 4001 }, 5001, 3600)
     assert ask == hex("02 01 0000 00000e10 00000000000000000000ffffc0a80705 0102030405060708090a0b0c 11 000000 0fa1 1389 00000000000000000000ffff00000000")
     let said = hex("02 81 00 00 00000e10 00000102 000000000000000000000000 0102030405060708090a0b0c 11 000000 0fa1 1389 00000000000000000000ffff05060708")
-    assert read_answer(said) == .Some(Answer { version: 2, op: 1, code: 0, epoch: 258, lifetime: 3600, nonce, protocol: .Some(.Udp), internal: 4001, external: 5001, ip: v4(5, 6, 7, 8) })
-    // An IPv6 address outside is none that we can use.
+    assert read_answer(said) == .Some(Answer { version: 2, op: 1, code: 0, epoch: 258, lifetime: 3600, nonce, protocol: .Some(.Udp), internal: 4001, external: 5001, ip: .V4(v4(5, 6, 7, 8)) })
+    // For a firewall, addresses of 16 bytes stand as they are.
     said[44] = 0x20
-    assert read_answer(said) is .Some(a) && a.ip == std.sys.Ipv4Addr.UNSPECIFIED
+    assert read_answer(said) is .Some(a) && a.ip.text() == "2000::ffff:506:708"
+    let own: std.sys.IpAddr = std.sys.SocketAddr.parse("[2001:4860::5]:0")?.ip()
+    assert pcp_announce(own) == hex("02 00 0000 00000000 20014860000000000000000000000005")
+    let six = pcp_map(own, nonce, Port { protocol: .Tcp, number: 4001 }, 4001, 3600)
+    assert six == hex("02 01 0000 00000e10 20014860000000000000000000000005 0102030405060708090a0b0c 06 000000 0fa1 0fa1 00000000000000000000000000000000")
 }
 
 test "answers that are cut short, too long, questions, or of another protocol are none" {

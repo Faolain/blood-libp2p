@@ -20,8 +20,9 @@ priv layer Behind: SockCalls needs { std.sys.Clock } {
 }
 
 priv fn way(router: str, own: str) -> Gateway {
-    let four: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
-    Gateway { router: std.sys.Ipv4Addr.parse(router) ?? four, own: std.sys.Ipv4Addr.parse(own) ?? four }
+    let none = std.sys.SocketAddr.unspecified(0)
+    let six: bool = own.contains(":")
+    Gateway { router: std.sys.SocketAddr.parse(if six { "[$router]:0" } else { "$router:0" }) ?? none, own: (std.sys.SocketAddr.parse(if six { "[$own]:0" } else { "$own:0" }) ?? none).ip() }
 }
 
 /// A router with NAT-PMP alone. It answers what waits, and counts it and the ports it has open.
@@ -134,6 +135,85 @@ test "on another network the old mapping is forgotten, and a node that doesn't a
     }
 }
 
+/// Behind a firewall for IPv6 alone, with an address that others can't use and one that changes at 100 s
+priv layer BehindFirewall: SockCalls needs { std.sys.Clock } {
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+    fn addresses() -> Option<Vec<HostAddr>> { .Some([here_at("::1", 128, 1), here_at("fd00::5", 64, 2), here_at(own6_now(), 64, 2), here_at("fe80::5", 64, 2)]) }
+    fn gateway6() -> Option<Gateway> { .Some(way("fe80::1%2", own6_now())) }
+}
+
+priv fn own6_now() -> str needs { std.sys.Clock } { if std.sys.Clock.now() / 1_000_000_000 < 100 { "2001:4860::5" } else { "2001:4860::6" } }
+
+/// A router with PCP that keeps the holes it has open, as `address port`
+priv fn play_firewall(fd: i32, mut open: Vec<str>) needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.new()
+    while sock_recv_from(fd, mut raw, 2048) is .Some(info) {
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([2, raw.byte(1) | 128, 0, 0, 0, 0, raw.byte(6), raw.byte(7), 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert raw.view_of()[8..24] == ip_bytes(info.addr.ip())
+        if raw.byte(1) == 1 {
+            let hole: str = "${info.addr.ip().text()} ${raw.byte(40).to_u16() << 8 | raw.byte(41).to_u16()}"
+            open.retain { x => x != hole }
+            if raw.byte(6) != 0 || raw.byte(7) != 0 { open.push(hole) }
+            out.push_bytes(raw.view_of()[24..42])
+            out.push_bytes(raw.view_of()[40..42])
+            out.push_bytes(raw.view_of()[8..24])
+        }
+        let _ = sock_send_to(fd, info.addr, out)
+        raw.clear()
+    }
+}
+
+test "over IPv6 a hole is opened for our public address alone, moves with it, and is closed at the end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { BehindFirewall } {
+            std.sim.Env.seed(1)
+            let router: i32 = sock_udp(std.sys.SocketAddr.parse("[fe80::1%2]:5351")?)?
+            let open: Vec<str> = []
+            let n: Node = mapping_node(1)?
+            for at in ["/ip6/::/tcp/4001", "/ip6/2001:4860::5/tcp/4002/ws", "/ip6/::1/tcp/4003", "/ip6/fd00::5/tcp/4004", "/ip4/0.0.0.0/tcp/4005"] { let _ = n.listen(p2p.multi.Multiaddr.parse(at)?)? }
+            let w: Watch = new_watch()
+            for _ in 0..500 {
+                spin(mut n, mut w)?
+                play_firewall(router, mut open)
+                std.sim.Env.advance_ns(100 * MS)
+            }
+            assert open == ["2001:4860::5 4001", "2001:4860::5 4002"]
+            assert w.log.contains("mapped 4001 [2001:4860::5]:4001") && w.log.contains("mapped 4002 [2001:4860::5]:4002")
+            // The address is the one that it has anyway, and is told once.
+            assert texts([a.clone() for a in n.addresses() if a.port() == .Some(4001) && a.ip() is .Some(.V6(_))]).split("2001:4860::5").len() == 2
+            assert mapped_places(n).len() == 2
+            for _ in 0..600 {
+                spin(mut n, mut w)?
+                play_firewall(router, mut open)
+                std.sim.Env.advance_ns(100 * MS)
+            }
+            assert w.log.contains("unmapped 4001 [2001:4860::5]:4001") && w.log.contains("mapped 4001 [2001:4860::6]:4001")
+            assert open.contains("2001:4860::6 4001") && !open.contains("2001:4860::6 4002")
+            n.shutdown()
+            for _ in 0..100 {
+                spin(mut n, mut w)?
+                play_firewall(router, mut open)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            // What was open for the old address runs out.
+            assert !n.is_busy() && open.len() == 2 && open.contains("2001:4860::5 4001") && open.contains("2001:4860::5 4002")
+            n.kill()
+        }
+    }
+}
+
+test "only a firewall in front of a public address is asked, over its own link" {
+    let all: Vec<HostAddr> = [here_at("::1", 128, 1), here_at("2001:4860::5", 64, 2), here_at("fe80::5", 64, 2), here_at("fd00::5", 64, 2), here_at("2001:4860:1::5", 64, 3)]
+    assert behind(way("fe80::1%2", "2001:4860::5"), all) && behind(way("2001:4860::1", "2001:4860::5"), all)
+    for x in [("fe80::1%3", "2001:4860::5"), ("fe80::1", "2001:4860::5"), ("fe80::1%2", "fd00::5"), ("fe80::1%2", "fe80::5"), ("fe80::1%2", "2001:4860::9"), ("2001:4860:2::1", "2001:4860::5"), ("2001:4860::5", "2001:4860::5"), ("::1", "2001:4860::5"), ("fe80::1%1", "::1")] {
+        assert !behind(way(x.0, x.1), all)
+    }
+}
+
 test "only a router on our own private network is asked" {
     let all: Vec<HostAddr> = [here_at("127.0.0.1", 8, 1), here_at("192.168.7.5", 24, 2), here_at("100.64.3.9", 10, 3), here_at("8.8.4.4", 24, 4)]
     assert behind(way(ROUTER_AT, "192.168.7.5"), all) && behind(way("100.64.0.1", "100.64.3.9"), all)
@@ -141,6 +221,8 @@ test "only a router on our own private network is asked" {
         assert !behind(way(x.0, x.1), all)
     }
 }
+
+priv const FOUND: Way = Way { router: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 7, 1]), 0), own: .Some(std.sys.Ipv4Addr.from_octets([192, 168, 7, 5])) }
 
 /// An answer of the kernel's as Linux gives it: a header, a route, and attributes of a kind with their contents
 priv fn linux_says(kind: u16, attrs: Vec<(u16, Vec<u8>)>) -> std.bytes.Bytes {
@@ -164,25 +246,37 @@ priv fn linux_says(kind: u16, attrs: Vec<(u16, Vec<u8>)>) -> std.bytes.Bytes {
 test "the kernel's answers are read, and pieces of them do no harm" {
     let there: Vec<(u16, Vec<u8>)> = [(1, [198, 41, 0, 4]), (15, [254]), (5, [192, 168, 7, 1]), (4, [2, 0, 0, 0]), (7, [192, 168, 7, 5])]
     let raw: std.bytes.Bytes = linux_says(24, there)
-    assert linux_answer(raw) == .Some(.Some(way(ROUTER_AT, "192.168.7.5")))
+    assert linux_answer(raw) == .Some(.Some(FOUND))
     // An error, a network without a router, and somebody else's question
     assert linux_answer(linux_says(2, [])) == .Some(.None) && linux_answer(linux_says(24, [there[0].clone(), there[4].clone()])) == .Some(.None)
     let other: std.bytes.Bytes = raw.clone()
     other.set(8, 1)
     assert linux_answer(other) is .None
-    for k in 0..raw.len() { assert !(linux_answer(raw.view_of()[0..k]) is .Some(.Some(_))) }
+    for k in 0..raw.len() { assert !(linux_answer(raw.view_of()[0..k]) is .Some(.Some(x)) && x.own is .Some(_)) }
+
+    // Over IPv6 the router is link-local, and means something only with the interface.
+    let there6: std.bytes.Bytes = linux_says(24, [(1, FAR6.to_vec()), (5, [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), (4, [2, 0, 0, 0])])
+    assert linux_answer(there6) is .Some(.Some(x)) && x.router == way("fe80::1%2", "::").router && x.own is .None
+    let mac6 = std.bytes.Bytes.new()
+    mac6.push_bytes(mac_question(true))
+    mac6.set(12, 3)
+    mac6.set(4, 11)
+    mac6.push_bytes([28, 30, 0, 0, 0, 0, 0, 0, 0xfe, 0x80, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    mac6.set(0, mac6.len().to_u8())
+    if std.os.target() is .MacOs { assert mac_answer(mac6) is .Some(.Some(x)) && x.router == way("fe80::1%11", "::").router }
+    for k in 0..mac6.len() { let _ = mac_answer(mac6.view_of()[0..k]) }
 
     // What macOS says has the question's form, with a gateway, a mask of no length and one of three bytes.
     let mac = std.bytes.Bytes.new()
-    mac.push_bytes(mac_question())
+    mac.push_bytes(mac_question(false))
     mac.set(12, 0x37)
     for x in [[16u8, 2, 0, 0, 192, 168, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0u8, 0, 0, 0, 20, 18, 4, 0, 6, 3, 0, 0, 0, 0, 0, 0], [0u8, 0, 0, 0, 0, 0, 0, 0, 16, 2, 0, 0, 192, 168, 7, 5], [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] { mac.push_bytes(x) }
     mac.set(0, mac.len().to_u8())
-    assert mac_answer(mac) == .Some(.Some(way(ROUTER_AT, "192.168.7.5")))
+    assert mac_answer(mac) == .Some(.Some(FOUND))
     for k in 0..mac.len() { let _ = mac_answer(mac.view_of()[0..k]) }
     let rng = p2p.multi.Prng.new([1; 32])
-    for _ in 0..3000 {
-        let (a, b): (std.bytes.Bytes, std.bytes.Bytes) = (raw.clone(), mac.clone())
+    for k in 0..3000 {
+        let (a, b): (std.bytes.Bytes, std.bytes.Bytes) = if k % 2 == 0 { (raw.clone(), mac.clone()) } else { (there6.clone(), mac6.clone()) }
         for _ in 0..3 {
             a.set(rng.below(a.len()), rng.below(256).to_u8())
             b.set(rng.below(b.len()), rng.below(256).to_u8())
@@ -194,8 +288,108 @@ test "the kernel's answers are read, and pieces of them do no harm" {
 test "the system can be asked for the way, and says the same twice" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, HostSockets } {
         // Nothing goes out. Some machines have no router.
-        let found: Option<Gateway> = SockCalls.gateway()
-        assert found == SockCalls.gateway()
-        if found is .Some(g) { assert SockCalls.addresses() is .Some(all) && all.any({ h => h.ip == .V4(g.own) }) }
+        for found in [SockCalls.gateway(), SockCalls.gateway6()] {
+            if found is .Some(g) {
+                assert found == if g.router.is_v4() { SockCalls.gateway() } else { SockCalls.gateway6() }
+                assert SockCalls.addresses() is .Some(all) && all.any({ h => h.ip == g.own })
+            }
+        }
+    }
+}
+
+/// Behind a router for IPv4 and one for IPv6
+priv layer BothWays: SockCalls needs { std.sys.Clock } {
+    fn peer(_fd: i32) -> Option<std.sys.SocketAddr> { .None }
+    fn widen(_fd: i32) {}
+    fn share(_fd: i32) -> bool { false }
+    fn segment(_fd: i32, _size: u64) -> bool { false }
+    fn addresses() -> Option<Vec<HostAddr>> { .Some([here_at("192.168.7.5", 24, 2), here_at("2001:4860::5", 64, 2), here_at("fe80::5", 64, 2)]) }
+    fn gateway() -> Option<Gateway> { .Some(way(ROUTER_AT, "192.168.7.5")) }
+    fn gateway6() -> Option<Gateway> { .Some(way("fe80::1%2", "2001:4860::5")) }
+}
+
+test "with routers for both families the ports are closed at the end, also if only one answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { BothWays } {
+            std.sim.Env.seed(1)
+            let router: i32 = sock_udp(std.sys.SocketAddr.parse("$ROUTER_AT:5351")?)?
+            let open: Vec<u16> = []
+            let n: Node = mapping_node(1)?
+            for at in ["/ip4/0.0.0.0/tcp/4001", "/ip6/::/tcp/4001"] { let _ = n.listen(p2p.multi.Multiaddr.parse(at)?)? }
+            let w: Watch = new_watch()
+            for _ in 0..1000 {
+                spin(mut n, mut w)?
+                play_router(router, mut open)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert open == [4001] && n.router.len() == 2
+            n.shutdown()
+            for _ in 0..100 {
+                spin(mut n, mut w)?
+                play_router(router, mut open)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert open.is_empty() && !n.is_busy()
+            n.kill()
+        }
+    }
+}
+
+test "two routers that both fall silent hold up the end for two seconds at most" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { BothWays } {
+            std.sim.Env.seed(1)
+            let r4: i32 = sock_udp(std.sys.SocketAddr.parse("$ROUTER_AT:5351")?)?
+            let r6: i32 = sock_udp(std.sys.SocketAddr.parse("[fe80::1%2]:5351")?)?
+            let open: Vec<u16> = []
+            let holes: Vec<str> = []
+            let n: Node = mapping_node(1)?
+            for at in ["/ip4/0.0.0.0/tcp/4001", "/ip6/::/tcp/4001"] { let _ = n.listen(p2p.multi.Multiaddr.parse(at)?)? }
+            let w: Watch = new_watch()
+            for _ in 0..300 {
+                spin(mut n, mut w)?
+                play_router(r4, mut open)
+                play_firewall(r6, mut holes)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert open.len() == 1 && holes.len() == 1
+            n.shutdown()
+            for _ in 0..300 {
+                spin(mut n, mut w)?
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert !n.is_busy()
+            n.kill()
+        }
+    }
+}
+
+test "two routers both take back what they opened" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
+        provide { BothWays } {
+            std.sim.Env.seed(1)
+            let r4: i32 = sock_udp(std.sys.SocketAddr.parse("$ROUTER_AT:5351")?)?
+            let r6: i32 = sock_udp(std.sys.SocketAddr.parse("[fe80::1%2]:5351")?)?
+            let open: Vec<u16> = []
+            let holes: Vec<str> = []
+            let n: Node = mapping_node(1)?
+            for at in ["/ip4/0.0.0.0/tcp/4001", "/ip6/::/tcp/4001"] { let _ = n.listen(p2p.multi.Multiaddr.parse(at)?)? }
+            let w: Watch = new_watch()
+            for _ in 0..300 {
+                spin(mut n, mut w)?
+                play_router(r4, mut open)
+                play_firewall(r6, mut holes)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            n.shutdown()
+            for _ in 0..100 {
+                spin(mut n, mut w)?
+                play_router(r4, mut open)
+                play_firewall(r6, mut holes)
+                std.sim.Env.advance_ns(10 * MS)
+            }
+            assert open.is_empty() && holes.is_empty() && !n.is_busy()
+            n.kill()
+        }
     }
 }

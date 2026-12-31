@@ -25,7 +25,11 @@ pub fn Node.counts(n: Node) -> Vec<(str, u64)> needs { Quic } {
     if !n.errands.is_empty() { out.push(("errands", n.errands.len())) }
     if !n.fetch.is_empty() { out.push(("fetch_asks", n.fetch[0].asks.len())) }
     if !n.meeting.is_empty() { out.push(("registrations", n.meeting[0].len())) }
-    if !n.router.is_empty() { out.push(("router", n.router[0].mapper.mappings().len() + n.router[0].fetches.len())) }
+    if !n.router.is_empty() {
+        let router: u64 = n.port_mappings().len()
+        for r in n.router { router += r.fetches.len() }
+        out.push(("router", router))
+    }
     if !n.relay.is_empty() { out.push(("relay_slots", n.relay[0].slot_count())) }
     if !n.kad.is_empty() {
         out.push(("kad.jobs", n.kad[0].jobs.len()))

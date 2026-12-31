@@ -48,6 +48,7 @@ fails or never answers, at each stage on each transport. These are our own tests
 - **Two home networks**, with a hole punch between them.
 - **A router that really opens ports.** The one we asked offers none of the protocols.
 - **An iPhone.**
+- **Opening the IPv6 firewall of a real home router.** It works with miniupnpd, which many of them run, in a simulated network.
 - **Real network cards at full speed**, and long distances.
 - **ICE restarts with other implementations.** libp2p has no protocol for them, so ours works only between two nodes of ours. It is on in web pages and off in native nodes.
 - **ICE restarts on a real phone.** Between two pages and with native nodes they pass in Chrome, Firefox and WebKit, with paths that really break, on one machine.
@@ -55,8 +56,7 @@ fails or never answers, at each stage on each transport. These are our own tests
 
 ## Missing
 
-- WebTransport servers with a certificate from an authority, as an alternative to libp2p's own
-- Hole punching through IPv6 firewalls
+- Dialing WebTransport servers that have a certificate from an authority, and no hash in their address, from a web page. Native nodes can
 - TURN over TLS 1.2
 - Post-quantum key exchange with Noise as the others will have it. The specification is a draft, and so is ours, off by default. TLS over TCP, QUIC,
   WebTransport and WebRTC have it

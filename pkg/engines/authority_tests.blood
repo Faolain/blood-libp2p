@@ -1,0 +1,94 @@
+/// Nodes that dial WebTransport servers with a certificate from an authority, made up here
+namespace p2p.engines
+
+priv const CA_KEY: [u8; 32] = [7; 32]
+priv const LEAF_KEY: [u8; 32] = [8; 32]
+/// 2020 and 2099
+priv const EARLY_S: i64 = 1_577_836_800
+const LATE_S: i64 = 4_070_908_800
+
+priv fn valid(to_s: i64) -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: EARLY_S * 1_000_000_000 }, not_after: std.time.Timestamp { ns: to_s * 1_000_000_000 } }
+}
+
+priv fn authority(key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(move tls.CertAuthority { common_name: "Test CA", key, serial: [1; 16], validity: valid(LATE_S + 1000) })?
+}
+
+fn web_authority() -> tls.TrustStore fails { tls.Error, tls.CertWriteError } { tls.TrustStore.from_pem(tls.cert_pem(authority(CA_KEY)?))? }
+
+/// A certificate for `name` and its key, in DER
+fn web_chain(name: str, to_s: i64) -> (Vec<u8>, Vec<u8>) fails { tls.CertWriteError } {
+    let body: str = ""
+    for line in (std.text.from_utf8(tls.p256_pkcs8_pem(LEAF_KEY)?) ?? "").lines() { if !line.starts_with("-") { body.push(line) } }
+    (tls.cert_leaf_p256(name, valid(to_s), authority(CA_KEY)?, CA_KEY, LEAF_KEY, [2; 16])?, std.enc.base64_decode_vec(std.bytes.of_str(body), .Standard) ?? [])
+}
+
+priv fn serve(mut s: Side, name: str, to_s: i64) needs { p2p.swarm.Quic } fails { p2p.swarm.Error, tls.CertWriteError } {
+    s.node.serve_webtransport(tls.cert_pem(web_chain(name, to_s)?.0), tls.p256_pkcs8_pem(LEAF_KEY)?)?
+}
+
+/// Dials with these authorities, and says what became of it.
+priv fn dial_with(mut a: Side, key: Option<[u8; 32]>, at: str) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError, p2p.swarm.Error, p2p.multi.AddrError, tls.Error, tls.CertWriteError } {
+    let roots: Option<p2p.swarm.WebRoots> = .None
+    if key is .Some(k) { roots = .Some(p2p.swarm.WebRoots.only(tls.cert_pem(authority(k)?))?) }
+    let b: Side = Side { node: p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([9; 32]), web_roots: roots }, [9; 32])?, log: [], conns: [], streams: [] }
+    b.node.dial_peer(a.node.peer_id(), [p2p.multi.Multiaddr.parse(at)?])?
+    let end: u64 = std.sys.Clock.now() + 30_000_000_000
+    while b.log.is_empty() && std.sys.Clock.now() < end {
+        step(mut a)?
+        step(mut b)?
+    }
+    b.node.kill()
+    if b.log.is_empty() { "nothing" } else { b.log[0].replace("dial failed Reason.WebTransport { 0: SessionFault.", "") }
+}
+
+test "a node with its own certificate has no hash in its address, and is dialed by name" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let good: Option<[u8; 32]> = .Some(CA_KEY)
+        let a: Side = side(1, p2p.swarm.Limits {})?
+        let pinned: p2p.multi.Multiaddr = listen_at(mut a, SESSION)?
+        let old: str = pinned.to_text()
+        let port: u16 = pinned.port() ?? 0
+        let plain: str = "/ip4/127.0.0.1/udp/$port/quic-v1/webtransport"
+        // The node's own certificate is nothing that an authority stands for.
+        assert dial_with(mut a, good, plain)?.starts_with("Authority")
+        serve(mut a, "localhost", LATE_S)?
+        step(mut a)?
+        assert a.node.addresses()[0].to_text() == plain && times(a, "moved") == 1
+        for at in ["/dns4/localhost/udp/$port/quic-v1/webtransport", "/ip4/127.0.0.1/udp/$port/quic-v1/sni/localhost/webtransport"] {
+            assert dial_with(mut a, good, at)? == "connected /noise"
+        }
+        assert dial_with(mut a, good, plain)? == "Authority { 0: CertError.NameMismatch } }"
+        assert dial_with(mut a, good, "/dns4/localhost/udp/$port/quic-v1/sni/other.example/webtransport")? == "Authority { 0: CertError.NameMismatch } }"
+        assert dial_with(mut a, .Some([10; 32]), "/dns4/localhost/udp/$port/quic-v1/webtransport")?.starts_with("Authority { 0: CertError.")
+        assert dial_with(mut a, .None, "/dns4/localhost/udp/$port/quic-v1/webtransport")? == "NoRoots }"
+        // A hash is a promise: a good certificate doesn't make up for one that is wrong.
+        assert dial_with(mut a, good, old)? == "Certificate }"
+        assert dial_with(mut a, good, old.replace("/ip4/127.0.0.1", "/dns4/localhost"))? == "Certificate }"
+
+        // Renewal while it runs
+        serve(mut a, "localhost", EARLY_S + 1000)?
+        assert dial_with(mut a, good, "/dns4/localhost/udp/$port/quic-v1/webtransport")? == "Authority { 0: CertError.Expired } }"
+        serve(mut a, "127.0.0.1", LATE_S)?
+        assert dial_with(mut a, good, plain)? == "connected /noise"
+        assert (try a.node.serve_webtransport(tls.cert_pem(web_chain("localhost", LATE_S)?.0), tls.p256_pkcs8_pem([3; 32])?)) is .Err(.BadCertificate)
+        assert (try a.node.serve_webtransport(b"", b"")) is .Err(.BadCertificate)
+        assert dial_with(mut a, good, plain)? == "connected /noise"
+        // The address has not changed since.
+        step(mut a)?
+        assert times(a, "moved") == 1
+        a.node.kill()
+    }
+}
+
+test "a certificate can come before the listener, whose address may have the name" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let a: Side = side(1, p2p.swarm.Limits {})?
+        serve(mut a, "peer.example", LATE_S)?
+        let at: str = listen_at(mut a, "/ip4/127.0.0.1/udp/0/quic-v1/sni/peer.example/webtransport")?.to_text()
+        assert at.ends_with("/quic-v1/sni/peer.example/webtransport") && a.node.addresses()[0].to_text() == at
+        assert dial_with(mut a, .Some(CA_KEY), at)? == "connected /noise"
+        a.node.kill()
+    }
+}

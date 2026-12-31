@@ -223,13 +223,10 @@ priv fn finish_lookup(mut n: Node, l: Lookup) needs { std.sys.Net, std.sys.Rando
 
 priv fn with_ips(l: Lookup) -> Vec<Target> {
     let out: Vec<Target> = []
-    let rest: Vec<p2p.multi.Part> = after_name(l.target.addr)
     for six in [true, false] {
         for ip in l.ips {
             if (ip is .V6(_)) != six { continue }
-            let addr: p2p.multi.Multiaddr = p2p.multi.Multiaddr.from_ip(ip)
-            if (try p2p.multi.Multiaddr.from_parts(rest)) is .Ok(tail) { addr = addr.encapsulate(tail) }
-            out.push(Target { addr, expect: l.target.expect.clone(), web: l.target.web.clone(), secure: l.target.secure.clone(), depth: l.target.depth, root: l.target.root, public: l.target.public })
+            out.push(Target { addr: found_at(l.target.addr, ip), expect: l.target.expect.clone(), web: l.target.web.clone(), secure: l.target.secure.clone(), depth: l.target.depth, root: l.target.root, public: l.target.public })
         }
     }
     out

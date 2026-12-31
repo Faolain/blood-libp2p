@@ -13,7 +13,7 @@ test "hubs pass datagrams on, over WebTransport and plain QUIC" {
             let p = hub_pair_with(with_datagrams())?
             defer hub_finish(move p)
             let t = hub_target(p)?
-            let conn = if web { p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)? } else { p.a.dial(p2p.quic.Path { local: at_a(), remote: at_b() }, .None, p.now)? }
+            let conn = if web { p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)? } else { p.a.dial(p2p.quic.Path { local: at_a(), remote: at_b() }, .None, p.now)? }
             assert p.na.hub.datagram_room(p.a, conn) == 0
             assert refused(try p.na.hub.send_datagram(mut p.a, conn, b"x"), .NotReady)
             hub_pass(mut p, 2000)?
@@ -55,7 +55,7 @@ test "a client's datagrams before the session, and broken ones" {
             let t = hub_target(p)?
             let conn: u64 = 0
             if known {
-                conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+                conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
             } else {
                 p.deaf = true
                 conn = p.a.web_dial(p2p.quic.Path { local: at_a(), remote: at_b() }, "", t.hashes, p.now)?

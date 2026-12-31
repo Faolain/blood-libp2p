@@ -13,6 +13,7 @@ Package {
         Dep { name: "p2p.multi" }
         Dep { name: "p2p.peer", caps: [.Fs] }
         Dep { name: "p2p.tls", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     ffi: Ffi {
         symbols: [

@@ -1,0 +1,136 @@
+/// WebTransport servers with a certificate from an authority, made up here
+namespace p2p.quic
+
+priv const CA_KEY: [u8; 32] = [7; 32]
+priv const LEAF_KEY: [u8; 32] = [8; 32]
+priv const MIDDLE_KEY: [u8; 32] = [11; 32]
+/// 2020 and 2100
+priv const EARLY_S: i64 = 1_577_836_800
+priv const LATE_S: i64 = 4_102_444_800
+/// Made with OpenSSL: an authority below "Test CA" with MIDDLE_KEY, and a certificate for peer.example that LEAF_KEY signed itself
+priv const MIDDLE: str = "MIIBmTCCAT6gAwIBAgIUeazALCpuLYpA9YTEyVnBSied0hkwCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwHVGVzdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTAwMDAwMFowHDEaMBgGA1UEAwwRVGVzdCBJbnRlcm1lZGlhdGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQgnDF7Y3k13T2hxU9jSV37Mfl9KT3whXEDIFlcmqy4P93kxp/Begx0wgzGkmYvBJiSujekukfSxwzYqZmGOR+bo2YwZDAdBgNVHQ4EFgQUo3v991svcv00PNN04IodADoYl9kwHwYDVR0jBBgwFoAUZjRoBunM+8sC8qg3n5dC3fH0CgUwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAJiIB3dtAhGweviF95dSamwniCpPjmwuq0cjZbHG1jvUAiEAyQRmHthSBUqcEMjAXA3npVPpc8C28cTPSRxMSpEWlDo="
+priv const SELF_SIGNED: str = "MIIBoDCCAUWgAwIBAgIUDiyIuhBIsAFwg5q7WSAQC3fitFswCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMcGVlci5leGFtcGxlMCAXDTIwMDEwMTAwMDAwMFoYDzIwOTkxMjMxMDAwMDAwWjAXMRUwEwYDVQQDDAxwZWVyLmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ62rFdZiVr8VzXFgNbPwQUROUS/tHdZNS6dVl9IONm8VRtLJCoPrq6AVlQmeXz/7vTOEx0lN5nWf3V5l766cxno20wazAdBgNVHQ4EFgQU7WTpRPc5EtzN6QnzwDwNM8T6wEUwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFwYDVR0RBBAwDoIMcGVlci5leGFtcGxlMAoGCCqGSM49BAMCA0kAMEYCIQC1Q+bMSIHXNAhSJCAz4yHmszh8XIXmDw50uEDiXCAYaQIhAK2itX8DY/gcvLZ0N39mtSpyiVVFQUFyqdOcKme2uCQG"
+
+priv fn valid(from_s: i64, to_s: i64) -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: from_s * 1_000_000_000 }, not_after: std.time.Timestamp { ns: to_s * 1_000_000_000 } }
+}
+
+priv fn authority(name: str, key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(move tls.CertAuthority { common_name: name.clone(), key, serial: [1; 16], validity: valid(EARLY_S, LATE_S) })?
+}
+
+priv fn leaf(name: str, from_s: i64, to_s: i64) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_leaf_p256(name, valid(from_s, to_s), authority("Test CA", CA_KEY)?, CA_KEY, LEAF_KEY, [2; 16])?
+}
+
+priv fn der_of(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
+
+priv fn leaf_key() -> Vec<u8> fails { tls.CertWriteError } {
+    let body: str = ""
+    for line in (std.text.from_utf8(tls.p256_pkcs8_pem(LEAF_KEY)?) ?? "").lines() { if !line.starts_with("-") { body.push(line) } }
+    der_of(body)
+}
+
+/// `b` shows these certificates, and `a` trusts "Test CA".
+priv fn trusted_world(chain: Vec<Vec<u8>>, seed: u64) -> World needs { Native } fails { Error, tls.Error, tls.CertWriteError } {
+    let w = web_world(Weather {}, seed)?
+    errdefer world_end(move w)
+    let all = std.bytes.Bytes.new()
+    for c in chain { all.push_bytes(c) }
+    w.b.web_listen(all, leaf_key()?)?
+    w.a.web_trust(tls.TrustStore.from_pem(tls.cert_pem(authority("Test CA", CA_KEY)?))?)
+    w
+}
+
+priv fn refused(chain: Vec<Vec<u8>>, name: str, fault: tls.CertError) -> bool needs { Native } fails { Error, tls.Error, tls.CertWriteError, tls.BadServerName } {
+    let w = trusted_world(chain, 20)?
+    defer world_end(move w)
+    let _ = w.a.web_dial_trusted(a_to_b(), tls.ServerName.parse(name)?, w.now, UNIX0)?
+    let ours = reason_of(next_a(mut w, 5000))
+    // The server hears why, and never that somebody is there.
+    let theirs = reason_of(next_b(mut w, 5000))
+    ours == .Some(.WebCertificate { fault }) && theirs == .Some(.Remote { app: false, code: 0x100 + fault.alert().code().to_u64() }) && w.b.half_open == 0
+}
+
+test "a server with a certificate from an authority is known by its name or address" {
+    provide { Native } {
+        let below = tls.cert_leaf_p256("peer.example", valid(EARLY_S, LATE_S), der_of(MIDDLE), MIDDLE_KEY, LEAF_KEY, [3; 16])?
+        let cases: Vec<(Vec<Vec<u8>>, str)> = [
+            ([leaf("peer.example", EARLY_S, LATE_S)?], "peer.example"),
+            ([leaf("10.0.0.2", EARLY_S, LATE_S)?], "10.0.0.2"),
+            ([below, der_of(MIDDLE)], "Peer.Example."),
+        ]
+        for (chain, name) in cases {
+            let w = trusted_world(chain, 21)?
+            defer world_end(move w)
+            let conn = w.a.web_dial_trusted(a_to_b(), tls.ServerName.parse(name)?, w.now, UNIX0)?
+            let .Some(.WebConnected { conn: ours, inbound: false, cert }) = next_a(mut w, 5000) else { fail Error.NoConnection }
+            // Only the server's own, not the authority's
+            assert ours == conn && cert == chain[0]
+            assert next_b(mut w, 5000) is .Some(.WebConnected { inbound: true, .. })
+            assert w.a.open(ours)? == 0
+        }
+    }
+}
+
+test "a server whose certificate isn't good for the name now is refused" {
+    provide { Native } {
+        let good = leaf("peer.example", EARLY_S, LATE_S)?
+        let now = UNIX0.to_i64()
+        assert refused([good.clone()], "other.example", .NameMismatch)?
+        // An address in place of a name, and the other way round
+        assert refused([good.clone()], "10.0.0.2", .NameMismatch)?
+        assert refused([leaf("10.0.0.2", EARLY_S, LATE_S)?], "10.0.0.3", .NameMismatch)?
+        assert refused([leaf("peer.example", EARLY_S, now - 1)?], "peer.example", .Expired)?
+        assert refused([leaf("peer.example", now + 100, LATE_S)?], "peer.example", .NotYetValid)?
+        assert refused([der_of(SELF_SIGNED)], "peer.example", .UnknownIssuer)?
+        let stranger = tls.cert_leaf_p256("peer.example", valid(EARLY_S, LATE_S), authority("Other CA", [9; 32])?, [9; 32], LEAF_KEY, [2; 16])?
+        assert refused([stranger.clone()], "peer.example", .UnknownIssuer)?
+        assert refused([stranger, authority("Other CA", [9; 32])?], "peer.example", .UnknownIssuer)?
+        // The same name, but another key
+        let posing = tls.cert_leaf_p256("peer.example", valid(EARLY_S, LATE_S), authority("Test CA", [9; 32])?, [9; 32], LEAF_KEY, [2; 16])?
+        assert refused([posing], "peer.example", .BadSignature)?
+        // The authority in between is missing.
+        let below = tls.cert_leaf_p256("peer.example", valid(EARLY_S, LATE_S), der_of(MIDDLE), MIDDLE_KEY, LEAF_KEY, [3; 16])?
+        assert refused([below], "peer.example", .UnknownIssuer)?
+    }
+}
+
+test "a pinned certificate stays pinned, however good it is otherwise" {
+    provide { Native } {
+        let good = leaf("peer.example", EARLY_S, LATE_S)?
+        let hash = std.crypto.sha256(good)[..].to_vec()
+        let w = trusted_world([good], 22)?
+        defer world_end(move w)
+        let _ = w.a.web_dial(a_to_b(), "peer.example", [std.slice.to_vec(test_seed(9))], w.now)?
+        assert reason_of(next_a(mut w, 5000)) == .Some(.CertHash)
+        let _ = next_b(mut w, 5000)
+        // With the right hash neither the name nor the authority counts.
+        let _ = w.a.web_dial(a_to_b(), "other.example", [hash], w.now)?
+        assert next_a(mut w, 5000) is .Some(.WebConnected { inbound: false, .. })
+    }
+}
+
+test "a chain is for those who asked for an authority, and has an end" {
+    provide { Native } {
+        let below = tls.cert_leaf_p256("peer.example", valid(EARLY_S, LATE_S), der_of(MIDDLE), MIDDLE_KEY, LEAF_KEY, [3; 16])?
+        let w = trusted_world([below.clone(), der_of(MIDDLE)], 23)?
+        defer world_end(move w)
+        let _ = w.a.web_dial(a_to_b(), "", [std.crypto.sha256(below)[..].to_vec()], w.now)?
+        assert reason_of(next_a(mut w, 5000)) is .Some(_)
+        let long: Vec<Vec<u8>> = [below.clone()]
+        for _ in 0..16 { long.push(der_of(MIDDLE)) }
+        let far = trusted_world(long, 24)?
+        defer world_end(move far)
+        let _ = far.a.web_dial_trusted(a_to_b(), tls.ServerName.parse("peer.example")?, far.now, UNIX0)?
+        assert reason_of(next_a(mut far, 5000)) is .Some(_)
+    }
+}
+
+test "without authorities nobody is dialed" {
+    provide { Native } {
+        let w = web_world(Weather {}, 25)?
+        defer world_end(move w)
+        assert failed_with(try w.a.web_dial_trusted(a_to_b(), tls.ServerName.parse("peer.example")?, w.now, UNIX0), .BadConfig)
+    }
+}

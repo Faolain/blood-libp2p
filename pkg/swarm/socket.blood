@@ -53,6 +53,8 @@ pub shareable service SockCalls {
     fn addresses() -> Option<Vec<HostAddr>> { .None }
     /// The router on the way to the internet, or `.None` if there is none or the system won't say.
     fn gateway() -> Option<Gateway> { .None }
+    /// The same over IPv6
+    fn gateway6() -> Option<Gateway> { .None }
     /// Keeps IPv4 off an IPv6 socket that isn't bound yet. False if the system won't.
     fn only_v6(_fd: i32) -> bool { false }
     /// Makes a bound socket a listener.
@@ -150,6 +152,7 @@ pub shareable extern service SockSys {
     fn if_nametoindex(name: u64) -> u32 = "if_nametoindex";
     // For the routing table: see `gateway.blood`.
     fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn connect(fd: i32, name: SockName, len: u32) -> i32 = "connect";
     fn send(fd: i32, data: [u8], flags: i32) -> i64 = "send";
     fn recv(fd: i32, mut into: [u8], flags: i32) -> i64 = "recv";
     fn close(fd: i32) -> i32 = "close";
@@ -223,6 +226,7 @@ pub layer SockCalls.Live: SockCalls needs { SockSys } {
         .Some(out)
     }
     fn gateway() -> Option<Gateway> { find_gateway() }
+    fn gateway6() -> Option<Gateway> { find_gateway6() }
     fn only_v6(fd: i32) -> bool {
         let option: i32 = if std.os.target() is .MacOs { 27 } else { 26 }
         SockSys.setsockopt(fd, IPPROTO_IPV6, option, SockNumber { value: 1 }, 4) == 0

@@ -7,6 +7,7 @@ pub const PMP_PORT: u16 = 5351
 /// The codes for "network failure" in the two protocols: the router isn't connected to anything.
 priv const PMP_NO_NETWORK: u8 = 3
 priv const PCP_NO_NETWORK: u8 = 7
+priv const PCP_NOT_AUTHORIZED: u8 = 2
 
 priv const PMP_ADDRESS: u8 = 0
 priv const PCP_ANNOUNCE: u8 = 0
@@ -38,7 +39,7 @@ priv struct Answer {
     protocol: Option<Protocol> = .None
     internal: u16 = 0
     external: u16 = 0
-    ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
+    ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.UNSPECIFIED)
 }
 
 priv fn pmp_op(p: Protocol) -> u8 { if p == .Udp { 1 } else { 2 } }
@@ -59,31 +60,39 @@ priv fn pmp_map(port: Port, external: u16, lifetime: u32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn pcp_head(op: u8, lifetime: u32, own: std.sys.Ipv4Addr) -> std.bytes.Bytes {
+priv fn pcp_head(op: u8, lifetime: u32, own: std.sys.IpAddr) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_bytes([PCP_VERSION, op, 0, 0])
     out.push_u32_be(lifetime)
-    push_mapped(mut out, own)
+    push_ip(mut out, own)
     out
 }
 
-/// An IPv4 address where PCP has room for IPv6
-priv fn push_mapped(mut out: std.bytes.Bytes, ip: std.sys.Ipv4Addr) {
-    out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff])
-    out.push_bytes(ip.octets())
+/// PCP has room for IPv6, and an IPv4 address is mapped into that.
+priv fn push_ip(mut out: std.bytes.Bytes, ip: std.sys.IpAddr) {
+    match ip {
+        .V4(a) => {
+            out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff])
+            out.push_bytes(a.octets())
+        }
+        .V6(a) => out.push_bytes(a.octets())
+    }
 }
 
+/// The address of the same family that stands for none
+priv fn no_ip(like: std.sys.IpAddr) -> std.sys.IpAddr { if like is .V4(_) { .V4(std.sys.Ipv4Addr.UNSPECIFIED) } else { std.sys.SocketAddr.unspecified_v6(0).ip() } }
+
 /// Asks for nothing but an answer, which has the epoch.
-priv fn pcp_announce(own: std.sys.Ipv4Addr) -> Vec<u8> { std.bytes.Bytes.into_vec(move pcp_head(PCP_ANNOUNCE, 0, own)) }
+priv fn pcp_announce(own: std.sys.IpAddr) -> Vec<u8> { std.bytes.Bytes.into_vec(move pcp_head(PCP_ANNOUNCE, 0, own)) }
 
 /// Like [[pmp_map]]. The nonce is what makes the mapping ours: without it nobody can change or end it.
-priv fn pcp_map(own: std.sys.Ipv4Addr, nonce: [u8; 12], port: Port, external: u16, lifetime: u32) -> Vec<u8> {
+priv fn pcp_map(own: std.sys.IpAddr, nonce: [u8; 12], port: Port, external: u16, lifetime: u32) -> Vec<u8> {
     let out: std.bytes.Bytes = pcp_head(PCP_MAP, lifetime, own)
     out.push_bytes(nonce)
     out.push_bytes([ip_protocol(port.protocol), 0, 0, 0])
     out.push_u16_be(port.number)
     out.push_u16_be(external)
-    push_mapped(mut out, std.sys.Ipv4Addr.UNSPECIFIED)
+    push_ip(mut out, no_ip(own))
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -104,10 +113,13 @@ priv fn read_answer(d: [u8]) -> Option<Answer> {
     a.protocol = if d[36] == 6 { .Some(.Tcp) } else if d[36] == 17 { .Some(.Udp) } else { .None }
     a.internal = be16(d, 40)
     a.external = be16(d, 42)
-    // Anything but an IPv4 address leaves us with none.
     let mapped: bool = d[54] == 0xff && d[55] == 0xff
     for i in 44..54 { if d[i] != 0 { mapped = false } }
-    if mapped { a.ip = ip_at(d, 56) }
+    a.ip = if mapped { .V4(ip_at(d, 56)) } else {
+        let raw: [u8; 16] = [0; 16]
+        for i in 0..16 { raw[i] = d[44 + i] }
+        .V6(std.sys.Ipv6Addr.from_octets(raw))
+    }
     .Some(a)
 }
 
@@ -116,7 +128,7 @@ priv fn read_pmp(d: [u8], op: u8) -> Option<Answer> {
     let code: u16 = be16(d, 2)
     let a = Answer { version: 0, op, code: std.num.min(code, 255).to_u8(), epoch: be32(d, 4) }
     if op == PMP_ADDRESS {
-        if d.len() >= 12 { a.ip = ip_at(d, 8) } else if code == 0 { return .None }
+        if d.len() >= 12 { a.ip = .V4(ip_at(d, 8)) } else if code == 0 { return .None }
     } else if op <= 2 {
         a.protocol = .Some(if op == 1 { .Udp } else { .Tcp })
         if d.len() < 16 { return .None }

@@ -102,6 +102,8 @@ pub enum Reason {
     PeerMismatch { found: p2p.peer.PeerId }
     /// The certificate of a WebTransport server isn't one of those asked for.
     CertHash
+    /// No authority that we trust vouches now for the WebTransport server under the name that was dialed.
+    WebCertificate { fault: tls.CertError }
 }
 
 /// What happened on a stream: `p2p.yamux.Event` with QUIC's 62-bit stream IDs and reset codes.
@@ -129,7 +131,8 @@ pub enum Event {
     Connected { conn: u64, peer: p2p.peer.PeerId, inbound: bool }
     /// The handshake of a WebTransport connection is over, after [[Endpoint.web_dial]] or from a client
     /// that offers HTTP/3. Streams work, but nobody has said who the peer is: only that a server we
-    /// dialed holds the certificate `cert` (DER), which is one of those asked for. Call
+    /// dialed holds the certificate `cert` (DER), which is one of those asked for, or, after
+    /// [[Endpoint.web_dial_trusted]], good for the name. Call
     /// [[Endpoint.web_ready]] once the peer has proven its identity in the session.
     WebConnected { conn: u64, inbound: bool, cert: Vec<u8> }
     Stream { conn: u64, event: StreamEvent }

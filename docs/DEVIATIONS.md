@@ -327,6 +327,12 @@ Both are off unless the config asks for them.
 - **The address is `/quic-v1/webtransport`**, as in go and js; the spec still writes `/quic/`.
 - **We announce drafts 2, 7, 13 and 15**, and a server takes both forms of the request. A client that doesn't announce WebTransport is let in on its request alone, because go v0.43 forgets to.
 - **Every certificate hash in the address must be confirmed by the server**, where the spec is content with the one used.
+- **An address without `/certhash` is dialed**, with `Config.web_roots`, and its server needs a certificate from one of these authorities for the name in `/sni` or `/dns`, or for the IP address if there is no name.
+  The spec allows such addresses, and doesn't say what the certificate has to be for. go 0.55 has code to dial and to serve them, but refuses to use it
+  ("can't dial webtransport without certhashes", "static TLS config not supported on WebTransport"), and js 3.6 doesn't connect to them either. So this goes beyond the others and closes no gap,
+  and for now it is only of use between nodes of ours. An address with a hash never falls back to this, not even if it has only hashes that we don't know.
+  In the Noise handshake such a server has to name its certificate's hash too, as the spec demands of all.
+- **`start_autotls` doesn't change WebTransport's certificate**, since go, js and web pages couldn't dial the node any longer.
 - **Our certificate has a keyUsage extension.** Chrome refuses one without any extension.
 - **We don't use WebTransport's own flow control**, only QUIC's. We announce no limits for a session, which turns it off for both sides (draft 15, 5.1). Announcing "no limit" turned it on and could deadlock.
 - **A connection ends after 256 useless items** (unknown frames, ordinary requests, streams of no session, 1xx answers), with H3_EXCESSIVE_LOAD. On the session's own stream it is 1024 DATA frames or capsules, counted anew with each stream the peer opens.
@@ -374,6 +380,8 @@ Both are off unless the config asks for them.
   go asks NAT-PMP and UPnP at once and takes the first that answers, rust and js know only UPnP, and none of the three knows PCP.
 - **Only the default gateway may map ports**, and its UPnP description has to be on its own address, as a number. UPnP allows a device
   anywhere on the network, and names.
+- **We ask for holes in an IPv6 firewall**, by PCP and then UPnP. Of the others only js does, by UPnP. We open one only for a public address that the system keeps, and only at the default gateway.
+- **A pinhole is renewed with `AddPinhole`, not `UpdatePinhole`**, and before `DeletePinhole` its number is asked for again, because a number may belong to somebody else once the router has started anew.
 - **No mapping without an end** unless `Config.permanent` is set: UPnP version 1 allows them, and go falls back to them.
 - **A mapped address is told to peers at once**, as go does, not only once somebody has got through. AutoNAT is asked separately.
 - **An identify push restarts a hole punch** only if it brings new addresses.

@@ -1,4 +1,5 @@
-/// UPnP's Internet Gateway Device, version 1 and 2: finding it, reading its description and calling its actions.
+/// UPnP's Internet Gateway Device, version 1 and 2: finding it, reading its description and calling its actions. For IPv6
+/// that is WANIPv6FirewallControl:1, which opens holes in a firewall.
 ///
 /// Any device on the network can answer a search and say anything, so only the router's own word counts, and all it can
 /// name is a port and a path on itself.
@@ -7,6 +8,8 @@ namespace p2p.portmap
 pub const SSDP_PORT: u16 = 1900
 /// 239.255.255.250
 pub const SSDP_GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([239, 255, 255, 250])
+/// ff02::c, which stays on the one network
+pub const SSDP_GROUP6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12])
 
 /// The most that a description or an answer may have. Real descriptions have 3 to 60 KB.
 priv const MAX_BODY: u64 = 131_072
@@ -20,27 +23,36 @@ priv const MAX_SERVICES: u64 = 4
 /// What we look for, each once in every round. A device of version 2 has to answer for version 1 as well, but not all do.
 priv const TARGETS: [str; 2] = ["urn:schemas-upnp-org:device:InternetGatewayDevice:2", "urn:schemas-upnp-org:device:InternetGatewayDevice:1"]
 
-/// Services that map ports, best first. They take the same calls, except that only the first has `AddAnyPortMapping`.
-priv const SERVICES: [str; 3] = [
+/// Services that map ports, best first. They take the same calls, except that only the first has `AddAnyPortMapping`. The
+/// last is [[FIREWALL]].
+priv const SERVICES: [str; 4] = [
     "urn:schemas-upnp-org:service:WANIPConnection:2",
     "urn:schemas-upnp-org:service:WANIPConnection:1",
     "urn:schemas-upnp-org:service:WANPPPConnection:1",
+    "urn:schemas-upnp-org:service:WANIPv6FirewallControl:1",
 ]
+/// The only one for IPv6, and not for IPv4
+priv const FIREWALL: u64 = 3
 
-/// A path on the router. `target` is what goes into the request line.
+/// A path on the router. `host` is what the router calls itself, with the port, and `target` what goes into the request line.
 @derive(Eq, Show)
-priv struct Place { at: std.sys.SocketAddr, target: str }
+priv struct Place { at: std.sys.SocketAddr, host: str, target: str }
 
 /// Where to call a service: `kind` counts in [[SERVICES]].
 @derive(Eq, Show)
 priv struct Service { kind: u64, place: Place }
 
-priv fn search_message(target: str) -> Vec<u8> {
-    std.bytes.of_str("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: $target\r\n\r\n")
+/// The group that `router` listens to for searches
+priv fn search_group(router: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if router.is_v4() { std.sys.SocketAddr.v4(SSDP_GROUP, SSDP_PORT) } else { std.sys.SocketAddr.v6_scoped(SSDP_GROUP6, SSDP_PORT, router.scope_id()) }
+}
+
+priv fn search_message(target: str, group: std.sys.SocketAddr) -> Vec<u8> {
+    std.bytes.of_str("M-SEARCH * HTTP/1.1\r\nHOST: ${std.sys.SocketAddr.from_ip(group.ip(), group.port()).text()}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: $target\r\n\r\n")
 }
 
 /// Where a device that answered has its description. `.None` unless that is on the device itself.
-priv fn read_found(d: [u8], router: std.sys.Ipv4Addr) -> Option<Place> {
+priv fn read_found(d: [u8], router: std.sys.SocketAddr) -> Option<Place> {
     if d.len() > 4096 { return .None }
     let (status, head) = p2p.h1.read_head(d)?
     if status != 200 { return .None }
@@ -50,18 +62,22 @@ priv fn read_found(d: [u8], router: std.sys.Ipv4Addr) -> Option<Place> {
 
 /// Reads a URL, perhaps relative to `base`. It has to be plain HTTP to the router's own address: nothing else on the
 /// network, not this machine, no name that somebody could resolve to either, and nothing on the internet.
-priv fn place_of(text: str, base: Option<Place>, router: std.sys.Ipv4Addr) -> Option<Place> {
+///
+/// Over IPv6 a router has several addresses and may name one that we don't know as its own. We ask at the one that we know, whatever it
+/// names, and tell it that name.
+priv fn place_of(text: str, base: Option<Place>, router: std.sys.SocketAddr) -> Option<Place> {
     if text.is_empty() || text.len() > MAX_URL { return .None }
     let url: std.url.Url = if base is .Some(b) {
-        let from: std.url.Url = (try std.url.parse("http://${b.at.text()}${b.target}")).ok()?
+        let from: std.url.Url = (try std.url.parse("http://${b.host}${b.target}")).ok()?
         (try from.resolve(text)).ok()?
     } else { (try std.url.parse(text)).ok()? }
     let port: u16 = url.port ?? 80
-    if url.scheme != "http" || url.host != router.text() || !url.userinfo.is_empty() || port == 0 { return .None }
+    let named: bool = if router.is_v4() { url.host == router.ip().text() } else { url.host.starts_with("[") }
+    if url.scheme != "http" || !named || !url.userinfo.is_empty() || port == 0 { return .None }
     let target: str = if url.query is .Some(q) { "${url.path}?$q" } else { url.path.clone() }
     // The parser has escaped what doesn't belong into a request line. This is only in case it hasn't.
     if !target.starts_with("/") || target.len() > MAX_URL || std.bytes.of_str(target).any({ b => b <= 0x20 || b >= 0x7f }) { return .None }
-    .Some(Place { at: std.sys.SocketAddr.v4(router, port), target })
+    .Some(Place { at: router.with_port(port), host: "${url.host}:$port", target })
 }
 
 /// Elements without others inside, and the ends of those that have some, in their order
@@ -110,8 +126,8 @@ priv fn service_kind(text: str) -> Option<u64> {
     .None
 }
 
-/// The services in a description that can map ports, best first
-priv fn read_description(raw: [u8], from: Place, router: std.sys.Ipv4Addr) -> Vec<Service> {
+/// The services in a description that are of use with this router's address, best first
+priv fn read_description(raw: [u8], from: Place, router: std.sys.SocketAddr) -> Vec<Service> {
     let base: Place = from.clone()
     let (kind, control): (Option<u64>, str) = (.None, "")
     let found: Vec<Service> = []
@@ -126,7 +142,7 @@ priv fn read_description(raw: [u8], from: Place, router: std.sys.Ipv4Addr) -> Ve
                 } else if name == "controlURL" { control = text.clone() }
             }
             .End(name) => if name == "service" {
-                if kind is .Some(k) && place_of(control, .Some(base.clone()), router) is .Some(place) {
+                if kind is .Some(k) && (k == FIREWALL) == router.is_v6() && place_of(control, .Some(base.clone()), router) is .Some(place) {
                     let one = Service { kind: k, place }
                     if !found.contains(one) { found.push(one) }
                 }
@@ -151,7 +167,7 @@ priv fn call(s: Service, action: str, args: Vec<(str, str)>) -> Vec<u8> {
         b.push_str("</${a.0}>")
     }
     b.push_str("</u:$action></s:Body></s:Envelope>\r\n")
-    http_post(s.place.at, s.place.target, "$kind#$action", b)
+    http_post(s.place, "$kind#$action", b)
 }
 
 priv fn protocol_name(p: Protocol) -> str { if p == .Udp { "UDP" } else { "TCP" } }
@@ -162,10 +178,28 @@ priv fn entry(protocol: Protocol, external: u16) -> Vec<(str, str)> {
 }
 
 /// The arguments of `AddPortMapping` and `AddAnyPortMapping`, in the order in which they have to come
-priv fn new_entry(port: Port, external: u16, own: std.sys.Ipv4Addr, name: str, lease_s: u32) -> Vec<(str, str)> {
+priv fn new_entry(port: Port, external: u16, own: std.sys.IpAddr, name: str, lease_s: u32) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = entry(port.protocol, external)
     for a in [("NewInternalPort", "${port.number}"), ("NewInternalClient", own.text()), ("NewEnabled", "1"), ("NewPortMappingDescription", name.clone()), ("NewLeaseDuration", "$lease_s")] { out.push(a.clone()) }
     out
+}
+
+/// The arguments of `AddPinhole`: from everywhere to one port of ours
+priv fn new_hole(port: Port, own: std.sys.IpAddr, lease_s: u32) -> Vec<(str, str)> {
+    [("RemoteHost", ""), ("RemotePort", "0"), ("InternalClient", own.text()), ("InternalPort", "${port.number}"), ("Protocol", "${ip_protocol(port.protocol)}"), ("LeaseTime", "$lease_s")]
+}
+
+/// The number of a pinhole, which may be 0
+priv fn hole_value(items: Vec<Item>) -> Option<u16> {
+    let n: u64 = (try std.num.parse_u64(value(items, "UniqueID")?)).ok()?
+    if n > 65_535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// UPnP's boolean. `.None` if it's something else.
+priv fn yes_value(items: Vec<Item>, wanted: str) -> Option<bool> {
+    let text: str = value(items, wanted)?
+    if text == "1" || text == "true" || text == "yes" { return .Some(true) }
+    if text == "0" || text == "false" || text == "no" { .Some(false) } else { .None }
 }
 
 /// What a router said to a call: its values, or the number of an error, which is 0 if it gave none.
@@ -190,13 +224,13 @@ priv fn port_value(items: Vec<Item>, wanted: str) -> Option<u16> {
 }
 
 /// `target` comes from a parsed URL, so it has no spaces or line breaks.
-priv fn http_get(at: std.sys.SocketAddr, target: str) -> Vec<u8> {
-    std.bytes.of_str("GET $target HTTP/1.1\r\nHost: ${at.text()}\r\nConnection: close\r\n\r\n")
+priv fn http_get(p: Place) -> Vec<u8> {
+    std.bytes.of_str("GET ${p.target} HTTP/1.1\r\nHost: ${p.host}\r\nConnection: close\r\n\r\n")
 }
 
-priv fn http_post(at: std.sys.SocketAddr, target: str, action: str, body: std.bytes.Bytes) -> Vec<u8> {
+priv fn http_post(p: Place, action: str, body: std.bytes.Bytes) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("POST $target HTTP/1.1\r\nHost: ${at.text()}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"$action\"\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_str("POST ${p.target} HTTP/1.1\r\nHost: ${p.host}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"$action\"\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
     out.push_bytes(body)
     std.bytes.Bytes.into_vec(move out)
 }

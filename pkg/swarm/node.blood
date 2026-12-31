@@ -92,8 +92,8 @@ pub struct Config {
     pub dial_timeout_ns: u64 = 60_000_000_000
     /// Pause between starting on one address of a peer and the next.
     pub dial_stagger_ns: u64 = 250_000_000
-    /// Who may vouch for the servers of `/wss` addresses and TURN servers over TLS. Without them these can't be dialed.
-    /// [[WebRoots.system]] has those of this machine.
+    /// Who may vouch for the servers of `/wss` addresses, of `/webtransport` addresses without a `/certhash`, and for TURN servers
+    /// over TLS. Without them these can't be dialed. [[WebRoots.system]] has those of this machine.
     pub web_roots: Option<WebRoots> = .None
     /// DNS servers for names in addresses, of which the first three are asked. None leaves names
     /// unresolved. [[dns_servers_of]] reads them from the system's `/etc/resolv.conf`.
@@ -117,10 +117,10 @@ pub struct Config {
     /// Whether to send and take datagrams over QUIC and WebTransport: see [[Node.send_datagram]]. Nothing in libp2p uses
     /// them, so they are for programs that know each other.
     pub datagrams: bool = false
-    /// Have the home router pass our ports on to us, so that others reach this node without a relay, over IPv4. Off by
-    /// default, because it opens the router to the whole internet at these ports. It asks only the router that
-    /// the system sends through, by PCP, NAT-PMP or UPnP, for every listener that isn't on loopback, and takes everything back
-    /// in [[Node.shutdown]]. [[Node.addresses]] has the new addresses. Whether anybody gets through
+    /// Have the home router let others reach this node without a relay: pass our ports on over IPv4, and open its firewall for
+    /// our own address over IPv6. Off by default, because it opens the router to the whole internet at these ports. It asks only the
+    /// router that the system sends through, by PCP, NAT-PMP or UPnP, for every listener that isn't on loopback, and takes everything
+    /// back in [[Node.shutdown]]. [[Node.addresses]] has the new addresses. Whether anybody gets through
     /// is for [[Node.check_reach]] to find out.
     pub port_mapping: Option<p2p.portmap.Config> = .None
     /// A connection without streams for this long is closed, or sooner if the node is full and wants to dial. 0 keeps it.
@@ -274,11 +274,12 @@ pub enum Event {
     PeerFound { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
     /// These addresses of a peer on the local network have run out, or it has withdrawn them.
     PeerExpired { peer: p2p.peer.PeerId, addrs: Vec<p2p.multi.Multiaddr> }
-    /// The router says that it passes a port on to us: see `Config.port_mapping`. The peers have been told.
+    /// The router says that it passes a port on to us, or over IPv6 that it lets one through, and then `external` is our own
+    /// address: see `Config.port_mapping`. The peers have been told.
     PortMapped(p2p.portmap.Mapping)
     PortUnmapped(p2p.portmap.Mapping)
-    /// The router won't, for now. It will be asked again later. This comes again only for another reason.
-    NoPortMapping(p2p.portmap.Fault)
+    /// The router won't, for now, over IPv4 or IPv6. It will be asked again later. This comes again only for another reason.
+    NoPortMapping { family: std.sys.IpFamily, why: p2p.portmap.Fault }
     /// There is a certificate for [[Node.start_autotls]], good until then in Unix seconds, or a new one in place of the
     /// old. New connections get it, open ones go on. The peers have been told of the addresses.
     CertificateObtained { until_s: u64 }
@@ -392,6 +393,8 @@ pub struct Node {
     /// What [[SockCalls]] calls our web certificate and the roots for others, or 0
     priv wss_own: u64
     priv wss_roots: u64
+    /// The application's certificate for WebTransport
+    priv session_own: Option<SessionCert>
     priv udp: Vec<UdpSocket>
     /// An engine had more to send than fits in one round.
     priv udp_busy: bool
@@ -433,7 +436,7 @@ pub struct Node {
     priv known: Vec<KnownBook>
     /// Peers on the local network: empty or one
     priv mdns: Vec<Mdns>
-    /// The home router, if we want something of it: empty or one
+    /// The home router, if we want something of it: at most once for IPv4 and once for IPv6
     priv router: Vec<Router>
     /// Getting a web certificate: empty or one
     priv autotls: Vec<AutoTls>
@@ -512,6 +515,7 @@ pub fn Node.new(move config: Config, seed: [u8; 32]) -> Node needs { std.sys.Pol
         listeners: []
         wss_own: 0
         wss_roots: 0
+        session_own: .None
         udp: []
         udp_busy: false
         lines: []
@@ -612,7 +616,7 @@ pub fn Node.listen(mut n: Node, addr: p2p.multi.Multiaddr) -> p2p.multi.Multiadd
     if kind_of(addr) is .Some(kind) {
         // The engine counts time from here.
         read_clock(mut n)
-        let .Some(bound) = listen_udp(mut n, at, kind) else { fail Error.BadAddress }
+        let .Some(bound) = listen_udp(mut n, at, kind, addr.value_of(p2p.multi.P_SNI)) else { fail Error.BadAddress }
         now_listening(mut n)
         return bound
     }

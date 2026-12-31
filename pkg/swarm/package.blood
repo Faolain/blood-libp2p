@@ -6,7 +6,7 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Stdio, .Net, .Scheduler]
-    ffi: Ffi { symbols: ["getpeername", "getsockname", "setsockopt", "listen", "getifaddrs", "freeifaddrs", "if_nametoindex", "memcpy", "socket", "send", "recv", "close", "malloc", "free", "syscall"] }
+    ffi: Ffi { symbols: ["getpeername", "getsockname", "connect", "setsockopt", "listen", "getifaddrs", "freeifaddrs", "if_nametoindex", "memcpy", "socket", "send", "recv", "close", "malloc", "free", "syscall"] }
     deps: [
         Dep { name: "p2p.multi" }
         Dep { name: "p2p.peer", caps: [.Fs] }

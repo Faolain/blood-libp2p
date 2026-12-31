@@ -1,7 +1,7 @@
 # p2p.portmap
 
-Has a home router pass ports on to us, by PCP (RFC 6887), NAT-PMP (RFC 6886) or UPnP (IGD versions 1 and 2). A state
-machine without sockets, clock or randomness of its own. `Config.port_mapping` of `p2p.swarm` runs it.
+Has a home router pass ports on to us, by PCP (RFC 6887), NAT-PMP (RFC 6886) or UPnP (IGD versions 1 and 2), or open its firewall
+for our IPv6 address, by PCP or UPnP (WANIPv6FirewallControl:1). A state machine without sockets, clock or randomness of its own. `Config.port_mapping` of `p2p.swarm` runs it.
 
 | File | Contents |
 |---|---|
@@ -11,8 +11,10 @@ machine without sockets, clock or randomness of its own. `Config.port_mapping` o
 
 ## Driving it
 
-- `Mapper.new` takes our IPv4 address and that of the default gateway, `set_ports` the ports to map.
-- Send every `Send` from one UDP socket and pass what comes back to `receive`. For a `Fetch`, connect, send the request and
+- `Mapper.new` takes our address and that of the default gateway, both IPv4 or both IPv6, `set_ports` the ports to map. A machine with
+  both has two of them.
+- Send every `Send` from one UDP socket and pass what comes back to `receive`. Over IPv6, use one more, bound to our link-local
+  address, for the search, because the router answers from an address of the same kind. For a `Fetch`, connect from our address, send the request and
   pass the answer to `answered`, until `Cancel` or the end. Call `tick` at `deadline()`, and drain `poll()` after every call.
 - `Mapped` and `Unmapped` tell what the router says. That is no proof that anybody gets through.
 - At the end call `stop` and go on until `is_done`: two seconds at most.
@@ -34,24 +36,44 @@ machine without sockets, clock or randomness of its own. `Config.port_mapping` o
   before the internet. It is asked again later.
 - A router that knows only mappings without an end is used only with `Config.permanent`.
 
+## Holes for IPv6
+
+The same machine, with these differences:
+
+- `Mapping.external` is our own address and port. Our address has to be a public one, and the caller sees to that. A PCP router that
+  names another address is `Broken`, and gets its hole back.
+- PCP's MAP is the same message. With UPnP it is `GetFirewallStatus` and `AddPinhole`. NAT-PMP knows nothing of IPv6.
+- **A pinhole is renewed with `AddPinhole`** and not `UpdatePinhole`. The specification has the router find the one that is
+  there and answer its number (2.6.3.3). The other call takes only the number, and after the router has started anew, that may be
+  somebody else's. For the same reason the number is asked for once more before `DeletePinhole`, with a lease of 10 seconds.
+- A router that gives another number each time opens another hole each time. It is asked only when half the lease is over. At the end
+  only the last one is closed, and those before it run out with their leases: their numbers may be somebody else's by now.
+- **A hole that the router won't close gets a last lease of 10 seconds.** miniupnpd 2.3.4 with nftables forgets PCP's secret number of
+  a hole when it renews it, and then says that we aren't authorized to end it.
+- If the firewall is off, the fault is `NoFirewall`: peers may get in without us. If it allows no holes, it is `Refused(703)`.
+- When our address changes, make a new `Mapper`. From the new address nothing can be done about the old one's holes, so they run out.
+
 ## Security
 
 Anybody on the network can answer a search or make up packets, so:
 
 - Only the default gateway counts, by its IP address, and everything goes to it alone. The description and the control address have to
-  be `http` on that very address, given as a number, and there are no redirects.
+  be `http` on that very address, given as a number, and there are no redirects. Over IPv6 a router has several addresses and may name one
+  that we don't know. Then we ask at the one that we know all the same, and only tell it the name.
 - An answer has to fit the question under way: protocol, port, and with PCP the secret number. NAT-PMP and UPnP have
   nothing of the kind, so there somebody who can fake the router's address on our network can deceive us.
 - Bounded: 128 KiB for an answer, 8 KiB for its head, five seconds for each request, four descriptions, four services, 16 ports, a
-  minimum of five seconds between two requests for a port, whatever the router says.
+  minimum of five seconds between two requests for a port, whatever the router says. A lease of less than ten seconds counts as none.
 - A document with a declaration (`<!DOCTYPE`) is refused, so there are no entities. What goes into a call is escaped.
 - A mapping is changed or deleted only if it leads to our own address and port and we made it. With UPnP that is known by
-  its description, so `Config.name` should stay the same. One set up by hand for our port is used and left alone.
-- The router's word for its address outside is only checked for being public. A hostile router can name somebody else's.
+  its description, so `Config.name` should stay the same. Pinholes have none; they count as ours if they lead to our address and port. One set up by hand for our port is used and left alone.
+- The router's word for its IPv4 address outside is only checked for being public. A hostile router can name somebody else's.
 
 ## Gaps
 
-- IPv4 only. Holes in an IPv6 firewall (PCP, or WANIPv6FirewallControl) aren't asked for.
+- A mapping whose renewal the router refuses is forgotten at once. If it still stands there, it isn't closed at the end, but runs out with its lease.
+- Of the machine's IPv6 addresses only one gets a hole. A second network at the same time gets none.
+- An IPv6 firewall on the machine itself, or a second router behind the first, stays shut.
 - Announcements that a router sends by itself are not listened for. The watch finds the same within half a minute.
 - A router that answers a search from another address than the gateway's, or whose description lies elsewhere, isn't used. Nor is a
   second router behind the first.

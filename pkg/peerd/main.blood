@@ -44,8 +44,9 @@ priv fn print_mapping(event: str, m: p2p.portmap.Mapping) needs { std.sys.Stdio 
     l.print()
 }
 
-priv fn print_unmapped(why: p2p.portmap.Fault) needs { std.sys.Stdio } {
+priv fn print_unmapped(family: std.sys.IpFamily, why: p2p.portmap.Fault) needs { std.sys.Stdio } {
     let l = Line.new("no_port_mapping")
+    l.str("over", if family is .V4 { "ip4" } else { "ip6" })
     l.str("why", "$why")
     l.print()
 }
@@ -128,7 +129,8 @@ priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.
     if !a.tls_cert.is_empty() {
         let chain: Vec<u8> = file(a.tls_cert)?
         let key: Vec<u8> = file(a.tls_key)?
-        n.serve_wss(chain, key) catch { e => fail halt("start", "$e") }
+        let served: Result<(), p2p.swarm.Error> = if a.transport == "webtransport" { try n.serve_webtransport(chain, key) } else { try n.serve_wss(chain, key) }
+        if served is .Err(e) { fail halt("start", "$e") }
     }
     start_autotls(mut n, a)?
     if a.do == "relay" {
@@ -173,13 +175,14 @@ priv fn serve_metrics(mut n: p2p.swarm.Node, a: Args) needs { std.sys.Stdio, std
     l.print()
 }
 
-/// Who may vouch for `/wss` servers and TURN servers over TLS: whoever `--tls-ca` names, or else those that this machine trusts.
+/// Who may vouch for `/wss` servers, WebTransport servers without a `/certhash` and TURN servers over TLS: whoever `--tls-ca` names, or else those that this machine trusts.
 priv fn web_roots(a: Args) -> Option<p2p.swarm.WebRoots> needs { std.sys.Fs, std.sys.TlsRoots } fails { Stop } {
     if !a.tls_ca.is_empty() {
         let pem: Vec<u8> = file(a.tls_ca)?
         return .Some(p2p.swarm.WebRoots.only(pem) catch { e => fail halt("args", "${a.tls_ca}: $e") })
     }
-    if (a.mode != "dial" || a.transport != "wss") && !a.turn.contains("/tls/") && a.autotls.is_empty() { return .None }
+    let by_name: bool = a.transport == "wss" || a.transport == "webtransport" && !a.peer.contains("/certhash/")
+    if (a.mode != "dial" || !by_name) && !a.turn.contains("/tls/") && a.autotls.is_empty() { return .None }
     .Some(p2p.swarm.WebRoots.system() catch { e => fail halt("start", "this machine's certificates: $e") })
 }
 
@@ -398,7 +401,7 @@ priv fn report(e: p2p.swarm.Event) needs { std.sys.Stdio } {
         .PeerExpired { peer, addrs } => print_near("expired", peer, addrs)
         .PortMapped(m) => print_mapping("mapped", m)
         .PortUnmapped(m) => print_mapping("unmapped", m)
-        .NoPortMapping(why) => print_unmapped(why)
+        .NoPortMapping { family, why } => print_unmapped(family, why)
         _ => {}
     }
 }

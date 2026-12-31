@@ -1,5 +1,6 @@
 /// Having the home router pass our ports on, if `Config.port_mapping` asks for it: the sockets for a [[p2p.portmap.Mapper]],
-/// which knows what to say. Everything goes to the router that the system sends to the internet through, and to nobody else.
+/// which knows what to say. Everything goes to the router that the system sends to the internet through, and to nobody else. IPv4 and
+/// IPv6 go by themselves, each with its own [[Router]].
 namespace p2p.swarm
 
 /// Datagrams taken before others get their turn. The router has little to say.
@@ -7,59 +8,95 @@ priv const ROUTER_BATCH: u64 = 16
 /// The longest that is read. PCP allows 1100 bytes, and answers over SSDP are shorter.
 priv const MAX_ROUTER: u64 = 2048
 
-/// The router and what is under way with it
+/// The router and what is under way with it. One that speaks IPv4 and IPv6 is there twice.
 priv struct Router {
     gateway: Gateway
     mapper: p2p.portmap.Mapper
     fd: i32
+    /// Only for IPv6: a socket on our link-local address, since routers answer a search from an address of the same kind, and that is
+    /// the one that we know. -1 if there is none.
+    search_fd: i32
     fetches: Vec<RouterFetch>
 }
 
 /// One request over TCP
 priv struct RouterFetch { id: u64, fd: i32, tx: Outbox, connected: bool }
 
-/// The ports that the router passes on to us, or so it says.
-pub fn Node.port_mappings(n: Node) -> Vec<p2p.portmap.Mapping> { if n.router.is_empty() { [] } else { n.router[0].mapper.mappings() } }
+/// The ports that the router passes on to us, or lets through, or so it says.
+pub fn Node.port_mappings(n: Node) -> Vec<p2p.portmap.Mapping> {
+    let out: Vec<p2p.portmap.Mapping> = []
+    for r in n.router { for m in r.mapper.mappings() { out.push(m) } }
+    out
+}
+
+priv fn router_of(n: Node, six: bool) -> Option<u64> { n.router.find_index({ r => r.gateway.router.is_v6() == six }) }
 
 /// Follows the machine from network to network, and the listeners. `all` are this machine's addresses.
 priv fn portmap_look(mut n: Node, all: Vec<HostAddr>) needs { std.sys.Net, std.sys.Poll, SockCalls } {
-    if !has_sockets() { return }
-    let .Some(cfg) = n.cfg.port_mapping.clone() else { return }
-    let found: Option<Gateway> = SockCalls.gateway()
-    if !n.router.is_empty() {
-        let old: Gateway = n.router[0].gateway
+    if !has_sockets() || n.cfg.port_mapping is .None { return }
+    follow(mut n, all, SockCalls.gateway(), false)
+    follow(mut n, all, SockCalls.gateway6(), true)
+}
+
+priv fn follow(mut n: Node, all: Vec<HostAddr>, found: Option<Gateway>, six: bool) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if router_of(n, six) is .Some(r) {
+        let old: Gateway = n.router[r].gateway
         // For a moment without a way out, the router may still be there.
-        let same: bool = found == .Some(old) || found is .None && all.any({ h => h.ip == .V4(old.own) })
-        if !same { portmap_leave(mut n) }
+        let same: bool = found == .Some(old) || found is .None && all.any({ h => h.ip == old.own })
+        if !same { portmap_leave(mut n, r) }
     }
-    if n.router.is_empty() {
+    if router_of(n, six) is .None {
         let .Some(g) = found else { return }
-        if behind(g, all) { portmap_join(mut n, move cfg, g) }
+        if behind(g, all) { portmap_join(mut n, g, all) }
     }
-    if n.router.is_empty() { return }
-    let ports: Vec<p2p.portmap.Port> = ports_behind(n)
-    n.router[0].mapper.set_ports(ports)
-    portmap_drain(mut n)
+    let .Some(r) = router_of(n, six) else { return }
+    let ports: Vec<p2p.portmap.Port> = ports_behind(n, n.router[r].gateway)
+    n.router[r].mapper.set_ports(ports)
+    portmap_drain(mut n, r)
 }
 
-/// Whether that is a router on our own network which hides us. With a public address we need nobody's help.
+/// Whether that is a router on our own network which hides us. Over IPv4 it does if our address is private; with a public one we need
+/// nobody's help. Over IPv6 it's the other way round: at any other address nobody outside could reach us through a hole.
 priv fn behind(g: Gateway, all: Vec<HostAddr>) -> bool {
-    let near: Vec<HostAddr> = [h for h in all if h.ip == .V4(g.own)]
-    let odd: bool = g.router == g.own || is_loopback(.V4(g.own)) || is_loopback(.V4(g.router))
-    !odd && !p2p.proto.addr.is_public_ip(.V4(g.own)) && !p2p.proto.addr.is_public_ip(.V4(g.router)) && is_near(near, .V4(g.router))
+    let (own, router): (std.sys.IpAddr, std.sys.IpAddr) = (g.own, g.router.ip())
+    let near: Vec<HostAddr> = [h for h in all if h.ip == own]
+    if near.is_empty() || router == own || is_loopback(own) || is_loopback(router) { return false }
+    let public: bool = p2p.proto.addr.is_public_ip(own)
+    if own is .V4(_) { return !public && !p2p.proto.addr.is_public_ip(router) && is_near(near, router) }
+    if !public { return false }
+    if is_link_local(router) { near.any({ h => h.interface != 0 && h.interface == g.router.scope_id() }) } else { is_near(near, router) }
 }
 
-priv fn portmap_join(mut n: Node, move cfg: p2p.portmap.Config, g: Gateway) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+priv fn portmap_join(mut n: Node, g: Gateway, all: Vec<HostAddr>) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    let .Some(cfg) = n.cfg.port_mapping.clone() else { return }
+    let six: bool = g.router.is_v6()
     // Bound to the one address, it hears nothing from other networks.
-    let fd: i32 = random_port(std.sys.SocketAddr.v4(g.own, 0), n.rng.next_seed())
+    let fd: i32 = router_socket(mut n, std.sys.SocketAddr.from_ip(g.own, 0), six, false)
     if fd < 0 { return }
-    if (try std.sys.Poll.register(mut n.poller, fd, token(TOKEN_ROUTER, 0), std.sys.Interest.of(.Readable))).is_err() {
-        sock_close(fd)
-        return
+    let search_fd: i32 = -1
+    if is_link_local(g.router.ip()) {
+        for h in all {
+            if h.interface != g.router.scope_id() || !is_link_local(h.ip) || search_fd >= 0 { continue }
+            if h.ip is .V6(ip) { search_fd = router_socket(mut n, std.sys.SocketAddr.v6_scoped(ip, 0, h.interface), six, true) }
+        }
     }
     let mapper = p2p.portmap.Mapper.new(move cfg, g.own, g.router, router_secret(n), n.rng.next_seed(), n.now)
-    n.router.push(Router { gateway: g, mapper: move mapper, fd, fetches: [] })
+    n.router.push(Router { gateway: g, mapper: move mapper, fd, search_fd, fetches: [] })
 }
+
+/// A UDP socket that the poller knows, or less than 0
+priv fn router_socket(mut n: Node, at: std.sys.SocketAddr, six: bool, search: bool) -> i32 needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    let fd: i32 = random_port(at, n.rng.next_seed())
+    if fd < 0 { return fd }
+    if (try std.sys.Poll.register(mut n.poller, fd, router_token(0, six, search), std.sys.Interest.of(.Readable))).is_err() {
+        sock_close(fd)
+        return -1
+    }
+    fd
+}
+
+/// `id` is a request's number, or 0 for datagrams.
+priv fn router_token(id: u64, six: bool, search: bool) -> std.sys.Token { token(TOKEN_ROUTER, id << 2 | if six { 2 } else { 0 } | if search { 1 } else { 0 }) }
 
 /// What PCP's nonces are made of: the same in every run, so that a node that comes back can renew its own mappings.
 priv fn router_secret(n: Node) -> [u8; 32] {
@@ -69,29 +106,35 @@ priv fn router_secret(n: Node) -> [u8; 32] {
     out
 }
 
-/// We are on another network now, from where nothing can be taken back. The leases run out.
-priv fn portmap_leave(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
-    let lost: Vec<p2p.portmap.Mapping> = n.port_mappings()
-    portmap_close(mut n)
+/// We are on another network now, or have another address, from where nothing can be taken back. The leases run out.
+priv fn portmap_leave(mut n: Node, r: u64) needs { std.sys.Net, std.sys.Poll } {
+    let lost: Vec<p2p.portmap.Mapping> = n.router[r].mapper.mappings()
+    router_close(mut n, r)
     for m in lost { n.events.push_back(.PortUnmapped(m)) }
     changed(mut n)
 }
 
 priv fn portmap_close(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
-    if !has_sockets() || n.router.is_empty() { return }
-    while !n.router[0].fetches.is_empty() { end_fetch(mut n, 0) }
-    std.sys.Poll.deregister(mut n.poller, n.router[0].fd) ?? ()
-    sock_close(n.router[0].fd)
-    n.router = []
+    if !has_sockets() { return }
+    while !n.router.is_empty() { router_close(mut n, 0) }
 }
 
-/// The listeners that a router could lead somebody to: those on every address or on the one it knows us by
-priv fn listeners_behind(n: Node) -> Vec<p2p.multi.Multiaddr> {
-    if n.router.is_empty() { return [] }
+priv fn router_close(mut n: Node, r: u64) needs { std.sys.Net, std.sys.Poll } {
+    while !n.router[r].fetches.is_empty() { end_fetch(mut n, r, 0) }
+    for fd in [n.router[r].fd, n.router[r].search_fd] {
+        if fd < 0 { continue }
+        std.sys.Poll.deregister(mut n.poller, fd) ?? ()
+        sock_close(fd)
+    }
+    let six: bool = n.router[r].gateway.router.is_v6()
+    n.router.retain { x => x.gateway.router.is_v6() != six }
+}
+
+/// The listeners that this router could lead somebody to: those on every address or on the one it knows us by
+priv fn listeners_behind(n: Node, g: Gateway) -> Vec<p2p.multi.Multiaddr> {
     let all: Vec<p2p.multi.Multiaddr> = peer_listeners(n)
     for s in n.udp { for a in bound_at(s) { all.push(a.clone()) } }
-    let own: std.sys.IpAddr = .V4(n.router[0].gateway.own)
-    [a.clone() for a in all if a.ip() is .Some(ip) && (ip == own || ip is .V4(_) && is_anywhere(a))]
+    [a.clone() for a in all if a.ip() is .Some(ip) && (ip == g.own || (ip is .V6(_)) == g.router.is_v6() && is_anywhere(a))]
 }
 
 priv fn router_port(a: p2p.multi.Multiaddr) -> p2p.portmap.Port {
@@ -99,49 +142,65 @@ priv fn router_port(a: p2p.multi.Multiaddr) -> p2p.portmap.Port {
     p2p.portmap.Port { protocol: if udp { .Udp } else { .Tcp }, number: a.port() ?? 0 }
 }
 
-priv fn ports_behind(n: Node) -> Vec<p2p.portmap.Port> {
+priv fn ports_behind(n: Node, g: Gateway) -> Vec<p2p.portmap.Port> {
     let out: Vec<p2p.portmap.Port> = []
-    for a in listeners_behind(n) {
+    for a in listeners_behind(n, g) {
         let p: p2p.portmap.Port = router_port(a)
         if !out.contains(p) { out.push(p) }
     }
     out
 }
 
-/// Our listeners as they look from the other side of the router, if it does what it says.
+/// Our listeners as they look from the other side of the router, if it does what it says. Over IPv6 they look the same.
 priv fn mapped_places(n: Node) -> Vec<p2p.multi.Multiaddr> {
     if !has_sockets() { return [] }
     let out: Vec<p2p.multi.Multiaddr> = []
-    let maps: Vec<p2p.portmap.Mapping> = n.port_mappings()
-    for a in listeners_behind(n) {
-        for m in maps { if m.port == router_port(a) { out.push(at_port(at_ip(a, m.external.ip()), m.external.port())) } }
+    for r in n.router {
+        let maps: Vec<p2p.portmap.Mapping> = r.mapper.mappings()
+        for a in listeners_behind(n, r.gateway) { for m in maps { if m.port == router_port(a) { out.push(at_port(at_ip(a, m.external.ip()), m.external.port())) } } }
     }
     out
 }
 
-priv fn portmap_due(n: Node) -> u64 { if !has_sockets() || n.router.is_empty() { std.u64.MAX } else { n.router[0].mapper.deadline() } }
+priv fn portmap_due(n: Node) -> u64 {
+    let at: u64 = std.u64.MAX
+    if has_sockets() { for r in n.router { at = std.num.min(at, r.mapper.deadline()) } }
+    at
+}
 
-priv fn portmap_tick(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
+priv fn portmap_tick(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls } {
     if !has_sockets() { return }
-    if n.router.is_empty() || n.now < portmap_due(n) { return }
-    n.router[0].mapper.tick(n.now)
-    portmap_drain(mut n)
+    // From the last on, since one that is done goes.
+    let count: u64 = n.router.len()
+    for k in 0..count {
+        let r: u64 = count - 1 - k
+        if n.now < n.router[r].mapper.deadline() { continue }
+        n.router[r].mapper.tick(n.now)
+        portmap_drain(mut n, r)
+    }
 }
 
 /// Takes the mappings back. What the router has to say to that comes in later calls of `poll`.
-priv fn portmap_stop(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
-    if !has_sockets() || n.router.is_empty() { return }
-    n.router[0].mapper.stop(n.now)
-    portmap_drain(mut n)
+priv fn portmap_stop(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    let count: u64 = n.router.len()
+    for k in 0..count {
+        let r: u64 = count - 1 - k
+        n.router[r].mapper.stop(n.now)
+        portmap_drain(mut n, r)
+    }
 }
 
-priv fn portmap_drain(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
-    while n.router[0].mapper.poll() is .Some(e) {
+priv fn portmap_drain(mut n: Node, r: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    while n.router[r].mapper.poll() is .Some(e) {
         match e {
             // One that can't be sent is lost like any other, and is sent again.
-            .Send { to, bytes } => { let _ = sock_send_to(n.router[0].fd, to, bytes) }
-            .Fetch { id, to, request } => if !start_fetch(mut n, id, to, request) { n.router[0].mapper.answered(id, [], true, n.now) }
-            .Cancel { id } => if fetch_of(n, id) is .Some(k) { end_fetch(mut n, k) }
+            .Send { to, bytes } => {
+                let fd: i32 = if to.port() == p2p.portmap.SSDP_PORT && n.router[r].search_fd >= 0 { n.router[r].search_fd } else { n.router[r].fd }
+                let _ = sock_send_to(fd, to, bytes)
+            }
+            .Fetch { id, to, request } => if !start_fetch(mut n, r, id, to, request) { n.router[r].mapper.answered(id, [], true, n.now) }
+            .Cancel { id } => if fetch_of(n, r, id) is .Some(k) { end_fetch(mut n, r, k) }
             .Mapped(m) => {
                 changed(mut n)
                 n.events.push_back(.PortMapped(m))
@@ -150,82 +209,79 @@ priv fn portmap_drain(mut n: Node) needs { std.sys.Net, std.sys.Poll } {
                 changed(mut n)
                 n.events.push_back(.PortUnmapped(m))
             }
-            .Failed(why) => n.events.push_back(.NoPortMapping(why))
+            .Failed(why) => n.events.push_back(.NoPortMapping { family: if n.router[r].gateway.router.is_v6() { .V6 } else { .V4 }, why })
         }
     }
-    if n.router[0].mapper.is_done() { portmap_close(mut n) }
+    if n.router[r].mapper.is_done() { router_close(mut n, r) }
 }
 
-priv fn fetch_of(n: Node, id: u64) -> Option<u64> {
-    if n.router.is_empty() { return .None }
-    n.router[0].fetches.find_index({ f => f.id == id })
-}
+priv fn fetch_of(n: Node, r: u64, id: u64) -> Option<u64> { n.router[r].fetches.find_index({ f => f.id == id }) }
 
 /// False if that fails at once.
-priv fn start_fetch(mut n: Node, id: u64, to: std.sys.SocketAddr, request: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let start = std.sys.Net.connect_start(to) catch { std.sys.IoError { .. } => return false }
-    let fd: i32 = match move start {
-        .Connected { fd } => std.os.into_raw(move fd)
-        .InProgress { fd } => std.os.into_raw(move fd)
-    }
-    if (try std.sys.Poll.register(mut n.poller, fd, token(TOKEN_ROUTER, id), std.sys.Interest.of(.Writable))).is_err() {
+priv fn start_fetch(mut n: Node, r: u64, id: u64, to: std.sys.SocketAddr, request: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    // A router opens its firewall for the address that asks, so it has to be the right one of ours.
+    let (fd, _) = sock_dial_from(std.sys.SocketAddr.from_ip(n.router[r].gateway.own, 0), to) catch { std.sys.IoError { .. } => return false }
+    if (try std.sys.Poll.register(mut n.poller, fd, router_token(id, to.is_v6(), false), std.sys.Interest.of(.Writable))).is_err() {
         sock_close(fd)
         return false
     }
     let tx = Outbox {}
     tx.data.push_bytes(request)
-    n.router[0].fetches.push(RouterFetch { id, fd, tx, connected: false })
+    n.router[r].fetches.push(RouterFetch { id, fd, tx, connected: false })
     true
 }
 
-priv fn end_fetch(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll } {
-    let (id, fd): (u64, i32) = (n.router[0].fetches[k].id, n.router[0].fetches[k].fd)
+priv fn end_fetch(mut n: Node, r: u64, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    let (id, fd): (u64, i32) = (n.router[r].fetches[k].id, n.router[r].fetches[k].fd)
     std.sys.Poll.deregister(mut n.poller, fd) ?? ()
     sock_close(fd)
-    n.router[0].fetches.retain { f => f.id != id }
+    n.router[r].fetches.retain { f => f.id != id }
 }
 
-/// The router has answered, or can take a request. `raw` 0 is for datagrams, and more a request's number.
-priv fn on_router(mut n: Node, raw: u64) needs { std.sys.Net, std.sys.Poll } {
-    if !has_sockets() || n.router.is_empty() { return }
-    if raw != 0 {
-        if fetch_of(n, raw) is .Some(k) { on_fetch(mut n, k) }
+/// The router has answered, or can take a request. `raw` is what [[router_token]] made.
+priv fn on_router(mut n: Node, raw: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    if !has_sockets() { return }
+    let (id, six): (u64, bool) = (raw >> 2, raw & 2 != 0)
+    let .Some(r) = router_of(n, six) else { return }
+    if id != 0 {
+        if fetch_of(n, r, id) is .Some(k) { on_fetch(mut n, r, k) }
         return
     }
+    let fd: i32 = if raw & 1 != 0 { n.router[r].search_fd } else { n.router[r].fd }
     let into = std.bytes.Bytes.new()
     for _ in 0..ROUTER_BATCH {
         into.clear()
-        let .Some(info) = sock_recv_from(n.router[0].fd, mut into, MAX_ROUTER) else { break }
-        n.router[0].mapper.receive(info.addr, into.view_of()[0..info.len], n.now)
-        portmap_drain(mut n)
+        let .Some(info) = sock_recv_from(fd, mut into, MAX_ROUTER) else { break }
+        n.router[r].mapper.receive(info.addr, into.view_of()[0..info.len], n.now)
+        portmap_drain(mut n, r)
         // That may have been the last thing we waited for.
-        if n.router.is_empty() { return }
+        if router_of(n, six) is .None { return }
     }
 }
 
-priv fn on_fetch(mut n: Node, k: u64) needs { std.sys.Net, std.sys.Poll } {
-    let id: u64 = n.router[0].fetches[k].id
+priv fn on_fetch(mut n: Node, r: u64, k: u64) needs { std.sys.Net, std.sys.Poll, SockCalls } {
+    let id: u64 = n.router[r].fetches[k].id
     let into = std.bytes.Bytes.new()
-    let flow: Flow = if n.router[0].fetches[k].tx.pending() > 0 { send_fetch(mut n, k) } else { sock_recv(n.router[0].fetches[k].fd, mut into, READ_CHUNK) }
+    let flow: Flow = if n.router[r].fetches[k].tx.pending() > 0 { send_fetch(mut n, r, k) } else { sock_recv(n.router[r].fetches[k].fd, mut into, READ_CHUNK) }
     let over: bool = match flow {
         .Moved(_) => false
         .Blocked => return
         .Ended | .Failed => true
     }
-    if over { end_fetch(mut n, k) } else if into.is_empty() { return }
-    n.router[0].mapper.answered(id, into, over, n.now)
-    portmap_drain(mut n)
+    if over { end_fetch(mut n, r, k) } else if into.is_empty() { return }
+    n.router[r].mapper.answered(id, into, over, n.now)
+    portmap_drain(mut n, r)
 }
 
 /// Sends what the socket takes of the request, and then waits for the answer.
-priv fn send_fetch(mut n: Node, k: u64) -> Flow needs { std.sys.Net, std.sys.Poll } {
-    let fd: i32 = n.router[0].fetches[k].fd
-    if !n.router[0].fetches[k].connected && !sock_connected(fd) { return .Failed }
-    n.router[0].fetches[k].connected = true
-    let flow: Flow = sock_send(fd, n.router[0].fetches[k].tx.data, n.router[0].fetches[k].tx.from)
-    if flow is .Moved(count) { n.router[0].fetches[k].tx.sent(count) }
-    if n.router[0].fetches[k].tx.pending() == 0 {
-        if (try std.sys.Poll.modify(mut n.poller, fd, token(TOKEN_ROUTER, n.router[0].fetches[k].id), std.sys.Interest.of(.Readable))).is_err() { return .Failed }
+priv fn send_fetch(mut n: Node, r: u64, k: u64) -> Flow needs { std.sys.Net, std.sys.Poll } {
+    let fd: i32 = n.router[r].fetches[k].fd
+    if !n.router[r].fetches[k].connected && !sock_connected(fd) { return .Failed }
+    n.router[r].fetches[k].connected = true
+    let flow: Flow = sock_send(fd, n.router[r].fetches[k].tx.data, n.router[r].fetches[k].tx.from)
+    if flow is .Moved(count) { n.router[r].fetches[k].tx.sent(count) }
+    if n.router[r].fetches[k].tx.pending() == 0 {
+        if (try std.sys.Poll.modify(mut n.poller, fd, router_token(n.router[r].fetches[k].id, n.router[r].gateway.router.is_v6(), false), std.sys.Interest.of(.Readable))).is_err() { return .Failed }
     }
     flow
 }

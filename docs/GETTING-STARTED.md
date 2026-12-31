@@ -277,6 +277,7 @@ what it means to turn each on.
 | Opening a port on the home router | [`Config.port_mapping`](../pkg/swarm/README.md#behind-a-nat) |
 | WebRTC calls between two that can't be reached | [`Config.webrtc`](../pkg/swarm/README.md#webrtc) |
 | Dialing `/wss` | [`Config.web_roots`](../pkg/swarm/README.md#websockets-over-tls) |
+| WebTransport with your own web certificate | [`serve_webtransport`](../pkg/swarm/README.md#webtransport). go, js and web pages can't dial it |
 | Names in addresses | [`Config.dns_servers`](../pkg/swarm/README.md#names) |
 | Keeping peers and addresses out, or all others | [`block`, `allow` and `allow_only`](../pkg/swarm/README.md#who-may-connect) |
 | Keeping connections to those who matter | [`protect`, `tag`, `trim_at` and `keep`](../pkg/swarm/README.md#whom-to-keep) |
@@ -288,7 +289,7 @@ what it means to turn each on.
 |---|---|
 | `Unresolved` | No `Config.dns_servers`, or no such name |
 | `Unsupported` | Nothing here can dial that kind of address: QUIC with `NoQuic`, for example, or with a private network's key |
-| `NoRoots` | A `/wss` address, and no `Config.web_roots` |
+| `NoRoots` | A `/wss` address, or one with `/webtransport` and no `/certhash`, and no `Config.web_roots` |
 | `NotPublic` | The address came from others and is a private one: see `dial_public` |
 | `Blocked` | [`block`, `allow_only`](../pkg/swarm/README.md#who-may-connect) or the application's own answer forbids it |
 | `Oneself` | You dialed your own node |

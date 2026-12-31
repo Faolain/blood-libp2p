@@ -37,6 +37,10 @@ priv struct UdpSocket {
     /// The addresses we listen on for QUIC, WebTransport and WebRTC. A socket without any only dials.
     addr: Option<p2p.multi.Multiaddr>
     session: Option<p2p.multi.Multiaddr>
+    /// The name to announce with WebTransport, if the application's certificate is for it
+    name: Option<Vec<u8>>
+    /// The engine knows `Config.web_roots`.
+    trusting: bool
     web: Option<p2p.multi.Multiaddr>
     /// The hash of our certificate once the engine does WebRTC
     hash: Vec<u8>
@@ -103,26 +107,9 @@ priv fn kind_of(addr: p2p.multi.Multiaddr) -> Option<QuicKind> {
     }
 }
 
-/// Our address for WebTransport, or, without hashes, that of a peer that has come to us
-priv fn session_addr(at: std.sys.SocketAddr, hashes: Vec<Vec<u8>>) -> p2p.multi.Multiaddr {
-    let quic: p2p.multi.Multiaddr = quic_addr(at)
-    let out: p2p.multi.Multiaddr = quic.with(p2p.multi.P_WEBTRANSPORT, []) ?? quic
-    for h in hashes { out = out.with(p2p.multi.P_CERTHASH, h) ?? out }
-    out
-}
-
-/// What the certificates for WebTransport follow from. The key is used for nothing else under this name, so
-/// the address stays the same after a restart, and nobody learns the key from it.
-priv fn session_secret(n: Node) -> [u8; 32] {
-    let raw: Vec<u8> = n.cfg.key.to_data()
-    let out: [u8; 32] = std.crypto.hkdf_sha256_extract(std.bytes.of_str("blood-libp2p webtransport certificates"), raw)
-    raw.zeroize()
-    out
-}
-
-/// Listens for one of the three on the socket that has this port already if there is one. Answers our
-/// address, or `.None` if that can't be.
-priv fn listen_udp(mut n: Node, at: std.sys.SocketAddr, kind: QuicKind) -> Option<p2p.multi.Multiaddr> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
+/// Listens for one of the three on the socket that has this port already if there is one. `name` is only for WebTransport. Answers
+/// our address, or `.None` if that can't be.
+priv fn listen_udp(mut n: Node, at: std.sys.SocketAddr, kind: QuicKind, name: Option<Vec<u8>>) -> Option<p2p.multi.Multiaddr> needs { std.sys.Net, std.sys.Random, std.sys.Poll, SockCalls, Quic } {
     if n.cfg.psk is .Some(_) || (kind is .WebRtc && n.web_certificate() is .None) { return .None }
     let shared: Option<u64> = .None
     for u in 0..n.udp.len() { if at.port() != 0 && n.udp[u].local == at && n.udp[u].use == .Shared { shared = .Some(u) } }
@@ -135,10 +122,8 @@ priv fn listen_udp(mut n: Node, at: std.sys.SocketAddr, kind: QuicKind) -> Optio
         return n.udp[u].web.clone()
     }
     if kind is .WebTransport {
-        let hashes: Vec<Vec<u8>> = Quic.session_listen(n.udp[u].engine, session_secret(n), n.unix_s)
-        if hashes.is_empty() { return .None }
+        if !session_on(mut n, u, name) { return .None }
         Quic.admit(n.udp[u].engine, n.cfg.limits.inbound)
-        n.udp[u].session = .Some(session_addr(here, hashes))
         return n.udp[u].session.clone()
     }
     if shared is .Some(_) { Quic.admit(n.udp[u].engine, n.cfg.limits.inbound) }
@@ -168,7 +153,7 @@ priv fn open_udp(mut n: Node, at: std.sys.SocketAddr, listening: bool) -> Option
     let addr: Option<p2p.multi.Multiaddr> = if listening { .Some(quic_addr(at.with_port(port))) } else { .None }
     // Some systems say no, and some devices do so only when sending.
     let trains: bool = SockCalls.segment(fd, 1200) && SockCalls.segment(fd, 0)
-    let made = UdpSocket { fd, engine: e, local: at.with_port(port), use: .Shared, addr, session: .None, web: .None, hash: [], out: std.bytes.Bytes.new(), load: 0, to: .None, size: 0, sent: 0, spare: std.bytes.Bytes.new(), spare_to: .None, later: [], trains, single: false, cut: 0, joined: SockCalls.gather(fd), by_conn: Map.new() }
+    let made = UdpSocket { fd, engine: e, local: at.with_port(port), use: .Shared, addr, session: .None, name: .None, trusting: false, web: .None, hash: [], out: std.bytes.Bytes.new(), load: 0, to: .None, size: 0, sent: 0, spare: std.bytes.Bytes.new(), spare_to: .None, later: [], trains, single: false, cut: 0, joined: SockCalls.gather(fd), by_conn: Map.new() }
     if u == n.udp.len() { n.udp.push(made) } else { n.udp[u] = made }
     .Some(u)
 }
@@ -244,9 +229,10 @@ priv fn dial_quic(mut n: Node, dial: u64, addr: p2p.multi.Multiaddr, expect: Opt
     let .Some(u) = (if own is .Some(_) { own } else { udp_for(mut n, to, apart) }) else { return .Some(.Unsupported) }
     let engine: u64 = n.udp[u].engine
     if kind is .WebRtc && web_on(mut n, u) is .None { return .Some(.Unsupported) }
+    if needs_authority(addr) && !session_trust(mut n, u) { return .Some(.WebTransport(.NoRoots)) }
     let begun: Option<u64> = match kind {
         .Quic => Quic.dial(engine, n.udp[u].local, to, expect, n.now)
-        .WebTransport => Quic.session_dial(engine, n.udp[u].local, addr, expect, n.now)
+        .WebTransport => Quic.session_dial(engine, n.udp[u].local, addr, expect, n.now, n.unix_s)
         .WebRtc => Quic.web_dial(engine, n.udp[u].local, to, certhashes(addr), expect, n.now)
     }
     let .Some(conn) = begun else { return .Some(.ConnectFailed) }
@@ -350,7 +336,7 @@ priv fn on_quic(mut n: Node, u: u64, move e: QuicEvent) needs { Quic } {
             if n.conns[c].state is .Open { n.events.push_back(.DatagramLost { conn: conn_id(n, c), id }) }
         }
         .Renewed { hashes } => {
-            if n.udp[u].session is .None { return }
+            if n.udp[u].session is .None || n.session_own is .Some(_) { return }
             n.udp[u].session = .Some(session_addr(n.udp[u].local, hashes))
             changed(mut n)
             n.events.push_back(.AddressesChanged)

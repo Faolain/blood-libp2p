@@ -36,7 +36,9 @@ const server = http.createServer((req, res) => {
 server.listen(0, '127.0.0.1', () => {
   const url = `http://127.0.0.1:${server.address().port}/`
   const profile = mkdtempSync(join(tmpdir(), 'wt-browser-'))
-  const more = (process.env.BROWSER_FLAGS ?? '').split(' ').filter(Boolean)
+  // Separated by spaces, or by lines if one of them has a space
+  const flags = process.env.BROWSER_FLAGS ?? ''
+  const more = flags.split(flags.includes('\n') ? '\n' : ' ').filter(Boolean)
   const stdio = ['ignore', 'ignore', process.env.VERBOSE ? 'inherit' : 'ignore']
   if (process.env.FIREFOX) {
     // Nothing but the trial should touch the network.

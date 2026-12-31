@@ -163,8 +163,17 @@ runs, and renews it. `ID` is the peer ID. It is off unless called, and `p2p.auto
 is nothing to store. Every two weeks the next certificate takes over: then an `AddressesChanged` comes, and peers
 are told. An address works for two weeks at least, and open connections go on.
 
-To dial, an address needs such a hash. Certificates from an authority aren't supported. Limits are those of all
-transports together, and a peer can send 64 KiB before it has proven who it is.
+With `Node.serve_webtransport(chain, key)`, both PEM, the node shows a certificate from an authority instead, and its addresses have no hash.
+Call it again with a new certificate before the old one runs out; the addresses stay the same. Such a certificate is
+for a name, so listen on `/ip4/0.0.0.0/udp/443/quic-v1/sni/NAME/webtransport`, or tell peers `/dns4/NAME/udp/443/quic-v1/webtransport` with `Node.add_external`.
+**go-libp2p 0.55 and js-libp2p 3.6 don't dial addresses without a hash**, nor do our own web pages, so do this only if those who dial are native nodes
+of ours. For the same reason `start_autotls` leaves WebTransport alone. An application that wants its certificate there can pass it on.
+
+To dial an address without a hash, set `Config.web_roots`, as for `/wss`. The server's certificate then has to lead to one of these authorities and be for the name
+in the address, or for its IP address if it has no name. Without the roots the dial fails with `NoRoots`, and with a bad certificate with
+`Authority` and the reason. An address with a hash is held to it, whatever the roots say. [More](../webtransport/README.md#with-or-without-a-certhash).
+
+Limits are those of all transports together, and a peer can send 64 KiB before it has proven who it is.
 
 After `Node.shutdown`, poll while `Node.is_busy`, or let `Node.stop` do both: a closed connection takes up to half a second to tell its peer.
 
@@ -409,11 +418,17 @@ then yes although strangers can't connect.
     Config { key, port_mapping: .Some(p2p.portmap.Config {}) }
 
 It is off by default, for it opens the router to the whole internet at these ports. It covers every
-IPv4 listener except those on loopback, over TCP and UDP, also in a private network, where the key keeps strangers out. The node asks
-only the router that the system sends through, and that only if our own address isn't public. The routing table says which that is
-(`SockCalls.gateway`), and reading it sends nothing. `PortMapped`, `PortUnmapped` and `NoPortMapping` tell how it goes, and
+listener except those on loopback, over TCP and UDP, also in a private network, where the key keeps strangers out. The node asks
+only the router that the system sends through. The routing table says which that is (`SockCalls.gateway` and `gateway6`), and reading it sends nothing.
+
+- **Over IPv4** it asks for a port of the router's, if our own address isn't public.
+- **Over IPv6** nothing is translated, but most home routers drop what comes in unasked. So it asks for a hole (PCP, or UPnP's WANIPv6FirewallControl)
+  for our own address, if that is public. Of several it takes the one that the system keeps, not a temporary one, which
+  would be gone within days. If the address changes, a hole for the new one follows within seconds, and the old one's lease runs out.
+
+The two go side by side and know nothing of each other. `PortMapped`, `PortUnmapped` and `NoPortMapping`, which names the family, tell how it goes, and
 `addresses` has the new addresses, so peers, AutoNAT and hole punching learn of them. A mapping is only what the router says:
-`Node.check_reach` finds out whether it's true. After `Node.shutdown` poll while `Node.is_busy`, two seconds at most, or the
+`Node.check_reach` finds out whether it's true, over IPv6 too. After `Node.shutdown` poll while `Node.is_busy`, two seconds at most, or the
 ports stay open until their lease ends, an hour by default. [Its README](../portmap/README.md) has the rest.
 
 `Node.serve_autonat` answers others. In version 1 it dials only the IP address that the peer is seen at. In
@@ -484,7 +499,6 @@ The suite takes over a minute of CPU time: on a busy machine give it `--timeout 
 - No rule about which of its peers a relay connects to which. `block` and `allow_only` say whom it serves at all.
 - A peer that is protected by its ID gets no place beyond the limits: until the handshake is over nobody knows that it is the one.
 - No hole punching over WebSockets.
-- Port mapping is for IPv4 only.
 - A call looks for the peer over IPv4 only, or over IPv6 only on a machine without IPv4.
 - `/wss` has no TLS 1.2 and no client certificates.
 - A UDP listener on every address answers from the one the system picks, which on a machine with

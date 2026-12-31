@@ -38,7 +38,7 @@ priv fn description(kind: str, control: str, base: str) -> str {
 """
 }
 
-priv fn from() -> Place { Place { at: std.sys.SocketAddr.v4(ROUTER, 5000), target: "/dir/root.xml" } }
+priv fn from() -> Place { Place { at: ROUTER.with_port(5000), host: "192.168.7.1:5000", target: "/dir/root.xml" } }
 priv fn services(doc: str) -> Vec<str> { ["${s.kind} ${s.place.at.text()} ${s.place.target}" for s in read_description(std.bytes.of_str(doc), from(), ROUTER)] }
 
 test "the service that maps ports is found in a description, wherever its address is relative to" {

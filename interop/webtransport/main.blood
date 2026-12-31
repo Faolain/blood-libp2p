@@ -181,7 +181,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, s
         app.many = setting(args, "many", 0)?
         app.at_once = setting(args, "atonce", 50)?
         let .Some(t) = target else { fail stop("no target") }
-        let conn = hub.dial(mut e, local, t, expect, now) catch { why => fail stop("$why") }
+        let conn = hub.dial(mut e, local, t, expect, now, unix_now()) catch { why => fail stop("$why") }
         app.conn = .Some(conn)
     }
 

@@ -19,14 +19,16 @@ pub struct Target {
     pub name: str
     /// What goes into the request as its authority
     pub authority: str
-    /// The SHA-256 hashes that the server's certificate may have, 32 bytes each. QUIC checks this.
+    /// The SHA-256 hashes that the server's certificate may have, 32 bytes each. QUIC checks this. There are none only if
+    /// `certhashes` is empty too, and then the certificate has to come from an authority and be for `name`, or for the IP address if
+    /// that is empty.
     pub hashes: Vec<Vec<u8>>
     /// Every `/certhash`, all of which the server must name in the Noise handshake
     pub certhashes: Vec<Vec<u8>>
 }
 
-/// `.None` for an address of another transport or without an IP address. Also without a SHA-256
-/// `/certhash`: such a server needs a certificate from an authority, which we don't check.
+/// `.None` for an address of another transport or without an IP address. Also with a `/certhash` but none of SHA-256: an address that
+/// promises a certificate must never be dialed with less.
 pub fn dial_target(address: p2p.multi.Multiaddr) -> Option<Target> {
     if address.transport() != p2p.multi.Transport.WebTransport { return .None }
     let remote = address.socket_addr()?
@@ -38,7 +40,7 @@ pub fn dial_target(address: p2p.multi.Multiaddr) -> Option<Target> {
         if v.len() == 34 && v[0] == 0x12 && v[1] == 32 { hashes.push(std.slice.to_vec(v[2..34])) }
         certhashes.push(v.clone())
     }
-    if hashes.is_empty() { return .None }
+    if hashes.is_empty() && !certhashes.is_empty() { return .None }
     let name: str = if address.value_of(p2p.multi.P_SNI) is .Some(sni) { std.text.from_utf8_lossy(sni) } else { "" }
     let authority = if name.is_empty() { "$remote" } else { "$name:${remote.port()}" }
     .Some(Target { remote, name, authority, hashes, certhashes })

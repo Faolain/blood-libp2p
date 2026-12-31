@@ -6,16 +6,33 @@ with Noise (`p2p.noise`) who both sides are. Sans-I/O. The QUIC connection is th
 
 - `Certificates` follow from a secret and the time, so addresses outlive a restart. Each is valid for 14
   days, and in use from an hour after its start to an hour before its end.
-- `listen_address` and `dial_target` make and read `/quic-v1/webtransport/certhash/...`. An address without a
-  SHA-256 certhash is not dialed: such a server needs a certificate from an authority, which we don't check.
+- `listen_address` and `dial_target` make and read `/quic-v1/webtransport/certhash/...`. An address without any
+  certhash needs a server with a certificate from an authority: see below. One with certhashes but none of SHA-256 isn't dialed.
 - `Session` names the streams it `owns`. Once `Opened` announces a stream, it is an ordinary libp2p stream,
   and its bytes don't pass through here.
 - Datagrams do pass through, in whole QUIC frames: `receive_datagram` takes one, `datagram_head` says what comes first
   in one of ours. 16 of them, 16 KiB in all, may wait until Noise has proven who sent them.
 
+## With or without a certhash
+
+The address decides how the server's certificate is checked, and neither way ever stands in for the other:
+
+- **With `/certhash`** it must be one of those named, alone, valid now and for 14 days at most. A good certificate from an authority
+  doesn't help if its hash is another one.
+- **Without** it must lead to an authority in `Config.web_roots` of `p2p.swarm`, be valid now, and be for the name in `/sni` or `/dns`, or, if the
+  address has only an IP address, for that. This is what a browser does without `serverCertificateHashes`. `Endpoint.web_dial_trusted` of
+  `p2p.quic` checks it with Anomaly's `tls`, as `/wss` does, before we send anything of ours.
+
+Either way Noise proves the peer ID, and there the server has to name the hashes of its certificates, as the spec demands. Without a certhash in the
+address, the hash of the certificate that we saw has to be among them. Otherwise somebody with another good certificate for the name could
+sit in between. So a proxy that ends TLS in front of the node can't be used, and a server that names none is refused.
+
 ## Where the spec and today's peers differ
 
 - **Path of an address.** The spec writes `/quic/webtransport`, everybody uses `/quic-v1/webtransport`. So do we.
+- **Addresses without a certhash** are in the spec, but go-libp2p 0.55 neither dials nor serves them, and js-libp2p 3.6
+  drops them before it dials. With both changed to do it they work with ours (`interop/webtransport/authority`). The code for it that go has
+  but doesn't use names no hash in the Noise handshake, so there the change adds that.
 - **Draft.** The spec names draft 2. go and Chrome have moved on, and old clients haven't. We announce
   drafts 2, 7, 13 and 15 at once.
 - **Client settings.** Draft 2 wants WebTransport announced by both sides. go-libp2p v0.43 leaves it out as a
@@ -40,8 +57,9 @@ One UDP port and one `p2p.quic` endpoint serve both, told apart by ALPN (`libp2p
 
 1. Listening on `/webtransport` calls `Hub.listen` on the endpoint of that port, new or there already.
    The secret must be derived from the host key and used for nothing else. The address is `listen_address`
-   with `Hub.certhashes`. Listening on `/quic-v1` alone must not call it.
-2. Dialing: `dial_target`, then `Hub.dial`. The numbers of connections are the endpoint's, so they don't clash.
+   with `Hub.certhashes`. Listening on `/quic-v1` alone must not call it. `Hub.serve` is the same with a certificate
+   from an authority, and then there are no certhashes. Call it again to renew the certificate.
+2. Dialing: `dial_target`, then `Hub.dial`. For a target without certhashes, first give the endpoint its authorities with `web_trust`. The numbers of connections are the endpoint's, so they don't clash.
 3. `Hub.poll` replaces the endpoint's `poll`. `Connected`, `Stream` and `Closed` mean the same as those of
    QUIC, and `Other` is QUIC's own. A connection reports `Connected` only after Noise, and nothing before it.
 4. For web connections `open`, `reset` and `close` go through the hub. `read`, `write`, `close_write` and

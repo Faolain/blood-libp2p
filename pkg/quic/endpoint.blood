@@ -41,6 +41,8 @@ priv linear struct Link {
     /// SHA-256 of the certificates a WebTransport server may have, and the one it had.
     hashes: Vec<Vec<u8>>
     cert: Vec<u8>
+    /// Whom a certificate from an authority has to be for instead, and the Unix time at which it was dialed
+    server: Option<(tls.ServerName, u64)>
     /// An inbound client that has yet to prove who it is. Counted in `Endpoint.half_open`.
     pending: bool
     /// Set if an inbound client showed that it gets what is sent to its address.
@@ -81,6 +83,8 @@ pub linear struct Endpoint {
     /// The TLS contexts for WebTransport: of our server, and of our clients.
     priv web_tls: Option<std.ffi.MutPtr<u8>>
     priv web_client: Option<std.ffi.MutPtr<u8>>
+    /// The authorities that servers may have their certificate from
+    priv web_roots: Option<tls.TrustStore>
     priv cfg: Config
     priv raw: RawConfig
     priv rng: p2p.multi.Prng
@@ -147,7 +151,7 @@ priv fn endpoint_with(certs: [u8], key: [u8], alpn: str, cfg: Config, seed: [u8;
     rng.fill(mut reset_key)
     let secret = rng.next_seed()
     Endpoint {
-        tls, web_tls: .None, web_client: .None, raw, rng, secret, cfg: cfg.clone()
+        tls, web_tls: .None, web_client: .None, web_roots: .None, raw, rng, secret, cfg: cfg.clone()
         start_unix_s: unix_s, start_ns: now_ns, clock_ns: now_ns
         next_id: 1, half_open: 0, inbound: 0, ahead: []
         links: Vec.new_linear()
@@ -214,10 +218,10 @@ pub fn Endpoint.set_max_inbound(mut e: Endpoint, most: u64) { e.cfg.max_inbound 
 // ---- WebTransport ----
 
 /// From now on also takes clients that offer HTTP/3 and not libp2p, and shows them this certificate
-/// (DER, with its key as PKCS#8). They have none. Call it again to change the certificate, which
-/// connections that stand already don't notice.
-pub fn Endpoint.web_listen(mut e: Endpoint, cert_der: [u8], key_pkcs8: [u8]) needs { Native } fails { Error } {
-    let fresh = tls_with(cert_der, key_pkcs8, ALPN_WEB, true)?
+/// (DER, with those that vouch for it behind it, and its key in unencrypted DER). They have none. Call it
+/// again to change the certificate, which connections that stand already don't notice.
+pub fn Endpoint.web_listen(mut e: Endpoint, cert_der: [u8], key_der: [u8]) needs { Native } fails { Error } {
+    let fresh = tls_with(cert_der, key_der, ALPN_WEB, true)?
     let old = e.web_tls
     e.web_tls = .Some(fresh)
     if old is .Some(t) { Native.tls_free(t) }
@@ -226,21 +230,41 @@ pub fn Endpoint.web_listen(mut e: Endpoint, cert_der: [u8], key_pkcs8: [u8]) nee
 /// Dials a WebTransport server, whose certificate must have one of the SHA-256 `hashes`. `name` is
 /// the server name to ask for, or empty. A `WebConnected` or a `Closed` follows.
 pub fn Endpoint.web_dial(mut e: Endpoint, path: Path, name: str, hashes: Vec<Vec<u8>>, now: u64) -> u64 needs { Native } fails { Error } {
+    let slot = web_dialed(mut e, path, name, 1, now)?
+    e.links[slot].hashes = hashes.clone()
+    e.links[slot].id
+}
+
+/// The authorities for [[Endpoint.web_dial_trusted]]
+pub fn Endpoint.web_trust(mut e: Endpoint, roots: tls.TrustStore) { e.web_roots = .Some(roots.clone()) }
+
+/// Dials a WebTransport server that has an ordinary web certificate. It must be for `server`, be valid at
+/// `unix_s`, which is now, and lead to one of the authorities of [[Endpoint.web_trust]]. The same events follow.
+pub fn Endpoint.web_dial_trusted(mut e: Endpoint, path: Path, server: tls.ServerName, now: u64, unix_s: u64) -> u64 needs { Native } fails { Error } {
+    if e.web_roots is .None { fail .BadConfig }
+    // An IP address is never a server name for TLS (RFC 6066 §3).
+    let name = if server is .Dns { name } { name.clone() } else { "" }
+    let slot = web_dialed(mut e, path, name, 2, now)?
+    e.links[slot].server = .Some((server.clone(), unix_s))
+    e.links[slot].id
+}
+
+/// Answers the slot. `web` is for the native side: 1 for one certificate, 2 for a chain.
+priv fn web_dialed(mut e: Endpoint, path: Path, name: str, web: u32, now: u64) -> u64 needs { Native } fails { Error } {
     let now_ns = clock(mut e, now)
     if e.web_client is .None { e.web_client = .Some(tls_with(b"", b"", ALPN_WEB, true)?) }
     let .Some(tls) = e.web_client else { fail .BadConfig }
     let text: [u8; 256] = [0; 256]
     let text_len = std.ffi.CSize.from_u64(0)
     let .Some(ptr) = Native.conn_client_new(
-        tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, 1, std.bytes.of_str(name), mut text, mut text_len,
+        tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, web, std.bytes.of_str(name), mut text, mut text_len,
     ) else {
         fail .Native { detail: native_text(text, text_len) }
     }
     let id = dialed(mut e, ptr, path, .None)
     let slot = slot_of(e, id)?
     e.links[slot].web = true
-    e.links[slot].hashes = hashes.clone()
-    id
+    slot
 }
 
 /// The peer of a WebTransport connection has proven who it is. Until then it can send 64 KiB in all, and an
@@ -326,7 +350,7 @@ priv fn link_add(mut e: Endpoint, ptr: std.ffi.MutPtr<u8>, path: Path, dialed: b
     }
     e.links.push_linear(Link {
         id, ptr, path, dialed, expect: expect.clone(), who: .None, connected: false, proven: false
-        web: false, hashes: [], cert: [], pending: !dialed
+        web: false, hashes: [], cert: [], server: .None, pending: !dialed
         queued: false, deadline: NEVER, cids: [], first_cid, resets: [], unsent: 0
     })
     e.slots.insert(id, slot)
@@ -661,11 +685,16 @@ priv fn settle(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
     if info.web != 0 { e.links[slot].web = true }
     // Judged before anything is sent, so a dialer never shows its own certificate to a wrong peer.
     if info.peer_cert_len > 0 && e.links[slot].web {
-        let der = peer_cert(ptr, info.peer_cert_len.to_u64())
-        let hash = std.crypto.sha256(der.view_of())
-        if !e.links[slot].hashes.contains(hash[..].to_vec()) { return abort(mut e, slot, 42, .Some(.CertHash), now_ns) }
-        e.links[slot].cert = der.into_vec()
-        Native.conn_accept_peer(ptr)
+        match move (try judge_web(e, slot, peer_cert(ptr, info.peer_cert_len.to_u64()))) {
+            .Ok(cert) => {
+                e.links[slot].cert = cert
+                Native.conn_accept_peer(ptr)
+            }
+            .Err(reason) => {
+                let alert = refusal_alert(reason)
+                return abort(mut e, slot, alert, .Some(reason), now_ns)
+            }
+        }
     } else if info.peer_cert_len > 0 {
         let judged = try judge(ptr, e.links[slot].expect, info.peer_cert_len.to_u64(), wall(e, now_ns))
         match move judged {
@@ -697,6 +726,23 @@ priv fn judge(ptr: std.ffi.MutPtr<u8>, expect: Option<p2p.peer.PeerId>, len: u64
     who
 }
 
+/// The certificate of a WebTransport server, out of what it sent, if it is one that was asked for. That the server
+/// signed the handshake with its key is checked natively.
+priv fn judge_web(e: Endpoint, slot: u64, sent: std.bytes.Bytes) -> Vec<u8> fails { Reason } {
+    let .Some((server, unix_s)) = e.links[slot].server.clone() else {
+        // The native side has seen to it that there is only one.
+        if !e.links[slot].hashes.contains(std.crypto.sha256(sent.view_of())[..].to_vec()) { fail Reason.CertHash }
+        return sent.view_of().to_vec()
+    }
+    let .Some(roots) = e.web_roots else { fail Reason.WebCertificate { fault: .UnknownIssuer } }
+    let r = tls.DerReader.new(sent)
+    let certs: Vec<std.bytes.Span> = []
+    while !r.done() { certs.push((r.next(sent) catch { _ => fail Reason.WebCertificate { fault: .BadEncoding } }).whole) }
+    let at = std.time.Timestamp { ns: std.num.min(unix_s, 9_000_000_000).to_i64() * 1_000_000_000 }
+    let _ = tls.verify_server_chain(roots, sent, certs, server, at) catch { why => fail Reason.WebCertificate { fault: why.fault } }
+    sent.view_range(0, certs[0].len.to_u64()).to_vec()
+}
+
 /// The wall time, to date certificates by
 priv fn wall(e: Endpoint, now_ns: u64) -> u64 { std.u64.saturating_add(e.start_unix_s, std.u64.saturating_sub(now_ns, e.start_ns) / 1_000_000_000) }
 
@@ -707,8 +753,9 @@ priv fn peer_cert(ptr: std.ffi.MutPtr<u8>, len: u64) -> std.bytes.Bytes needs { 
     der
 }
 
-/// The alert p2p.tls answers the same refusal with, or bad_certificate.
+/// The alert p2p.tls or tls answers the same refusal with, or bad_certificate.
 priv fn refusal_alert(reason: Reason) -> u32 {
+    if reason is .WebCertificate { fault } { return fault.alert().code().to_u32() }
     let same: p2p.tls.Error = match reason {
         .Certificate(fault) => .Certificate { fault }
         _ => .PeerMismatch

@@ -1,0 +1,123 @@
+/// The node's side of WebTransport: its addresses, and whom certificates have to be for. A certificate is either one that the address
+/// pins by its hash, which this node makes for itself, or an ordinary web certificate, whose address has no hash.
+namespace p2p.swarm
+
+/// A certificate of the application's, leaf first and in DER, with its key
+priv struct SessionCert { chain: Vec<Vec<u8>>, key: Vec<u8> }
+
+/// Our address for WebTransport, or, without hashes, that of a peer that has come to us
+priv fn session_addr(at: std.sys.SocketAddr, hashes: Vec<Vec<u8>>) -> p2p.multi.Multiaddr {
+    let quic: p2p.multi.Multiaddr = quic_addr(at)
+    let out: p2p.multi.Multiaddr = quic.with(p2p.multi.P_WEBTRANSPORT, []) ?? quic
+    for h in hashes { out = out.with(p2p.multi.P_CERTHASH, h) ?? out }
+    out
+}
+
+/// What the certificates for WebTransport follow from. The key is used for nothing else under this name, so
+/// the address stays the same after a restart, and nobody learns the key from it.
+priv fn session_secret(n: Node) -> [u8; 32] {
+    let raw: Vec<u8> = n.cfg.key.to_data()
+    let out: [u8; 32] = std.crypto.hkdf_sha256_extract(std.bytes.of_str("blood-libp2p webtransport certificates"), raw)
+    raw.zeroize()
+    out
+}
+
+/// Serves WebTransport with this certificate chain of an authority, leaf first, and its key, both in PEM, on all listeners there
+/// are and those to come. Their addresses have no `/certhash` from now on, so whoever dials checks the certificate as
+/// a browser does. Call it again with a new certificate before the old one runs out: connections that come later get it.
+/// The addresses have IP addresses, for which few certificates are good, so give the name with [[Node.add_external]], or listen on
+/// `/ip4/0.0.0.0/udp/443/quic-v1/sni/NAME/webtransport`.
+///
+/// go-libp2p 0.55 and js-libp2p 3.6 dial only addresses with a `/certhash`, so they can't use WebTransport with this node then.
+pub fn Node.serve_webtransport(mut n: Node, chain: [u8], key: [u8]) needs { Quic } fails { Error } {
+    // That checks that the key belongs to it, and each signature with the next certificate.
+    let own: tls.ServerIdentity = tls.ServerIdentity.from_pem(chain, key, []) catch { _ => fail .BadCertificate }
+    tls.ServerIdentity.wipe(move own)
+    let .Ok(ders) = try tls.cfg_chain_pem(chain) else { fail .BadCertificate }
+    let .Some(der) = pem_body(key) else { fail .BadCertificate }
+    let cert: SessionCert = SessionCert { chain: ders, key: der }
+    let moved: bool = false
+    for u in 0..n.udp.len() {
+        let .Some(before) = n.udp[u].session.clone() else { continue }
+        if !Quic.session_serve(n.udp[u].engine, cert.chain, cert.key) {
+            cert.key.zeroize()
+            fail .BadCertificate
+        }
+        let addr: p2p.multi.Multiaddr = served_addr(n.udp[u].local, n.udp[u].name)
+        moved = moved || addr != before
+        n.udp[u].session = .Some(addr)
+    }
+    session_forget(mut n)
+    n.session_own = .Some(move cert)
+    if !moved { return }
+    changed(mut n)
+    n.events.push_back(.AddressesChanged)
+}
+
+/// Zeroes the key.
+priv fn session_forget(mut n: Node) {
+    if std.mem.replace(mut n.session_own, .None) is .Some(old) { old.key.zeroize() }
+}
+
+/// What is between the lines that begin and end a PEM block, of which there is only one
+priv fn pem_body(pem: [u8]) -> Option<Vec<u8>> {
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pem.len)
+    defer text.zeroize()
+    let from: u64 = 0
+    while from < pem.len {
+        let to: u64 = std.bytes.find_byte(pem, from, pem.len, '\n')
+        if pem[from] != '-' { for b in pem[from..to] { if b > ' ' { text.push_byte(b) } } }
+        from = to + 1
+    }
+    (try std.enc.base64_decode_vec(text, .Standard)).ok()
+}
+
+/// Our address with a certificate from an authority, and the name in it if we were told one
+priv fn served_addr(at: std.sys.SocketAddr, name: Option<Vec<u8>>) -> p2p.multi.Multiaddr {
+    let quic: p2p.multi.Multiaddr = quic_addr(at)
+    let named: p2p.multi.Multiaddr = if name is .Some(raw) { quic.with(p2p.multi.P_SNI, raw) ?? quic } else { quic }
+    named.with(p2p.multi.P_WEBTRANSPORT, []) ?? named
+}
+
+/// Has the engine of socket `u` take WebTransport connections. False if it can't.
+priv fn session_on(mut n: Node, u: u64, name: Option<Vec<u8>>) -> bool needs { Quic } {
+    let (engine, here): (u64, std.sys.SocketAddr) = (n.udp[u].engine, n.udp[u].local)
+    if n.session_own is .Some(own) {
+        if !Quic.session_serve(engine, own.chain, own.key) { return false }
+        n.udp[u].session = .Some(served_addr(here, name))
+    } else {
+        let hashes: Vec<Vec<u8>> = Quic.session_listen(engine, session_secret(n), n.unix_s)
+        if hashes.is_empty() { return false }
+        n.udp[u].session = .Some(session_addr(here, hashes))
+    }
+    n.udp[u].name = name.clone()
+    true
+}
+
+/// Whether the server at this address needs a certificate from an authority: nothing in it says which one it has.
+priv fn needs_authority(addr: p2p.multi.Multiaddr) -> bool {
+    addr.transport() is .WebTransport && addr.value_of(p2p.multi.P_CERTHASH) is .None
+}
+
+/// Lets the engine of socket `u` know whom to trust. False if we trust nobody.
+priv fn session_trust(mut n: Node, u: u64) -> bool needs { Quic } {
+    if n.udp[u].trusting { return true }
+    let .Some(roots) = n.cfg.web_roots else { return false }
+    Quic.session_trust(n.udp[u].engine, roots.store)
+    n.udp[u].trusting = true
+    true
+}
+
+/// The address at `ip` of a server that was dialed by name. If it needs a certificate from an authority, that has to be for the name
+/// and not for what DNS says, so the name goes into the address, as go-libp2p does it.
+priv fn found_at(addr: p2p.multi.Multiaddr, ip: std.sys.IpAddr) -> p2p.multi.Multiaddr {
+    let rest: Vec<p2p.multi.Part> = after_name(addr)
+    if needs_authority(addr) && addr.value_of(p2p.multi.P_SNI) is .None && addr.host() is .Some(.Name { name, .. }) {
+        // Behind `/udp/PORT/quic-v1`
+        let named: Vec<p2p.multi.Part> = [rest[0].clone(), rest[1].clone(), p2p.multi.Part { code: p2p.multi.P_SNI, value: std.bytes.of_str(name) }]
+        for i in 2..rest.len() { named.push(rest[i].clone()) }
+        rest = named
+    }
+    let at: p2p.multi.Multiaddr = p2p.multi.Multiaddr.from_ip(ip)
+    if (try p2p.multi.Multiaddr.from_parts(rest)) is .Ok(tail) { at.encapsulate(tail) } else { at }
+}

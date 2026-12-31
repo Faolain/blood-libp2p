@@ -112,12 +112,15 @@ test "addresses" {
     let .Some(t) = dial_target(a) else { assert false; return }
     assert t.remote == at && t.certhashes == hashes && t.authority == "192.0.2.1:4001" && t.name == ""
     assert t.hashes[0].view_of() == hashes[0][2..34]
-    // Without a SHA-256 hash there is nothing to check the certificate by.
+    // With hashes of which none is SHA-256 there is nothing to check the certificate by.
     for text in [
-        "/ip4/1.2.3.4/udp/1/quic-v1", "/ip4/1.2.3.4/udp/1/quic-v1/webtransport", "/ip4/1.2.3.4/udp/1/quic-v1/webtransport/certhash/uEgNmb28",
+        "/ip4/1.2.3.4/udp/1/quic-v1", "/ip4/1.2.3.4/udp/1/quic-v1/webtransport/certhash/uEgNmb28",
         "/dns4/x.y/udp/1/quic-v1/webtransport/certhash/uEgNmb28",
     ] { assert dial_target(p2p.multi.Multiaddr.parse(text)?) is .None }
     let v6 = p2p.multi.Multiaddr.parse("/ip6/::1/udp/9/quic-v1/sni/x.example/webtransport")?.with(p2p.multi.P_CERTHASH, hashes[0])?
     let .Some(n) = dial_target(v6) else { assert false; return }
     assert n.name == "x.example" && n.authority == "x.example:9"
+    // With none at all it takes an authority.
+    let .Some(bare) = dial_target(p2p.multi.Multiaddr.parse("/ip4/1.2.3.4/udp/1/quic-v1/webtransport")?) else { assert false; return }
+    assert bare.hashes.is_empty() && bare.certhashes.is_empty() && bare.name == "" && bare.authority == "1.2.3.4:1"
 }

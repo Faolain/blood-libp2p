@@ -38,7 +38,7 @@ priv struct Engine {
 
 priv fn begin(engine: u64, mut e: Engine, t: p2p.webtransport.Target, expect: Option<p2p.peer.PeerId>) -> Option<u64> needs { Sessions, Host } {
     let seed: [u8; 32] = [0; 32]
-    if Host.random(mut seed) != 1 || !t.name.is_empty() { return .None }
+    if t.certhashes.is_empty() || Host.random(mut seed) != 1 || !t.name.is_empty() { return .None }
     let options = p2p.noise.Options { expect_certhashes: t.certhashes.clone() }
     let cfg = p2p.noise.Config { key: e.key.clone(), expect: expect.clone(), muxers: [] }
     let channel = p2p.noise.Channel.with_options(.Dialer, move cfg, move options, seed)
@@ -171,7 +171,7 @@ priv layer Transport: p2p.swarm.Quic needs { p2p.swarm.Quic, Sessions, Host } {
         e.key.zeroize()
     }
     fn kind(_engine: u64, _conn: u64) -> p2p.swarm.QuicKind { .WebTransport }
-    fn session_dial(engine: u64, _local: std.sys.SocketAddr, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, _now: u64) -> Option<u64> {
+    fn session_dial(engine: u64, _local: std.sys.SocketAddr, addr: p2p.multi.Multiaddr, expect: Option<p2p.peer.PeerId>, _now: u64, _unix_s: u64) -> Option<u64> {
         let .Some(t) = p2p.webtransport.dial_target(addr) else { return .None }
         let e = std.hot.box_take<Engine>(engine)
         let id = begin(engine, mut e, t, expect)

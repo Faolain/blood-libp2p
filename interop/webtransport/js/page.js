@@ -49,8 +49,11 @@ try {
   const times = []
   for (let i = 0; i < pings; i++) times.push(await node.services.ping.ping(to))
   await tell(`ping count ${times.length}`)
-  await tell(await echo(node, to, size))
-  await tell(await reset(node, to))
+  // Like the go program: without a size, the peer needs none of our own protocols.
+  if (size > 0) {
+    await tell(await echo(node, to, size))
+    await tell(await reset(node, to))
+  }
   await node.stop()
   await tell('done')
 } catch (e) {

@@ -94,7 +94,7 @@ test "hubs connect, and an address works on after a change of certificates" {
         let old = hub_target(p)?
         for _ in 0..2 {
             p.na.heard.clear()
-            let _ = p.na.hub.dial(mut p.a, at_a(), old, .Some(p2p.peer.Keypair.ed25519(seed32(2)).peer_id()), p.now)?
+            let _ = p.na.hub.dial(mut p.a, at_a(), old, .Some(p2p.peer.Keypair.ed25519(seed32(2)).peer_id()), p.now, p.unix_s)?
             hub_pass(mut p, 500)?
             assert hub_connected(p.na) && hub_connected(p.nb) && hub_why(p.na) == ""
             assert p.b.connection_count() >= 1
@@ -105,7 +105,7 @@ test "hubs connect, and an address works on after a change of certificates" {
         let second = p.nb.hub.certhashes()[0].clone()
         while p.nb.hub.certhashes()[0] == second { p.unix_s += DAY / 2; hub_pass(mut p, 5)? }
         p.na.heard.clear()
-        let _ = p.na.hub.dial(mut p.a, at_a(), old, .None, p.now)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), old, .None, p.now, p.unix_s)?
         hub_pass(mut p, 500)?
         assert hub_why(p.na) == "HubReason.Quic { reason: Reason.CertHash }"
     }
@@ -116,17 +116,54 @@ test "the wrong peer, and a hash that the server does not name" {
         let p = hub_pair()?
         defer hub_finish(move p)
         let t = hub_target(p)?
-        let _ = p.na.hub.dial(mut p.a, at_a(), t, .Some(p2p.peer.Keypair.ed25519(seed32(9)).peer_id()), p.now)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .Some(p2p.peer.Keypair.ed25519(seed32(9)).peer_id()), p.now, p.unix_s)?
         hub_pass(mut p, 500)?
         assert !hub_connected(p.na) && !hub_connected(p.nb) && hub_why(p.na).contains("PeerMismatch")
         p.na.heard.clear()
         let strange: Vec<u8> = [0x12, 32]
         strange.push_bytes(seed32(1))
         t.certhashes.push(move strange)
-        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         hub_pass(mut p, 500)?
         assert !hub_connected(p.na) && !hub_connected(p.nb) && hub_why(p.na).contains("MissingCerthash")
         assert p.b.connection_count() == 0
+    }
+}
+
+test "a certificate from an authority is good only if the peer names it too" {
+    provide { p2p.quic.Native } {
+        let p = hub_pair()?
+        defer hub_finish(move p)
+        let bare = p2p.webtransport.Target { remote: at_b(), name: "peer.example", authority: "peer.example", hashes: [], certhashes: [] }
+        p.a.web_trust(web_authority()?)
+        let (chain, key) = web_chain("peer.example", LATE_S)?
+        p.nb.hub.serve(mut p.b, [chain.clone()], key)?
+        assert p.nb.hub.certhashes().is_empty()
+        let me: Option<p2p.peer.PeerId> = .Some(p2p.peer.Keypair.ed25519(seed32(2)).peer_id())
+        // The second time with a new certificate
+        for round in 0..2u64 {
+            p.na.heard.clear()
+            let _ = p.na.hub.dial(mut p.a, at_a(), bare, me, p.now, p.unix_s)?
+            hub_pass(mut p, 500)?
+            assert hub_connected(p.na) && hub_why(p.na) == ""
+            if round == 0 {
+                let (next, same) = web_chain("peer.example", LATE_S - 1)?
+                p.nb.hub.serve(mut p.b, [next], same)?
+                assert p.nb.hub.named()[1] == p2p.multi.Multihash.sha256(chain).to_bytes()
+            }
+        }
+        // Somebody in between, with another good certificate, passes the handshake on to the peer. The peer doesn't name that one.
+        p.nb.hub.served = [p2p.multi.Multihash.sha256(chain).to_bytes()]
+        p.na.heard.clear()
+        let _ = p.na.hub.dial(mut p.a, at_a(), bare, me, p.now, p.unix_s)?
+        hub_pass(mut p, 500)?
+        assert !hub_connected(p.na) && hub_why(p.na).contains("MissingCerthash")
+        // The time counts when it is dialed, not when the node began.
+        p.unix_s = LATE_S.to_u64() + 10
+        p.na.heard.clear()
+        let _ = p.na.hub.dial(mut p.a, at_a(), bare, me, p.now, p.unix_s)?
+        hub_pass(mut p, 500)?
+        assert !hub_connected(p.na) && hub_why(p.na).contains("CertError.Expired")
     }
 }
 
@@ -192,7 +229,7 @@ test "a close reaches the peer, and the connection goes once it is acknowledged"
         for listener in [false, true] {
             p.na.heard.clear()
             p.nb.heard.clear()
-            let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+            let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
             hub_pass(mut p, 500)?
             let (ours, theirs) = (first(p.na), first(p.nb))
             assert ours > 0 && theirs > 0
@@ -225,7 +262,7 @@ test "a close does not wait for a peer that is gone" {
         let p = hub_pair()?
         defer hub_finish(move p)
         let t = hub_target(p)?
-        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         hub_pass(mut p, 500)?
         p.cut = true
         p.na.hub.close(mut p.a, first(p.na), p.now)
@@ -234,7 +271,7 @@ test "a close does not wait for a peer that is gone" {
         hub_pass(mut p, 200)?
         assert !p.na.hub.is_closing() && p.a.connection_count() == 0
         // A dial that hasn't got anywhere is dropped at once.
-        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         p.na.hub.close(mut p.a, conn, p.now)
         assert !p.na.hub.is_closing() && p.a.connection_count() == 0
     }
@@ -245,7 +282,7 @@ test "open connections go on over any number of changes of the certificate" {
         let p = hub_pair()?
         defer hub_finish(move p)
         let t = hub_target(p)?
-        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         hub_pass(mut p, 500)?
         let conn = first(p.na)
         for _ in 0..3 {
@@ -462,7 +499,7 @@ test "a stream of nobody known, or of no use, is not shown" {
         // Of a session that stands the application hears nothing of such a stream either.
         p.deaf = false
         p.na.heard.clear()
-        let ours = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let ours = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         hub_pass(mut p, 200)?
         p.nb.heard.clear()
         let more = p.a.open_uni(ours)?
@@ -481,7 +518,7 @@ test "a server that never answers the request is given up in time, and can be cl
             let rng = p2p.multi.Prng.new(seed32(1))
             // The server does all of Noise, and keeps its answer on stream 0 back.
             let f = Rogue { server: true, n: 1, mute: .Some(0) }
-            let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+            let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
             duel(mut p, mut f, mut rng, 1000)?
             assert hub_connected(p.na) && f.held.len() == 1 && p.na.hub.deadline() is .Some(_)
             // A stream of the server's, which waits for the answer
@@ -501,7 +538,7 @@ test "no event follows a close" {
         let p = hub_pair()?
         defer hub_finish(move p)
         let t = hub_target(p)?
-        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         // The QUIC handshake ends, and the application gives the dial up before it polls again.
         p.deaf = true
         hub_pass(mut p, 100)?
@@ -535,7 +572,7 @@ test "strangers cannot fill our memory, and somebody known gets the whole window
         // 64 KiB of data each, and what ngtcp2 needs for a connection
         assert !hub_connected(p.nb) && held <= 8 * (65_536 + 40_000)
         p.deaf = false
-        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         hub_pass(mut p, 500)?
         assert hub_connected(p.nb)
         for _ in 0..2 { let id = p.na.hub.open(mut p.a, conn)?; let _ = p.a.write(conn, id, big)? }
@@ -551,7 +588,7 @@ test "a stream that is stopped before the session shows it is told of after it" 
         let t = hub_target(p)?
         let rng = p2p.multi.Prng.new(seed32(1))
         let f = Rogue { server: true, n: 1, mute: .Some(0) }
-        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         duel(mut p, mut f, mut rng, 1000)?
         let id = p.b.open(f.conn)?
         let _ = p.b.write(f.conn, id, [0x40u8, 0x41, 0, 'h', 'i'])?
@@ -573,7 +610,7 @@ test "the streams of a long session are forgotten once they are over" {
         let p = hub_pair()?
         defer hub_finish(move p)
         let t = hub_target(p)?
-        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+        let conn = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
         hub_pass(mut p, 500)?
         let theirs = first(p.nb)
         // One that stays
@@ -638,7 +675,7 @@ test "damaged traffic from a server" {
             let rng = p2p.multi.Prng.new(seed32(20_000 + round))
             let t = hub_target(p)?
             let f = Rogue { server: true, n: round, damage: [3u64, 15, 40][round % 3] }
-            let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now)?
+            let _ = p.na.hub.dial(mut p.a, at_a(), t, .None, p.now, p.unix_s)?
             duel(mut p, mut f, mut rng, 2000)?
             if hub_connected(p.na) { opened += 1 }
             assert p.na.hub.webs.len() <= 1 && p.na.hub.events.is_empty() && p.na.hub.gone.is_empty()

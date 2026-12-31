@@ -9,6 +9,8 @@ priv const CLOSE_CODE: u64 = 0x100
 priv const CLOSE_NS: u64 = 500_000_000
 /// Streams of a connection that may be stopped before they are announced. HTTP/3 and Noise each let 16 wait.
 priv const MAX_STOPPED: u64 = 64
+/// Hashes of our own certificates that a client is told
+priv const MAX_NAMED: u64 = 4
 
 @derive(Eq, Show)
 pub enum HubEvent {
@@ -67,6 +69,8 @@ priv struct Closing { conn: u64, request: u64, until: u64 }
 pub struct Hub {
     priv key: p2p.peer.Keypair
     priv certs: Option<p2p.webtransport.Certificates>
+    /// The hashes of the certificates from an authority that we have served, the latest first. Empty with `certs`.
+    served: Vec<Vec<u8>>
     priv rng: p2p.multi.Prng
     priv dialing: Map<u64, Dialing>
     priv webs: Vec<Web>
@@ -77,7 +81,7 @@ pub struct Hub {
 }
 
 pub fn Hub.new(key: p2p.peer.Keypair, seed: [u8; 32]) -> Hub {
-    Hub { key: key.clone(), certs: .None, rng: p2p.multi.Prng.new(seed), dialing: Map.new(), webs: [], closing: [], gone: Set.new(), events: std.VecDeque.new() }
+    Hub { key: key.clone(), certs: .None, served: [], rng: p2p.multi.Prng.new(seed), dialing: Map.new(), webs: [], closing: [], gone: Set.new(), events: std.VecDeque.new() }
 }
 
 /// Takes WebTransport connections from now on. `secret` is for the certificates.
@@ -85,13 +89,34 @@ pub fn Hub.listen(mut h: Hub, mut e: p2p.quic.Endpoint, secret: [u8; 32], unix_s
     let certs = p2p.webtransport.Certificates.new(secret, unix_s)
     e.web_listen(certs.current().der(), certs.current().key_pkcs8()?)?
     h.certs = .Some(move certs)
+    h.served = []
 }
 
-/// The hashes for our addresses, which change every two weeks. None unless we listen.
+/// The same with a certificate from an authority: its chain in DER, leaf first, and its key in unencrypted DER. Call it again to change them.
+pub fn Hub.serve(mut h: Hub, mut e: p2p.quic.Endpoint, chain: Vec<Vec<u8>>, key: [u8]) needs { p2p.quic.Native } fails { p2p.quic.Error } {
+    if chain.is_empty() { fail .BadConfig }
+    let all = std.bytes.Bytes.new()
+    for cert in chain { all.push_bytes(cert) }
+    e.web_listen(all, key)?
+    let known: Vec<Vec<u8>> = [p2p.multi.Multihash.sha256(chain[0]).to_bytes()]
+    // Handshakes that began with an earlier one still have to find it.
+    for hash in h.named() { if known.len() < MAX_NAMED && !known.contains(hash) { known.push(hash.clone()) } }
+    h.served = move known
+    h.certs = .None
+}
+
+/// The hashes that a client finds in the Noise handshake
+fn Hub.named(h: Hub) -> Vec<Vec<u8>> { if h.certs is .Some(c) { c.valid() } else { h.served.clone() } }
+
+/// The hashes for our addresses, which change every two weeks. None unless we listen, or with a certificate from an authority.
 pub fn Hub.certhashes(h: Hub) -> Vec<Vec<u8>> { if h.certs is .Some(c) { c.advertised() } else { [] } }
 
-pub fn Hub.dial(mut h: Hub, mut e: p2p.quic.Endpoint, local: std.sys.SocketAddr, target: p2p.webtransport.Target, expect: Option<p2p.peer.PeerId>, now: u64) -> u64 needs { p2p.quic.Native } fails { p2p.quic.Error } {
-    let conn = e.web_dial(p2p.quic.Path { local, remote: target.remote }, target.name, target.hashes, now)?
+pub fn Hub.dial(mut h: Hub, mut e: p2p.quic.Endpoint, local: std.sys.SocketAddr, target: p2p.webtransport.Target, expect: Option<p2p.peer.PeerId>, now: u64, unix_s: u64) -> u64 needs { p2p.quic.Native } fails { p2p.quic.Error } {
+    let path = p2p.quic.Path { local, remote: target.remote }
+    let conn = if target.certhashes.is_empty() {
+        let server = tls.ServerName.parse(if target.name.is_empty() { target.remote.ip().text() } else { target.name }) catch { _ => fail p2p.quic.Error.BadConfig }
+        e.web_dial_trusted(path, server, now, unix_s)?
+    } else { e.web_dial(path, target.name, target.hashes, now)? }
     h.dialing.insert(conn, Dialing { target: target.clone(), expect: expect.clone() })
     conn
 }
@@ -257,7 +282,7 @@ pub fn Hub.datagram_room(h: Hub, e: p2p.quic.Endpoint, conn: u64) -> u64 needs {
 priv fn Hub.begin(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, inbound: bool, cert: Vec<u8>, now: u64, unix_s: u64) needs { p2p.quic.Native } {
     let seed = h.rng.next_seed()
     let begun: Result<p2p.webtransport.Session, HubReason> = if inbound {
-        let certhashes = if h.certs is .Some(c) { c.valid() } else { [] }
+        let certhashes = h.named()
         match (try e.open_uni(conn)) {
             .Ok(control) => .Ok(p2p.webtransport.Session.listen(move p2p.webtransport.Config { key: h.key.clone(), expect: .None, certhashes }, control, seed))
             .Err(_) => .Err(.NoRoom)
@@ -276,14 +301,20 @@ priv fn Hub.begin(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, inbound: bool
 
 priv fn Hub.begin_dial(mut h: Hub, mut e: p2p.quic.Endpoint, conn: u64, cert: Vec<u8>, seed: [u8; 32], unix_s: u64) -> Result<p2p.webtransport.Session, HubReason> needs { p2p.quic.Native } {
     let .Some(d) = h.dialing.remove(conn) else { return .Err(.NoRoom) }
-    let checked: Result<(), p2p.webtransport.Error> = try p2p.webtransport.check_certificate(cert, unix_s)
-    if checked is .Err(error) { return .Err(.Certificate { error }) }
+    let certhashes = d.target.certhashes.clone()
+    if certhashes.is_empty() {
+        // QUIC has checked it. Now the peer has to confirm that it is its own, or somebody with another good one could sit in between.
+        certhashes = [p2p.multi.Multihash.sha256(cert).to_bytes()]
+    } else {
+        let checked: Result<(), p2p.webtransport.Error> = try p2p.webtransport.check_certificate(cert, unix_s)
+        if checked is .Err(error) { return .Err(.Certificate { error }) }
+    }
     let opened: Result<p2p.webtransport.Streams, p2p.quic.Error> = try {
         p2p.webtransport.Streams { control: e.open_uni(conn)?, request: e.open(conn)?, handshake: e.open(conn)? }
     }
     match opened {
         .Ok(streams) => {
-            let config = p2p.webtransport.Config { key: h.key.clone(), expect: d.expect.clone(), certhashes: d.target.certhashes.clone() }
+            let config = p2p.webtransport.Config { key: h.key.clone(), expect: d.expect.clone(), certhashes }
             .Ok(p2p.webtransport.Session.dial(move config, streams, d.target.authority, seed))
         }
         .Err(_) => .Err(.NoRoom)
