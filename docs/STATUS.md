@@ -46,8 +46,8 @@ fails or never answers, at each stage on each transport. These are our own tests
 - **The QUIC shim under the sanitizers on macOS.** That check runs on Linux only.
 - **More than 24 hours** without a stop.
 - **Two home networks**, with a hole punch between them.
-- **A router that really opens ports.** The one we asked offers none of the protocols.
-- **An iPhone.**
+- **A router that really opens ports.** The one we asked offers none of the protocols. [You can help](FIELD-TESTS.md#1-router).
+- **An iPhone.** [You can help](FIELD-TESTS.md#2-iphone).
 - **Opening the IPv6 firewall of a real home router.** It works with miniupnpd, which many of them run, in a simulated network.
 - **Real network cards at full speed**, and long distances.
 - **ICE restarts with other implementations.** libp2p has no protocol for them, so ours works only between two nodes of ours. It is on in web pages and off in native nodes.
