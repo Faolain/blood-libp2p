@@ -1,0 +1,200 @@
+/// Files for others to fetch. The one who has a file hands out its ticket, which is its hash and its size, so that whoever fetches it
+/// knows that it's the right one and how much to take, whatever the peer sends.
+///
+///     blood run p2p.examples.share.main -- serve /ip4/127.0.0.1/tcp/4001 FILE...
+///     blood run p2p.examples.share.main -- get /ip4/127.0.0.1/tcp/4001/p2p/ID TICKET NEW_FILE
+///
+/// The request is the hash in hex, and the answer the bytes of the file. A peer that doesn't have it resets the stream.
+namespace p2p.examples.share
+
+priv const PROTOCOL: str = "/guide/share/1.0.0"
+priv const HASH: u64 = 64
+/// How much of a file is in memory at a time, for each stream
+priv const PIECE: u64 = 65_536
+/// How long nothing may move, on either side
+priv const PATIENCE_NS: u64 = 30_000_000_000
+
+@derive(Show)
+pub struct Stop { why: str }
+
+pub struct Shared { path: str, hash: str, size: u64 }
+
+/// A stream of the server: first the request comes in, then `file` goes out from `at` on.
+pub struct Sending { stream: p2p.swarm.StreamId, asked: std.bytes.Bytes, file: Option<u64>, at: u64, until: u64 }
+
+pub struct Ticket { hash: str, size: u64 }
+
+priv fn ticket_of(text: str) -> Option<Ticket> {
+    let parts = text.split("-")
+    if parts.len() != 2 || parts[0].len() != HASH { return .None }
+    let _ = std.enc.hex_decode_vec(parts[0]) catch { _ => return .None }
+    let size = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    .Some(Ticket { hash: std.text.ascii_lower_str(parts[0]), size })
+}
+
+/// Opens a file and reads it once for its hash.
+priv fn share(path: str) -> Shared needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let (h, piece, size): (std.crypto.Sha256, std.bytes.Bytes, u64) = (std.crypto.Sha256.new(), std.bytes.Bytes.new(), 0)
+    while std.sys.Fs.read_at(file, size, PIECE, mut piece)? > 0 {
+        h.update(piece)
+        size += piece.len()
+        piece.clear()
+    }
+    Shared { path: path.clone(), hash: std.enc.hex_str(h.finish()), size }
+}
+
+/// Writes as much of the file as the stream takes now, and answers if that was the last of it. The next `Writable` goes on from there.
+priv fn send(mut n: p2p.swarm.Node, files: Vec<Shared>, mut s: Sending) -> bool needs { std.sys.Fs } fails { std.sys.IoError, p2p.swarm.Error } {
+    let .Some(f) = s.file else { return false }
+    let file = std.sys.Fs.open(files[f].path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let piece = std.bytes.Bytes.new()
+    while s.at < files[f].size {
+        piece.clear()
+        // A file that has become shorter can't be sent whole any more.
+        if std.sys.Fs.read_at(file, s.at, std.num.min(PIECE, files[f].size - s.at), mut piece)? == 0 {
+            n.reset(s.stream)?
+            return true
+        }
+        let took = n.write(s.stream, piece)?
+        s.at += took
+        if took < piece.len() { return false }
+    }
+    n.close_write(s.stream)?
+    true
+}
+
+/// Takes in what one event says about the streams.
+priv fn hear(mut n: p2p.swarm.Node, files: Vec<Shared>, mut open: Vec<Sending>, e: p2p.swarm.Event, now: u64) needs { std.sys.Fs } fails { std.sys.IoError, p2p.swarm.Error } {
+    match e {
+        .StreamOpened { stream, protocol, side: .Listener, .. } => if protocol == PROTOCOL {
+            open.push(Sending { stream, asked: std.bytes.Bytes.new(), file: .None, at: 0, until: now + PATIENCE_NS })
+        }
+        .Readable(id) => if open.find_index({ s => s.stream == id }) is .Some(i) {
+            let _ = n.read(id, mut open[i].asked, HASH + 1)?
+            if open[i].file.is_some() || open[i].asked.len() < HASH { return }
+            open[i].file = files.find_index({ f => std.bytes.of_str(f.hash) == open[i].asked })
+            if open[i].file.is_none() { n.reset(id)? }
+            if open[i].file.is_none() || send(mut n, files, mut open[i])? { open.retain { s => s.stream != id } }
+        }
+        .Writable(id) => if open.find_index({ s => s.stream == id }) is .Some(i) {
+            open[i].until = now + PATIENCE_NS
+            if send(mut n, files, mut open[i])? { open.retain { s => s.stream != id } }
+        }
+        .StreamReset(id) => open.retain { s => s.stream != id }
+        _ => {}
+    }
+}
+
+/// Runs the node until its next event, and drops the streams on which nothing has moved for too long.
+priv fn serve(mut n: p2p.swarm.Node, files: Vec<Shared>, mut open: Vec<Sending>) needs { p2p.swarm.NodeIo, std.sys.Fs } fails { std.sys.IoError, p2p.swarm.Error } {
+    let now: u64 = std.sys.Clock.now()
+    for s in open { if s.until <= now { n.reset(s.stream) ?? () } }
+    open.retain { s => s.until > now }
+    let .Some(e) = n.poll(.Some(1_000_000_000))? else { return }
+    // The stream may have ended while we were at it. That concerns nobody else.
+    hear(mut n, files, mut open, e, std.sys.Clock.now()) catch { p2p.swarm.Error.NoStream => {}, _ => ? }
+}
+
+/// A file on its way to us
+pub struct Fetching { stream: p2p.swarm.StreamId, ticket: Ticket, hash: std.crypto.Sha256, size: u64, until: u64 }
+
+/// Takes in what one event says about the file, and answers if it's whole and right. After a failure nothing in `file` can be trusted.
+priv fn take(mut n: p2p.swarm.Node, mut g: Fetching, file: std.os.Fd, e: p2p.swarm.Event, now: u64) -> bool needs { std.sys.Fs } fails { Stop, std.sys.IoError, p2p.swarm.Error } {
+    match e {
+        .StreamOpened { stream, .. } => if stream == g.stream {
+            n.write(stream, std.bytes.of_str(g.ticket.hash))?
+            n.close_write(stream)?
+        }
+        .Readable(id) => if id == g.stream {
+            let piece = std.bytes.Bytes.new()
+            while n.read(id, mut piece, PIECE)? > 0 {
+                g.size += piece.len()
+                if g.size > g.ticket.size { fail Stop { why: "the peer sends more than the ticket says" } }
+                g.hash.update(piece)
+                std.sys.Fs.write_all(file, piece)?
+                piece.clear()
+            }
+            g.until = now + PATIENCE_NS
+        }
+        .RemoteClosed(id) => if id == g.stream {
+            let h = g.hash.clone()
+            if g.size != g.ticket.size || std.enc.hex_str(h.finish()) != g.ticket.hash { fail Stop { why: "that isn't the file of the ticket" } }
+            return true
+        }
+        .StreamFailed(id) => if id == g.stream { fail Stop { why: "the peer doesn't speak $PROTOCOL" } }
+        .StreamReset(id) => if id == g.stream { fail Stop { why: "the peer doesn't have the file, or has given up" } }
+        _ => {}
+    }
+    false
+}
+
+priv fn fetch(mut n: p2p.swarm.Node, conn: p2p.swarm.ConnId, move ticket: Ticket, file: std.os.Fd) needs { p2p.swarm.NodeIo, std.sys.Fs } fails { Stop, std.sys.IoError, p2p.swarm.Error } {
+    let g = Fetching { stream: n.open_stream_on(conn, [PROTOCOL])?, ticket, hash: std.crypto.Sha256.new(), size: 0, until: std.sys.Clock.now() + PATIENCE_NS }
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= g.until { fail Stop { why: "nothing has come for too long" } }
+        if n.poll(.Some(g.until - now))? is .Some(e) && take(mut n, mut g, file, e, std.sys.Clock.now())? { return }
+    }
+}
+
+/// Dials `address` and waits for the connection.
+priv fn connect(mut n: p2p.swarm.Node, address: str) -> p2p.swarm.ConnId needs { p2p.swarm.NodeIo } fails { Stop, std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    n.dial(p2p.multi.Multiaddr.parse(address)?)?
+    loop {
+        match n.poll(.None)? {
+            .Some(.Connected(c)) => return c.conn
+            .Some(.DialFailed { failures, .. }) => fail Stop { why: "can't connect: ${[f.why for f in failures]}" }
+            _ => {}
+        }
+    }
+}
+
+/// Fetches into a file beside `path`, which gets its name only when it's whole and right.
+priv fn get(mut n: p2p.swarm.Node, address: str, move ticket: Ticket, path: str) needs { p2p.swarm.NodeIo, std.sys.Fs } fails { Stop, std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    if std.sys.Fs.exists(path)? { fail Stop { why: "$path is there already" } }
+    let conn = connect(mut n, address)?
+    let part = "$path.part"
+    let file = std.sys.Fs.open(part, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    errdefer { let _ = try std.sys.Fs.remove(part) }
+    fetch(mut n, conn, move ticket, file)?
+    std.sys.Fs.rename(part, path)?
+}
+
+/// Blood itself would only print which type of error ended the program.
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    provide { std.sys.Host, p2p.engines.HostLibraries, p2p.engines.QuicEngines } {
+        try { run()?; 0 } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 }
+            _ => ?
+        }
+    }
+}
+
+priv fn run() needs { p2p.swarm.NodeIo, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Stop, std.sys.IoError, std.os.Errno, p2p.multi.AddrError, p2p.swarm.Error } {
+    let args = std.os.args()
+    let key = p2p.peer.Keypair.ed25519(p2p.swarm.random_seed()?)
+    let n = p2p.swarm.Node.new(p2p.swarm.Config { key }, p2p.swarm.random_seed()?)?
+    if args.len() == 4 && args[0] == "get" {
+        let .Some(ticket) = ticket_of(args[2]) else { fail Stop { why: "that isn't a ticket" } }
+        get(mut n, args[1], ticket, args[3])?
+        std.sys.Stdio.write_out("${args[3]} is here, and it's the file of the ticket\n")?
+        n.stop(1_000_000_000)?
+        return
+    }
+    if args.len() < 3 || args[0] != "serve" { fail Stop { why: "usage: share serve ADDRESS FILE... | share get ADDRESS TICKET NEW_FILE" } }
+    let files: Vec<Shared> = []
+    for path in args[2..] {
+        let f = share(path)?
+        std.sys.Stdio.write_out("${f.hash}-${f.size}  $path\n")?
+        files.push(f)
+    }
+    let at = n.listen(p2p.multi.Multiaddr.parse(args[1])?)?
+    n.handle(PROTOCOL)?
+    std.sys.Stdio.write_out("${at.to_text()}/p2p/${n.peer_id().to_text()}\n")?
+    let open: Vec<Sending> = []
+    while true { serve(mut n, files, mut open)? }
+}

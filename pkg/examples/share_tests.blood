@@ -1,0 +1,84 @@
+/// Files between two nodes, whole and right or not at all
+namespace p2p.examples.share
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv struct Pair { server: p2p.swarm.Node, client: p2p.swarm.Node, conn: p2p.swarm.ConnId, files: Vec<Shared>, open: Vec<Sending> }
+
+priv fn node(seed: u8) -> p2p.swarm.Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    p2p.swarm.Node.new(p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([seed; 32]) }, [seed + 50; 32])?
+}
+
+/// A server that has a file of `size` bytes, and a client that is connected to it over TCP on this machine
+priv fn pair(dir: std.r#test.TempDir, size: u64) -> Pair needs { p2p.swarm.NodeIo, std.sys.Fs } fails { Stop, std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    std.sys.Fs.write("${dir.path()}/a", [(i % 251).to_u8() for i in 0..size])?
+    let (server, client) = (node(1)?, node(2)?)
+    server.handle(PROTOCOL)?
+    client.dial(server.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0")?)?)?
+    let end: u64 = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < end {
+        let _ = server.poll(.Some(1_000_000))?
+        if client.poll(.Some(1_000_000))? is .Some(.Connected(c)) {
+            return Pair { conn: c.conn, files: [share("${dir.path()}/a")?], open: [], server: move server, client: move client }
+        }
+    }
+    fail Stop { why: "no connection" }
+}
+
+/// Runs both until the client has the file or knows that it won't get it.
+priv fn Pair.fetch(mut p: Pair, move ticket: Ticket, file: std.os.Fd) needs { p2p.swarm.NodeIo, std.sys.Fs } fails { Stop, std.sys.IoError, p2p.swarm.Error } {
+    let g = Fetching { stream: p.client.open_stream_on(p.conn, [PROTOCOL])?, ticket, hash: std.crypto.Sha256.new(), size: 0, until: 0 }
+    let end: u64 = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < end {
+        if p.server.poll(.Some(100_000))? is .Some(e) { hear(mut p.server, p.files, mut p.open, e, std.sys.Clock.now()) catch { p2p.swarm.Error.NoStream => {}, _ => ? } }
+        if p.client.poll(.Some(100_000))? is .Some(e) && take(mut p.client, mut g, file, e, std.sys.Clock.now())? { return }
+    }
+    fail Stop { why: "no end" }
+}
+
+/// What a fetch of the file says went wrong, after `spoil` has changed the server or the ticket
+priv fn wrong(size: u64, spoil: fn(mut Pair, mut Ticket)) -> str needs { p2p.swarm.NodeIo, std.sys.Fs, std.sys.Env } fails { Stop, std.sys.IoError, p2p.multi.AddrError, p2p.swarm.Error } {
+    let dir = std.r#test.TempDir.with_prefix("share")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = pair(dir, size)?
+    let ticket = Ticket { hash: p.files[0].hash.clone(), size: p.files[0].size }
+    spoil(mut p, mut ticket)
+    let file = std.sys.Fs.open("${dir.path()}/b", .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    let why = try { p.fetch(move ticket, file)?; "" } catch { Stop { why } => why, _ => ? }
+    p.client.kill()
+    p.server.kill()
+    why
+}
+
+test "a file of any size arrives whole" {
+    provide { std.sys.Host, p2p.swarm.HostSockets, p2p.swarm.NoQuic } {
+        for size in [0u64, 1, PIECE, 3_000_001] {
+            let dir = std.r#test.TempDir.with_prefix("share")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = pair(dir, size)?
+            let file = std.sys.Fs.open("${dir.path()}/b", .CreateNew)?
+            defer std.sys.Fs.close_quiet(move file)
+            p.fetch(Ticket { hash: p.files[0].hash.clone(), size }, file)?
+            assert std.sys.Fs.read("${dir.path()}/b")? == std.sys.Fs.read("${dir.path()}/a")? && p.open.is_empty()
+            p.client.kill()
+            p.server.kill()
+        }
+    }
+}
+
+test "a file that the peer doesn't have, or that isn't the one of the ticket, is refused" {
+    provide { std.sys.Host, p2p.swarm.HostSockets, p2p.swarm.NoQuic } {
+        assert wrong(1000, { p, t => t.hash = std.enc.hex_str([7u8; 32]) })?.contains("doesn't have")
+        assert wrong(1000, { p, t => t.size = 999 })?.contains("more than")
+        assert wrong(1000, { p, t => t.size = 1001 })?.contains("isn't the file")
+        // The server claims the hash for something else.
+        assert wrong(1000, { p, t => { t.hash = std.enc.hex_str([7u8; 32]); p.files[0].hash = t.hash.clone() } })?.contains("isn't the file")
+    }
+}
+
+test "a ticket is a hash and a size" {
+    let hash = std.enc.hex_str([171u8; 32])
+    assert ticket_of("$hash-12") is .Some(t) && t.hash == hash && t.size == 12
+    for bad in ["", hash, "$hash-", "$hash-x", "$hash--1", "$hash-1-2", "ab-12", "${"zz".repeat(32)}-12"] { assert ticket_of(bad) is .None }
+}

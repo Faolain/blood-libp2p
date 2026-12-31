@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>close() of a flooded WebSocket</title>
+<pre id="out">flooding for 6 s…
+</pre>
+<script>
+const host = new URLSearchParams(location.search).get('host') || location.hostname
+const say = text => { out.textContent += text + '\n'; fetch('/say', { method: 'POST', body: text }) }
+let got = 0
+const flooded = new WebSocket(`ws://${host}:9001/`)
+flooded.binaryType = 'arraybuffer'
+flooded.onmessage = e => { got += e.data.byteLength }
+setTimeout(() => {
+  say(`close() after ${Math.round(got / 1048576)} MiB`)
+  const start = performance.now()
+  flooded.onclose = () => say(`close event after ${Math.round(performance.now() - start)} ms`)
+  flooded.close()
+  const next = new WebSocket(`ws://${host}:9002/`)
+  next.onopen = () => next.send('x')
+  next.onmessage = () => { say(`the next WebSocket, to another server, answered after ${Math.round(performance.now() - start)} ms`); next.close(); document.title = 'done' }
+}, 6000)
+</script>

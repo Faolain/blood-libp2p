@@ -12,7 +12,7 @@ import argparse, json, os, pathlib, stat, subprocess, sys, tempfile, threading, 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PEERS = ROOT / "interop" / "peers"
-NAMES = ["node", "ping", "upper", "chat", "dht", "state", "nat", "http", "guard", "watched"]
+NAMES = ["node", "ping", "upper", "chat", "dht", "state", "nat", "http", "guard", "watched", "share"]
 LIMIT = 40
 bad = []
 
@@ -247,7 +247,30 @@ def own(b, tmp):
             assert 'example_events_total{kind="connected"} 1' in text and "libp2p_ping" in text, text
         assert "usage" in once(b / "watched", code=1)
 
-    for run in (node_and_ping, upper, chat, dht, state, nat, http, guard, watched):
+    def share():
+        # Larger than what waits in a stream and a connection, and the end isn't on a whole piece.
+        (tmp / "big").write_bytes(os.urandom(50_000_001)), (tmp / "empty").write_bytes(b"")
+        for at in ("/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"):
+            with Run(b / "share", "serve", at, tmp / "big", tmp / "empty") as s:
+                to, tickets = s.wait("/p2p/"), {n: s.wait(f"/{n}").split()[0] for n in ("big", "empty")}
+                gets = [subprocess.Popen([b / "share", "get", to, tickets["big"], tmp / f"got{i}"], stdout=subprocess.DEVNULL) for i in range(3)]
+                assert [g.wait(LIMIT) for g in gets] == [0, 0, 0]
+                once(b / "share", "get", to, tickets["empty"], tmp / "got3")
+                for i, name in enumerate(("big", "big", "big", "empty")):
+                    assert (tmp / f"got{i}").read_bytes() == (tmp / name).read_bytes()
+                assert "there already" in once(b / "share", "get", to, tickets["big"], tmp / "got0", code=1)
+                assert "doesn't have" in once(b / "share", "get", to, "0" * 64 + "-5", tmp / "none", code=1)
+                assert "isn't a ticket" in once(b / "share", "get", to, "nonsense", tmp / "none", code=1)
+                (tmp / "big").write_bytes(b"x" + (tmp / "got0").read_bytes()[1:])
+                assert "isn't the file" in once(b / "share", "get", to, tickets["big"], tmp / "none", code=1)
+                assert not list(tmp.glob("none*"))
+                (tmp / "big").write_bytes((tmp / "got0").read_bytes())
+                for i in range(4):
+                    (tmp / f"got{i}").unlink()
+        with Run(b / "node", tmp / "other.key", "/ip4/127.0.0.1/tcp/0") as n:
+            assert "doesn't speak" in once(b / "share", "get", n.wait("/p2p/"), "0" * 64 + "-5", tmp / "none", code=1)
+
+    for run in (node_and_ping, upper, chat, dht, state, nat, http, guard, watched, share):
         case(run.__name__.replace("_", " "), run)
 
 

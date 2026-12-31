@@ -234,7 +234,18 @@ blood run p2p.examples.http.main -- get ADDRESS /guide/hello/1.0.0/you
 
 Instead of a format of your own, a request can be HTTP. It needs neither certificate nor host name, and the server knows for certain which peer is asking.
 
-### 8. From a web page
+### 8. Files: [`share.blood`](../pkg/examples/share.blood)
+
+```sh
+blood run p2p.examples.share.main -- serve /ip4/127.0.0.1/tcp/4001 FILE...      # prints a ticket for each file
+blood run p2p.examples.share.main -- get ADDRESS TICKET NEW_FILE
+```
+
+The first example whose data doesn't fit into a stream at once. `write` answers how much it took, and `Writable` says when there is room for more, so a file of any
+size goes out with only a piece of it in memory. The ticket is the file's hash and size: whoever fetches it checks both, and a file that is wrong or incomplete
+never gets its name. Anybody who has a ticket and the address can fetch the file.
+
+### 9. From a web page
 
 The [browser module](../web/README.md#ping) runs the same node in a web page, and has an example that pings a native one. A page can't open TCP
 connections, so the native node has to listen on something that browsers have: `/ip4/…/tcp/4001/ws` for trying it on your own machine, and `/tls/ws`, WebTransport

@@ -80,7 +80,7 @@ const flooded = async ([addr, good]) => {
   subtle.verify = verify
   const after = performance.now() - t
   await node.hangUp(multiaddr(good))
-  // Firefox takes 2 to 6 seconds for the next WebSocket after a flood, without any libp2p too, and longer on a busy machine.
+  // Under Playwright, and only there, Firefox takes seconds for the next WebSocket after a flood, without any libp2p too: see flood-page.
   let again
   for (let i = 0; i < 4 && again === undefined; i++) again = await reach(good).catch(() => {})
   return { failed, after, grown: size() - before, again: again >= 0, status: node.status }
