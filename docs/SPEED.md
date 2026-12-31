@@ -26,7 +26,7 @@ measured over a real network card. `interop/bench` repeats them.
 | upload, 8 streams, MB/s | 2,125 | 1,212 | 807 | 566 |
 | download, 1 stream, MB/s | 2,042 | 1,088 | 859 | 588 |
 | download, 8 streams, MB/s | 2,018 | 1,189 | 962 | 558 |
-| connections a second | 1,657 | 792 | 1,209 resuming sessions, 693 without | 111 |
+| connections a second | 1,657 | 792 | 1,209 resuming sessions, 693 without [¹](#footnotes) | 111 |
 | pings a second | 44,181 | 22,630 | 23,828 | 7,314 |
 | streams a second | 94,550 | 12,407 | 10,410 | 4,810 |
 | requests of 1 KB a second | 97,475 | 11,224 | 8,241 | 5,100 |
@@ -50,7 +50,7 @@ measured over a real network card. `interop/bench` repeats them.
 | upload, 8 streams, MB/s | 1,077 | 596 | 525 | 189 |
 | download, 1 stream, MB/s | 1,113 | 567 | 482 | 165 |
 | download, 8 streams, MB/s | 1,191 | 542 | 485 | 212 |
-| connections a second | 715 | 663 | 1,053 resuming sessions, 764 without | 579 |
+| connections a second | 715 | 663 | 1,053 resuming sessions, 764 without [¹](#footnotes) | 579 |
 | pings a second | 35,803 | 12,933 | fails | 10,501 |
 | streams a second | 92,450 | 14,661 | 11,297 | 3,823 |
 | requests of 1 KB a second | 66,760 | 12,047 | 11,597 | 3,195 |
@@ -63,14 +63,7 @@ Blood leads everywhere but in opening connections: over QUIC it is level with go
 rust-libp2p resumes the TLS session when it dials a rust peer again, which leaves out certificates and signatures. go and Blood do the whole handshake each time, so the
 job compares unequal work; the tables have rust without resumption too.
 
-Blood doesn't resume sessions, on purpose for now:
-
-- It only helps when the same peer is dialed again, not at first contact. Keeping one connection open and opening streams on it is faster still.
-- A resumed connection leaves out the certificates, so a mistake in that code could accept the wrong peer. It needs all checks of dates and identity a second time.
-- A session ticket used twice lets somebody who watches the network recognise a peer.
-- No peer needs it to connect to us.
-
-It may come, off by default, if an application often dials the same peers again.
+Blood doesn't resume sessions, on purpose for now: [the footnote](#footnotes) says why.
 
 ## What the post-quantum key exchange costs
 
@@ -83,10 +76,7 @@ middle half of the runs:
 | Blood without it | 1,370 (1,191 to 1,444) | 0.40 + 0.40 ms | whole, each time |
 | Blood with it, the default | 976 (897 to 1,051), 29% fewer | 0.57 + 0.52 ms | whole, each time |
 | go | 689 (614 to 749) | 1.20 + 0.95 ms | whole, each time |
-| rust | 966 (891 to 1,187) | 0.82 + 0.75 ms | shortened: it resumes the session |
-
-rust's figure is for dialing the same rust peer over and over. At a first contact it does the whole handshake too; that wasn't measured again here, but in the table
-further up it takes rust from 1,209 to 693. [Why Blood doesn't resume](#opening-connections).
+| rust | 966 (891 to 1,187) | 0.82 + 0.75 ms | shortened: it resumes the session [¹](#footnotes) |
 
 What is open already is as fast as before, as the key exchange is over by then. TCP Noise and WebSocket Noise don't have it unless you
 ask for the draft, and nothing changed for QUIC. The machine was slower than the one of the tables above, so compare only within a table.
@@ -112,3 +102,19 @@ The same source built with both, by turns, 8 rounds, and 15 for connections over
   to go's clients are level with go and behind rust.
 - **Random loss on QUIC.** From 0.5% loss up, transfers are 10 to 20% slower than go's. Blood keeps to RFC 9438's growth after a loss.
 - **Pings over TCP** with one CPU a side are close to rust's and go's.
+
+## Footnotes
+
+**¹ Resuming sessions.** rust-libp2p does it when it dials a rust peer again, Blood and go don't.
+
+**Why not:**
+- **It rarely helps.** Resuming only speeds up dialing a peer you've connected to before. Keeping that connection open and reusing it is faster still.
+- **It adds a security risk.** A resumed connection skips the certificates, so a mistake in that code could let in the wrong peer.
+- **It can hurt privacy.** If a session ticket is used twice, someone watching the network can recognise the peer.
+- **Nobody needs it.** go, rust and js all connect to us without it.
+
+**What we'd gain:** in our earlier QUIC experiment, a prototype went from 886 to 1,239 connections a second. That version left out safety checks, so a finished one would probably gain less.
+
+I'd reconsider if an app often reconnects to the same peers, such as phones that keep losing their connection. It would be off by default and get its own security review.
+
+Rust's 966 in the post-quantum table is with resuming. I didn't measure it without resuming this time. In the older TLS table, turning it off took rust from 1,209 to 693 connections a second, so we'd probably be ahead of rust when both do the whole handshake.
