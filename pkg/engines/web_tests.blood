@@ -866,6 +866,48 @@ test "a call gets a new path when the machine has moved, if both want that, and 
     }
 }
 
+test "the one who was called restarts too when only it has moved, if the caller has a slot at the same relay" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for slot in [true, false] {
+            let moved: u64 = std.sys.Clock.now() + 4_000_000_000
+            let (r, a, b): (Side, Side, Side) = at_relay(p2p.swarm.Limits {}, true, true, true)?
+            let .Some(at) = call_at(a) else { assert false }
+            let end: u64 = std.sys.Clock.now() + 60_000_000_000
+            if slot {
+                let .Some(path) = at.split_circuit() else { assert false }
+                b.node.dial(path.relay)?
+                while times(b, "identified") == 0 && std.sys.Clock.now() < end {
+                    step(mut r)?
+                    step(mut b)?
+                }
+                b.node.reserve(r.node.peer_id())?
+                while b.node.addresses().is_empty() && std.sys.Clock.now() < end {
+                    step(mut r)?
+                    step(mut b)?
+                }
+            }
+            b.node.dial_peer(a.node.peer_id(), [at])?
+            let cut: bool = false
+            while std.sys.Clock.now() < moved + 4_000_000_000 && times(a, "restarted") == 0 {
+                step(mut r)?
+                provide { Mover(moved) } { step(mut a)? }
+                step(mut b)?
+                if !cut && times(b, "connected /dtls") == 1 && times(a, "connected /dtls") == 1 && std.sys.Clock.now() + 1_000_000_000 > moved {
+                    // The relayed connection of the call is long gone by then.
+                    let all: Vec<p2p.swarm.ConnId> = b.node.connections(a.node.peer_id())
+                    for i in 1..all.len() { b.node.disconnect(all[i])? }
+                    cut = true
+                }
+            }
+            assert cut && times(a, "restarted") == (if slot { 1 } else { 0 })
+            assert times(a, "connected /dtls") == 1 && times(b, "connected /dtls") == 1 && times(b, "disconnected Reason.WebRtc") == 0
+            r.node.kill()
+            a.node.kill()
+            b.node.kill()
+        }
+    }
+}
+
 test "a peer that asks for a restart and names no call of ours, or talks nonsense, is refused, and the call goes on" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
         let (r, a, b): (Side, Side, Side) = at_relay(p2p.swarm.Limits {}, true, true, false)?

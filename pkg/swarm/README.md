@@ -237,6 +237,7 @@ under way there is no hole punching with that peer.
   and its streams, and `CallRestarted` tells of it. It is off by default and a protocol of our own: libp2p has none, others refuse it, and calls with them
   end 30 seconds after their path has died. It also closes TCP connections that began at an address which this machine doesn't have
   any more. The relay must still be reachable, and the one called must have its slot there.
+  If the caller has one there too, the one called may begin, which is quicker when it is the one that has moved.
 - A WebRTC connection has one receive window for all streams. A stream that nobody reads while the
   window is full is reset after 5 seconds, so read every stream, or reset it.
 

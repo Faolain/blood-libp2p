@@ -1,6 +1,7 @@
 /// ICE restarts: a call whose path has died gets another, and its streams go on. The one who called connects to the peer
 /// through the relay again, and either opens a stream there on which both exchange new names and addresses, as for a
-/// new call. The messages are those of `/webrtc-signaling/0.0.1`, after one of our own that says which call is meant.
+/// new call. The one who was called connects too if the other has a slot at that relay. The messages are those of
+/// `/webrtc-signaling/0.0.1`, after one of our own that says which call is meant.
 ///
 /// libp2p has no protocol for this. Its signaling stream ends with the call, and js-libp2p would take one that comes
 /// later for a new call. So this one has a name of its own, and is off by default. A peer that hasn't named it in Identify is
@@ -17,7 +18,7 @@ priv const RESTART_ANSWER_NS: u64 = 4_000_000_000
 /// The same on a relayed connection that was there before, which the peer may have lost with its old network. A new one is
 /// quickly made.
 priv const RESTART_OLD_NS: u64 = 2_000_000_000
-/// The one who was called leaves it to the other for this long, who can connect to the relay.
+/// The one who was called leaves it to the other for this long, who surely can connect through the relay.
 priv const RESTART_YIELD_NS: u64 = 1_000_000_000
 /// How often to look whether there is a relayed connection by now
 priv const RESTART_LOOK_NS: u64 = 100_000_000
@@ -218,15 +219,30 @@ priv fn restart_open(mut n: Node, mut r: Restart) {
         }
         return
     }
-    if n.conns[x].side is .Listener || n.now < r.dial_at || n.dials.any({ d => d.peer == .Some(peer.clone()) }) { return }
+    if n.now < r.dial_at || n.dials.any({ d => d.peer == .Some(peer.clone()) }) { return }
+    let .Some(way) = restart_way(n, x, peer) else { return }
     // The relay may still try the peer on a connection that is dead, so the first dial ends early. Later it has another.
     let patience: u64 = if r.dial_at == 0 { RESTART_OLD_NS } else { RESTART_ANSWER_NS }
-    if (try start_dial(mut n, .Some(peer), [relayed_addr(n.conns[x].addr)], Named { until: std.num.min(r.until, n.now.saturating_add(patience)) })) is .Ok(_) {
+    if (try start_dial(mut n, .Some(peer), [way], Named { until: std.num.min(r.until, n.now.saturating_add(patience)) })) is .Ok(_) {
         r.dial_at = n.now.saturating_add(RESTART_DIAL_NS)
         // Nobody has asked for this dial, so nobody is told if it fails.
         let d: u64 = n.dials.len() - 1
         n.dials[d].quiet = true
     }
+}
+
+/// Where to dial the peer of call `x`. The one who called is found only if it says that it has a slot at the relay which the call
+/// came over. We go to no other, or a peer could send us anywhere.
+priv fn restart_way(n: Node, x: u64, peer: p2p.peer.PeerId) -> Option<p2p.multi.Multiaddr> {
+    let way: p2p.multi.Multiaddr = relayed_addr(n.conns[x].addr)
+    if n.conns[x].side is .Dialer { return .Some(way) }
+    let relay: Vec<u8> = way.split_circuit()?.relay.split_peer().1?
+    let there: bool = n.connections(peer).any({ id =>
+        n.conns[id.raw & SLOT_MASK].info is .Some(i) && i.listen_addrs.any({ a =>
+            a.split_circuit() is .Some(path) && path.relay.split_peer().1 == .Some(relay.clone())
+        })
+    })
+    if there { .Some(way) } else { .None }
 }
 
 /// Takes the first message, which says which call the peer means. True once we know.

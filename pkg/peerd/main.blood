@@ -302,6 +302,7 @@ priv fn settle_in(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdi
 }
 
 priv fn listen(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
+    if !a.external.is_empty() { n.add_external(p2p.multi.Multiaddr.parse(a.external) catch { _ => fail halt("args", "bad address ${a.external}") }) }
     listen_on(mut n, if a.listen.is_empty() { usual_address(a.transport) } else { a.listen.clone() })?
     if !a.mdns.is_empty() { n.start_mdns(p2p.swarm.MdnsConfig { dial: a.mdns == "dial", loopback: a.mdns == "loopback" }) catch { e => fail halt("mdns", "$e") } }
     let stopping = std.sys.Signals.open([.Term, .Int]) catch { e => fail halt("start", "$e") }

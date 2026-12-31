@@ -28,6 +28,8 @@ pub struct Args {
     pub ttl: u64 = 0
     pub min_ttl: u64 = 7200
     pub relay: str = ""
+    /// An address to tell peers about besides our own, for a listener behind a proxy
+    pub external: str = ""
     pub psk: str = ""
     pub mdns: str = ""
     pub portmap: str = ""
@@ -89,6 +91,7 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
             "--topic" => a.topic = v
             "--message" => a.message = v
             "--relay" => a.relay = v
+            "--external" => a.external = v
             "--psk" => a.psk = v
             "--mdns" => {
                 if v != "find" && v != "dial" && v != "loopback" { fail Usage { message: "unknown mdns mode $v" } }

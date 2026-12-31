@@ -274,7 +274,8 @@ const cases = {
   blocked: { pairs: ['page-page', 'page-blood', 'blood-page'], run: t => broken(t, () => t.net.block(t.a ? 'a' : 'b')) },
   // Another network for one side: its way to the relay is gone too.
   moved: { guard: true, pairs: ['page-page', 'page-blood', 'blood-page'], run: t => broken(t, () => t.net.move('a')) },
-  callee: { guard: true, pairs: ['page-page', 'page-blood', 'blood-page'], run: t => broken(t, () => t.net.move('b')) },
+  // Where the caller has a slot at the relay too, the one who moved needn't wait until the caller notices.
+  callee: { guard: true, pairs: ['page-page', 'page-page:slot', 'page-blood', 'blood-page'], run: t => broken(t, () => t.net.move('b')) },
   // Nothing is wrong, but a side believes so.
   caller: { pairs: ['page-page', 'page-blood'], run: t => healthy(t, [t.a]) },
   called: { pairs: ['page-page', 'blood-page'], run: t => healthy(t, [t.b]) },
@@ -371,7 +372,7 @@ async function healthy (t, asking) {
 async function trial (net, browser, name, pair) {
   const [ways, order] = pair.split(':')
   const [caller, called] = ways.split('-')
-  const seeds = order ? { a: 0x11, b: 0x22 } : { a: 0x22, b: 0x11 }
+  const seeds = order === 'greater' ? { a: 0x11, b: 0x22 } : { a: 0x22, b: 0x11 }
   const hex = n => n.toString(16).repeat(32)
   const all = []
   const t = { net, browser }
@@ -389,7 +390,7 @@ async function trial (net, browser, name, pair) {
     await Promise.all([t.a?.ready, t.b?.ready])
     // Until IPv6 has its addresses, Chrome would see the network change.
     await wait(3000)
-    const make = (x, who) => t[x].start({ module: pages[who], relay: at, listen: x === 'b', restart: !old, seed: seeds[x] })
+    const make = (x, who) => t[x].start({ module: pages[who], relay: at, listen: x === 'b' || order === 'slot', restart: !old, seed: seeds[x] })
     const native = (x, ...args) => add(new Blood(net, x, '--transport', 'webrtc', '--webrtc-restart', '1', '--seed', hex(seeds[x]), ...args))
     if (called === 'blood') {
       t.native = native('b', '--mode', 'listen', '--do', 'echo', '--relay', at)

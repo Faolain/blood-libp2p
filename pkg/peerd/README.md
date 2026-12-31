@@ -11,7 +11,7 @@ network over TCP or WebSockets. `--listen` takes several addresses with commas b
 `--transport wss` needs `--tls-cert` and `--tls-key` to listen, and `--tls-ca` to trust another authority than
 those of this machine when dialing, or for a TURN server; all are PEM files. With `--transport webtransport` the same options have it listen with that certificate instead of its own,
 and dial addresses without a `/certhash`. `--mdns find` prints peers on the local network as `found` and
-`expired`, `--mdns dial` dials them too, and `--mdns loopback` stays on this machine. `--portmap LEASE[/WATCH[/permanent]]`, in seconds, has the
+`expired`, `--mdns dial` dials them too, and `--mdns loopback` stays on this machine. `--external ADDR` names an address to tell peers about, for a listener behind a proxy. `--portmap LEASE[/WATCH[/permanent]]`, in seconds, has the
 home router pass the listeners' ports on over IPv4 and let them through its firewall over IPv6, and prints `mapped`, `unmapped` or `no_port_mapping` with `over` (`ip4` or `ip6`); that changes the router's settings. A listener with `--relay` takes a slot
 there. `--transport webrtc` is for `ping`, `identify`, `echo` and `perf`: a listener needs `--relay` and prints the address to call, and
 a dialer first prints the relayed connection and then the one that counts. With `--listen` and `--relay` a dialer listens and takes a slot of its own before it calls. `--stun IP:PORT` names a STUN
