@@ -2,7 +2,7 @@
 # Install the Blood toolchain that workspace.blood pins into ~/.blood, on Linux x86-64, from the official
 # release. The checksum is the one in the release's SHA256SUMS.txt; a new version needs a new one here.
 set -eu
-version=0.0.25 sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+version=0.0.28 sha256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 root=$(cd "$(dirname "$0")/../.." && pwd)
 grep -q "toolchain: \"$version\"" "$root/workspace.blood" || { echo "workspace.blood pins another version than $version" >&2; exit 1; }
 [ "$(uname -sm)" = 'Linux x86_64' ] || { echo "Linux x86-64 only" >&2; exit 2; }

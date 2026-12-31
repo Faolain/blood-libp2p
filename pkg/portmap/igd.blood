@@ -74,7 +74,9 @@ priv fn read_xml(raw: [u8]) -> Vec<Item> {
     let out: Vec<Item> = []
     // Names of devices can be in any encoding. They don't matter.
     let s = xml.Scanner.with_options(xml.Options { max_token_bytes: MAX_BODY, max_attributes: 64, max_buffer_bytes: 0, reject_duplicate_attrs: false })
-    s.push(std.bytes.of_str(std.text.from_utf8_lossy(raw)))
+    // Some routers send a blank line first, and the scanner takes nothing before a declaration.
+    let at: u64 = raw.find_index({ b => b == '<' }) ?? raw.len()
+    s.push(std.bytes.of_str(std.text.from_utf8_lossy(raw[at..])))
     s.finish()
     let open: Option<str> = .None
     let text: std.bytes.Bytes = std.bytes.Bytes.new()

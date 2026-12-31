@@ -17,7 +17,7 @@ You need Blood, Clang 16 or later, and for QUIC, WebTransport and WebRTC the lib
 xcode-select --install          # Clang, unless you have it
 brew install libngtcp2 openssl@4
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.25  # have a look at it first
+sh install.sh --version 0.0.28  # have a look at it first
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -58,7 +58,7 @@ my-workspace/
 ```blood
 Workspace {
     members: ["app", "blood-libp2p/pkg/*"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
 }
 ```
 

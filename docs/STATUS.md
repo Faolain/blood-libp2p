@@ -1,6 +1,6 @@
 # What was tested, and what wasn't
 
-As of 30 December 2026, with Blood 0.0.25, go-libp2p 0.55.0, rust-libp2p 0.57.1 and js-libp2p 3.6.2, the newest at that time.
+As of 30 December 2026, with Blood 0.0.28, go-libp2p 0.55.0, rust-libp2p 0.57.1 and js-libp2p 3.6.2, the newest at that time.
 
 ## Tested
 

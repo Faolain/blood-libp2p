@@ -6,7 +6,7 @@ and [what was tested](../docs/STATUS.md#browsers) before migrating.
 
 ## Build
 
-Use Blood 0.0.25, LLVM 18 or later with lld (`apt install llvm lld`), Node 24 and npm. From the workspace root run
+Use Blood 0.0.28, LLVM 18 or later with lld (`apt install llvm lld`), Node 24 and npm. From the workspace root run
 
 ```sh
 blood pkg lock

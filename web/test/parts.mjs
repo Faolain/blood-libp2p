@@ -228,7 +228,7 @@ test('the build stops at what no page can use, if something calls it without ask
   const text = await readFile('build/link/small.ll', 'utf8')
   const { exports, runtime } = JSON.parse(await readFile('build/link/lists.json'))
   const dir = await mkdtemp(tmpdir() + '/unused-')
-  for (const [caller, callee, check] of [['p2p.swarm.handle', 'p2p.swarm.hop_asked', 'has_relaying'], ['p2p.swarm.serve', 'p2p.proto.perf.Server.new', 'has_perf'], ['p2p.kad.finish', 'p2p.kad.searched', 'has_announcing']]) {
+  for (const [caller, callee, check] of [['p2p.swarm.handle', 'p2p.swarm.hop_asked', 'has_relaying'], ['p2p.swarm.handle', 'p2p\\.\\S*perf\\S*', 'has_perf'], ['p2p.kad.finish', 'p2p.kad.searched', 'has_announcing']]) {
     await writeFile(dir + '/small.ll', slips['a call that has lost its check'](text, caller, callee, check))
     await run('opt', ['-passes=internalize,ipsccp,simplifycfg,globaldce', '-internalize-public-api-list=' + [...exports, ...runtime].join(), dir + '/small.ll', '-S', '-o', dir + '/graph.ll'])
     assert.match(await guard(await readFile(dir + '/graph.ll', 'utf8'), 'tools'), new RegExp(`${caller} calls ${callee} without asking ${check}\\(\\)`))

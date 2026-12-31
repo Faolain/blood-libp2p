@@ -3,6 +3,8 @@
 Measured on 29 December 2026 with Blood 0.0.25 against go-libp2p 0.55.0, rust-libp2p 0.57.1 and js-libp2p 3.6.2. Each implementation talks to itself over loopback, with two CPUs
 a side; medians of 5 rounds, and of 15 for connections over TLS and QUIC.
 
+The connections a second under TCP TLS are from before the post-quantum key exchange, which slows them: see [below](#what-the-post-quantum-key-exchange-costs).
+
 **Read them with care.** They come from one shared virtual machine, whose neighbours took up to 17% of the CPU at times, so a few percent mean nothing. Nothing here was
 measured over a real network card. `interop/bench` repeats them.
 
@@ -56,11 +58,42 @@ measured over a real network card. `interop/bench` repeats them.
 
 ## Opening connections
 
-Blood leads everywhere but in opening connections over QUIC, where it is level with go and behind rust.
+Blood leads everywhere but in opening connections: over QUIC it is level with go and behind rust, and over TCP with TLS it is ahead of go and level with rust.
 
 rust-libp2p resumes the TLS session when it dials a peer again, which leaves out certificates and signatures. go and Blood do the whole handshake each time, so the job
 compares unequal work; the tables have rust without resumption too. Blood doesn't resume, because it helps only with peers already met, makes a peer recognisable by its tickets,
 and needs a store of tickets, short-lived keys, and all checks of dates and identity a second time.
+
+## What the post-quantum key exchange costs
+
+Since 30 December 2026 our TLS over TCP agrees on a key with ML-KEM-768 as well as X25519, so that somebody who records a connection now can't read it with a quantum
+computer later. That takes work from both sides, once for each connection. The same source with and without it, next to go and rust, medians of 15 rounds with the
+middle half of the runs:
+
+| Opening connections, TCP TLS | Connections a second | CPU for each, dialer and listener |
+|---|---|---|
+| Blood without it | 1,370 (1,191 to 1,444) | 0.40 + 0.40 ms |
+| Blood with it, the default | 976 (897 to 1,051), 29% fewer | 0.57 + 0.52 ms |
+| go | 689 (614 to 749) | 1.20 + 0.95 ms |
+| rust, which resumes sessions | 966 (891 to 1,187) | 0.82 + 0.75 ms |
+
+What is open already is as fast as before, as the key exchange is over by then. TCP Noise and WebSocket Noise don't have it unless you
+ask for the draft, and nothing changed for QUIC. The machine was slower than the one of the tables above, so compare only within a table.
+
+## Blood 0.0.28 against 0.0.25
+
+The same source built with both, by turns, 8 rounds, and 15 for connections over TLS:
+
+| | Blood 0.0.25 | Blood 0.0.28 | Difference |
+|---|---|---|---|
+| connections a second, TCP TLS | 910 | 976 | within the spread |
+| connections a second, QUIC | 515 | 509 | within the spread |
+| upload, 1 stream, TCP Noise, MB/s | 826 | 1,033 | 25% faster |
+| download, 8 streams, TCP Noise, MB/s | 1,148 | 1,035 | within the spread |
+| requests of 1 KB a second, TCP Noise | 57,987 | 52,776 | 9% slower |
+| upload, 1 stream, QUIC, MB/s | 614 | 612 | none |
+| download, 8 streams, QUIC, MB/s | 590 | 597 | none |
+| requests of 1 KB a second, QUIC | 43,098 | 43,536 | none |
 
 ## Where Blood isn't ahead
 

@@ -94,3 +94,10 @@ test "what a router says to a call is a set of values or the number of an error"
     assert port_value(items, "NewReservedPort") == .Some(5001)
     for x in ["X", "Y", "Z", "None"] { assert port_value(items, x) is .None }
 }
+
+test "what a router sends before its document doesn't matter" {
+    for start in ["", "\r\n", " ", "\u{feff}", "junk\r\n"] {
+        assert read_xml(std.bytes.of_str("$start<?xml version=\"1.0\"?>\r\n<a><b>1</b></a>")) == [.Leaf { name: "b", text: "1" }, .End("a")]
+    }
+    assert read_xml(std.bytes.of_str("no document")) == []
+}

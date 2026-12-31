@@ -188,7 +188,8 @@ await withPages(async (browser, open) => {
     const r = await meet(at(flooder))
     const grown = await size() - before
     console.log(browser, 'a peer that goes on sending meanwhile: sent', sent, 'memory', grown, JSON.stringify(r))
-    assert.ok(r.failed && r.after < 8000 && sent > 2 ** 20 && sent < 2 ** 27 && grown <= 2 ** 20)
+    // Firefox takes that much longer to notice, and that much more in: see ed25519.mjs.
+    assert.ok(r.failed && r.after < 20000 && sent > 2 ** 20 && sent < 2 ** 29 && grown <= 2 ** 20)
     assert.ok((await meet(home)).type)
     await well()
     await page.close()
