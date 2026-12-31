@@ -150,8 +150,7 @@ pub enum QuicEvent {
     /// A call has something for its signaling stream: see [[Quic.signals]].
     Signal { conn: u64 }
     /// The path of a call has died, and the engine knows no other: see [[Quic.web_restart]].
-    /// `moved` if this machine has changed networks, which the peer can't know.
-    Quiet { conn: u64, moved: bool }
+    Quiet { conn: u64 }
     /// A restart is over. If it isn't `ok`, the call is where it was before.
     Restarted { conn: u64, ok: bool }
     /// WebTransport has a new certificate. These hashes belong in our address from now on.

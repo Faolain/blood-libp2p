@@ -370,7 +370,7 @@ async function healthy (t, asking) {
   const took = Date.now() - start
   const goes = await flowing(t.pages, 3000)
   const now = await Promise.all(t.pages.map(p => p.state()))
-  return { took, silence: now.map(s => s.longest), faults: [...fault('no restart', done), ...fault('waited for the other side', old || took < 900), ...fault('stopped', goes), ...fault('a break', now.every(s => s.longest < 1000)), ...kept(t, now), ...renewed(was, now)] }
+  return { took, silence: now.map(s => s.longest), faults: [...fault('no restart', done), ...fault('stopped', goes), ...fault('a break', now.every(s => s.longest < 1000)), ...kept(t, now), ...renewed(was, now)] }
 }
 
 async function trial (net, browser, name, pair) {

@@ -346,8 +346,8 @@ priv fn on_quic(mut n: Node, u: u64, move e: QuicEvent) needs { Quic } {
             let on: Option<StreamId> = if n.conns[c].call is .Some(k) { .Some(k.stream) } else if n.restarts.is_empty() || !has_transports() { .None } else { restart_stream(n, conn_id(n, c)) }
             if on is .Some(id) && stream_at(n, id) is .Some((oc, os)) { wake_stream(mut n, oc, os) }
         }
-        .Quiet { conn, moved } => {
-            if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) && want_restart(mut n, c, moved) { return }
+        .Quiet { conn } => {
+            if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) && want_restart(mut n, c) { return }
             Quic.web_forgo(n.udp[u].engine, conn)
         }
         .Restarted { conn, ok } => if is_restarting(n) && n.udp[u].by_conn.lookup(conn) is .Some(c) { restarted(mut n, c, ok) }

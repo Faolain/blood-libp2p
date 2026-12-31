@@ -103,6 +103,11 @@ The same source built with both, by turns, 8 rounds, and 15 for connections over
 - **Random loss on QUIC.** From 0.5% loss up, transfers are 10 to 20% slower than go's. Blood keeps to RFC 9438's growth after a loss.
 - **Pings over TCP** with one CPU a side are close to rust's and go's.
 
+## Calls that change networks
+
+A WebRTC call between two of our pages goes on when a phone switches between Wi-Fi and mobile data. On an Android phone with Chrome 159 (31 December 2026) it was
+silent for 4 to 9 s each time, in 21 of 22 changes; once it was lost and dialed anew. [Where that time goes](DEVIATIONS.md) is in the list of deviations.²
+
 ## Footnotes
 
 **¹ Resuming sessions.** rust-libp2p does it when it dials a rust peer again, Blood and go don't.
@@ -118,3 +123,16 @@ The same source built with both, by turns, 8 rounds, and 15 for connections over
 I'd reconsider if an app often reconnects to the same peers, such as phones that keep losing their connection. It would be off by default and get its own security review.
 
 Rust's 966 in the post-quantum table is with resuming. I didn't measure it without resuming this time. In the older TLS table, turning it off took rust from 1,209 to 693 connections a second, so we'd probably be ahead of rust when both do the whole handshake.
+
+**² Reconnecting without the 1 s wait: tried and taken back.** The side that was called waits 1 s before it reconnects, to leave the first try to the caller. Commit d05d952 dropped that wait when
+this side had changed networks itself.
+
+| | With the wait | Without |
+|---|---|---|
+| Between two pages in Chrome, on test machines | 1.0 to 1.1 s | 0.1 to 0.2 s |
+| From a native node to a page, on test machines | 1.7 s | 0.3 to 0.5 s |
+| Phone, silence after a change to Wi-Fi | 7.3 s (8 changes) | 8.8 s (13 changes) |
+| Phone, silence after a change to mobile data | 4.9 s (6 changes) | 4.6 s (10 changes) |
+
+- **Slower on the real phone:** Chrome held on to the old path for longer when we reconnected sooner. We don't know why.
+- **A small pause:** if a change is reported while the old connection still works, a call from a native node sometimes paused for about 0.3 s. That happened in 5 of 12 runs, and in none of 7 before.

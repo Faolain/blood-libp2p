@@ -108,7 +108,7 @@ priv fn session_event(mut e: Engine, bits: u64) -> Option<p2p.swarm.QuicEvent> n
     let id = (bits & 0xffff_ffff) >> 4
     let kind = bits & 15
     if kind == 8 { return .Some(.Signal { conn }) }
-    if kind == 11 || kind == 14 { return .Some(.Quiet { conn, moved: kind == 14 }) }
+    if kind == 11 { return .Some(.Quiet { conn }) }
     if kind == 12 || kind == 13 { return .Some(.Restarted { conn, ok: kind == 12 }) }
     if kind == 9 && e.calls.remove(conn) is .Some((peer, inbound)) {
         // The relayed connection that brought the certificate's hash has proven it.
