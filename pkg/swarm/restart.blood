@@ -18,7 +18,8 @@ priv const RESTART_ANSWER_NS: u64 = 4_000_000_000
 /// The same on a relayed connection that was there before, which the peer may have lost with its old network. A new one is
 /// quickly made.
 priv const RESTART_OLD_NS: u64 = 2_000_000_000
-/// The one who was called leaves it to the other for this long, who surely can connect through the relay.
+/// The one who was called leaves it to the other for this long, who surely can connect through the relay. Not if it has moved
+/// itself: then the other may not know for seconds.
 priv const RESTART_YIELD_NS: u64 = 1_000_000_000
 /// How often to look whether there is a relayed connection by now
 priv const RESTART_LOOK_NS: u64 = 100_000_000
@@ -96,16 +97,21 @@ priv fn can_restart(n: Node, peer: p2p.peer.PeerId) -> bool {
 }
 
 /// The path of call `x` is of no use any more. False if nothing can be done about it.
-priv fn want_restart(mut n: Node, x: u64) -> bool {
+/// `moved` if this machine has changed networks.
+priv fn want_restart(mut n: Node, x: u64, moved: bool) -> bool {
     if n.down || !is_call(n, x) { return false }
-    if n.restarts.any({ r => r.conn == conn_id(n, x) }) { return true }
+    for i in 0..n.restarts.len() {
+        if n.restarts[i].conn != conn_id(n, x) { continue }
+        if moved && n.restarts[i].stream is .None { n.restarts[i].at = std.num.min(n.restarts[i].at, n.now) }
+        return true
+    }
     let .Some(peer) = n.conns[x].peer.clone() else { return false }
     if !can_restart(n, peer) { return false }
     // Whatever took the path away may have taken the relay too, and we need that one now, or a new connection to it.
     if n.conns[x].addr.split_circuit() is .Some(path) && path.relay.split_peer().1 is .Some(raw) && (try p2p.peer.PeerId.from_bytes(raw)) is .Ok(relay) {
         if direct(n, relay) is .Some(c) { doubt(mut n, c) }
     }
-    let wait: u64 = if n.conns[x].side is .Dialer { 0 } else { RESTART_YIELD_NS }
+    let wait: u64 = if moved || n.conns[x].side is .Dialer { 0 } else { RESTART_YIELD_NS }
     n.restarts.push(Restart { conn: conn_id(n, x), stream: .None, answering: false, begun: false, at: n.now.saturating_add(wait), until: n.now.saturating_add(RESTART_NS), dial_at: 0 })
     true
 }
@@ -115,7 +121,7 @@ priv fn want_restart(mut n: Node, x: u64) -> bool {
 priv fn moved_away(mut n: Node, gone: Vec<std.sys.IpAddr>) needs { SockCalls } {
     if gone.is_empty() { return }
     for c in 0..n.conns.len() {
-        if is_call(n, c) { let _ = want_restart(mut n, c) }
+        if is_call(n, c) { let _ = want_restart(mut n, c, true) }
         if n.conns[c].fd < 0 || n.conns[c].state is .Free { continue }
         if SockCalls.own(n.conns[c].fd) is .Some(own) && gone.contains(plain_ip(own.ip())) {
             if n.conns[c].ending is .None { n.conns[c].ending = .Some(.Remote) }

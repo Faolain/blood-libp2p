@@ -278,8 +278,8 @@ const cases = {
   callee: { guard: true, pairs: ['page-page', 'page-page:slot', 'page-blood', 'blood-page'], run: t => broken(t, () => t.net.move('b')) },
   // Nothing is wrong, but a side believes so.
   caller: { pairs: ['page-page', 'page-blood'], run: t => healthy(t, [t.a]) },
-  called: { pairs: ['page-page', 'blood-page'], run: t => healthy(t, [t.b]) },
-  both: { pairs: ['page-page', 'page-page:greater'], run: t => healthy(t, [t.a, t.b]) },
+  called: { pairs: ['page-page', 'page-page:slot', 'blood-page'], run: t => healthy(t, [t.b]) },
+  both: { pairs: ['page-page', 'page-page:greater', 'page-page:slot'], run: t => healthy(t, [t.a, t.b]) },
   // Nothing gets through for a while, so all restarts fail. The call ends, and the next one is a new one.
   nothing: { pairs: ['page-page', 'page-blood'], run: nothing },
   // js-libp2p doesn't know our protocol: the call ends when the browser says so, and nobody asks it for anything.
@@ -362,11 +362,15 @@ async function broken (t, breaks) {
 }
 async function healthy (t, asking) {
   const was = await Promise.all(t.pages.map(p => p.state()))
+  // The relayed connection of the call goes after some seconds without use.
+  if (t.slot) await until(async () => (await states(t)).every(s => s.notes.some(n => n.includes(' close relayed '))), 20000)
   await Promise.all(asking.map(p => p.online()))
+  const start = Date.now()
   const done = await until(async () => (await Promise.all(t.pages.map(p => p.state()))).every((s, i) => s.name !== was[i].name), 8000)
+  const took = Date.now() - start
   const goes = await flowing(t.pages, 3000)
   const now = await Promise.all(t.pages.map(p => p.state()))
-  return { silence: now.map(s => s.longest), faults: [...fault('no restart', done), ...fault('stopped', goes), ...fault('a break', now.every(s => s.longest < 1000)), ...kept(t, now), ...renewed(was, now)] }
+  return { took, silence: now.map(s => s.longest), faults: [...fault('no restart', done), ...fault('waited for the other side', old || took < 900), ...fault('stopped', goes), ...fault('a break', now.every(s => s.longest < 1000)), ...kept(t, now), ...renewed(was, now)] }
 }
 
 async function trial (net, browser, name, pair) {
@@ -375,7 +379,7 @@ async function trial (net, browser, name, pair) {
   const seeds = order === 'greater' ? { a: 0x11, b: 0x22 } : { a: 0x22, b: 0x11 }
   const hex = n => n.toString(16).repeat(32)
   const all = []
-  const t = { net, browser }
+  const t = { net, browser, slot: order === 'slot' }
   const add = x => { all.push(x); return x }
   try {
     net.build()

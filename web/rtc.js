@@ -340,19 +340,21 @@ function renewing (s, pc, answering, controls, lost, encode) {
   settled()
 
   // Asks the swarm for a restart. It says `forgo` if there can be none, and then all is as if we hadn't asked.
-  function quiet () {
+  // Once the browser has told us of another network, the peer needn't be waited for.
+  function quiet (moved) {
     hope = performance.now() + PATIENCE
-    controls(11)
+    controls(moved ? 14 : 11)
   }
+  const online = () => quiet(true)
   // It tells of changed speeds too, and only some browsers have the type.
   const link = globalThis.navigator?.connection
   let type = link?.type
   const changed = () => {
     if (link.type === type) return
     type = link.type
-    if (type !== 'none') quiet()
+    if (type !== 'none') quiet(true)
   }
-  globalThis.addEventListener?.('online', quiet)
+  globalThis.addEventListener?.('online', online)
   // The connection ends when the time is up, as without us. Only a restart that the peer has joined may still finish.
   function judge () {
     clearTimeout(giving)
@@ -459,7 +461,7 @@ function renewing (s, pc, answering, controls, lost, encode) {
     stop () {
       clearTimeout(giving)
       clearTimeout(round?.timer)
-      globalThis.removeEventListener?.('online', quiet)
+      globalThis.removeEventListener?.('online', online)
       link?.removeEventListener?.('change', changed)
     }
   }

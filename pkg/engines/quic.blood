@@ -529,7 +529,7 @@ priv fn web_event_of(e: p2p.webrtc.Event) -> Option<p2p.swarm.QuicEvent> {
         .Connected { conn, peer, inbound } => .Some(.Connected { conn: conn << 1 | 1, peer: peer.clone(), inbound })
         .Closed { conn, reason } => .Some(.Closed { conn: conn << 1 | 1, fault: web_fault_of(reason) })
         .Signal { conn } => .Some(.Signal { conn: conn << 1 | 1 })
-        .Quiet { conn } => .Some(.Quiet { conn: conn << 1 | 1 })
+        .Quiet { conn } => .Some(.Quiet { conn: conn << 1 | 1, moved: false })
         .Restarted { conn } => .Some(.Restarted { conn: conn << 1 | 1, ok: true })
         .RestartFailed { conn } => .Some(.Restarted { conn: conn << 1 | 1, ok: false })
         .InboundFailed { .. } => .None
