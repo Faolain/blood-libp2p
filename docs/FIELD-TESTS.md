@@ -1,6 +1,7 @@
 # Two tests that need your home
 
-Two things can't be tried in a data center: a real home router, and an iPhone. Each is a test of its own, so do either or both.
+Two things can't be tried in a data center: a real home router, and an iPhone. The router hasn't been tried yet. On an iPhone calls have passed
+between Wi-Fi and another phone's hotspot ([results](STATUS.md#on-real-devices)), but not yet on its own mobile data. Each is a test of its own, so do either or both.
 
 | Test | You need | Time |
 |---|---|---|

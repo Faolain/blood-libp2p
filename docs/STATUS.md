@@ -27,7 +27,9 @@ As of 30 December 2026, with Blood 0.0.28, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 
 - **Home router to a cloud host:** hole punches worked 72 of 72 times, over QUIC, TCP and WebRTC.
 - **An Android phone with Chrome:** calls over a relay on Wi-Fi and mobile data, WebTransport and WebRTC Direct over IPv4 and, on mobile data, IPv6. After a change between the two networks
-  a call is back after 10 to 21 s.
+  a call between two of our pages went on in 21 of 22 cases, after 4 to 9 s of silence. Once it was lost and dialed anew.
+- **An iPhone with Safari 27:** a call to Chrome on a Mac over a go-libp2p relay went on through 3 of 3 changes between Wi-Fi and another phone's hotspot, after 8.9 to 9.9 s of silence, and through 7 s in the
+  background. It was the same connection and stream throughout, and no byte was wrong. Somebody else ran this, with a page of their own.
 - **Safari 26 on a Mac:** WebTransport, WebRTC Direct and calls.
 
 ### Browsers
@@ -47,11 +49,11 @@ fails or never answers, at each stage on each transport. These are our own tests
 - **More than 24 hours** without a stop.
 - **Two home networks**, with a hole punch between them.
 - **A router that really opens ports.** The one we asked offers none of the protocols. [You can help](FIELD-TESTS.md#1-router).
-- **An iPhone.** [You can help](FIELD-TESTS.md#2-iphone).
+- **More on an iPhone:** its own mobile data, a longer time in the background, WebTransport and WebRTC Direct. [You can help](FIELD-TESTS.md#2-iphone).
 - **Opening the IPv6 firewall of a real home router.** It works with miniupnpd, which many of them run, in a simulated network.
 - **Real network cards at full speed**, and long distances.
 - **ICE restarts with other implementations.** libp2p has no protocol for them, so ours works only between two nodes of ours. It is on in web pages and off in native nodes.
-- **ICE restarts on a real phone.** Between two pages and with native nodes they pass in Chrome, Firefox and WebKit, with paths that really break, on one machine.
+- **ICE restarts between a real phone and a native node.** They pass on one machine, with paths that really break, in Chrome, Firefox and WebKit.
 - **AutoTLS over months**, at the usual time of a renewal.
 
 ## Missing

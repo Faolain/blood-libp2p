@@ -170,11 +170,12 @@ connection.encryption === NOISE_HFS_PROTOCOL_ID  // whether this connection has 
   changed networks: the page restarts ICE, and open streams lose nothing. It takes
   a Blood peer that has it too: another page of this module, or a native node with
   `Config.webrtc_restart`. Both need `identify()`, and the relay has to be reachable
-  again. Expect some seconds of silence: 4 to 9 s on an Android phone. It is
+  again. Expect some seconds of silence: 4 to 9 s on an Android phone,
+  and 9 to 10 s in three changes on an iPhone. It is
   quickest if both have a slot at the relay (`/p2p-circuit`). If no new path is
   found within some seconds, the call ends as it would without this, and the page
-  can dial anew. So does every call with js-libp2p, which has no restart. Safari
-  and iPhones haven't been tried. [More on this](../docs/DEVIATIONS.md)
+  can dial anew. So does every call with js-libp2p, which has no restart.
+  [More on this](../docs/DEVIATIONS.md)
   `webRTC({ iceRestart: false })` turns it off.
 - The services take js-libp2p's options: identify, identifyPush, ping, fetch,
   bootstrap, gossipsub, kadDHT, autoNAT and dcutr. The [comparison](../docs/BROWSER-API.md)
