@@ -3,7 +3,7 @@
 For people who know some Blood and want a program of theirs to talk libp2p. The programs shown here are whole, and live in
 [`pkg/examples`](../pkg/examples), one file each. The automatic tests build them and run them against each other.
 
-Two warnings first. There is no release yet, so the API can change from one commit to the next: stay on one commit until you want
+Two warnings first. Version 0.1.0 is a preview, and the API can change from one version to the next: stay on its tag, `v0.1.0`, until you want
 to move. And the cryptography underneath, Blood's and ours, has not been audited.
 
 ## Installing
@@ -26,7 +26,7 @@ which takes a few minutes:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y clang curl git build-essential
-git clone URL blood-libp2p && cd blood-libp2p
+git clone --branch v0.1.0 URL blood-libp2p && cd blood-libp2p
 interop/setup/blood             # Blood, in ~/.blood
 interop/setup/native            # asks for sudo
 export PATH="$HOME/.blood/bin:$PATH"

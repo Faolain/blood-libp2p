@@ -22,6 +22,7 @@ As of 30 December 2026, with Blood 0.0.28, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 | AutoTLS against a test authority, and with Let's Encrypt and `libp2p.direct` | certificates obtained and renewed, all dials right |
 | HTTP on streams and over HTTPS with go, js, node and curl | all pass with Blood as the client; `known()` in `interop/http/trials.py` names cases that fail elsewhere |
 | 24 hours with 345,589 peers that came and went | no crash, and memory levelled off at 17 to 39 MB |
+| A longer run, after 66 hours on 1 January 2027 and still going, with a build from 29 December on Blood 0.0.25 | no crash, memory level, and all of 959,150 visits by Blood peers connected |
 
 ### On real devices
 
@@ -46,7 +47,7 @@ fails or never answers, at each stage on each transport. These are our own tests
 
 - **Production.** Nobody has used it in an application for real yet.
 - **The QUIC shim under the sanitizers on macOS.** That check runs on Linux only.
-- **More than 24 hours** without a stop.
+- **More than three days** without a stop.
 - **Two home networks**, with a hole punch between them.
 - **A router that really opens ports.** The one we asked offers none of the protocols. [You can help](FIELD-TESTS.md#1-router).
 - **More on an iPhone:** its own mobile data, a longer time in the background, WebTransport and WebRTC Direct. [You can help](FIELD-TESTS.md#2-iphone).
