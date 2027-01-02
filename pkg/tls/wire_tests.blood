@@ -9,7 +9,7 @@ fn t_hex_of(b: [u8]) -> str {
 
 test "the key schedule gives the secrets of RFC 8448 §3" {
     let h = tls.HashAlg.Sha256
-    let hs = handshake_secret(h, t_hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"))
+    let hs = handshake_secret(h, "", t_hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"))
     let hello = t_hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
     assert t_hex_of(derive(h, hs, "c hs traffic", hello)) == "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
     assert t_hex_of(derive(h, hs, "s hs traffic", hello)) == "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
@@ -21,7 +21,7 @@ test "the key schedule gives the secrets of RFC 8448 §3" {
 
 fn t_x25519_share() -> Share { Share { group: X25519, key: std.slice.to_vec(t_seed(3)) } }
 
-fn t_hello() -> Vec<u8> { write_client_hello(t_seed(1), t_seed(2), [X25519, P256], [t_x25519_share()], ["/yamux/1.0.0", "libp2p"], "") }
+fn t_hello() -> Vec<u8> { write_client_hello(t_seed(1), t_seed(2), [X25519, P256], [t_x25519_share()], ["/yamux/1.0.0", "libp2p"], "", "") }
 
 test "a ClientHello reads back as written, with no server name (specs/tls/tls.md)" {
     let hello = t_hello()
@@ -41,7 +41,7 @@ test "message readers refuse every truncation and survive every changed byte" {
     let short: u64 = 0
     for i in 0..body.len() { if (try { let _ = read_client_hello(body[0..i])? }).is_err() { short += 1 } }
     assert short == body.len()
-    let server = write_server_hello(t_seed(1), t_seed(2), .Aes128GcmSha256, X25519, t_seed(3))
+    let server = write_server_hello(t_seed(1), t_seed(2), .Aes128GcmSha256, X25519, t_seed(3), false)
     let cut: u64 = 0
     for i in 0..server.len() - 4 { if (try { let _ = read_server_hello(server[4..4 + i])? }).is_err() { cut += 1 } }
     assert cut == server.len() - 4

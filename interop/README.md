@@ -12,7 +12,8 @@ user with an empty environment. Nothing here runs them on the Mac.
 - `gossip13` tries gossipsub 1.0 to 1.3 in every pair of implementations and versions, partial messages between Blood, go and
   rust, and networks of mixed peers. `gossip13 controls` has networks where Blood's peers have smaller or larger meshes, a topic filter, the peer
   gater, relays and more, and lets go read their traces.
-- `bench` measures speed. rust-libp2p resumes the TLS session when it dials a peer again, which go and Blood don't, so for `connect` over
+- `redials.py` has a Blood peer with `--resume` and every other one dial each other again and again, and says how many sessions were resumed.
+- `bench` measures speed. rust-libp2p resumes the TLS session when it dials a peer again. go never does, and Blood only with `--resume`, so for `connect` over
   TLS or QUIC compare with `rust-full` too, the rust peer without that (`peers/rust-full/build`). A job that opens many connections to one rust peer flatters rust in the same way. `analyze` runs bandage and `blood lint --dead`.
 - `quic/turns.py` compares builds with each other, with the jobs of `bench`. `quic/relay.c` with `quic/lossrun.py` and
   `quic/sum.py` does so over paths with delay, jitter and loss, and `quic/crowd.sh` with many connections at once.
@@ -21,7 +22,7 @@ user with an empty environment. Nothing here runs them on the Mac.
 - `quic/restart.py` kills a QUIC listener, starts it again and takes the time until go, rust, js and Blood notice.
 - `quic/comeback.py` does the same for a dialer, over QUIC, TCP and WebSocket, and checks on slow and lossy lines that two live connections of one peer stay.
 - `cores/` measures one server with 1 to 8 CPUs under many clients: `load.py`, with `all.sh` to run it in the VM and `prof.sh` for a
-  profile. `cores/threaded.sh` runs the test suites of the node with threads.
+  profile. `cores/threaded.sh` runs the test suites of the node with threads, and with `HELPED=1` as if there were helpers.
 - `webtransport/` tries WebTransport against go, Chrome and Firefox: see the head of its `run.sh`, and of `datagrams/run.sh` for datagrams. `browser/own.mjs` has a browser that a person opens, such as Safari on a Mac, try it through `browser/tunnel.py`.
 - `homepunch/` tells two people whether their homes can be joined directly. It needs no VM and no other implementation.
 - `portmap/` puts nodes behind a home router (miniupnpd) that opens ports on request, all in network namespaces, and next to go, rust and js.
@@ -77,8 +78,10 @@ at `peers/blood/bin/peer` or set `BLOOD_PEER`. Every option takes a value.
 | `--msgid` | `shared` | gossipsub message ID: `shared` is the raw `from` bytes, then the raw 8-byte big-endian seqno, for data and ack messages alike. `default` leaves each implementation its own, and they all differ |
 | `--psk` | | 64 hex digits: join a private network (checks only) |
 | `--count` | `3` | pings to send, or operations to time |
+| `--resume` | `0` | `1` resumes TLS sessions (Blood only) |
 | `--threads` | `1` | how many CPUs may help the node (Blood only) |
 | `--congestion` | `cubic` | how to send over QUIC and WebTransport: `cubic` or `bbr` (Blood only) |
+| `--helpers` | `0` | with `--threads`: threads that write QUIC's packets while the loop goes on (Blood only) |
 | `--timeout` | `30` | seconds before the peer gives up |
 | `--bench`, `--bytes`, `--streams` | `upload`, `1048576`, `1` | `--do perf` only, below |
 
@@ -167,6 +170,7 @@ the job, prints `perf`, then `done`. Work is fixed, so CPU time can be compared.
 | `reqres` | `--count` perf streams sending and receiving `--bytes` each, `--streams` at a time | streams, total both ways |
 | `ping` | `--count` pings one after another on one stream | pings, 64 each |
 | `connect` | `--count` times: connect including security and muxer, then close; one at a time | connections, 0 |
+| `redial` (Blood) | as `connect`, with a ping before each close, so that a ticket for the next one can arrive. `resumed` says how often that was used | connections, 0 |
 | `gossip` | `--count` gossipsub messages of `--bytes` on `--topic`, windowed, below | messages, total sent |
 | `crowd` (Blood) | `--streams` dialers at a listener with `--do gossipsub`: each publishes `--count` messages and gets those of the others | messages, total received |
 | `kad` (Blood) | `--count` questions to a listener with `--do kad` for records it doesn't have, `--streams` at a time | questions, 0 |

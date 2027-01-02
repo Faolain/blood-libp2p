@@ -79,6 +79,7 @@ priv fn engine_limits(n: Node, listening: bool) -> QuicLimits {
         // The rest of the memory is for what is received, and for what ngtcp2 keeps of each packet.
         send_memory: n.cfg.limits.memory / 2
         handshake_timeout_ns: n.cfg.stage_timeout_ns
+        resume: n.cfg.tls_resume
         congestion: n.cfg.quic_congestion
     }
 }
@@ -150,6 +151,13 @@ priv fn open_udp(mut n: Node, at: std.sys.SocketAddr, listening: bool) -> Option
         Quic.stop(e)
         sock_close(fd)
         return .None
+    }
+    if has_sockets() && Quic.is_hired() {
+        // Without a bell nobody would say that a connection is back, so then the loop does it all itself.
+        if (try n.poller.waker(token(TOKEN_BELL, u))) is .Ok(bell) {
+            Quic.attend(e, move bell)
+            n.helped = true
+        }
     }
     let addr: Option<p2p.multi.Multiaddr> = if listening { .Some(quic_addr(at.with_port(port))) } else { .None }
     // Some systems say no, and some devices do so only when sending.
@@ -277,13 +285,8 @@ priv fn receive_udp(mut n: Node, u: u64) needs { std.sys.Net, SockCalls, Quic } 
     let threads: u64 = if has_sockets() { Quic.threads() } else { 1 }
     if threads > 1 { receive_all(mut n, u, threads) } else if n.udp[u].joined != 0 { receive_joined(mut n, u) } else { receive_each(mut n, u) }
     if n.count_at == 0 { n.count_at = n.now.saturating_add(COUNT_EVERY_NS) }
-    // An acknowledgement may have made room for a stream, or finished what a closing connection had
-    // to say, and neither makes an event.
     for c in 0..n.conns.len() {
-        if n.conns[c].quic is .Some(q) && q.socket == u && !(n.conns[c].state is .Free) {
-            if !n.conns[c].choked.is_empty() { unchoke(mut n, c) }
-            if n.conns[c].state is .Draining || !n.conns[c].waiting.is_empty() { wake(mut n, c) }
-        }
+        if n.conns[c].quic is .Some(q) && q.socket == u && is_stuck(n, c) && !is_away(n, c) { unstick(mut n, c) }
     }
 }
 
@@ -291,6 +294,7 @@ priv fn receive_udp(mut n: Node, u: u64) needs { std.sys.Net, SockCalls, Quic } 
 priv fn run_engines(mut n: Node) needs { Quic } {
     for u in 0..n.udp.len() {
         let engine: u64 = n.udp[u].engine
+        if has_sockets() && n.helped { welcome(mut n, u) }
         if Quic.deadline(engine) <= n.now { Quic.tick(engine, n.now, n.unix_s) }
         while Quic.poll(engine, n.now, n.unix_s) is .Some(e) { on_quic(mut n, u, e) }
     }
@@ -450,7 +454,7 @@ priv fn couple(mut n: Node, u: u64) {
 }
 
 /// Sends what [[load_train]] took. False if the socket has no room, and then the rest waits.
-priv fn send_train(mut n: Node, u: u64) -> bool needs { std.sys.Net, SockCalls } {
+priv fn send_train(mut n: Node, u: u64) -> bool needs { std.sys.Net, SockCalls, Quic } {
     let .Some(to) = n.udp[u].to else { return true }
     let (fd, size, total): (i32, u64, u64) = (n.udp[u].fd, n.udp[u].size, n.udp[u].load)
     loop {
@@ -460,6 +464,7 @@ priv fn send_train(mut n: Node, u: u64) -> bool needs { std.sys.Net, SockCalls }
         // A single datagram goes through uncut if it isn't longer than the size set last.
         let cut: u64 = if whole && total > size { size } else if end - n.udp[u].sent <= n.udp[u].cut { n.udp[u].cut } else { 0 }
         if cut != n.udp[u].cut {
+            cut_quiet(n, u)
             if !SockCalls.segment(fd, cut) {
                 n.udp[u].trains = false
                 n.udp[u].single = true
@@ -491,7 +496,10 @@ priv fn send_udp(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic
         // system, so the first isn't too short either.
         let most: u64 = 16
         let threads: u64 = if has_sockets() { Quic.threads() } else { 1 }
-        if threads > 1 { left = if send_all(mut n, u, threads) { 0 } else { 1 } }
+        if threads > 1 {
+            left = if send_all(mut n, u, threads) { 0 } else { 1 }
+            if n.helped { Quic.catch_up(n.udp[u].engine, n.now) }
+        }
         while threads == 1 && left > 0 {
             if n.udp[u].to is .None {
                 left = left.saturating_sub(load_train(mut n, u, std.num.min(most, left)))
@@ -535,5 +543,6 @@ priv fn close_udp(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, Qui
         sock_close(s.fd)
         SockCalls.gather_end(s.joined)
     }
+    n.helped = false
     n.udp = []
 }

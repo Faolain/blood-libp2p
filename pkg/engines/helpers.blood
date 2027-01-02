@@ -1,0 +1,324 @@
+/// Helpers that write QUIC's packets while the loop of a node goes on. [[with_helpers]] runs them beside the node.
+///
+/// Without them [[QuicThreads]] shares out jobs, and the loop waits for the last. With them a connection that has enough to send goes
+/// away: a helper reads what has come for it, writes and sends, and then the connection comes home. Meanwhile the loop serves the others.
+/// Nothing but that connection is ever with a helper, and it is only ever with one. Whatever the loop asks about a connection
+/// that is away waits until it is home, so an answer is always the one that a single thread would have got. To be quick the loop
+/// leaves such connections alone ([[p2p.swarm.Quic]]`.is_away`), and the helper rings when one comes back.
+///
+/// Connections in their handshake and those of WebTransport and WebRTC stay at home.
+namespace p2p.engines
+
+/// Datagrams for a connection that is away, or about to leave and read them there. Both are over in a moment.
+priv struct Kept { conn: u64, bytes: std.bytes.Bytes, parts: Vec<p2p.swarm.QuicPart>, local: std.sys.SocketAddr }
+
+/// What a helper does for one connection: read what was kept for it, if there is anything, and then write.
+priv struct Errand {
+    engine: u64
+    kept: Kept
+    read: Option<p2p.swarm.QuicWork>
+    write: p2p.swarm.QuicWork
+    by: p2p.swarm.QuicOutlet
+}
+
+/// What an engine has under way. Its connections are numbered as the engine does it, not as outside.
+priv linear struct Desk {
+    engine: u64
+    /// Connections lent for errands, those of `waiting` included
+    away: Set<u64>
+    /// Errands that nobody has begun. What comes for them meanwhile they take along, so the longer they wait the more they get done at once.
+    waiting: std.VecDeque<Errand>
+    kept: Vec<Kept>
+    /// Done, but found by another engine's thread
+    done: Vec<Errand>
+    parcels: Vec<p2p.swarm.QuicParcel>
+    /// Those that have come home since the node last asked
+    home: Vec<u64>
+    bell: Vec<std.sys.Waker>
+}
+
+priv linear struct Desks { list: Vec<Desk>, hired: bool }
+
+/// Bytes worth sending a connection away for. Waking a helper costs as much as writing a few packets.
+priv const ERRAND: u64 = 12_000
+/// Connections that leave at a time
+priv const ERRANDS: u64 = 256
+/// Errands under way for each thread. With one, helpers would wait for the loop after each. With many, the trains would be short.
+priv const AHEAD: u64 = 2
+/// The least datagrams in a train of theirs
+priv const ERRAND_TRAIN: u64 = 32
+/// Bytes that may be kept for a connection. Then the loop waits for it.
+priv const MAX_KEPT: u64 = 1_048_576
+/// How long to wait before looking whether somebody else has found our errand
+priv const LOOK_AGAIN_NS: u64 = 1_000_000
+
+/// Runs `body`, in which a node does its work, with `helpers` threads beside it. Provide [[QuicThreads]], and `std.tasks.PoolTasks` around
+/// it. Without these, or with a single CPU, it is the same as `body()`. Nodes that `body` has made
+/// should end in it. What fails in there it answers as a `Result`.
+@inline
+pub fn with_helpers<T: std.Portable>(helpers: u64, body: () -> T) -> T needs { p2p.swarm.Quic, std.tasks.Tasks } {
+    let most: u64 = if std.tasks.Tasks.width() < 2 { 0 } else { std.num.min(helpers, std.tasks.Tasks.carrier_limit().saturating_sub(2)) }
+    let count: u64 = if most > 0 && p2p.swarm.Quic.hire() { most } else { 0 }
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..count { all.push_linear(fork { p2p.swarm.Quic.help() }) }
+        let out: T = body()
+        if count > 0 { p2p.swarm.Quic.dismiss() }
+        for t in move all { std.tasks.Task.join_ok(move t) }
+        move out
+    }
+}
+
+priv fn end_desks(move all: std.sync.Mutex<Desks>) {
+    let Desks { list, .. } = std.sync.Mutex.into_inner(move all)
+    for d in move list { end_desk(move d) }
+}
+
+priv fn end_desk(move d: Desk) {
+    let Desk { bell, .. } = move d
+    for w in move bell { std.sys.Waker.release(move w) }
+}
+
+priv fn end_errands(move c: std.sync.Channel<Errand>) { std.sync.Channel.release(move c) }
+
+priv fn desk_at(all: Desks, engine: u64) -> Option<u64> {
+    for i in 0..all.list.len_linear() { if all.list[i].engine == engine { return .Some(i) } }
+    .None
+}
+
+priv fn add_desk(desks: std.sync.Mutex<Desks>, engine: u64, move bell: std.sys.Waker) {
+    desks.with { mut all =>
+        let d = Desk { engine, away: Set.new(), waiting: std.VecDeque.new(), kept: [], done: [], parcels: [], home: [], bell: [] }
+        d.bell.push(move bell)
+        all.list.push_linear(move d)
+    }
+}
+
+priv fn drop_desk(desks: std.sync.Mutex<Desks>, engine: u64) {
+    desks.with { mut all =>
+        if desk_at(all, engine) is .Some(i) { if move (try all.list.swap_remove(i)) is .Ok(d) { end_desk(move d) } }
+    }
+}
+
+priv fn has_desk(desks: std.sync.Mutex<Desks>, engine: u64) -> bool { desks.with { mut all => desk_at(all, engine) is .Some(_) } }
+
+priv fn is_out(desks: std.sync.Mutex<Desks>, engine: u64, conn: u64) -> bool {
+    desks.with { mut all => desk_at(all, engine) is .Some(i) && all.list[i].away.contains(conn) }
+}
+
+priv fn any_out(desks: std.sync.Mutex<Desks>, engine: u64) -> bool {
+    desks.with { mut all => desk_at(all, engine) is .Some(i) && all.list[i].away.len() > 0 }
+}
+
+/// Wakes the thread that polls this engine.
+priv fn ring(desks: std.sync.Mutex<Desks>, engine: u64) { desks.with { mut all => if desk_at(all, engine) is .Some(i) { for w in all.list[i].bell { w.wake() } } } }
+
+/// Does it on any thread. `out` is that thread's own buffer.
+priv fn run_errand(mut e: Errand, mut out: std.bytes.Bytes) needs { p2p.quic.Native, std.sys.Net } {
+    if !e.kept.parts.is_empty() {
+        let r: p2p.swarm.QuicWork = idle_work(e.write.at, e.kept.local)
+        r.conn = e.write.conn
+        r.now = e.write.now
+        r.unix_s = e.write.unix_s
+        r.expect = e.write.expect.clone()
+        r.parts = std.mem.take(mut e.kept.parts)
+        let j: p2p.quic.Job = job_of(move r)
+        let buffers: Vec<std.bytes.Bytes> = [std.mem.take(mut e.kept.bytes)]
+        j.run(buffers)
+        e.kept.bytes = std.mem.take(mut buffers[0])
+        let whole: bool = j.is_over()
+        e.read = .Some(work_of(move j))
+        if !whole {
+            // The engine looks at a connection whose deadline has passed.
+            e.write.deadline = 0
+            return
+        }
+    }
+    e.write.out = std.mem.take(mut out)
+    run_one(mut e.write, [], .Some(e.by))
+    // Only what the socket hasn't taken goes back to the loop.
+    if e.write.sent || e.write.len == 0 { out = std.mem.take(mut e.write.out) }
+}
+
+/// Gives a connection back to its engine, with all that came of the errand.
+priv fn finish(desks: std.sync.Mutex<Desks>, move e: Errand, at: u64) needs { p2p.swarm.Quic } {
+    // Whoever ran it may be another node's loop, with a clock that is ahead. For a connection time must not go back.
+    let now: u64 = std.num.max(at, e.write.now)
+    let Errand { engine, kept, read, write, .. } = move e
+    let conn: u64 = write.conn
+    desks.with { mut all =>
+        if desk_at(all, engine) is .Some(i) { if all.list[i].away.remove(conn) { all.list[i].home.push(conn << 1) } }
+    }
+    p2p.swarm.Quic.unlend(engine, conn << 1)
+    let Kept { bytes, local, .. } = move kept
+    if move read is .Some(r) { p2p.swarm.Quic.take_reads(engine, [move r], [], [move bytes], local, now) }
+    let spare: Vec<std.bytes.Bytes> = []
+    let made: Vec<p2p.swarm.QuicParcel> = p2p.swarm.Quic.take_writes(engine, [move write], mut spare, now)
+    desks.with { mut all =>
+        if desk_at(all, engine) is .Some(i) { for p in move made { if !p.sent { all.list[i].parcels.push(move p) } } }
+    }
+}
+
+/// Gives an errand that begins what was kept for its connection.
+priv fn take_along(mut d: Desk, mut e: Errand) {
+    if !e.kept.parts.is_empty() { return }
+    if d.kept.find_index({ x => x.conn == e.write.conn }) is .Some(k) { if (try d.kept.swap_remove(k)) is .Ok(kept) { e.kept = kept } }
+}
+
+/// Has helpers begin errands that wait, as many as `most` at a time.
+priv fn dispatch(desks: std.sync.Mutex<Desks>, todo: std.sync.Channel<Errand>, engine: u64, most: u64, now: u64) {
+    desks.with { mut all =>
+        let .Some(i) = desk_at(all, engine) else { return }
+        while all.list[i].away.len() - all.list[i].waiting.len() < most {
+            let .Some(e) = all.list[i].waiting.pop_front() else { return }
+            e.write.now = std.num.max(e.write.now, now)
+            take_along(mut all.list[i], mut e)
+            match move todo.try_send(move e) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    // No helpers any more: [[await_home]] and the loop's own hand see to it.
+                    all.list[i].waiting.push_front(move item)
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// An errand that nobody has begun: that of `conn`, or with `.None` the next
+priv fn unbegun(desks: std.sync.Mutex<Desks>, engine: u64, conn: Option<u64>) -> Option<Errand> {
+    desks.with { mut all =>
+        let i: u64 = desk_at(all, engine)?
+        let found: Option<Errand> = if conn is .None { all.list[i].waiting.pop_front() } else { .None }
+        let c: u64 = conn ?? std.u64.MAX
+        for _ in 0..all.list[i].waiting.len() {
+            let .Some(e) = all.list[i].waiting.pop_front() else { break }
+            if e.write.conn == c { found = .Some(move e) } else { all.list[i].waiting.push_back(move e) }
+        }
+        if found.take() is .Some(e) {
+            take_along(mut all.list[i], mut e)
+            found = .Some(move e)
+        }
+        found
+    }
+}
+
+/// The loop does one itself, with a buffer from `spare`.
+priv fn run_here(desks: std.sync.Mutex<Desks>, move e: Errand, engine: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) needs { p2p.swarm.Quic, p2p.quic.Native, std.sys.Net } {
+    let out: std.bytes.Bytes = spare.try_pop() ?? std.bytes.Bytes.new()
+    e.write.now = std.num.max(e.write.now, now)
+    run_errand(mut e, mut out)
+    if out.len() > 0 { spare.push(move out) }
+    take_back(desks, move e, engine, now)
+}
+
+/// An errand of this engine that another thread has put aside
+priv fn put_aside(desks: std.sync.Mutex<Desks>, engine: u64) -> Option<Errand> {
+    desks.with { mut all => if desk_at(all, engine) is .Some(i) { all.list[i].done.try_pop() } else { .None } }
+}
+
+/// Takes what came back, and keeps it for its own engine if it is another's.
+priv fn take_back(desks: std.sync.Mutex<Desks>, move e: Errand, engine: u64, now: u64) needs { p2p.swarm.Quic } {
+    if e.engine == engine { return finish(desks, move e, now) }
+    let theirs: u64 = e.engine
+    desks.with { mut all => if desk_at(all, theirs) is .Some(i) { all.list[i].done.push(move e) } }
+    ring(desks, theirs)
+}
+
+/// Takes home whatever is done.
+priv fn collect(desks: std.sync.Mutex<Desks>, back: std.sync.Channel<Errand>, engine: u64, now: u64) needs { p2p.swarm.Quic } {
+    while put_aside(desks, engine) is .Some(e) { finish(desks, move e, now) }
+    while back.try_recv().ok() is .Some(e) { take_back(desks, move e, engine, now) }
+}
+
+/// Waits until a connection is home, or with `.None` all those of the engine. Instead of standing idle it runs errands itself.
+priv fn await_home(desks: std.sync.Mutex<Desks>, todo: std.sync.Channel<Errand>, back: std.sync.Channel<Errand>, engine: u64, conn: Option<u64>, now: u64) needs { p2p.swarm.Quic, p2p.quic.Native, std.sys.Net } {
+    let spare: Vec<std.bytes.Bytes> = []
+    loop {
+        if !(if conn is .Some(c) { is_out(desks, engine, c) } else { any_out(desks, engine) }) { return }
+        if put_aside(desks, engine) is .Some(e) { finish(desks, move e, now); continue }
+        if back.try_recv().ok() is .Some(e) { take_back(desks, move e, engine, now); continue }
+        if unbegun(desks, engine, conn) is .Some(e) { run_here(desks, move e, engine, mut spare, now); continue }
+        if todo.try_recv().ok() is .Some(e) { run_here(desks, move e, engine, mut spare, now); continue }
+        if back.recv_timeout(LOOK_AGAIN_NS).ok() is .Some(e) { take_back(desks, move e, engine, now) }
+    }
+}
+
+/// Keeps datagrams for a connection, until its errand begins or it is home. Answers how many bytes there are for it now.
+priv fn keep(desks: std.sync.Mutex<Desks>, engine: u64, w: p2p.swarm.QuicWork, buffers: Vec<std.bytes.Bytes>) -> u64 {
+    desks.with { mut all =>
+        let .Some(i) = desk_at(all, engine) else { return 0 }
+        let k: u64 = all.list[i].kept.find_index({ x => x.conn == w.conn }) ?? all.list[i].kept.len()
+        if k == all.list[i].kept.len() { all.list[i].kept.push(nothing_for(w.conn, w.local)) }
+        add_parts(mut all.list[i].kept[k], w.parts, buffers)
+    }
+}
+
+priv fn nothing_for(conn: u64, local: std.sys.SocketAddr) -> Kept { Kept { conn, bytes: std.bytes.Bytes.new(), parts: [], local } }
+
+priv fn add_parts(mut k: Kept, parts: Vec<p2p.swarm.QuicPart>, buffers: Vec<std.bytes.Bytes>) -> u64 {
+    for p in parts {
+        let from: u64 = k.bytes.len()
+        k.bytes.push_bytes(buffers[p.buffer].view_range(p.from, p.to))
+        k.parts.push(p2p.swarm.QuicPart { buffer: 0, from, to: from + p.to - p.from, ..p })
+    }
+    k.bytes.len()
+}
+
+/// Takes what is kept for a connection.
+priv fn kept_for(desks: std.sync.Mutex<Desks>, engine: u64, conn: u64) -> Option<Kept> {
+    desks.with { mut all =>
+        let i: u64 = desk_at(all, engine)?
+        let k: u64 = all.list[i].kept.find_index({ x => x.conn == conn })?
+        (try all.list[i].kept.swap_remove(k)).ok()
+    }
+}
+
+/// Has the engine read what is kept for connections that are at home after all, or gone.
+priv fn read_kept(desks: std.sync.Mutex<Desks>, engine: u64, now: u64) needs { p2p.swarm.Quic } {
+    let ours: Vec<u64> = desks.with { mut all => if desk_at(all, engine) is .Some(i) { [k.conn for k in all.list[i].kept if !all.list[i].away.contains(k.conn)] } else { [] } }
+    for conn in ours {
+        let .Some(k) = kept_for(desks, engine, conn) else { continue }
+        for p in k.parts { p2p.swarm.Quic.receive(engine, k.bytes.view_range(p.from, p.to), p.size, k.local, p.remote, now) }
+    }
+}
+
+/// [[p2p.swarm.Quic]]`.receive_all` with helpers: connections that are away, or have enough to send to leave at once, read theirs there.
+priv fn receive_helped(desks: std.sync.Mutex<Desks>, todo: std.sync.Channel<Errand>, back: std.sync.Channel<Errand>, engine: u64, buffers: Vec<std.bytes.Bytes>, parts: Vec<p2p.swarm.QuicPart>, local: std.sys.SocketAddr, now: u64, threads: u64) needs { p2p.swarm.Quic, p2p.quic.Native, std.sys.Net, std.tasks.Tasks } {
+    collect(desks, back, engine, now)
+    let (work, rest) = p2p.swarm.Quic.lend_reads(engine, buffers, parts, local, now)
+    let here: Vec<p2p.swarm.QuicWork> = []
+    for w in move work {
+        let out: bool = is_out(desks, engine, w.conn)
+        if !out && !(w.may_leave && w.owes >= ERRAND) { here.push(move w); continue }
+        let size: u64 = keep(desks, engine, w, buffers)
+        if out && size > MAX_KEPT { await_home(desks, todo, back, engine, .Some(w.conn), now) }
+        if !out { p2p.swarm.Quic.line_up(engine, w.conn << 1) }
+    }
+    run_all(mut here, buffers, .None, threads)
+    // What nobody seems to have may be for a connection that is away: with an ID that its helper has just told the peer, or a stateless
+    // reset. We must not answer those with a reset of our own (RFC 9000 section 21.11).
+    if !rest.is_empty() { await_home(desks, todo, back, engine, .None, now) }
+    p2p.swarm.Quic.take_reads(engine, move here, rest, buffers, local, now)
+}
+
+/// [[p2p.swarm.Quic]]`.transmit_all` with helpers: sends connections away. What others have brought back, or the loop has written itself, is the answer.
+priv fn transmit_helped(desks: std.sync.Mutex<Desks>, todo: std.sync.Channel<Errand>, back: std.sync.Channel<Errand>, engine: u64, most: u64, room: u64, by: p2p.swarm.QuicOutlet, mut spare: Vec<std.bytes.Bytes>, now: u64, threads: u64) -> Vec<p2p.swarm.QuicParcel> needs { p2p.swarm.Quic, p2p.quic.Native, std.sys.Net } {
+    // Nobody comes home here, or a connection would leave again before the program has heard that it can write more, and then wait for it.
+    let none: Vec<std.bytes.Bytes> = []
+    // Whoever writes brings a buffer.
+    for w in move p2p.swarm.Quic.lend_writes(engine, ERRANDS, 1, most, room, mut none, now) {
+        let (conn, local, leaves): (u64, std.sys.SocketAddr, bool) = (w.conn, w.local, w.may_leave && w.weight >= ERRAND)
+        let e: Errand = Errand { engine, kept: nothing_for(conn, local), read: .None, write: move w, by }
+        if !leaves { run_here(desks, move e, engine, mut spare, now); continue }
+        if most > 1 { e.write.most = std.num.max(e.write.most, ERRAND_TRAIN) }
+        desks.with { mut all =>
+            if desk_at(all, engine) is .Some(i) {
+                let _ = all.list[i].away.insert(conn)
+                all.list[i].waiting.push_back(move e)
+            }
+        }
+    }
+    dispatch(desks, todo, engine, AHEAD * threads, now)
+    desks.with { mut all => if desk_at(all, engine) is .Some(i) { std.mem.take(mut all.list[i].parcels) } else { [] } }
+}

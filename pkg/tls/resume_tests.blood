@@ -1,0 +1,610 @@
+/// Resumed sessions: what makes them faster, and everything that must not get through with them.
+namespace p2p.tls
+
+/// A node: its identity, the tickets it gives out and the sessions it got.
+struct Host {
+    key: u8
+    identity: Identity
+    tickets: Tickets
+    sessions: Sessions
+    groups: Vec<Group>
+}
+
+fn t_host(key: u8) -> Host fails { Error } { t_host_until(key, T_NOW + VALID_FOR_S)? }
+
+/// With a certificate that is good until `until_s`
+fn t_host_until(key: u8, until_s: u64) -> Host fails { Error } {
+    let scalar: [u8; 32] = [0; 32]
+    expand_scalar(t_seed(key + 50), "p2p cert key", mut scalar)
+    let h = Host {
+        key, identity: Identity { der: certificate_new(t_key(key), scalar, t_seed(key + 50), T_NOW, until_s)?, scalar },
+        tickets: Tickets.new(), sessions: Sessions.new(), groups: [.X25519MLKEM768, .X25519, .P256],
+    }
+    h.tickets.add_key(t_seed(key + 70), T_NOW)
+    h
+}
+
+/// Who is who in one connection, and when it is.
+struct Meeting {
+    expect: u8 = 2
+    now: u64 = T_NOW
+    n: u8 = 1
+    d_on: Option<str> = .Some("tcp")
+    l_on: Option<str> = .Some("tcp")
+    muxers: Vec<str> = [YAMUX]
+}
+
+fn t_ends(d: Host, l: Host, m: Meeting) -> Pair {
+    let to = Channel.with_identity(.Dialer, d.identity.duplicate(), .Some(t_id(m.expect)), m.muxers.clone(), Options { groups: d.groups.clone(), resume: m.d_on.clone() }, t_seed(100 + m.n), m.now)
+    let from = Channel.with_identity(.Listener, l.identity.duplicate(), .None, [YAMUX, MPLEX], Options { groups: l.groups.clone(), resume: m.l_on.clone() }, t_seed(150 + m.n), m.now)
+    Pair { d: to, l: from, to_l: std.bytes.Bytes.new(), to_d: std.bytes.Bytes.new() }
+}
+
+/// Runs the handshake as a node does, with the listener's answer on the ticket.
+fn t_shake(mut p: Pair, mut l: Host, now: u64) fails { Error } {
+    p.d.start(mut p.to_l)?
+    p.l.start(mut p.to_d)?
+    for _ in 0..4 {
+        let _ = p.l.handshake(mut p.to_l, mut p.to_d)?
+        if p.l.asked_ticket() is .Some(ticket) {
+            let found = l.tickets.redeem(ticket, "tcp", now)
+            p.l.answer_ticket(move found, mut p.to_d)?
+        }
+        let _ = p.d.handshake(mut p.to_d, mut p.to_l)?
+    }
+}
+
+/// A whole connection: the dialer offers what it has, and keeps the ticket it gets.
+fn t_meet(mut d: Host, mut l: Host, m: Meeting) -> Pair fails { Error } {
+    let p = t_ends(d, l, m)
+    if d.sessions.take(t_id(m.expect), t_scope(m.muxers), m.now) is .Some(s) { p.d.offer(move s) }
+    t_shake(mut p, mut l, m.now)?
+    t_after(mut p, mut d, mut l, m.now)?
+    p
+}
+
+fn t_after(mut p: Pair, mut d: Host, mut l: Host, now: u64) fails { Error } {
+    p.l.give_ticket(mut l.tickets, now, mut p.to_d)
+    let out = std.bytes.Bytes.new()
+    p.d.seal("from the dialer", mut p.to_l)?
+    p.l.open(mut p.to_l, mut out)?
+    assert out.view_of().eq("from the dialer")
+    out.clear()
+    p.l.seal("from the listener", mut p.to_d)?
+    p.d.open(mut p.to_d, mut out)?
+    assert out.view_of().eq("from the listener")
+    while p.d.take_session() is .Some(s) { d.sessions.put(move s, now) }
+}
+
+fn t_both_resumed(p: Pair) -> bool {
+    assert p.d.is_resumed() == p.l.is_resumed()
+    p.d.is_resumed()
+}
+
+fn t_who(p: Pair, d: u8, l: u8) { assert p.d.remote_peer() == .Some(t_id(l)) && p.l.remote_peer() == .Some(t_id(d)) }
+
+/// The one session that `d` has of peer 2
+fn t_session(mut d: Host) -> Session { d.sessions.take(t_id(2), T_SCOPE, T_NOW) ?? t_no_session() }
+fn t_no_session() -> Session { Session.foreign(t_peer(99, 0, 0), "", [], 0) }
+fn t_peer(n: u8, proven_s: u64, until_s: u64) -> Peer { Peer { key: t_key(n).public_key(), id: t_id(n), proven_s, until_s } }
+
+fn t_scope(muxers: Vec<str>) -> str {
+    let alpn = muxers.clone()
+    alpn.push("libp2p")
+    session_scope("tcp", alpn)
+}
+
+const T_SCOPE: str = "tcp /yamux/1.0.0 libp2p"
+
+test "RFC 8448 §4: the key of a ticket, and the binder" {
+    let h = tls.HashAlg.Sha256
+    let psk = ticket_psk(h, t_hex("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c"), [0, 0])
+    assert psk.view_of().eq(t_hex("4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3"))
+    assert early_secret(h, psk).view_of().eq(t_hex("9b2188e9b2fc6d64d71dc329900e20bb41915000f678aa839cbb797cb7d8332c"))
+    let before = t_hex("63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14")
+    assert binder_mac(h, psk, before).view_of().eq(t_hex("3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d"))
+}
+
+test "a second connection resumes the session, both know the other, and it goes on from there" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    for n in 0..5 {
+        let p = t_meet(mut d, mut l, Meeting { n: n.to_u8(), now: T_NOW + n })?
+        assert t_both_resumed(p) == (n > 0)
+        t_who(p, 1, 2)
+        assert p.d.muxer() == .Some(YAMUX) && p.l.muxer() == .Some(YAMUX)
+        // A new key exchange each time, and the one against quantum computers
+        assert p.d.group() == .Some(.X25519MLKEM768) && p.l.group() == .Some(.X25519MLKEM768)
+        assert d.sessions.len() == 1
+    }
+}
+
+test "a resumed handshake carries no certificate and its keys are new" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let first = t_meet(mut d, mut l, Meeting {})?
+    let p = t_ends(d, l, Meeting { n: 2 })
+    p.d.offer(move t_session(mut d))
+    p.d.start(mut p.to_l)?
+    p.l.start(mut p.to_d)?
+    let _ = p.l.handshake(mut p.to_l, mut p.to_d)?
+    let found = l.tickets.redeem(p.l.asked_ticket() ?? "", "tcp", T_NOW)
+    p.l.answer_ticket(move found, mut p.to_d)?
+    // The ServerHello has an ML-KEM share of 1,120 bytes. A certificate would add more than 400.
+    assert p.to_d.len() < 1400
+    let _ = p.d.handshake(mut p.to_d, mut p.to_l)?
+    assert p.d.is_resumed() && !first.d.is_resumed()
+    assert p.d.write.key != first.d.write.key && p.d.write.key != first.l.write.key
+}
+
+test "after a HelloRetryRequest the session is resumed too, and its ticket redeemed once" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    l.groups = [.P256]
+    let p = t_meet(mut d, mut l, Meeting { n: 2 })?
+    assert t_both_resumed(p) && p.d.group() == .Some(.P256)
+    t_who(p, 1, 2)
+}
+
+test "off on either side, all is as before" {
+    for (d_on, l_on) in [(Option<str>.None, Option<str>.Some("tcp")), (Option<str>.Some("tcp"), Option<str>.None), (Option<str>.None, Option<str>.None)] {
+        let d = t_host(1)?
+        let l = t_host(2)?
+        for n in 0..3 {
+            let p = t_meet(mut d, mut l, Meeting { n: n.to_u8(), d_on: d_on.clone(), l_on: l_on.clone() })?
+            assert !t_both_resumed(p) && d.sessions.len() == 0
+            t_who(p, 1, 2)
+        }
+    }
+}
+
+test "a listener that stops to resume sessions gets a ticket and ignores it" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    assert d.sessions.len() == 1
+    let p = t_meet(mut d, mut l, Meeting { n: 2, l_on: .None })?
+    assert !t_both_resumed(p)
+    t_who(p, 1, 2)
+}
+
+// ---- who it is ----
+
+test "a session is offered only to the peer it is from" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    assert d.sessions.take(t_id(3), T_SCOPE, T_NOW).is_none()
+    // Even if a caller mixes them up
+    let p = t_ends(d, l, Meeting { expect: 3, n: 2 })
+    p.d.offer(move t_session(mut d))
+    assert p.d.core.session.is_none()
+    assert t_error(try t_shake(mut p, mut l, T_NOW)) == "${Error.PeerMismatch}"
+}
+
+test "without a peer to expect no session is offered" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let c = Channel.with_identity(.Dialer, d.identity.duplicate(), .None, [YAMUX], Options { resume: .Some("tcp") }, t_seed(9), T_NOW)
+    c.offer(move t_session(mut d))
+    assert c.core.session.is_none()
+}
+
+test "the dialer checks the peer again when the session is resumed" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    // As if everything before had been passed by
+    let p = t_ends(d, l, Meeting { expect: 3, n: 2 })
+    p.d.core.session = .Some(t_session(mut d))
+    assert t_error(try t_shake(mut p, mut l, T_NOW)) == "${Error.PeerMismatch}"
+    assert p.d.remote_peer().is_none()
+}
+
+test "the listener checks the peer again when the session is resumed" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let p = t_ends(d, l, Meeting { n: 2 })
+    p.d.offer(move t_session(mut d))
+    p.l.core.expect = .Some(t_id(3))
+    assert t_error(try t_shake(mut p, mut l, T_NOW)) == "${Error.PeerMismatch}"
+    assert p.l.remote_peer().is_none()
+}
+
+test "another identity at the same address: a full handshake, which tells them apart" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let other = t_host(3)?
+    assert t_error(try { let _ = t_meet(mut d, mut other, Meeting { n: 2 })? }) == "${Error.PeerMismatch}"
+}
+
+test "a stranger with somebody's ticket but not its key gets nowhere" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let s = t_session(mut d)
+    s.secret[0] = s.secret[0] ^ 1
+    let p = t_ends(t_host(4)?, l, Meeting { n: 2 })
+    p.d.offer(move s)
+    assert t_error(try t_shake(mut p, mut l, T_NOW)) == t_rule(.BadFinished)
+    assert p.l.remote_peer().is_none()
+}
+
+// ---- when ----
+
+test "a certificate that has run out isn't good through a ticket, on either side" {
+    for (of_d, of_l) in [(T_NOW + 100, T_NOW + 9999), (T_NOW + 9999, T_NOW + 100)] {
+        let d = t_host_until(1, of_d)?
+        let l = t_host_until(2, of_l)?
+        let _ = t_meet(mut d, mut l, Meeting {})?
+        assert t_both_resumed(t_meet(mut d, mut l, Meeting { n: 2, now: T_NOW + 100 })?)
+        assert t_error(try { let _ = t_meet(mut d, mut l, Meeting { n: 3, now: T_NOW + 101 })? }) == "${Error.Certificate { fault: .Expired }}"
+    }
+}
+
+test "a run out certificate is refused again when the session is resumed" {
+    for gone in [t_peer(1, T_NOW, T_NOW - 1), t_peer(1, T_NOW - PROOF_FOR_S - 1, T_NOW + 9), t_peer(1, T_NOW + 1, T_NOW + 9)] {
+        assert t_error(try peer_recheck(gone, .None, T_NOW)) == "${Error.Certificate { fault: .Expired }}"
+    }
+    assert t_error(try peer_recheck(t_peer(1, T_NOW, T_NOW), .Some(t_id(1)), T_NOW)) == "ok"
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let s = t_session(mut d)
+    s.peer.until_s = T_NOW - 1
+    let p = t_ends(d, l, Meeting { n: 2 })
+    p.d.core.session = .Some(move s)
+    assert t_error(try t_shake(mut p, mut l, T_NOW)) == "${Error.Certificate { fault: .Expired }}"
+}
+
+test "a chain of tickets ends a day after the certificate was seen" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let now = T_NOW
+    let n: u64 = 0
+    while now <= T_NOW + PROOF_FOR_S {
+        if l.tickets.wants_key(now) { l.tickets.add_key(t_seed((n % 200).to_u8()), now) }
+        assert t_both_resumed(t_meet(mut d, mut l, Meeting { n: (n % 50).to_u8(), now })?) == (n > 0)
+        now += 3000
+        n += 1
+    }
+    l.tickets.add_key(t_seed(201), now)
+    assert !t_both_resumed(t_meet(mut d, mut l, Meeting { n: 51, now })?)
+    assert t_both_resumed(t_meet(mut d, mut l, Meeting { n: 52, now })?)
+}
+
+// ---- the listener's tickets ----
+
+fn t_remembered(until_s: u64) -> Remembered {
+    Remembered { peer: t_peer(1, T_NOW, until_s), scope: "tcp", alpn: YAMUX, suite: 0x1301, psk: Vec.zeroed_u8(32) }
+}
+
+fn t_ticket(mut t: Tickets, now: u64) -> Vec<u8> { ticket_make(mut t, t_remembered(T_NOW + 99_999), now) ?? [] }
+
+fn t_ticket_keys() -> Tickets {
+    let t = Tickets.new()
+    t.add_key(t_seed(1), T_NOW)
+    t
+}
+
+test "a ticket works once" {
+    let t = t_ticket_keys()
+    let a = t_ticket(mut t, T_NOW)
+    let b = t_ticket(mut t, T_NOW)
+    assert !a.view_of().eq(b)
+    let r = t.redeem(a, "tcp", T_NOW) ?? t_remembered(0)
+    assert r.peer == t_peer(1, T_NOW, T_NOW + 99_999) && r.alpn == YAMUX && r.suite == 0x1301 && r.psk.len() == 32
+    assert t.redeem(a, "tcp", T_NOW).is_none()
+    assert t.redeem(b, "tcp", T_NOW).is_some()
+}
+
+test "a used ticket means a full handshake, not an error" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let s = t_session(mut d)
+    let _ = l.tickets.redeem(s.ticket, "tcp", T_NOW)
+    d.sessions.put(move s, T_NOW)
+    let p = t_meet(mut d, mut l, Meeting { n: 2 })?
+    assert !t_both_resumed(p)
+    t_who(p, 1, 2)
+}
+
+test "a listener that was started again doesn't know the ticket, and the dialer gets a full handshake" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    l.tickets = Tickets.new()
+    l.tickets.add_key(t_seed(99), T_NOW)
+    let p = t_meet(mut d, mut l, Meeting { n: 2 })?
+    assert !t_both_resumed(p)
+    t_who(p, 1, 2)
+    assert t_both_resumed(t_meet(mut d, mut l, Meeting { n: 3 })?)
+}
+
+test "no changed ticket is taken, and none that is cut short" {
+    let t = t_ticket_keys()
+    let good = t_ticket(mut t, T_NOW)
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 1
+        assert t.redeem(bad, "tcp", T_NOW).is_none()
+        assert t.redeem(good[0..i], "tcp", T_NOW).is_none()
+    }
+    assert t.redeem(good, "tcp", T_NOW).is_some()
+}
+
+test "a ticket is for one transport, one hour, a good certificate and its own node" {
+    let t = t_ticket_keys()
+    assert t.redeem(t_ticket(mut t, T_NOW), "ws", T_NOW).is_none()
+    assert t.redeem(t_ticket(mut t, T_NOW), "tcp", T_NOW + RESUME_FOR_S + 1).is_none()
+    assert t.redeem(t_ticket(mut t, T_NOW), "tcp", T_NOW - 1).is_none()
+    assert t.redeem(t_ticket(mut t, T_NOW), "tcp", T_NOW + RESUME_FOR_S).is_some()
+    assert t.redeem(ticket_make(mut t, t_remembered(T_NOW + 5), T_NOW) ?? [], "tcp", T_NOW + 6).is_none()
+    let other = Tickets.new()
+    other.add_key(t_seed(2), T_NOW)
+    assert other.redeem(t_ticket(mut t, T_NOW), "tcp", T_NOW).is_none()
+}
+
+test "keys change, the one before still works, and older ones are gone" {
+    let t = Tickets.new()
+    assert t.wants_key(T_NOW) && ticket_make(mut t, t_remembered(0), T_NOW).is_none()
+    t.add_key(t_seed(1), T_NOW)
+    assert !t.wants_key(T_NOW) && !t.wants_key(T_NOW + RESUME_FOR_S - 1)
+    // Also if the clock was set back
+    assert t.wants_key(T_NOW + RESUME_FOR_S) && t.wants_key(T_NOW - 1)
+    let a = t_ticket(mut t, T_NOW)
+    let b = t_ticket(mut t, T_NOW)
+    t.add_key(t_seed(2), T_NOW)
+    assert t.redeem(a, "tcp", T_NOW).is_some() && t.keys.len() == 2
+    t.add_key(t_seed(3), T_NOW)
+    assert t.redeem(b, "tcp", T_NOW).is_none() && t.keys.len() == 2
+    t.wipe()
+    assert t.keys.is_empty()
+}
+
+test "the memory for used tickets is bounded, and a key without room takes none" {
+    let t = t_ticket_keys()
+    for i in 0..USED_SOON - 1 { assert use_once(mut t.keys[0].used, i) }
+    assert !t.wants_key(T_NOW)
+    assert use_once(mut t.keys[0].used, USED_SOON)
+    assert t.wants_key(T_NOW)
+    let used: Set<u64> = Set.new()
+    for i in 0..USED_FULL { let _ = used.insert(i) }
+    assert !use_once(mut used, USED_FULL) && used.len() == USED_FULL
+}
+
+// ---- the dialer's sessions ----
+
+fn t_kept(peer: u8, mark: u8, lifetime_s: u64) -> Session {
+    Session.foreign(t_peer(peer, T_NOW, T_NOW + 99_999), "x", [mark], lifetime_s)
+}
+
+test "a session is given out once, the newest first" {
+    let s = Sessions.new()
+    for mark in 1..4 { s.put(move t_kept(1, mark.to_u8(), 9000), T_NOW) }
+    for mark in [3u64, 2, 1] { assert (s.take(t_id(1), "x", T_NOW) ?? t_no_session()).secret == [mark.to_u8()] }
+    assert s.take(t_id(1), "x", T_NOW).is_none()
+}
+
+test "a dialer keeps few sessions of a peer and not many in all" {
+    let s = Sessions.new()
+    for mark in 0..200 { s.put(move t_kept(1, mark.to_u8(), 9000), T_NOW) }
+    assert s.len() == MAX_PER_PEER
+    assert (s.take(t_id(1), "x", T_NOW) ?? t_no_session()).secret == [199]
+    for peer in 2..202 { for _ in 0..3 { s.put(move t_kept(peer.to_u8(), 0, 9000), T_NOW) } }
+    assert s.len() == MAX_SESSIONS
+    assert s.take(t_id(1), "x", T_NOW).is_none() && s.take(t_id(201), "x", T_NOW).is_some()
+}
+
+test "sessions go when their time is over, and with the peer" {
+    let s = Sessions.new()
+    s.put(move t_kept(1, 1, 50), T_NOW)
+    s.put(move t_kept(2, 2, 999_999), T_NOW)
+    assert s.take(t_id(1), "x", T_NOW + 50).is_none() && s.len() == 1
+    assert s.take(t_id(2), "y", T_NOW).is_none() && s.len() == 1
+    // An hour at most, whatever the listener says
+    let x = s.take(t_id(2), "x", T_NOW + RESUME_FOR_S - 1) ?? t_no_session()
+    assert x.secret == [2]
+    s.put(move t_kept(2, 2, 999_999), T_NOW)
+    assert s.take(t_id(2), "x", T_NOW + RESUME_FOR_S).is_none() && s.len() == 0
+    s.put(move t_kept(1, 1, 50), T_NOW)
+    s.put(move t_kept(2, 2, 50), T_NOW)
+    s.forget(.Some(t_id(1)))
+    assert s.len() == 1 && s.take(t_id(2), "x", T_NOW).is_some()
+    s.put(move t_kept(1, 1, 50), T_NOW)
+    s.forget(.None)
+    assert s.len() == 0
+}
+
+test "another transport or other protocols don't get the session" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    for m in [Meeting { d_on: .Some("ws") }, Meeting { d_on: .None }, Meeting { muxers: [MPLEX] }] {
+        let p = t_ends(d, l, m)
+        let s = t_session(mut d)
+        let again = Session { peer: s.peer.clone(), scope: s.scope.clone(), lifetime_s: 50, got_s: 0, until_s: 0, secret: s.secret.clone(), ticket: s.ticket.clone(), suite: s.suite, age_add: 0 }
+        p.d.offer(move s)
+        assert p.d.core.session.is_none()
+        d.sessions.put(move again, T_NOW)
+    }
+    // A handshake takes no other transport's ticket, whoever redeemed it.
+    let q = t_meet(mut d, mut l, Meeting { l_on: .Some("ws"), n: 3 })?
+    assert !t_both_resumed(q)
+    let _ = t_meet(mut d, mut l, Meeting { n: 4 })?
+    // The listener looks as well.
+    let p = t_ends(d, l, Meeting { muxers: [MPLEX], n: 2 })
+    p.d.core.session = .Some(t_session(mut d))
+    t_shake(mut p, mut l, T_NOW)?
+    assert !t_both_resumed(p) && p.d.muxer() == .Some(MPLEX)
+}
+
+test "a listener can't make a dialer keep more than a few tickets, or any without time" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let p = t_ends(d, l, Meeting {})
+    t_shake(mut p, mut l, T_NOW)?
+    for life in [0u64, 7, 7, 7, 7, 7, 7] {
+        let new = NewTicket { lifetime_s: life.to_u32(), age_add: 0, nonce: [1], ticket: [1, 2, 3] }
+        p.d.core.receive(write_new_ticket(new))?
+    }
+    p.d.core.receive(write_new_ticket(NewTicket { lifetime_s: 7, age_add: 0, nonce: [1], ticket: Vec.zeroed_u8(MAX_TICKET + 1) }))?
+    assert p.d.core.sessions.len() == MAX_PER_PEER
+    assert (p.d.take_session() ?? t_no_session()).lifetime_s == 7
+}
+
+// ---- messages that break the rules ----
+
+/// The ClientHello of a dialer with a session, and the key for it
+fn t_offering(mut d: Host, mut l: Host) -> Vec<u8> fails { Error } {
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let p = t_ends(d, l, Meeting { n: 2 })
+    p.d.offer(move t_session(mut d))
+    p.d.start(mut p.to_l)?
+    // Without the record's header
+    std.slice.to_vec(p.to_l.view_range(5, p.to_l.len()))
+}
+
+test "each byte of an offer matters: nothing traps, and a changed one is never resumed" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let hello = t_offering(mut d, mut l)?
+    let offer = read_offer(hello[4..])? ?? Offer { ticket: [], binder: [], tail: 0 }
+    assert offer.tail == 35 && offer.binder.len() == 32
+    let keys = t_seed(72)
+    for i in 4..hello.len() {
+        for flip in [1u64, 0x80, 0xff] {
+            let bad = hello.clone()
+            bad[i] = bad[i] ^ flip.to_u8()
+            let c = Handshake.new(.Listener, Settings { credential: .Ready(l.identity.duplicate()), alpn: [YAMUX, "libp2p"], options: Options { resume: .Some("tcp") } }, t_seed(8), T_NOW)
+            c.start()?
+            let t = Tickets.new()
+            t.add_key(keys, T_NOW)
+            let _ = try {
+                c.receive(bad)?
+                if c.asked_ticket() is .Some(ticket) {
+                    let found = t.redeem(ticket, "tcp", T_NOW)
+                    c.answer_ticket(move found)?
+                }
+            }
+            assert !c.resumed
+        }
+    }
+}
+
+fn t_body(extensions: [u8]) -> Vec<u8> {
+    let hello = write_client_hello(t_seed(1), t_seed(2), [X25519], [t_x25519_share()], ["libp2p"], "", extensions)
+    std.slice.to_vec(hello[4..])
+}
+
+fn t_offer_error(extensions: [u8]) -> str { t_error(try { let _ = read_offer(t_body(extensions))? }) }
+
+test "an offer must be last, whole, with a way to agree on a key and a binder for each ticket" {
+    let good = resume_extensions("ticket", 7, 32)
+    let o = read_offer(t_body(good))? ?? Offer { ticket: [], binder: [], tail: 0 }
+    assert o.ticket.view_of().eq("ticket") && o.tail == 35
+    assert read_offer(t_body(""))?.is_none() && read_offer(t_body(resume_extensions("", 0, 0)))?.is_none()
+
+    let after = good.clone()
+    put_ext(mut after, EXT_COOKIE, [0, 1, 1])
+    assert t_offer_error(after) == t_rule(.IllegalParameter)
+    assert t_offer_error(good[6..]) == t_rule(.MissingExtension)
+    // Without a new key exchange there is no forward secrecy, so such an offer isn't taken.
+    let only_psk = good.clone()
+    only_psk[5] = 0
+    assert read_offer(t_body(only_psk))?.is_none()
+
+    for (tickets, binders) in [(2u64, 1u64), (1, 2), (0, 0), (1, 0), (0, 1)] {
+        let a: Vec<u8> = []
+        for _ in 0..tickets {
+            put16(mut a, "ticket")
+            a.push_u32_be(0)
+        }
+        let b: Vec<u8> = []
+        for _ in 0..binders { put8(mut b, t_seed(1)) }
+        let body: Vec<u8> = []
+        put16(mut body, a)
+        put16(mut body, b)
+        let ext: Vec<u8> = []
+        put_ext(mut ext, EXT_PSK_MODES, [1, 1])
+        put_ext(mut ext, EXT_PRE_SHARED_KEY, body)
+        assert t_offer_error(ext) != "ok"
+    }
+    assert t_offer_error(resume_extensions("ticket", 7, 31)) == t_rule(.Decode)
+}
+
+/// A dialer that waits for a ServerHello, with or without a session offered
+fn t_waiting(with: bool) -> Handshake fails { Error } {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let _ = t_meet(mut d, mut l, Meeting {})?
+    let h = Handshake.new(.Dialer, Settings { credential: .Ready(d.identity.duplicate()), expect: .Some(t_id(2)), alpn: [YAMUX, "libp2p"], options: Options { groups: [.X25519], resume: .Some("tcp") } }, t_seed(7), T_NOW)
+    if with { h.offer(move t_session(mut d)) }
+    h.start()?
+    h
+}
+
+test "a listener can't resume what wasn't offered, or without a new key" {
+    let h = t_waiting(false)?
+    let share = std.crypto.x25519_public(t_seed(3))
+    assert t_error(try h.receive(write_server_hello(t_seed(1), h.session_id, .Aes128GcmSha256, X25519, share, true))) == t_rule(.UnsupportedExtension)
+
+    let other = write_server_hello(t_seed(1), h.session_id, .Aes128GcmSha256, X25519, share, true)
+    let n = other.len()
+    other[n - 1] = 1
+    let g = t_waiting(true)?
+    assert t_error(try g.receive(other)) == t_rule(.IllegalParameter)
+
+    // Another hash than the session's
+    let k = t_waiting(true)?
+    let suite: tls.CipherSuite = if k.session is .Some(s) && session_hash(s) == .Some(tls.HashAlg.Sha256) { .Aes256GcmSha384 } else { .Aes128GcmSha256 }
+    assert t_error(try k.receive(write_server_hello(t_seed(1), k.session_id, suite, X25519, share, true))) == t_rule(.IllegalParameter)
+}
+
+test "a listener that only says it resumes doesn't pass: it has to know the key" {
+    let h = t_waiting(true)?
+    let suite: tls.CipherSuite = if h.session is .Some(s) { tls.CipherSuite.from_code(s.suite) ?? .Aes128GcmSha256 } else { .Aes128GcmSha256 }
+    h.receive(write_server_hello(t_seed(1), h.session_id, suite, X25519, std.crypto.x25519_public(t_seed(3)), true))?
+    assert h.resumed && h.remote().is_none() && !h.is_resumed()
+    h.receive(write_encrypted_extensions(.Some(YAMUX)))?
+    assert t_error(try h.receive(message(HS_FINISHED, Vec.zeroed_u8(suite.hash().len())))) == t_rule(.BadFinished)
+    assert h.remote().is_none()
+}
+
+test "a certificate in a resumed handshake is refused" {
+    for kind in [HS_CERTIFICATE_REQUEST, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY] {
+        let h = t_waiting(true)?
+        let suite: tls.CipherSuite = if h.session is .Some(s) { tls.CipherSuite.from_code(s.suite) ?? .Aes128GcmSha256 } else { .Aes128GcmSha256 }
+        h.receive(write_server_hello(t_seed(1), h.session_id, suite, X25519, std.crypto.x25519_public(t_seed(3)), true))?
+        h.receive(write_encrypted_extensions(.Some(YAMUX)))?
+        assert t_error(try h.receive(message(kind, [0, 0, 0]))) == t_rule(.UnexpectedMessage)
+    }
+}
+
+test "0-RTT data is neither offered nor taken" {
+    let d = t_host(1)?
+    let l = t_host(2)?
+    let hello = t_offering(mut d, mut l)?
+    for e in read_block(hello_block(hello[4..])?)? { assert e.kind != 42 }
+
+    // A dialer that sends some before the listener answered: with a live key or not, the connection ends.
+    for first in [REC_DATA, REC_HANDSHAKE] {
+        let _ = t_meet(mut d, mut l, Meeting { n: 3 })?
+        let p = t_ends(d, l, Meeting { n: 4 })
+        p.d.offer(move t_session(mut d))
+        p.d.start(mut p.to_l)?
+        p.l.start(mut p.to_d)?
+        p.to_l.push_bytes([first, 3, 3, 0, 20])
+        p.to_l.push_bytes(Vec.zeroed_u8(20))
+        let _ = p.l.handshake(mut p.to_l, mut p.to_d)?
+        let found = l.tickets.redeem(p.l.asked_ticket() ?? "", "tcp", T_NOW)
+        p.l.answer_ticket(move found, mut p.to_d)?
+        assert (try p.l.handshake(mut p.to_l, mut p.to_d)).is_err()
+        assert p.l.remote_peer().is_none()
+    }
+}

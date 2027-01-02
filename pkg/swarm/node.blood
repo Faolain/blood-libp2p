@@ -65,6 +65,11 @@ pub struct Config {
     /// The same for TLS over TCP and WebSocket and through relays: above all which key exchanges it takes. By default that is X25519 with
     /// ML-KEM-768 first, and X25519 and P-256 alone for peers that have nothing else.
     pub tls: p2p.tls.Options = p2p.tls.Options {}
+    /// Dials a peer again with less work, over QUIC and over TLS: the listener gives out tickets, good once and for an hour, and with one of
+    /// them neither side sends its certificate again. The peer is then known from the connection before, whose certificate must still
+    /// be good and not older than a day. Who steals a ticket with its key from a node's memory can be that node for as long. Nothing is
+    /// ever sent before the handshake is done (no 0-RTT). Peers that don't do this connect as always, go-libp2p among them.
+    pub tls_resume: bool = false
     /// Connections that one relay may bring us at once
     pub per_relay: u64 = 128
     /// The key of a private network. Only nodes with the same key can connect, and not over QUIC.
@@ -264,8 +269,9 @@ pub enum Event {
     /// That peer can only be reached through the relay.
     PunchFailed { peer: p2p.peer.PeerId }
     /// `peer` tried to reach us at `addr`, or for `.None` at any of our ports, which is all that version 1
-    /// of AutoNAT can say. The verdict sums up what all peers found.
-    Reach { addr: Option<p2p.multi.Multiaddr>, peer: p2p.peer.PeerId, reachable: bool, verdict: p2p.proto.reach.Verdict }
+    /// of AutoNAT can say. The verdict sums up what all peers found. `reached` is the address where `peer` says that it got through.
+    /// With version 1 that may be one we don't know, the router's: see the README before you announce it.
+    Reach { addr: Option<p2p.multi.Multiaddr>, reached: Option<p2p.multi.Multiaddr>, peer: p2p.peer.PeerId, reachable: bool, verdict: p2p.proto.reach.Verdict }
     /// `peer` was asked the same and gave no verdict: it refused, failed or never answered. That says nothing
     /// about the address, and others will be asked.
     ReachUnknown { addr: Option<p2p.multi.Multiaddr>, peer: p2p.peer.PeerId }
@@ -331,6 +337,8 @@ pub struct Connection {
     pub key_exchange: str
     pub muxer: str
     pub early_muxer: bool
+    /// The peer is known from a TLS session before this one: see [[Config]]`.tls_resume`.
+    pub resumed: bool = false
     /// The dial that ends with this connection
     pub dial: Option<DialId>
 }
@@ -385,6 +393,9 @@ pub struct Node {
     priv me: p2p.peer.PeerId
     /// Our TLS certificate, one for all connections
     priv identity: Option<p2p.tls.Identity>
+    /// See [[Config]]`.tls_resume`
+    priv tickets: p2p.tls.Tickets
+    priv sessions: p2p.tls.Sessions
     priv rng: p2p.multi.Prng
     priv poller: std.sys.Poller
     priv ready: Vec<std.sys.PollEvent>
@@ -407,6 +418,9 @@ pub struct Node {
     priv free: Vec<u64>
     /// Connections that need a turn even if their sockets stay quiet.
     priv due: Vec<u64>
+    /// Whether helpers work beside the loop, and the connections that are due but with one of them
+    priv helped: bool
+    priv late: Vec<u64>
     priv crew: Crew
     /// Every open connection of a peer.
     priv peers: std.SecureMap<Vec<u8>, Vec<ConnId>>
@@ -485,6 +499,8 @@ pub struct Node {
     priv push_at: u64
     /// Some connection has yet to hear of a change.
     priv owing: bool
+    /// When the first of those is due that had reset a push
+    priv owing_at: u64
     priv rules: Rules
     /// Who is blocked or allowed: empty until the application says so
     priv access: Vec<Access>
@@ -507,6 +523,8 @@ pub fn Node.new(move config: Config, seed: [u8; 32]) -> Node needs { std.sys.Pol
     let n: Node = Node {
         me
         identity: .None
+        tickets: p2p.tls.Tickets.new()
+        sessions: p2p.tls.Sessions.new()
         rules: first_rules(config.stream_timeout_ns)
         cfg: config
         rng
@@ -525,6 +543,8 @@ pub fn Node.new(move config: Config, seed: [u8; 32]) -> Node needs { std.sys.Pol
         conns: []
         free: []
         due: []
+        helped: false
+        late: []
         crew: Crew {}
         peers
         upgrading: 0
@@ -574,6 +594,7 @@ pub fn Node.new(move config: Config, seed: [u8; 32]) -> Node needs { std.sys.Pol
         record: .None
         changed: false
         push_at: 0
+        owing_at: std.u64.MAX
         owing: false
         access: []
         judging: []

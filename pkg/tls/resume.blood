@@ -1,0 +1,246 @@
+/// Resuming sessions (RFC 8446 §2.2, §4.2.11, §4.6.1). After a handshake with certificates the listener hands out a ticket, with which
+/// the same dialer can connect again without them. Then nobody shows who they are: each side takes that from what it remembers.
+/// So what is remembered is the peer that was proven, when, and until when its certificate is good, and all of that is held against
+/// the clock and the peer that was asked for each time.
+///
+/// A ticket works once, for an hour at most. [[Tickets]] is the listener's side and [[Sessions]] the dialer's. There is always a new key
+/// exchange, and never any 0-RTT data.
+namespace p2p.tls
+
+/// How long a ticket can be used, and how long a listener's key makes new ones.
+pub const RESUME_FOR_S: u64 = 3600
+/// How long ago the peer may have shown its certificate. Each resumed connection gives a ticket for the next one, and without this
+/// limit somebody with a stolen ticket could go on for ever.
+pub const PROOF_FOR_S: u64 = 86_400
+/// Tickets taken from one connection, and kept for one peer and in all.
+pub const MAX_PER_PEER: u64 = 4
+priv const MAX_SESSIONS: u64 = 256
+/// The longest ticket kept.
+priv const MAX_TICKET: u64 = 4096
+/// Used tickets that a key remembers. At the first number there is a new key, at the second no ticket of the old one works any more.
+priv const USED_SOON: u64 = 16_384
+priv const USED_FULL: u64 = 32_768
+priv const TICKET_NAME_LEN: u64 = 16
+priv const TICKET_NONCE_LEN: u64 = 12
+
+// ---- what is remembered of a peer ----
+
+/// For a transport that has its TLS from elsewhere: what to put in a ticket, or beside one. [[resumed_peer]] reads it.
+pub fn Peer.to_memory(p: Peer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(p.proven_s)
+    out.push_u64_be(p.until_s)
+    out.push_bytes(p.key.to_proto())
+    out
+}
+
+/// Who is at the other end of a resumed connection, from what [[Peer.to_memory]] made when the peer was proven. The caller must know
+/// that nobody could change it since, and compare `id` with the peer it meant to reach. A certificate that has run out is refused here.
+pub fn resumed_peer(memory: [u8], unix_s: u64) -> Peer fails { CertFault } {
+    if memory.len() < 16 { fail .BadHostKey }
+    let key = p2p.peer.PublicKey.from_proto(memory[16..]) catch { _ => fail CertFault.BadHostKey }
+    let id = key.peer_id()
+    let p = Peer { key, id, proven_s: std.bytes.load_u64_be(memory, 0), until_s: std.bytes.load_u64_be(memory, 8) }
+    if !is_fresh(p, unix_s) { fail .Expired }
+    p
+}
+
+/// The checks on a peer that is only remembered
+priv fn peer_recheck(p: Peer, expect: Option<p2p.peer.PeerId>, unix_s: u64) fails { Error } {
+    if !is_fresh(p, unix_s) { fail Error.Certificate { fault: .Expired } }
+    if expect is .Some(want) && want != p.id { fail .PeerMismatch }
+}
+
+/// Whether the certificate is still good and was shown not too long ago. A clock that was set back makes it neither.
+priv fn is_fresh(p: Peer, unix_s: u64) -> bool { unix_s <= p.until_s && is_within(p.proven_s, PROOF_FOR_S, unix_s) }
+
+priv fn is_within(from_s: u64, for_s: u64, unix_s: u64) -> bool { unix_s >= from_s && unix_s - from_s <= for_s }
+
+// ---- the listener's side ----
+
+/// What a ticket says: all that the listener needs, so that it has to remember only which ones were used.
+pub struct Remembered {
+    priv peer: Peer
+    priv scope: str
+    priv alpn: str
+    priv suite: u16
+    priv psk: Vec<u8>
+}
+
+priv fn remembered_wipe(mut r: Remembered) { r.psk.zeroize() }
+
+/// One key for tickets, and the nonces of those that were used.
+priv struct TicketKey {
+    name: [u8; 16]
+    seal: [u8; 32]
+    nonces: [u8; 32]
+    made_s: u64
+    count: u64
+    used: Set<u64>
+}
+
+priv fn TicketKey.wipe(mut k: TicketKey) {
+    std.mem.volatile_zero(mut k.seal)
+    std.mem.volatile_zero(mut k.nonces)
+}
+
+/// The listener's keys for tickets: the one in use, and the one before it. They exist only here, so after a restart, or at another
+/// node, a ticket is just one that nobody knows, and the dialer gets a whole handshake.
+pub struct Tickets { priv keys: Vec<TicketKey> }
+
+pub fn Tickets.new() -> Tickets { Tickets { keys: [] } }
+
+/// Whether it is time for [[Tickets.add_key]]. Ask before anything else.
+pub fn Tickets.wants_key(t: Tickets, unix_s: u64) -> bool {
+    t.keys.is_empty() || !is_within(t.keys[0].made_s, RESUME_FOR_S - 1, unix_s) || t.keys[0].used.len() >= USED_SOON
+}
+
+/// Makes new tickets with a key from `seed`, 32 fresh random bytes. Those of the key before still work.
+pub fn Tickets.add_key(mut t: Tickets, seed: [u8; 32], unix_s: u64) {
+    while t.keys.len() > 1 { drop_key(mut t) }
+    let k = TicketKey { name: [0; 16], seal: [0; 32], nonces: [0; 32], made_s: unix_s, count: 0, used: Set.new() }
+    expand_seed(seed, "p2p ticket name", mut k.name)
+    expand_seed(seed, "p2p ticket key", mut k.seal)
+    expand_seed(seed, "p2p ticket nonce", mut k.nonces)
+    t.keys.insert(0, move k) ?? ()
+}
+
+priv fn drop_key(mut t: Tickets) { if t.keys.try_pop() is .Some(k) { k.wipe() } }
+
+/// Zeroes all keys. No ticket works any more.
+pub fn Tickets.wipe(mut t: Tickets) { while !t.keys.is_empty() { drop_key(mut t) } }
+
+priv fn ticket_make(mut t: Tickets, r: Remembered, unix_s: u64) -> Option<Vec<u8>> {
+    if t.keys.is_empty() { return .None }
+    let plain: Vec<u8> = Vec.with_capacity(256 + r.psk.len())
+    plain.push_u64_be(unix_s)
+    plain.push_u16_be(r.suite)
+    put8(mut plain, std.bytes.of_str(r.scope))
+    put8(mut plain, std.bytes.of_str(r.alpn))
+    put8(mut plain, r.psk)
+    plain.push_bytes(r.peer.to_memory())
+    t.keys[0].count += 1
+    let number: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut number, 0, t.keys[0].count)
+    // From the count, so that none comes twice, but it doesn't tell the count.
+    let nonce: [u8; 12] = [0; 12]
+    tls.hkdf_expand_label(tls.HashAlg.Sha256, t.keys[0].nonces, "nonce", number, mut nonce)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(t.keys[0].name)
+    out.push_bytes(nonce)
+    let sealed = try std.crypto.chacha20_poly1305_seal(t.keys[0].seal, nonce, t.keys[0].name, plain, mut out)
+    plain.zeroize()
+    if sealed.is_ok() { .Some(out.into_vec()) } else { .None }
+}
+
+/// What a ticket says, if it is one of ours for `scope` and can still be used. That uses it up. `None` is no error: the handshake goes
+/// on with certificates.
+pub fn Tickets.redeem(mut t: Tickets, ticket: [u8], scope: str, unix_s: u64) -> Option<Remembered> {
+    if ticket.len() < TICKET_NAME_LEN + TICKET_NONCE_LEN + TAG_LEN { return .None }
+    let k: u64 = t.keys.find_index({ k => ticket[0..16].eq(k.name) })?
+    let nonce: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut nonce, ticket[16..28])
+    let plain = std.bytes.Bytes.with_capacity(ticket.len())
+    if !(try std.crypto.chacha20_poly1305_open(t.keys[k].seal, nonce, t.keys[k].name, ticket[28..], mut plain)).is_ok() { return .None }
+    let read = try ticket_read(plain)
+    plain.truncate_zeroize(0)
+    let .Ok((made_s, r)) = move read else { return .None }
+    let good = r.scope == scope && is_within(made_s, RESUME_FOR_S, unix_s) && is_fresh(r.peer, unix_s)
+    if !good || !use_once(mut t.keys[k].used, std.bytes.load_u64_be(nonce, 0)) {
+        remembered_wipe(mut r)
+        return .None
+    }
+    .Some(r)
+}
+
+/// Notes a ticket as used. False if it was before, or if there is no room to remember it.
+priv fn use_once(mut used: Set<u64>, nonce: u64) -> bool { used.len() < USED_FULL && used.insert(nonce) }
+
+// ---- the dialer's side ----
+
+/// A ticket, and what goes with it: everything for one connection to the same peer.
+pub struct Session {
+    priv peer: Peer
+    /// The transport and protocols it was for
+    priv scope: str
+    /// As the listener says
+    priv lifetime_s: u64
+    /// Set by [[Sessions.put]]
+    priv got_s: u64
+    priv until_s: u64
+    /// The pre-shared key, or a session in the form of another TLS library, which then has the rest in it
+    priv secret: Vec<u8>
+    priv ticket: Vec<u8>
+    priv suite: u16
+    priv age_add: u32
+}
+
+/// For a transport that has its TLS from elsewhere: `secret` is a session in that library's own form, from a connection on which `peer`
+/// was proven, and `lifetime_s` is what the listener said.
+pub fn Session.foreign(peer: Peer, scope: str, move secret: Vec<u8>, lifetime_s: u64) -> Session {
+    Session { peer: peer.clone(), scope: scope.clone(), lifetime_s, got_s: 0, until_s: 0, secret, ticket: [], suite: 0, age_add: 0 }
+}
+
+pub fn Session.peer(s: Session) -> Peer { s.peer.clone() }
+
+pub fn Session.secret(s: Session) -> [u8] { s.secret }
+
+pub fn Session.wipe(mut s: Session) {
+    s.secret.zeroize()
+    s.ticket.zeroize()
+}
+
+/// The sessions that a dialer can resume. It never grows beyond a fixed number, and each is given out once.
+pub struct Sessions {
+    /// Oldest first
+    priv list: Vec<Session>
+}
+
+pub fn Sessions.new() -> Sessions { Sessions { list: [] } }
+
+pub fn Sessions.len(s: Sessions) -> u64 { s.list.len() }
+
+/// Keeps a session that has just come. If there are too many, of this peer or in all, the oldest goes.
+pub fn Sessions.put(mut s: Sessions, move x: Session, unix_s: u64) {
+    sweep(mut s, unix_s)
+    x.got_s = unix_s
+    x.until_s = unix_s.saturating_add(std.num.min(x.lifetime_s, RESUME_FOR_S))
+    let same: u64 = 0
+    for y in s.list { if y.peer.id == x.peer.id && y.scope == x.scope { same += 1 } }
+    if same >= MAX_PER_PEER {
+        if s.list.find_index({ y => y.peer.id == x.peer.id && y.scope == x.scope }) is .Some(i) { discard(mut s, i) }
+    } else if s.list.len() >= MAX_SESSIONS { discard(mut s, 0) }
+    s.list.push(move x)
+}
+
+/// The newest session for this very peer and scope, which is then no longer here. `None` if there is none that can be used now.
+pub fn Sessions.take(mut s: Sessions, peer: p2p.peer.PeerId, scope: str, unix_s: u64) -> Option<Session> {
+    sweep(mut s, unix_s)
+    let i = s.list.len()
+    while i > 0 {
+        i -= 1
+        if s.list[i].peer.id == peer && s.list[i].scope == scope { return s.list.try_remove(i) }
+    }
+    .None
+}
+
+/// Forgets a peer, or with `None` everybody.
+pub fn Sessions.forget(mut s: Sessions, peer: Option<p2p.peer.PeerId>) {
+    let i = s.list.len()
+    while i > 0 {
+        i -= 1
+        let gone = if peer is .Some(p) { s.list[i].peer.id == p } else { true }
+        if gone { discard(mut s, i) }
+    }
+}
+
+/// Drops what can't be used any more.
+priv fn sweep(mut s: Sessions, unix_s: u64) {
+    let i = s.list.len()
+    while i > 0 {
+        i -= 1
+        if unix_s < s.list[i].got_s || unix_s >= s.list[i].until_s || !is_fresh(s.list[i].peer, unix_s) { discard(mut s, i) }
+    }
+}
+
+priv fn discard(mut s: Sessions, i: u64) { if s.list.try_remove(i) is .Some(x) { x.wipe() } }

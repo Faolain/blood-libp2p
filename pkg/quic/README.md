@@ -18,7 +18,7 @@ e.receive(datagram, Path { local, remote }, now_ns)
 
 - **`Connected` comes only after the libp2p checks.** The peer sent exactly one certificate, signed
   the handshake with its key, the certificate passed `p2p.tls.verify_peer_certificate`, and the peer
-  ID is the one dialed. Until then no stream exists. A dialer may report `Connected` one round trip
+  ID is the one dialed. With `Config.resume` a resumed session may take the place of the certificate: see below. Until then no stream exists. A dialer may report `Connected` one round trip
   before it learns that the listener refused it.
 - **Streams work as in `p2p.yamux`**: `Readable` comes again after a partial read, `Writable` after a
   short write, `RemoteClosed` after the last byte. IDs are 62 bits. `reset` takes a code.
@@ -40,9 +40,14 @@ e.receive(datagram, Path { local, remote }, now_ns)
 
 ## Choices
 
-- Defaults: 256 inbound streams, no unidirectional ones, no datagrams (unless `Config.datagrams` is set), no 0-RTT, no session tickets,
+- Defaults: 256 inbound streams, no unidirectional ones, no datagrams (unless `Config.datagrams` is set), no 0-RTT, no session tickets
+  (unless `Config.resume` is set),
   idle timeout 30 s, ping after 5 s of silence, windows growing to 10 MiB a stream and 15 MiB a
   connection, 1024 inbound connections. With 64 handshakes unfinished, new clients get a Retry.
+- With `Config.resume` a listener gives each dialer one ticket once it is accepted, and `dial` uses the newest session of the peer it
+  expects. OpenSSL makes and reads the tickets, with a key that the endpoint replaces after an hour or 16,384 used tickets; the one before is
+  forgotten at once. Each ticket is good once. Who the peer is stands in the ticket, or beside the session, and passes the same point as a
+  certificate. `is_resumed` tells. The ticket follows the handshake, so a connection that ends at once brings none.
 - One IPv4 address or IPv6 /64 gets 16 unfinished inbound handshakes: 8 without a Retry and 8 after
   one, counted apart. Loopback is exempt unless `limit_loopback` is set.
 - A client whose Retry token does not verify is closed with INVALID_TOKEN (RFC 9000 §8.1.3).

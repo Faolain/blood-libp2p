@@ -51,7 +51,9 @@ priv fn count_quic(mut n: Node) needs { Quic } {
     if n.count_at == 0 || n.now < n.count_at { return }
     n.count_at = 0
     for c in 0..n.conns.len() {
-        if n.conns[c].quic is .Some(_) && !(n.conns[c].state is .Free) { account(mut n, c) }
+        if n.conns[c].quic is .None || n.conns[c].state is .Free { continue }
+        // One that is away is counted when it comes home.
+        if is_away(n, c) { n.conns[c].missed = true } else { account(mut n, c) }
     }
 }
 

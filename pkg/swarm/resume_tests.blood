@@ -1,0 +1,200 @@
+/// TLS sessions resumed between whole nodes. The rules for a ticket have their tests in `p2p.tls`; here is what the node adds.
+namespace p2p.swarm
+
+priv fn resuming(n: u8, on: bool) -> Node needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    Node.new(Config { key: p2p.peer.Keypair.ed25519(test_seed(n)), security: [p2p.tls.PROTOCOL], tls_resume: on }, test_seed(n + 50))?
+}
+
+/// What both sides say when `a` dials: `resumed` or `full`, or what went wrong, and who they say is there.
+priv fn meets(mut a: Node, mut b: Node, at: p2p.multi.Multiaddr) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic } fails { std.sys.IoError, Error } {
+    a.dial_peer(b.peer_id(), [at.clone()])?
+    let (said, heard): (Option<str>, Option<str>) = (.None, .None)
+    let pong: bool = false
+    for _ in 0..3000 {
+        if a.poll(.Some(MS))? is .Some(e) {
+            match e {
+                .Connected(c) => {
+                    said = .Some(if c.peer != b.peer_id() { "wrong" } else if c.resumed { "resumed" } else { "full" })
+                    a.ping(c.conn)?
+                }
+                .DialFailed { .. } => return "failed"
+                // It comes after the ticket.
+                .Pong { .. } => pong = true
+                .Disconnected { why, .. } => return "$why"
+                _ => {}
+            }
+        }
+        if b.poll(.Some(MS))? is .Some(e) {
+            match e {
+                .Connected(c) => heard = .Some(if c.peer != a.peer_id() { "wrong" } else if c.resumed { "resumed" } else { "full" })
+                _ => {}
+            }
+        }
+        if pong && heard.is_some() { break }
+    }
+    for id in a.connections(b.peer_id()) { a.disconnect(id)? }
+    for _ in 0..500 {
+        let _ = a.poll(.Some(MS))?
+        let _ = b.poll(.Some(MS))?
+        if a.connection_count() + b.connection_count() == 0 { break }
+    }
+    if said == heard { said ?? "nothing" } else { "${said ?? "nothing"} ${heard ?? "nothing"}" }
+}
+
+test "resuming: a node that dials again resumes the session, over TCP and over WebSocket, each with its own" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = resuming(1, true)?
+        let b: Node = resuming(2, true)?
+        let tcp: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        let ws: p2p.multi.Multiaddr = b.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/0/ws")?)?
+        assert meets(mut a, mut b, tcp)? == "full"
+        assert meets(mut a, mut b, ws)? == "full"
+        for _ in 0..3 {
+            assert meets(mut a, mut b, tcp)? == "resumed"
+            assert meets(mut a, mut b, ws)? == "resumed"
+        }
+        assert a.sessions.len() == 2
+        a.kill()
+        b.kill()
+    }
+}
+
+test "resuming: with several threads as well" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, SockCalls.Threaded(4), NoQuic } {
+        let a: Node = resuming(1, true)?
+        let b: Node = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        assert meets(mut a, mut b, at)? == "full"
+        for _ in 0..3 { assert meets(mut a, mut b, at)? == "resumed" }
+        a.kill()
+        b.kill()
+    }
+}
+
+test "resuming: without the setting on both sides nothing is resumed or kept" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        for (ours, theirs) in [(false, true), (true, false), (false, false)] {
+            let a: Node = resuming(1, ours)?
+            // Not even if the options for TLS say otherwise
+            a.cfg.tls.resume = .Some("tcp")
+            let b: Node = resuming(2, theirs)?
+            b.cfg.tls.resume = .Some("tcp")
+            let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+            for _ in 0..2 { assert meets(mut a, mut b, at)? == "full" }
+            assert a.sessions.len() == 0
+            // Without it the handshake has to look as it always did.
+            let _ = a.dial(at)?
+            assert a.conns[0].link.cfg.tls.resume == (if ours { .Some("tcp") } else { .None })
+            a.kill()
+            b.kill()
+        }
+    }
+    assert !Config { key: p2p.peer.Keypair.ed25519(test_seed(1)) }.tls_resume
+}
+
+test "resuming: a peer that is blocked doesn't get in with a ticket, and gets no other" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = resuming(1, true)?
+        let b: Node = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        assert meets(mut a, mut b, at)? == "full"
+        assert a.sessions.len() == 1
+        b.block(.Peer(a.peer_id()))
+        let said: str = meets(mut a, mut b, at)?
+        // The dialer is done first, and then hears that it is over. The listener never says that it is connected.
+        assert said != "resumed" && said != "full" && b.connection_count() == 0
+        assert a.sessions.len() == 0
+        b.unblock(.Peer(a.peer_id()))
+        assert meets(mut a, mut b, at)? == "full"
+        a.kill()
+        b.kill()
+    }
+}
+
+test "resuming: a listener that starts again, and one with another identity at its address" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = resuming(1, true)?
+        let b: Node = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        assert meets(mut a, mut b, at)? == "full"
+        b.kill()
+        let again: Node = resuming(2, true)?
+        at = again.listen(at)?
+        assert meets(mut a, mut again, at)? == "full"
+        assert meets(mut a, mut again, at)? == "resumed"
+        again.kill()
+        let other: Node = resuming(3, true)?
+        at = other.listen(at)?
+        a.dial_peer(p2p.peer.Keypair.ed25519(test_seed(2)).peer_id(), [at.clone()])?
+        let (la, lb): (Vec<str>, Vec<str>) = ([], [])
+        assert run_until(mut a, mut other, mut la, mut lb, "dial failed 1 Reason.Link { 0: LinkError.Tls { 0: Error.PeerMismatch } }", "")?
+        assert !la.contains("connected out") && !lb.contains("connected in")
+        a.kill()
+        other.kill()
+    }
+}
+
+test "resuming: a ticket of one node is nothing to another in the same process" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = resuming(1, true)?
+        let b: Node = resuming(2, true)?
+        // The same host key, and yet another node
+        let twin: Node = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        let there: p2p.multi.Multiaddr = twin.listen(loopback()?)?
+        assert meets(mut a, mut b, at)? == "full"
+        assert meets(mut a, mut twin, there)? == "full"
+        // Another dialer has no session, as they are kept by node.
+        let c: Node = resuming(3, true)?
+        assert meets(mut c, mut b, at)? == "full"
+        a.kill()
+        b.kill()
+        c.kill()
+        twin.kill()
+    }
+}
+
+test "resuming: a node that shuts down forgets its keys and sessions" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostSockets, NoQuic } {
+        let a: Node = resuming(1, true)?
+        let b: Node = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = b.listen(loopback()?)?
+        assert meets(mut a, mut b, at)? == "full"
+        assert a.sessions.len() == 1 && !b.tickets.wants_key(b.unix_s)
+        a.shutdown()
+        b.shutdown()
+        assert a.sessions.len() == 0 && b.tickets.wants_key(b.unix_s)
+        a.kill()
+        b.kill()
+    }
+}
+
+test "resuming: through a relay, in a private network too, and a ticket from there is for there" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for psk in [Option<p2p.pnet.Psk>.None, .Some(p2p.pnet.Psk.new([5; 32]))] {
+            std.sim.Env.seed(21)
+            let w: Crowd = relayed_in(psk, 0, 0)?
+            for i in 1..3 {
+                w.nodes[i].cfg.security = [p2p.tls.PROTOCOL]
+                w.nodes[i].cfg.tls_resume = true
+            }
+            w.nodes[0].cfg.security = [p2p.tls.PROTOCOL]
+            let there: p2p.peer.PeerId = w.nodes[1].peer_id()
+            let said: Vec<(bool, bool)> = []
+            // Twice through the relay, twice directly, and through the relay again
+            for at in [w.through(), w.through(), w.at[1].clone(), w.at[1].clone(), w.through()] {
+                w.nodes[2].dial_peer(there, [at.clone()])?
+                w.run(1000)?
+                let c: u64 = w.circuit() ?? fail Error.NotConnected
+                let ids: Vec<ConnId> = w.nodes[1].connections(w.nodes[2].peer_id())
+                assert ids.len() == 1
+                let (ours, theirs) = (describe(w.nodes[2], c, there), describe(w.nodes[1], ids[0].raw & SLOT_MASK, w.nodes[2].peer_id()))
+                assert ours.resumed == theirs.resumed && ours.relayed == theirs.relayed
+                said.push((ours.relayed, ours.resumed))
+                w.nodes[2].disconnect(conn_id(w.nodes[2], c))?
+                w.run(1000)?
+            }
+            assert said == [(true, false), (true, true), (false, false), (false, true), (true, true)]
+        }
+    }
+}

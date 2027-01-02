@@ -42,6 +42,8 @@ pub struct Args {
     pub turn: str = ""
     pub private: bool = false
     pub restart: bool = false
+    /// Resumes TLS sessions with a peer that is dialed again
+    pub resume: bool = false
     pub versions: Vec<p2p.gossipsub.Protocol> = []
     pub parts: p2p.gossipsub.PartialMode = .Off
     pub controls: Controls = Controls {}
@@ -125,6 +127,7 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
             }
             "--private" => a.private = v == "1"
             "--webrtc-restart" => a.restart = v == "1"
+            "--resume" => a.resume = v == "1"
             "--msgid" => {
                 if v != "shared" && v != "default" { fail Usage { message: "unknown message ID scheme $v" } }
                 a.msgid = v
@@ -145,7 +148,7 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
             "--have" => a.have = std.num.min(number(name, v)?, 255).to_u8()
             "--test-extension" => a.test_extension = v == "1"
             // `main` has looked at it.
-            "--threads" => { let _ = number(name, v)? }
+            "--threads" | "--helpers" => { let _ = number(name, v)? }
             "--settle" => a.settle = number(name, v)?
             "--key" => a.key = v
             "--value" => a.value = v

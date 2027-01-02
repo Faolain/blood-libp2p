@@ -92,6 +92,7 @@ pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Nati
             send_memory: limits.send_memory
             handshake_timeout_ns: limits.handshake_timeout_ns
             datagrams: std.num.min(limits.datagrams, 1 << 32)
+            resume: limits.resume
             congestion: match limits.congestion { .Cubic => .Cubic, .Bbr => .Bbr }
         }
         let rng = p2p.multi.Prng.new(seed)
@@ -165,14 +166,14 @@ pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Nati
         for w in move work { jobs.push(job_of(move w)) }
         cell.with { mut all => if at(all, engine) is .Some(i) { all.list[i].quic.take_reads(jobs, [part_of(p, local) for p in rest], buffers, now) } }
     }
-    fn lend_writes(engine: u64, count: u64, most: u64, room: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<p2p.swarm.QuicWork> {
+    fn lend_writes(engine: u64, count: u64, least: u64, most: u64, room: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<p2p.swarm.QuicWork> {
         cell.with { mut all =>
             let .Some(i) = at(all, engine) else { return [] }
             // WebRTC has its turn first.
             if all.list[i].web.len_linear() > 0 && all.list[i].web_next { return [] }
             all.list[i].web_next = true
             let work: Vec<p2p.swarm.QuicWork> = []
-            for j in move all.list[i].quic.lend_writes(count, most, room, mut spare, now) { work.push(work_of(move j)) }
+            for j in move all.list[i].quic.lend_writes(count, least, most, room, mut spare, now) { work.push(work_of(move j)) }
             work
         }
     }
@@ -189,6 +190,8 @@ pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Nati
         }
         out
     }
+    fn line_up(engine: u64, conn: u64) { cell.with { mut all => if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].quic.line_up(no) } } }
+    fn unlend(engine: u64, conn: u64) { cell.with { mut all => if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].quic.come_home(no) } } }
     fn deadline(engine: u64) -> u64 {
         cell.with { mut all =>
             let due: u64 = std.u64.MAX
@@ -376,6 +379,9 @@ pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Nati
             }
             .Some(all.list[i].hash.clone())
         }
+    }
+    fn resumed(engine: u64, conn: u64) -> bool {
+        cell.with { mut all => if quic_at_no(all, engine, conn) is .Some((i, no)) { all.list[i].quic.is_resumed(no) } else { false } }
     }
     fn kind(engine: u64, conn: u64) -> p2p.swarm.QuicKind {
         cell.with { mut all =>

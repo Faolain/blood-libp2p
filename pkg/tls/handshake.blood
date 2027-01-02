@@ -56,6 +56,9 @@ pub struct Options {
     /// Best first. A peer that has none of them can't connect, so `[.X25519MLKEM768]` alone keeps out everybody without
     /// post-quantum key exchange.
     pub groups: Vec<Group> = [.X25519MLKEM768, .X25519, .P256]
+    /// Resumes sessions, if given: the name of the transport, as a ticket is good only for the one it came from. See [[Sessions]]
+    /// and [[Tickets]], and for a listener [[Handshake.asked_ticket]].
+    pub resume: Option<str> = .None
 }
 
 pub struct Settings {
@@ -122,7 +125,21 @@ pub struct Handshake {
     /// Application secrets already agreed, waiting for the last Finished.
     priv next_read: Vec<u8>
     priv next_write: Vec<u8>
-    priv peer: Option<PeerCertificate>
+    priv certificate: Option<PeerCertificate>
+    /// Who that proves the peer to be, or who it was when the session began that is resumed.
+    priv peer: Option<Peer>
+    priv resume: Option<str>
+    /// The session that a dialer offers.
+    priv session: Option<Session>
+    priv resumed: bool
+    /// A listener's: the ClientHello that waits for a word on its ticket.
+    priv held: Vec<u8>
+    priv asked: Option<Offer>
+    /// The master secret until the handshake ends, and then the resumption master secret, if sessions are resumed.
+    priv master: Vec<u8>
+    /// What a dialer got tickets for.
+    priv sessions: Vec<Session>
+    priv tickets: u64
     priv alpn: Option<str>
     priv update_asked: bool
 }
@@ -144,7 +161,8 @@ pub fn Handshake.new(role: Role, move settings: Settings, seed: [u8; 32], unix_s
         dialer: role is .Dialer, stage: .Idle, expect, offers, host, identity, seed, unix_s, events: [], inbox: [],
         rekeyed: false, transcript: [], suite: .None, groups, shares: [], retried: false, kem: [], session_id: [],
         hello_random: [], hello_suites: [], requested: false, shared_secret: [], read_secret: [], write_secret: [],
-        next_read: [], next_write: [], peer: .None, alpn: .None, update_asked: false,
+        next_read: [], next_write: [], certificate: .None, peer: .None, resume: options.resume, session: .None, resumed: false,
+        held: [], asked: .None, master: [], sessions: [], tickets: 0, alpn: .None, update_asked: false,
     }
 }
 
@@ -172,11 +190,62 @@ pub fn Handshake.start(mut h: Handshake) fails { Error } {
     h.stage = .ServerHello
 }
 
+/// Has a dialer offer this session. It must be for the peer that is expected, and for this transport and these protocols, and the
+/// certificate behind it must still be good; otherwise it is dropped. Call it before [[Handshake.start]].
+pub fn Handshake.offer(mut h: Handshake, move s: Session) {
+    let fits = if h.expect is .Some(p) { p == s.peer.id } else { false }
+    if !h.dialer || !(h.stage is .Idle) || !fits || own_scope(h) != .Some(s.scope.clone()) || !is_fresh(s.peer, h.unix_s) {
+        s.wipe()
+        return
+    }
+    h.session = .Some(s)
+}
+
+/// The ticket that a listener was sent. Nothing goes on until [[Handshake.answer_ticket]].
+pub fn Handshake.asked_ticket(h: Handshake) -> Option<[u8]> { if h.asked is .Some(o) { .Some(o.ticket) } else { .None } }
+
+/// Goes on with what [[Tickets.redeem]] says of the ticket.
+pub fn Handshake.answer_ticket(mut h: Handshake, move found: Option<Remembered>) fails { Error } {
+    let .Some(offer) = move std.mem.take(mut h.asked) else { fail .NotReady }
+    let whole = std.mem.take(mut h.held)
+    try { accept_hello(mut h, whole, read_client_hello(whole[4..])?, .Some(offer), move found)? } catch {
+        e => {
+            h.wipe()
+            fail e
+        }
+    }
+}
+
+/// Whether the peer is known from an earlier connection, only once the handshake is done.
+pub fn Handshake.is_resumed(h: Handshake) -> bool { h.stage is .Done && h.resumed }
+
+/// Has a listener give the dialer a ticket for its next connection. Does nothing unless sessions are resumed, and `t` has a key. The
+/// caller first makes sure that it wants to see this peer again.
+pub fn Handshake.give_ticket(mut h: Handshake, mut t: Tickets, unix_s: u64) {
+    if h.dialer || !(h.stage is .Done) || h.master.is_empty() || h.tickets == MAX_PER_PEER { return }
+    let (.Some(peer), .Some(scope), .Some(suite)) = (h.peer.clone(), h.resume.clone(), h.suite) else { return }
+    let nonce: Vec<u8> = [h.tickets.to_u8()]
+    h.tickets += 1
+    let alpn = h.alpn.clone() ?? ""
+    let r = Remembered { peer, scope, alpn, suite: suite.code(), psk: ticket_psk(suite.hash(), h.master, nonce) }
+    if ticket_make(mut t, r, unix_s) is .Some(ticket) {
+        // It hides from others how old the ticket is when it comes back.
+        let add: [u8; 4] = [0; 4]
+        tls.hkdf_expand_label(suite.hash(), h.master, "p2p age", nonce, mut add)
+        let new = NewTicket { lifetime_s: RESUME_FOR_S.to_u32(), age_add: std.bytes.load_u32_be(add, 0), nonce, ticket }
+        h.events.push(.Send { bytes: write_new_ticket(new) })
+    }
+    remembered_wipe(mut r)
+}
+
+/// A session that a dialer got since the last call, for [[Sessions.put]].
+pub fn Handshake.take_session(mut h: Handshake) -> Option<Session> { h.sessions.try_remove(0) }
+
 /// Takes handshake bytes in order and in pieces of any size. On a
 /// failure the handshake is over; tell the peer with `Error.alert`.
 pub fn Handshake.receive(mut h: Handshake, data: [u8]) fails { Error } {
     if h.stage is .Failed { fail .Closed }
-    if h.stage is .Idle { fail .NotReady }
+    if h.stage is .Idle || h.asked.is_some() { fail .NotReady }
     try { take_messages(mut h, data)? } catch {
         e => {
             h.wipe()
@@ -196,7 +265,7 @@ pub fn Handshake.is_mid_message(h: Handshake) -> bool { h.inbox.len() > 0 }
 /// The authenticated peer, only once the handshake is done.
 pub fn Handshake.remote(h: Handshake) -> Option<p2p.peer.PublicKey> {
     if !(h.stage is .Done) { return .None }
-    if h.peer is .Some(p) { .Some(p.host.clone()) } else { .None }
+    if h.peer is .Some(p) { .Some(p.key.clone()) } else { .None }
 }
 
 /// The ALPN name chosen, only once the handshake is done.
@@ -235,6 +304,8 @@ pub fn Handshake.wipe(mut h: Handshake) {
     h.write_secret.zeroize()
     h.next_read.zeroize()
     h.next_write.zeroize()
+    h.master.zeroize()
+    while h.take_session() is .Some(s) { s.wipe() }
     wipe_ephemeral(mut h)
 }
 
@@ -246,10 +317,18 @@ priv fn wipe_ephemeral(mut h: Handshake) {
     h.kem = []
     h.transcript = []
     h.inbox = []
+    drop_session(mut h)
     h.identity.wipe()
     // The key's secret is on the heap, so zeroing the moved handle reaches the only copy.
     match move std.mem.take(mut h.host) {
         .Some(key) => key.zeroize()
+        .None => {}
+    }
+}
+
+priv fn drop_session(mut h: Handshake) {
+    match move std.mem.take(mut h.session) {
+        .Some(s) => s.wipe()
         .None => {}
     }
 }
@@ -289,7 +368,8 @@ priv fn take_message(mut h: Handshake, whole: [u8]) fails { Error } {
                 h.alpn = .Some(own_name(h.offers, name) ?? fail broken(.IllegalParameter))
             }
             h.transcript.push_bytes(whole)
-            h.stage = .RequestOrCertificate
+            // A resumed session has the peer's word from before, and no certificate may come now (§4.3.2).
+            h.stage = if h.resumed { .Finished } else { .RequestOrCertificate }
         }
         .RequestOrCertificate if kind == HS_CERTIFICATE_REQUEST => {
             if !read_certificate_request(body)?.contains(ECDSA_P256_SHA256) { fail broken(.NoCommonSignature) }
@@ -305,13 +385,14 @@ priv fn take_message(mut h: Handshake, whole: [u8]) fails { Error } {
                 .None => true
             }
             if !expected { fail .PeerMismatch }
-            h.peer = .Some(peer)
+            h.peer = .Some(peer_proven(peer, h.unix_s))
+            h.certificate = .Some(peer)
             h.transcript.push_bytes(whole)
             h.stage = .CertificateVerify
         }
         .CertificateVerify if kind == HS_CERTIFICATE_VERIFY => {
             let v = read_certificate_verify(body)?
-            let .Some(peer) = h.peer.clone() else { fail broken(.InternalError) }
+            let .Some(peer) = h.certificate.clone() else { fail broken(.InternalError) }
             peer_check_signature(peer, v.scheme, signed_content(!h.dialer, transcript_hash(h)?), v.signature)?
             h.transcript.push_bytes(whole)
             h.stage = .Finished
@@ -334,7 +415,7 @@ priv fn take_message(mut h: Handshake, whole: [u8]) fails { Error } {
             h.rekeyed = true
             h.events.push(.ReadSecret { suite, secret: h.read_secret.clone() })
         }
-        .Done if kind == HS_NEW_SESSION_TICKET && h.dialer => check_ticket(body)?
+        .Done if kind == HS_NEW_SESSION_TICKET && h.dialer => on_new_ticket(mut h, body)?
         _ => fail broken(.UnexpectedMessage)
     }
 }
@@ -473,9 +554,9 @@ priv fn agree(h: Handshake, group: u16, theirs: [u8], mut answer: Vec<u8>) -> Ve
 }
 
 /// Derives the handshake traffic secrets over ClientHello..ServerHello and installs them.
-priv fn install_handshake_keys(mut h: Handshake, shared: [u8]) fails { Error } {
+priv fn install_handshake_keys(mut h: Handshake, psk: [u8], shared: [u8]) fails { Error } {
     let suite = suite_of(h)?
-    h.shared_secret = handshake_secret(suite.hash(), shared)
+    h.shared_secret = handshake_secret(suite.hash(), psk, shared)
     let digest = transcript_hash(h)?
     let client = derive(suite.hash(), h.shared_secret, "c hs traffic", digest)
     let server = derive(suite.hash(), h.shared_secret, "s hs traffic", digest)
@@ -493,7 +574,7 @@ priv fn agree_application_keys(mut h: Handshake) fails { Error } {
     let digest = transcript_hash(h)?
     let client = derive(suite.hash(), master, "c ap traffic", digest)
     let server = derive(suite.hash(), master, "s ap traffic", digest)
-    master.zeroize()
+    h.master = master
     h.next_write = if h.dialer { client.clone() } else { server.clone() }
     h.next_read = if h.dialer { server } else { client }
 }
@@ -529,6 +610,10 @@ priv fn finish(mut h: Handshake) fails { Error } {
     h.read_secret = std.mem.take(mut h.next_read)
     h.events.push(.ReadSecret { suite, secret: h.read_secret.clone() })
     h.rekeyed = true
+    // Over the whole handshake, to the client's Finished.
+    let resumption = if h.resume.is_some() { derive(suite.hash(), h.master, "res master", transcript_hash(h)?) } else { [] }
+    h.master.zeroize()
+    h.master = resumption
     h.stage = .Done
     // The inbox must survive for the key boundary check of `take_messages`.
     let rest = std.mem.take(mut h.inbox)
@@ -542,8 +627,59 @@ priv fn finish(mut h: Handshake) fails { Error } {
 priv fn send_client_hello(mut h: Handshake, cookie: [u8]) {
     let random = Vec.zeroed_u8(32)
     expand_seed(h.seed, "p2p random", mut random)
-    let hello = write_client_hello(random, h.session_id, h.groups, own_shares(mut h), h.offers, cookie)
+    let last: Vec<u8> = []
+    let binder_len: u64 = 0
+    if h.resume.is_some() {
+        last = resume_extensions([], 0, 0)
+        if h.session is .Some(s) && session_hash(s) is .Some(hash) {
+            binder_len = hash.len()
+            last = resume_extensions(s.ticket, ticket_age(s, h.unix_s), binder_len)
+        }
+    }
+    let hello = write_client_hello(random, h.session_id, h.groups, own_shares(mut h), h.offers, cookie, last)
+    if binder_len > 0 && h.session is .Some(s) && session_hash(s) is .Some(hash) {
+        // One binder, which covers all before its list: two lengths and itself.
+        let end = hello.len()
+        let binder = offer_binder(h, hash, s.secret, hello[0..end - binder_len - 3])
+        let _ = std.slice.copy_bytes(mut hello.items.slice_mut(end - binder_len, end), binder)
+    }
     send(mut h, hello)
+}
+
+priv fn session_hash(s: Session) -> Option<tls.HashAlg> { .Some(tls.CipherSuite.from_code(s.suite)?.hash()) }
+
+/// How long ago the ticket came, in milliseconds, plus what its listener said (§4.2.11.1).
+@overflow(wrap)
+priv fn ticket_age(s: Session, unix_s: u64) -> u32 { (unix_s.saturating_sub(s.got_s) * 1000 & 0xffff_ffff).to_u32() + s.age_add }
+
+/// The binder of a ClientHello without its binders, after what went before it.
+priv fn offer_binder(h: Handshake, hash: tls.HashAlg, psk: [u8], cut: [u8]) -> Vec<u8> {
+    let all = h.transcript.clone()
+    all.push_bytes(cut)
+    binder_mac(hash, psk, hash_of(hash, all))
+}
+
+/// The transport, and the protocols that a dialer offers: a session is resumed only with the same.
+pub fn session_scope(transport: str, alpn: [str]) -> str {
+    let out = transport.clone()
+    for name in alpn {
+        out.push(" ")
+        out.push(name)
+    }
+    out
+}
+
+priv fn own_scope(h: Handshake) -> Option<str> { .Some(session_scope(h.resume.clone()?, h.offers)) }
+
+priv fn on_new_ticket(mut h: Handshake, body: [u8]) fails { Error } {
+    let t = read_new_ticket(body)?
+    if h.master.is_empty() || h.tickets == MAX_PER_PEER || t.lifetime_s == 0 || t.ticket.len() > MAX_TICKET { return }
+    let (.Some(peer), .Some(scope), .Some(suite)) = (h.peer.clone(), own_scope(h), h.suite) else { return }
+    h.tickets += 1
+    h.sessions.push(Session {
+        peer, scope, lifetime_s: t.lifetime_s.to_u64(), got_s: 0, until_s: 0, secret: ticket_psk(suite.hash(), h.master, t.nonce),
+        ticket: t.ticket, suite: suite.code(), age_add: t.age_add,
+    })
 }
 
 priv fn on_server_hello(mut h: Handshake, whole: [u8]) fails { Error } {
@@ -565,6 +701,7 @@ priv fn on_server_hello(mut h: Handshake, whole: [u8]) fails { Error } {
         h.retried = true
         fold_transcript(mut h, suite.hash())
         h.transcript.push_bytes(whole)
+        if h.session is .Some(s) && session_hash(s) != .Some(suite.hash()) { drop_session(mut h) }
         send_client_hello(mut h, hello.cookie)
         return
     }
@@ -574,8 +711,19 @@ priv fn on_server_hello(mut h: Handshake, whole: [u8]) fails { Error } {
     h.shares = [share.group]
     h.suite = .Some(suite)
     h.transcript.push_bytes(whole)
-    install_handshake_keys(mut h, shared)?
+    let psk: Vec<u8> = []
+    if hello.resumed is .Some(i) {
+        let .Some(s) = h.session else { fail broken(.UnsupportedExtension) }
+        if i != 0 || session_hash(s) != .Some(suite.hash()) { fail broken(.IllegalParameter) }
+        peer_recheck(s.peer, h.expect, h.unix_s)?
+        h.peer = .Some(s.peer.clone())
+        h.resumed = true
+        psk = s.secret.clone()
+    }
+    drop_session(mut h)
+    install_handshake_keys(mut h, psk, shared)?
     shared.zeroize()
+    psk.zeroize()
     h.stage = .EncryptedExtensions
 }
 
@@ -642,27 +790,64 @@ priv fn on_client_hello(mut h: Handshake, whole: [u8]) fails { Error } {
         h.session_id = hello.session_id.clone()
         h.transcript.push_bytes(whole)
         fold_transcript(mut h, suite.hash())
-        send(mut h, write_server_hello(RETRY_RANDOM, h.session_id, suite, group, ""))
+        send(mut h, write_server_hello(RETRY_RANDOM, h.session_id, suite, group, "", false))
         return
+    }
+    h.shares = [theirs.group]
+    let offer: Option<Offer> = if h.resume.is_some() { read_offer(whole[4..])? } else { .None }
+    if offer.is_some() {
+        h.asked = offer
+        h.held = std.slice.to_vec(whole)
+        // The keys change with the answer, so nothing may come after this message.
+        h.rekeyed = true
+        return
+    }
+    accept_hello(mut h, whole, hello, .None, .None)?
+}
+
+/// Whether the listener resumes the session that a ClientHello offers, for which its tickets have `found` something. A ticket for
+/// another suite or protocol isn't an error, but a wrong binder is (§4.2.11.2).
+priv fn resumes(h: Handshake, whole: [u8], offer: Offer, found: Remembered) -> bool fails { Error } {
+    let suite = suite_of(h)?
+    if h.resume != .Some(found.scope.clone()) || found.suite != suite.code() || found.alpn != (h.alpn.clone() ?? "") { return false }
+    let want = offer_binder(h, suite.hash(), found.psk, whole[0..whole.len() - offer.tail])
+    if !std.crypto.ct_eq(want, offer.binder) { fail broken(.BadFinished) }
+    peer_recheck(found.peer, h.expect, h.unix_s)?
+    true
+}
+
+/// Answers a ClientHello that has a share for the group in `shares`.
+priv fn accept_hello(mut h: Handshake, whole: [u8], hello: ClientHello, offer: Option<Offer>, move found: Option<Remembered>) fails { Error } {
+    let suite = suite_of(h)?
+    let at: u64 = hello.shares.find_index({ s => s.group == h.shares[0] }) ?? fail broken(.InternalError)
+    let theirs = hello.shares[at].clone()
+    let psk: Vec<u8> = []
+    if move found is .Some(r) {
+        defer remembered_wipe(mut r)
+        if offer is .Some(o) && resumes(h, whole, o, r)? {
+            h.resumed = true
+            h.peer = .Some(r.peer.clone())
+            psk = r.psk.clone()
+        }
     }
     let answer: Vec<u8> = []
     let shared = agree(h, theirs.group, theirs.key, mut answer)?
-    h.shares = [theirs.group]
     h.transcript.push_bytes(whole)
     h.session_id = hello.session_id.clone()
     let random = Vec.zeroed_u8(32)
     expand_seed(h.seed, "p2p random", mut random)
-    send(mut h, write_server_hello(random, h.session_id, suite, theirs.group, answer))
-    install_handshake_keys(mut h, shared)?
+    send(mut h, write_server_hello(random, h.session_id, suite, theirs.group, answer, h.resumed))
+    install_handshake_keys(mut h, psk, shared)?
     shared.zeroize()
+    psk.zeroize()
 
     let flight = write_encrypted_extensions(h.alpn)
-    flight.push_bytes(write_certificate_request())
+    if !h.resumed { flight.push_bytes(write_certificate_request()) }
     h.transcript.push_bytes(flight)
-    push_authentication(mut h, mut flight, true)?
+    push_authentication(mut h, mut flight, !h.resumed)?
     h.events.push(.Send { bytes: flight })
     agree_application_keys(mut h)?
     install_application_write(mut h)?
     // Finished from the client is checked with its handshake secret, which `read_secret` holds.
-    h.stage = .Certificate
+    h.stage = if h.resumed { .Finished } else { .Certificate }
 }

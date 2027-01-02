@@ -7,7 +7,7 @@ const T_CT: u64 = 1088
 /// What our listener says to a dialer's `share` for the group.
 fn t_listener_says(share: [u8]) -> str {
     let l = Handshake.new(.Listener, Settings { credential: .Host(t_key(2)), alpn: ["libp2p"] }, t_seed(5), T_NOW)
-    let hello = write_client_hello(t_seed(1), t_seed(2), [HYBRID, X25519], [Share { group: HYBRID, key: std.slice.to_vec(share) }], ["libp2p"], "")
+    let hello = write_client_hello(t_seed(1), t_seed(2), [HYBRID, X25519], [Share { group: HYBRID, key: std.slice.to_vec(share) }], ["libp2p"], "", "")
     let said = t_error(try {
         l.start()?
         l.receive(hello)?
@@ -22,7 +22,7 @@ fn t_dialer_says(share: [u8]) -> str {
     let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
     let said = t_error(try {
         d.start()?
-        d.receive(write_server_hello(t_seed(1), d.session_id, .Aes128GcmSha256, HYBRID, share))?
+        d.receive(write_server_hello(t_seed(1), d.session_id, .Aes128GcmSha256, HYBRID, share, false))?
     })
     assert said == "ok" || d.kem.is_empty() && d.is_failed()
     said
@@ -133,13 +133,13 @@ test "a listener can't be made to choose a group that the dialer has no share fo
     for group in [P256, 0x0018, 0x11ed] {
         let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
         d.start()?
-        assert t_error(try d.receive(write_server_hello(t_seed(1), d.session_id, .Aes128GcmSha256, group, t_seed(3)))) == t_rule(.IllegalParameter)
+        assert t_error(try d.receive(write_server_hello(t_seed(1), d.session_id, .Aes128GcmSha256, group, t_seed(3), false))) == t_rule(.IllegalParameter)
     }
     // A retry for a group whose share the dialer has sent already, or that it doesn't have
     for group in [HYBRID, X25519, 0x0018, 0x11eb] {
         let d = Handshake.new(.Dialer, Settings { credential: .Host(t_key(1)), alpn: ["libp2p"] }, t_seed(4), T_NOW)
         d.start()?
-        assert t_error(try d.receive(write_server_hello(RETRY_RANDOM, d.session_id, .Aes128GcmSha256, group, ""))) == t_rule(.IllegalParameter)
+        assert t_error(try d.receive(write_server_hello(RETRY_RANDOM, d.session_id, .Aes128GcmSha256, group, "", false))) == t_rule(.IllegalParameter)
     }
 }
 

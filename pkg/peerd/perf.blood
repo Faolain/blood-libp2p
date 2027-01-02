@@ -6,11 +6,13 @@ priv struct Tally {
     ops: u64 = 0
     bytes: u64 = 0
     latency_ns: Vec<u64> = []
+    /// Connections that resumed a session
+    resumed: u64 = 0
 }
 
 priv fn check_bench(a: Args) fails { Stop } {
     match a.bench {
-        "upload" | "download" | "streams" | "reqres" | "ping" | "connect" | "crowd" | "kad" => {}
+        "upload" | "download" | "streams" | "reqres" | "ping" | "connect" | "redial" | "crowd" | "kad" => {}
         // The listener acknowledges every 8th message, and the warm-up is a tenth.
         "gossip" => if a.count % 80 != 0 { fail halt("args", "--count must be a multiple of 80") }
         _ => fail halt("args", "unknown bench ${a.bench}")
@@ -23,7 +25,7 @@ priv fn measure(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio,
     let small: Args = a.clone()
     if bulk { small.bytes = std.num.max(a.bytes / 10, 1) } else { small.count = std.num.max(a.count / 10, 1) }
     // A bench of connections makes its own.
-    let conn: Option<p2p.swarm.ConnId> = if a.bench == "connect" { .None } else { .Some(connect(mut n, a, end)?) }
+    let conn: Option<p2p.swarm.ConnId> = if a.bench == "connect" || a.bench == "redial" { .None } else { .Some(connect(mut n, a, end)?) }
     let _ = job(mut n, conn, small, end, true)?
     Line.new("perf-start").out()
     let start: u64 = std.sys.Clock.now()
@@ -35,6 +37,7 @@ priv fn measure(mut n: p2p.swarm.Node, a: Args, end: u64) needs { std.sys.Stdio,
     l.u64("bytes", t.bytes)
     l.seconds("seconds", took)
     if !bulk && a.bench != "gossip" && a.bench != "crowd" { l.latency(mut t.latency_ns) }
+    if conn is .None { l.u64("resumed", t.resumed) }
     l.print()
     close(mut n)?
     Line.new("done").out()
@@ -80,6 +83,7 @@ priv fn connect(mut n: p2p.swarm.Node, a: Args, end: u64) -> p2p.swarm.ConnId ne
     }
 }
 
+/// One connection after another. `redial` has a ping on each, so that a ticket has come before it ends.
 priv fn connects(mut n: p2p.swarm.Node, a: Args, end: u64) -> Tally needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
     let t: Tally = Tally {}
     let addr: p2p.multi.Multiaddr = target(a)?
@@ -90,8 +94,10 @@ priv fn connects(mut n: p2p.swarm.Node, a: Args, end: u64) -> Tally needs { std.
             match expect_event(mut n, end)? {
                 .Connected(c) => {
                     t.latency_ns.push(std.sys.Clock.now() - start)
-                    n.disconnect(c.conn) catch { e => fail halt("connection", "$e") }
+                    if c.resumed { t.resumed += 1 }
+                    if a.bench == "redial" { n.ping(c.conn) catch { e => fail halt("ping", "$e") } } else { n.disconnect(c.conn) catch { e => fail halt("connection", "$e") } }
                 }
+                .Pong { conn, .. } => n.disconnect(conn) catch { e => fail halt("connection", "$e") }
                 .Disconnected { .. } => break
                 _ => {}
             }

@@ -17,6 +17,10 @@ exactly one peer certificate and check its CertificateVerify. The caller compare
   once, which makes its hello some 1,500 bytes long. A listener asks a dialer that has the first but sent no share for it to send one.
 - HelloRetryRequest, the three AES-GCM and ChaCha20 suites, mutual
   authentication, KeyUpdate, alerts and close_notify.
+- Resuming a session (RFC 8446 sections 2.2 and 4.6.1), if `Options.resume` is set: see `resume.blood`. The listener's `Tickets` make and redeem
+  tickets, the dialer's `Sessions` keep them. Each is good once, for an hour at most, for one transport, peer and set of protocols, and
+  always with a new key exchange. The peer is the one whose certificate was checked when the session began, a day ago at most, and that
+  certificate must still be good. `Peer.to_memory` and `resumed_peer` serve transports with a TLS library of their own.
 - Early muxer negotiation by ALPN. Without a common muxer, `muxer` is `None`.
 
 TLS primitives (key schedule functions, signatures, DER reading, record framing) come from
@@ -25,7 +29,7 @@ certificates and its certificate parser refuses a critical libp2p extension.
 
 ## Leaves out
 
-- Resumption, 0-RTT and post-handshake authentication. Tickets are dropped.
+- 0-RTT and post-handshake authentication.
 - Certificates with P-521, Ed448 or `id-RSASSA-PSS` keys.
 - Server names: none is sent, as in go-libp2p.
 
@@ -43,5 +47,5 @@ other value. By default the changes that cost a signature check get nine values,
 - `[.X25519MLKEM768]` alone refuses peers without it; the default doesn't. Certificates and signatures are classical.
 - Not audited, ML-KEM ([p2p.mlkem](../mlkem/README.md)) least of all. Constant-time behaviour is that of `std.crypto` and Anomaly's `tls`.
 - `Channel` and `Identity` hold secrets in ordinary memory and are not zeroed when dropped. Use
-  `Channel.wipe` and `Identity.wipe`.
+  `Channel.wipe`, `Identity.wipe`, `Tickets.wipe` and `Sessions.forget`. A key for tickets that is out of date goes with the next new one.
 - A dialer accepts a server that does not ask for its certificate, and is then not known to it.

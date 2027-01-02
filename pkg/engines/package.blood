@@ -8,8 +8,8 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Scheduler]
-    // For the C calls of `p2p.quic`, `p2p.webrtc` and `p2p.swarm`, which the program provides.
-    ffi: Ffi { symbols: [] }
+    // For the C calls of `p2p.quic`, `p2p.webrtc` and `p2p.swarm`, which the program provides. The one here is for a test.
+    ffi: Ffi { symbols: ["p2p_quic_tls_hurry"] }
     deps: [
         Dep { name: "p2p.multi" }
         Dep { name: "p2p.peer", caps: [.Fs] }

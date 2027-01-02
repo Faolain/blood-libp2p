@@ -97,7 +97,7 @@ test "validity is inclusive at both ends and enforced past them" {
 fn t_with_extensions(list: [u8]) -> Vec<u8> {
     let scalar: [u8; 32] = [0; 32]
     expand_scalar(t_seed(1), "p2p cert key", mut scalar)
-    certificate_with(scalar, t_seed(1), T_NOW, p256_spki(scalar), list)
+    certificate_with(scalar, t_seed(1), T_NOW, T_NOW + 9, p256_spki(scalar), list)
 }
 
 fn t_extension(oid: [u8], critical: bool, value: [u8]) -> Vec<u8> {

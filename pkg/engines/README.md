@@ -24,4 +24,5 @@ With `Config.datagrams` of the node, `Hub` also carries datagrams, over plain QU
 The limits come from the node, and so does the congestion control (`Config.quic_congestion`), for WebTransport as for QUIC. A WebTransport client has 10 seconds after the QUIC handshake to prove who it is.
 
 `QuicThreads(n)` on top of `QuicEngines` has up to `n` CPUs work on QUIC connections. See "Several CPUs" in
-[`p2p.swarm`](../swarm).
+[`p2p.swarm`](../swarm). `with_helpers(n)` around the node lets its loop go on meanwhile, which makes downloads to many
+peers faster.

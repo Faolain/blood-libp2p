@@ -16,6 +16,8 @@ priv const TOKEN_TURN: u64 = 7
 priv const TOKEN_ROUTER: u64 = 8
 priv const TOKEN_WEB: u64 = 9
 priv const TOKEN_SCRAPE: u64 = 10
+/// Nothing but a reason to look: see [[welcome]].
+priv const TOKEN_BELL: u64 = 11
 
 /// Bytes taken from a socket in one turn, so that busy connections take turns.
 priv const READ_CHUNK: u64 = 65_536
@@ -42,6 +44,8 @@ priv struct Conn {
     /// See [[Node.protect]], and when it opened
     guarded: bool = false
     opened_at: u64 = 0
+    /// See [[Connection]]
+    resumed: bool = false
     upgrade_by: u64 = std.u64.MAX
     /// Unused on QUIC
     link: Link
@@ -70,6 +74,10 @@ priv struct Conn {
     info: Option<p2p.proto.identify.Info>
     /// It hasn't heard yet that we have changed.
     owed: bool
+    /// The stream of our last push, how many of them the peer has reset since we last changed, and when the next may go out
+    pushed: Option<StreamId>
+    push_fails: u8
+    push_at: u64
     /// Our pubsub stream here: failures in a row, when the last try was and when the next may be, and
     /// whether the peer ever took it
     gossip_fails: u8
@@ -141,6 +149,8 @@ priv struct Conn {
     hangup: bool = false
     advanced: bool = false
     heft: u64 = 0
+    /// It was with a helper when QUIC connections were counted.
+    missed: bool = false
 }
 
 priv fn token(kind: u64, raw: u64) -> std.sys.Token { std.sys.Token { raw: (kind << 56) | raw } }
@@ -194,6 +204,7 @@ priv fn place(mut n: Node, fd: i32, quic: Option<QuicRef>, side: Side, addr: p2p
         ws: ws.clone()
         psk: if quic is .None { n.cfg.psk.clone() } else { .None }
     }
+    if has_sockets() && quic is .None { prepare_resume(mut n, side, mut link_cfg) }
     let conn: Conn = Conn {
         gen: 1
         state: .Upgrading
@@ -214,6 +225,9 @@ priv fn place(mut n: Node, fd: i32, quic: Option<QuicRef>, side: Side, addr: p2p
         record: []
         info: .None
         owed: false
+        pushed: .None
+        push_fails: 0
+        push_at: 0
         gossip_fails: 0
         gossip_last: 0
         gossip_at: 0
@@ -402,6 +416,10 @@ priv fn begin_turn(mut n: Node, c: u64) -> bool needs { std.sys.Net, std.sys.Pol
     if n.conns[c].quic is .None {
         if n.conns[c].advanced { n.conns[c].advanced = false } else { n.conns[c].link.advance(n.now, n.unix_s) }
         if is_asking(n, c) { prove(mut n, c) }
+        if has_sockets() && n.cfg.tls_resume {
+            redeem(mut n, c)
+            keep_sessions(mut n, c)
+        }
         if n.conns[c].link.is_open() && n.conns[c].peer is .None {
             n.conns[c].peer = n.conns[c].link.peer()
             if n.conns[c].fd >= 0 && n.conns[c].peer is .Some(peer) { SockCalls.proven(n.conns[c].fd, peer) }
@@ -592,6 +610,8 @@ priv fn on_open(mut n: Node, c: u64) needs { std.sys.Net, std.sys.Poll, SockCall
     }
     if n.conns[c].side is .Listener { n.upgrading -= 1 }
     n.conns[c].state = .Open
+    n.conns[c].resumed = if n.conns[c].quic is .Some(q) { Quic.resumed(q.engine, q.conn) } else { n.conns[c].link.is_resumed() }
+    if has_sockets() && n.cfg.tls_resume && n.conns[c].side is .Listener { n.conns[c].link.give_ticket(mut n.tickets, n.unix_s) }
     saw_open(mut n, c)
     n.conns[c].idle_since = n.now
     n.conns[c].spare_since = n.now
@@ -654,6 +674,7 @@ priv fn describe(n: Node, c: u64, peer: p2p.peer.PeerId) -> Connection {
             .None => n.conns[c].link.muxer()
         }
         early_muxer: n.conns[c].link.early_muxer()
+        resumed: n.conns[c].resumed
         dial: .None
     }
 }

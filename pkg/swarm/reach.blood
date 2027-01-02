@@ -137,12 +137,13 @@ priv fn reach_asked1(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat1.Cli
     let answer: Option<p2p.proto.autonat1.Event> = m.poll()
     n.conns[c].streams[s].handler = .ReachAsk1(move m)
     let .Some(e) = answer else { return }
+    let reached: Option<p2p.multi.Multiaddr> = if e is .Reachable(at) { at.clone() } else { .None }
     let found: Option<bool> = match e {
         .Reachable(_) => .Some(true)
         .Unreachable => .Some(false)
         _ => .None
     }
-    if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .None, found) }
+    if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .None, reached, found) }
 }
 
 priv fn reach_asked(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat2.Request, addr: p2p.multi.Multiaddr) {
@@ -161,11 +162,12 @@ priv fn reach_asked(mut n: Node, c: u64, s: u64, move m: p2p.proto.autonat2.Requ
         .Unreachable { .. } => .Some(false)
         _ => .None
     }
-    if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .Some(addr.clone()), found) }
+    let reached: Option<p2p.multi.Multiaddr> = if found == .Some(true) { .Some(addr.clone()) } else { .None }
+    if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .Some(addr.clone()), reached, found) }
 }
 
 /// What a peer found about an address, or `.None` if it said nothing useful.
-priv fn reach_told(mut n: Node, peer: p2p.peer.PeerId, addr: Option<p2p.multi.Multiaddr>, found: Option<bool>) {
+priv fn reach_told(mut n: Node, peer: p2p.peer.PeerId, addr: Option<p2p.multi.Multiaddr>, reached: Option<p2p.multi.Multiaddr>, found: Option<bool>) {
     // The address may have gone while the question was under way.
     let .Some(i) = find_place(n, addr) else { return }
     n.reach[0].places[i].busy = false
@@ -184,7 +186,7 @@ priv fn reach_told(mut n: Node, peer: p2p.peer.PeerId, addr: Option<p2p.multi.Mu
     let agreed: bool = verdict == if reachable { p2p.proto.reach.Verdict.Public } else { p2p.proto.reach.Verdict.Private }
     // An answer against the verdict may mean that things have changed, so the next question follows soon.
     if agreed { n.reach[0].places[i].next_at = n.now.saturating_add(n.rules.autonat.every_ns) }
-    n.events.push_back(.Reach { addr: addr.clone(), peer: peer.clone(), reachable, verdict })
+    n.events.push_back(.Reach { addr: addr.clone(), reached: reached.clone(), peer: peer.clone(), reachable, verdict })
 }
 
 /// A dial-back brings its number, which belongs to a question of ours on another connection.
@@ -349,9 +351,9 @@ priv fn reach_stream_lost(mut n: Node, move h: Handler, c: u64, id: StreamId, he
     match move h {
         .ReachAsk { m, addr } => {
             m.abandon(mut n.reach[0].client)
-            if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .Some(addr), .None) }
+            if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .Some(addr), .None, .None) }
         }
-        .ReachAsk1(_) => if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .None, .None) }
+        .ReachAsk1(_) => if n.conns[c].peer.clone() is .Some(peer) { reach_told(mut n, peer, .None, .None, .None) }
         .ReachServe1(_) => stop_back(mut n, id)
         .ReachServe(m) => {
             m.release(mut n.reach_server[0])

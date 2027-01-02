@@ -2,17 +2,129 @@
 namespace p2p.engines
 
 /// Goes on top of [[QuicEngines]], and has up to `threads` CPUs work on its connections. It takes `std.tasks.PoolTasks` around it.
+/// Run the node in [[with_helpers]] as well, or the loop stands still whenever others work.
 pub layer QuicThreads(threads: u64): p2p.swarm.Quic needs { p2p.swarm.Quic, p2p.quic.Native, std.sys.Net, std.tasks.Tasks } {
+    let desks: std.sync.Mutex<Desks> = std.sync.Mutex.new(move Desks { list: Vec.new_linear(), hired: false })
+    defer end_desks(move desks)
+    let todo: std.sync.Channel<Errand> = std.sync.Channel.new(0)
+    defer end_errands(move todo)
+    let back: std.sync.Channel<Errand> = std.sync.Channel.new(0)
+    defer end_errands(move back)
+
     fn threads() -> u64 { std.num.max(std.num.min(threads, std.tasks.Tasks.width()), 1) }
     fn receive_all(engine: u64, buffers: Vec<std.bytes.Bytes>, parts: Vec<p2p.swarm.QuicPart>, local: std.sys.SocketAddr, now: u64) {
+        if has_desk(desks, engine) { return receive_helped(desks, todo, back, engine, buffers, parts, local, now, threads) }
         let (work, rest) = p2p.swarm.Quic.lend_reads(engine, buffers, parts, local, now)
         run_all(mut work, buffers, .None, threads)
         p2p.swarm.Quic.take_reads(engine, move work, rest, buffers, local, now)
     }
     fn transmit_all(engine: u64, count: u64, most: u64, room: u64, by: p2p.swarm.QuicOutlet, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<p2p.swarm.QuicParcel> {
-        let work: Vec<p2p.swarm.QuicWork> = p2p.swarm.Quic.lend_writes(engine, count, most, room, mut spare, now)
+        if has_desk(desks, engine) { return transmit_helped(desks, todo, back, engine, most, room, by, mut spare, now, threads) }
+        let work: Vec<p2p.swarm.QuicWork> = p2p.swarm.Quic.lend_writes(engine, count, 2, most, room, mut spare, now)
         run_all(mut work, [], .Some(by), threads)
         p2p.swarm.Quic.take_writes(engine, move work, mut spare, now)
+    }
+
+    // With helpers: see helpers.blood.
+    fn hire() -> bool {
+        desks.with { mut all =>
+            let first: bool = !all.hired
+            all.hired = true
+            first
+        }
+    }
+    fn is_hired() -> bool { desks.with { mut all => all.hired } }
+    fn help() {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while (try todo.recv()) is .Ok(e) {
+            let engine: u64 = e.engine
+            run_errand(mut e, mut out)
+            let _ = back.send(move e)
+            ring(desks, engine)
+        }
+    }
+    fn lend_a_hand(engine: u64, now: u64) -> bool {
+        let next: Option<Errand> = todo.try_recv().ok()
+        if next is .None { next = unbegun(desks, engine, .None) }
+        let .Some(e) = move next else { return false }
+        let spare: Vec<std.bytes.Bytes> = []
+        run_here(desks, move e, engine, mut spare, now)
+        true
+    }
+    fn dismiss() { todo.close() }
+    fn attend(engine: u64, move bell: std.sys.Waker) { add_desk(desks, engine, move bell) }
+    fn is_away(engine: u64, conn: u64) -> bool { conn & 1 == 0 && is_out(desks, engine, conn >> 1) }
+    fn come_home(engine: u64, now: u64) -> Vec<u64> {
+        collect(desks, back, engine, now)
+        dispatch(desks, todo, engine, AHEAD * threads, now)
+        desks.with { mut all => if desk_at(all, engine) is .Some(i) { std.mem.take(mut all.list[i].home) } else { [] } }
+    }
+    fn call_home(engine: u64, now: u64) { await_home(desks, todo, back, engine, .None, now) }
+    fn catch_up(engine: u64, now: u64) { read_kept(desks, engine, now) }
+    fn stop(engine: u64) {
+        await_home(desks, todo, back, engine, .None, 0)
+        drop_desk(desks, engine)
+        p2p.swarm.Quic.stop(engine)
+    }
+    fn stats(engine: u64) -> p2p.swarm.QuicStats {
+        await_home(desks, todo, back, engine, .None, 0)
+        p2p.swarm.Quic.stats(engine)
+    }
+    fn receive(engine: u64, data: [u8], size: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) {
+        await_home(desks, todo, back, engine, .None, now)
+        p2p.swarm.Quic.receive(engine, data, size, local, remote, now)
+    }
+    fn hang_up(engine: u64, conn: u64, now: u64) {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), now)
+        p2p.swarm.Quic.hang_up(engine, conn, now)
+    }
+    fn held(engine: u64, conn: u64) -> u64 {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), 0)
+        p2p.swarm.Quic.held(engine, conn)
+    }
+    fn stream_held(engine: u64, conn: u64, id: u64) -> u64 {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), 0)
+        p2p.swarm.Quic.stream_held(engine, conn, id)
+    }
+    fn unsent(engine: u64, conn: u64) -> u64 {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), 0)
+        p2p.swarm.Quic.unsent(engine, conn)
+    }
+    fn owed(engine: u64, conn: u64, but: Vec<u64>) -> u64 {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), 0)
+        p2p.swarm.Quic.owed(engine, conn, but)
+    }
+    fn room(engine: u64, conn: u64) -> u64 {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), 0)
+        p2p.swarm.Quic.room(engine, conn)
+    }
+    fn datagram_room(engine: u64, conn: u64) -> u64 {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), 0)
+        p2p.swarm.Quic.datagram_room(engine, conn)
+    }
+    fn open(engine: u64, conn: u64, now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), now)
+        p2p.swarm.Quic.open(engine, conn, now)?
+    }
+    fn write(engine: u64, conn: u64, id: u64, data: [u8], now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), now)
+        p2p.swarm.Quic.write(engine, conn, id, data, now)?
+    }
+    fn close_write(engine: u64, conn: u64, id: u64, now: u64) fails { p2p.swarm.QuicError } {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), now)
+        p2p.swarm.Quic.close_write(engine, conn, id, now)?
+    }
+    fn read(engine: u64, conn: u64, id: u64, mut into: std.bytes.Bytes, max: u64, now: u64) -> u64 fails { p2p.swarm.QuicError } {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), now)
+        p2p.swarm.Quic.read(engine, conn, id, mut into, max, now)?
+    }
+    fn reset(engine: u64, conn: u64, id: u64, now: u64) fails { p2p.swarm.QuicError } {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), now)
+        p2p.swarm.Quic.reset(engine, conn, id, now)?
+    }
+    fn send_datagram(engine: u64, conn: u64, data: [u8]) -> u64 fails { p2p.swarm.QuicError } {
+        await_home(desks, todo, back, engine, .Some(conn >> 1), 0)
+        p2p.swarm.Quic.send_datagram(engine, conn, data)?
     }
     ..
 }
@@ -64,7 +176,7 @@ priv fn run_one(mut w: p2p.swarm.QuicWork, buffers: Vec<std.bytes.Bytes>, by: Op
 
 priv fn idle_work(at: std.ffi.MutPtr<u8>, local: std.sys.SocketAddr) -> p2p.swarm.QuicWork {
     p2p.swarm.QuicWork {
-        conn: 0, weight: 0, at, now: 0, unix_s: 0, expect: .None, parts: [], local, taken: 0, opened: .None, fine: false, code: 0, who: .None
+        conn: 0, weight: 0, at, now: 0, unix_s: 0, expect: .None, may_leave: false, owes: 0, parts: [], local, taken: 0, opened: .None, fine: false, code: 0, who: .None
         out: std.bytes.Bytes.new(), most: 0, cap: 0, len: 0, size: 0, to: .None, deadline: 0, count: 0, sent: false
     }
 }
@@ -92,17 +204,17 @@ priv fn lend_reads(mut all: Engines, i: u64, buffers: Vec<std.bytes.Bytes>, part
 // The swarm knows no QUIC, and QUIC no swarm, so the same thing has a name in each.
 
 priv fn work_of(move j: p2p.quic.Job) -> p2p.swarm.QuicWork {
-    let p2p.quic.Job { conn, weight, ptr, now_ns, unix_s, expect, parts, local, taken, opened, fine, code, who, out, most, cap, len, size, path, deadline } = move j
+    let p2p.quic.Job { conn, weight, ptr, now_ns, unix_s, expect, may_leave, owes, parts, local, taken, opened, fine, code, who, out, most, cap, len, size, path, deadline } = move j
     p2p.swarm.QuicWork {
-        conn, weight, at: ptr, now: now_ns, unix_s, expect, parts: [p2p.swarm.QuicPart { buffer: p.buffer, from: p.from, to: p.to, size: p.size, remote: p.path.remote } for p in parts], local
+        conn, weight, at: ptr, now: now_ns, unix_s, expect, may_leave, owes, parts: [p2p.swarm.QuicPart { buffer: p.buffer, from: p.from, to: p.to, size: p.size, remote: p.path.remote } for p in parts], local
         taken, opened, fine, code, who, out, most, cap, len, size, to: if path is .Some(p) { .Some(p.remote) } else { .None }, deadline, count: 0, sent: false
     }
 }
 
 priv fn job_of(move w: p2p.swarm.QuicWork) -> p2p.quic.Job {
-    let p2p.swarm.QuicWork { conn, weight, at, now, unix_s, expect, parts, local, taken, opened, fine, code, who, out, most, cap, len, size, to, deadline, .. } = move w
+    let p2p.swarm.QuicWork { conn, weight, at, now, unix_s, expect, may_leave, owes, parts, local, taken, opened, fine, code, who, out, most, cap, len, size, to, deadline, .. } = move w
     p2p.quic.Job {
-        conn, weight, ptr: at, now_ns: now, unix_s, expect, parts: [part_of(p, local) for p in parts], local
+        conn, weight, ptr: at, now_ns: now, unix_s, expect, may_leave, owes, parts: [part_of(p, local) for p in parts], local
         taken, opened, fine, code, who, out, most, cap, len, size, path: if to is .Some(remote) { .Some(p2p.quic.Path { local, remote }) } else { .None }, deadline
     }
 }

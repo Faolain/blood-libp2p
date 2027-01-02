@@ -1,4 +1,4 @@
-/// The TLS 1.3 key schedule (RFC 8446 §7.1) without a pre-shared key, over Anomaly's HKDF.
+/// The TLS 1.3 key schedule (RFC 8446 §7.1) over Anomaly's HKDF.
 /// Secrets are plain byte vectors, so a connection stays droppable; owners zero them when done.
 namespace p2p.tls
 
@@ -38,12 +38,37 @@ priv fn next_stage(hash: tls.HashAlg, secret: [u8], ikm: [u8]) -> Vec<u8> {
     out
 }
 
-/// The Handshake Secret for an (EC)DHE result.
-priv fn handshake_secret(hash: tls.HashAlg, shared: [u8]) -> Vec<u8> {
+/// The Early Secret: of a resumed session's key, or of zeros if `psk` is empty.
+priv fn early_secret(hash: tls.HashAlg, psk: [u8]) -> Vec<u8> {
     let zeros = Vec.zeroed_u8(hash.len())
-    let early = Vec.zeroed_u8(hash.len())
-    tls.hkdf_extract(hash, zeros, zeros, mut early)
-    next_stage(hash, early, shared)
+    let out = Vec.zeroed_u8(hash.len())
+    if psk.is_empty() { tls.hkdf_extract(hash, zeros, zeros, mut out) } else { tls.hkdf_extract(hash, zeros, psk, mut out) }
+    out
+}
+
+/// The Handshake Secret for an (EC)DHE result.
+priv fn handshake_secret(hash: tls.HashAlg, psk: [u8], shared: [u8]) -> Vec<u8> {
+    let early = early_secret(hash, psk)
+    let out = next_stage(hash, early, shared)
+    early.zeroize()
+    out
+}
+
+/// The proof in a ClientHello that its sender knows the key of a ticket (§4.2.11.2), over the hash of all before it.
+priv fn binder_mac(hash: tls.HashAlg, psk: [u8], transcript_hash: [u8]) -> Vec<u8> {
+    let early = early_secret(hash, psk)
+    let key = derive(hash, early, "res binder", hash_of(hash, ""))
+    let out = finished_mac(hash, key, transcript_hash)
+    early.zeroize()
+    key.zeroize()
+    out
+}
+
+/// The key that goes with one ticket of a connection (§4.6.1).
+priv fn ticket_psk(hash: tls.HashAlg, resumption: [u8], nonce: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(hash.len())
+    tls.hkdf_expand_label(hash, resumption, "resumption", nonce, mut out)
+    out
 }
 
 priv fn master_secret(hash: tls.HashAlg, handshake: [u8]) -> Vec<u8> {

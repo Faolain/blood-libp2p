@@ -131,6 +131,17 @@
 /* p2p: of a server whose certificate comes from an authority */
 #define BQ_MAX_PEER_CHAIN         65536u
 #define BQ_MAX_PEER_CHAIN_CERTS   16
+/* p2p: see bq_resume */
+#define BQ_TICKET_FOR_S           3600u
+#define BQ_PROOF_FOR_S            86400u
+#define BQ_TICKET_KEYS            80u
+#define BQ_TICKET_HEAD            8u     /* its number, before what Blood wants to remember */
+#define BQ_MAX_WHO                4096u
+#define BQ_MAX_SESSIONS           4u     /* from one connection */
+#define BQ_MAX_SESSION            8192u
+#define BQ_USED_SLOTS             32768u /* a power of two */
+#define BQ_USED_SOON              16384u /* then there is a new key */
+#define BQ_USED_FULL              24576u /* and with this many no ticket is taken */
 #define BQ_RESET_KEY              32u /* p2p: see p2p_quic_write_reset */
 #define BQ_RETRY_TOKEN_LIFE       (10u * NGTCP2_SECONDS) /* p2p */
 
@@ -173,6 +184,8 @@ typedef struct {
     uint32_t scids_changed; /* or the peer's; since the last p2p_quic_conn_scids */
     uint32_t peer_cert_len; /* 0 before the certificate came and after it was accepted */
     uint32_t web;           /* the connection speaks HTTP/3 */
+    uint32_t resumed;       /* the peer is known from an earlier session: see p2p_quic_conn_peer_cert */
+    uint32_t sessions;      /* for p2p_quic_conn_take_session */
     uint64_t pkt_sent;      /* and what follows: ngtcp2's counts since the connection began */
     uint64_t bytes_sent;
     uint64_t pkt_recv;
@@ -325,10 +338,27 @@ static int32_t bq_map_ngtcp2_err(int rv) {
 /* Reusable TLS context                                                       */
 /* -------------------------------------------------------------------------- */
 
+/* p2p: what a context has to have to resume sessions. OpenSSL makes the tickets and encrypts them, with a key that
+ * exists only here and is replaced after an hour, and then no ticket from before works any more. Each is good once: `used` has the
+ * numbers of those that came back, in a hash table with open addressing. Connections may read on several threads, hence the lock.
+ * It doesn't guard the key, which OpenSSL reads when a ClientHello shows a ticket and when it makes one. So the key changes only on
+ * the thread that owns the endpoint, which also makes the tickets, and while no other thread has a connection in its handshake.
+ * Open connections may be at work elsewhere: nothing in them reads the key. `live` stands for it: whoever uses the key reads that
+ * without the lock, so that a thread sanitizer sees what it can't see in OpenSSL. */
+typedef struct {
+    pthread_mutex_t lock;
+    uint64_t unix_s;
+    uint64_t key_at;
+    int live; /* there is a key */
+    uint32_t used_count;
+    uint64_t used[BQ_USED_SLOTS];
+} bq_resume;
+
 typedef struct {
     SSL_CTX *ssl_ctx;
     uint8_t *alpn_wire;
     size_t alpn_wire_len;
+    bq_resume *resume; /* NULL if sessions aren't resumed */
     _Atomic uint64_t refs;
 } bq_tls_ctx;
 
@@ -350,6 +380,8 @@ static void bq_tls_release(bq_tls_ctx *ctx) {
     if (prev == 0) abort();
     if (prev == 1) {
         if (ctx->ssl_ctx) SSL_CTX_free(ctx->ssl_ctx);
+        if (ctx->resume) pthread_mutex_destroy(&ctx->resume->lock);
+        free(ctx->resume);
         free(ctx->alpn_wire);
         free(ctx);
     }
@@ -470,7 +502,7 @@ void *p2p_quic_tls_new(
     if (SSL_CTX_set_alpn_protos(ctx->ssl_ctx, alpn_wire, (unsigned int)alpn_len) != 0) goto fail;
 
     SSL_CTX_set_mode(ctx->ssl_ctx, SSL_MODE_RELEASE_BUFFERS | SSL_MODE_NO_AUTO_CHAIN);
-    /* No session is ever resumed, so every handshake carries a certificate. */
+    /* No session is resumed, so every handshake carries a certificate, unless p2p_quic_tls_resume changes that. */
     SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_NO_TICKET);
     SSL_CTX_set_num_tickets(ctx->ssl_ctx, 0);
@@ -499,6 +531,11 @@ int32_t p2p_quic_tls_offer(void *tls_ctx, uint32_t rust) {
     return SSL_CTX_set_ciphersuites(((bq_tls_ctx *)tls_ctx)->ssl_ctx, rust
         ? "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
         : "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
+}
+
+/* For tests as well: the only key exchange that both sides of a context use, by NamedGroup. */
+int32_t p2p_quic_tls_group(void *tls_ctx, uint32_t group) {
+    return SSL_CTX_set1_groups_list(((bq_tls_ctx *)tls_ctx)->ssl_ctx, group == 0x17u ? "P-256" : "X25519") == 1;
 }
 
 void p2p_quic_tls_free(void *tls_ctx) {
@@ -655,9 +692,20 @@ typedef struct {
     uint8_t counts[BQ_NUMBERS / 8]; /* of the last numbers, which can be lost */
     uint64_t skipped[BQ_SKIPPED]; /* the last numbers left out, in a ring, each plus 1 */
     uint32_t skipped_at;
-    uint8_t *peer_cert;      /* DER, until p2p_quic_conn_accept_peer */
+    uint8_t *peer_cert;      /* DER, until p2p_quic_conn_accept_peer. Or who the peer was when a resumed session began */
     uint32_t peer_cert_len;
     uint8_t peer_cert_seen;
+    /* Resuming: see bq_resume */
+    uint8_t resumed;
+    uint8_t redeemed;        /* a listener has taken the ticket with this number */
+    uint64_t ticket;
+    uint8_t *who;            /* who the peer is: for the session that a dialer offers, or in the ticket being made */
+    uint32_t who_len;
+    uint8_t *sessions[BQ_MAX_SESSIONS]; /* what a dialer got, as OpenSSL writes them */
+    uint32_t session_lens[BQ_MAX_SESSIONS];
+    uint32_t session_lives[BQ_MAX_SESSIONS];
+    uint32_t session_count;
+    uint32_t session_seen;
     uint8_t peer_chain;      /* a client that takes a whole chain, for Blood to check */
     uint8_t peer_accepted;
     uint8_t scids_changed;
@@ -1078,6 +1126,254 @@ refuse:
     return 0;
 }
 
+/* -------------------------------------------------------------------------- */
+/* p2p: resuming TLS sessions                                                 */
+/* -------------------------------------------------------------------------- */
+
+static bq_conn *bq_conn_of(const SSL *ssl) {
+    ngtcp2_crypto_conn_ref *ref = (ngtcp2_crypto_conn_ref *)SSL_get_app_data(ssl);
+    return ref ? (bq_conn *)ref->user_data : NULL;
+}
+
+static uint64_t bq_load64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+/* What Blood remembers of a peer begins with when its certificate came and when that ends, in seconds and big endian: see
+ * Peer.to_memory of p2p.tls, which looks at it again. */
+static int bq_still_good(uint64_t unix_s, const uint8_t *who, size_t len) {
+    uint64_t proven = 0, until = 0;
+    if (len < 16) return 0;
+    for (int i = 0; i < 8; i++) {
+        proven = proven << 8 | who[i];
+        until = until << 8 | who[8 + i];
+    }
+    return unix_s <= until && unix_s >= proven && unix_s - proven <= BQ_PROOF_FOR_S;
+}
+
+/* Notes the number of a ticket. 0 if it was there already, or if there is no more room. */
+static int bq_use_once(bq_resume *r, uint64_t number) {
+    if (number == 0 || r->used_count >= BQ_USED_FULL) return 0;
+    for (size_t i = (size_t)number & (BQ_USED_SLOTS - 1u);; i = (i + 1u) & (BQ_USED_SLOTS - 1u)) {
+        if (r->used[i] == number) return 0;
+        if (r->used[i] != 0) continue;
+        r->used[i] = number;
+        r->used_count++;
+        return 1;
+    }
+}
+
+/* OpenSSL is making a ticket: adds a number, and who the peer is. */
+static int bq_make_ticket_cb(SSL *ssl, void *arg) {
+    (void)arg;
+    bq_conn *c = bq_conn_of(ssl);
+    uint8_t data[BQ_TICKET_HEAD + BQ_MAX_WHO];
+    if (!c || !c->who || c->who_len > BQ_MAX_WHO) return 0;
+    do {
+        if (RAND_bytes(data, 8) != 1) return 0;
+    } while (bq_load64(data) == 0);
+    memcpy(data + BQ_TICKET_HEAD, c->who, c->who_len);
+    return SSL_SESSION_set1_ticket_appdata(SSL_get_session(ssl), data, BQ_TICKET_HEAD + c->who_len);
+}
+
+/* A ticket came back. Whatever is wrong with it, the handshake goes on with certificates. */
+static SSL_TICKET_RETURN bq_take_ticket_cb(SSL *ssl, SSL_SESSION *session, const unsigned char *name, size_t name_len,
+                                           SSL_TICKET_STATUS status, void *arg) {
+    (void)name; (void)name_len;
+    bq_resume *r = (bq_resume *)arg;
+    bq_conn *c = bq_conn_of(ssl);
+    void *data = NULL;
+    size_t len = 0;
+    /* One that wants HTTP/3 has another context by now, but OpenSSL still asks the first. */
+    if (!c || !c->is_server || c->web || !session || (status != SSL_TICKET_SUCCESS && status != SSL_TICKET_SUCCESS_RENEW)) return SSL_TICKET_RETURN_IGNORE;
+    if (SSL_SESSION_get0_ticket_appdata(session, &data, &len) != 1 || !data || len <= BQ_TICKET_HEAD || len > BQ_TICKET_HEAD + BQ_MAX_WHO) return SSL_TICKET_RETURN_IGNORE;
+    uint64_t number = bq_load64((const uint8_t *)data);
+    /* After a HelloRetryRequest the same connection shows it again. */
+    if (c->redeemed) return number == c->ticket ? SSL_TICKET_RETURN_USE : SSL_TICKET_RETURN_IGNORE;
+    if (!r->live) return SSL_TICKET_RETURN_IGNORE;
+    pthread_mutex_lock(&r->lock);
+    int good = bq_still_good(r->unix_s, (const uint8_t *)data + BQ_TICKET_HEAD, len - BQ_TICKET_HEAD) &&
+        bq_use_once(r, number);
+    pthread_mutex_unlock(&r->lock);
+    if (!good) return SSL_TICKET_RETURN_IGNORE;
+    c->redeemed = 1;
+    c->ticket = number;
+    return SSL_TICKET_RETURN_USE;
+}
+
+/* A dialer got a ticket. Kept as bytes, since OpenSSL makes a session useless if its connection ends without a goodbye. */
+static int bq_new_session_cb(SSL *ssl, SSL_SESSION *session) {
+    bq_conn *c = bq_conn_of(ssl);
+    if (!c || c->is_server || c->web || c->session_seen >= BQ_MAX_SESSIONS) return 0;
+    unsigned long life = SSL_SESSION_get_ticket_lifetime_hint(session);
+    if (life == 0 || !SSL_SESSION_is_resumable(session)) return 0;
+    /* We send no 0-RTT data, whatever the listener allows. */
+    SSL_SESSION_set_max_early_data(session, 0);
+    int len = i2d_SSL_SESSION(session, NULL);
+    if (len <= 0 || (unsigned)len > BQ_MAX_SESSION) return 0;
+    uint8_t *out = (uint8_t *)malloc((size_t)len);
+    if (!out) return 0;
+    uint8_t *end = out;
+    if (i2d_SSL_SESSION(session, &end) != len) {
+        OPENSSL_cleanse(out, (size_t)len);
+        free(out);
+        return 0;
+    }
+    c->session_seen++;
+    c->sessions[c->session_count] = out;
+    c->session_lens[c->session_count] = (uint32_t)len;
+    c->session_lives[c->session_count++] = life > UINT32_MAX ? UINT32_MAX : (uint32_t)life;
+    return 0;
+}
+
+static int bq_set_who(bq_conn *c, const uint8_t *who, size_t len) {
+    if (!who || len == 0 || len > BQ_MAX_WHO) return 0;
+    uint8_t *own = (uint8_t *)malloc(len);
+    if (!own) return 0;
+    memcpy(own, who, len);
+    free(c->who);
+    c->who = own;
+    c->who_len = (uint32_t)len;
+    return 1;
+}
+
+/* The handshake is over without a certificate. Gives Blood who the peer was when the session began, to judge like a
+ * certificate: what a listener put into the ticket, or what a dialer kept beside it. 0 if nothing says so. */
+static int bq_recall_peer(bq_conn *c) {
+    const uint8_t *who = NULL;
+    size_t len = 0;
+    if (!c->tls_ctx || !c->tls_ctx->resume || c->web || SSL_session_reused(c->ssl) != 1) return 0;
+    if (c->is_server) {
+        void *data = NULL;
+        SSL_SESSION *session = SSL_get0_session(c->ssl);
+        if (!c->redeemed || !session || SSL_SESSION_get0_ticket_appdata(session, &data, &len) != 1 || !data || len <= BQ_TICKET_HEAD) return 0;
+        who = (const uint8_t *)data + BQ_TICKET_HEAD;
+        len -= BQ_TICKET_HEAD;
+    } else {
+        who = c->who;
+        len = c->who_len;
+    }
+    if (!who || len == 0 || len > BQ_MAX_WHO) return 0;
+    c->peer_cert = (uint8_t *)malloc(len);
+    if (!c->peer_cert) return 0;
+    memcpy(c->peer_cert, who, len);
+    c->peer_cert_len = (uint32_t)len;
+    c->resumed = 1;
+    return 1;
+}
+
+/* Has a context give out tickets and take them, and keep those it gets. Call it before the first connection. */
+int32_t p2p_quic_tls_resume(void *tls_ctx) {
+    bq_tls_ctx *ctx = (bq_tls_ctx *)tls_ctx;
+    unsigned char own[SSL_MAX_SID_CTX_LENGTH];
+    if (!ctx || ctx->resume) return BQ_ERR_INVALID_ARG;
+    bq_resume *r = (bq_resume *)calloc(1, sizeof(*r));
+    if (!r) return BQ_ERR_INTERNAL;
+    if (pthread_mutex_init(&r->lock, NULL) != 0) {
+        free(r);
+        return BQ_ERR_INTERNAL;
+    }
+    ctx->resume = r;
+    /* Sessions belong to this very context, so to one host key. */
+    if (RAND_bytes(own, sizeof(own)) != 1 || SSL_CTX_set_session_id_context(ctx->ssl_ctx, own, sizeof(own)) != 1 ||
+        SSL_CTX_set_session_ticket_cb(ctx->ssl_ctx, bq_make_ticket_cb, bq_take_ticket_cb, r) != 1 ||
+        SSL_CTX_set_max_early_data(ctx->ssl_ctx, 0) != 1 || SSL_CTX_set_recv_max_early_data(ctx->ssl_ctx, 0) != 1) {
+        ERR_clear_error();
+        return BQ_ERR_INTERNAL;
+    }
+    SSL_CTX_set_timeout(ctx->ssl_ctx, BQ_TICKET_FOR_S);
+    /* PSK always with a new key exchange */
+    SSL_CTX_clear_options(ctx->ssl_ctx, SSL_OP_NO_TICKET | SSL_OP_ALLOW_NO_DHE_KEX);
+    SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+    SSL_CTX_sess_set_new_cb(ctx->ssl_ctx, bq_new_session_cb);
+    return BQ_OK;
+}
+
+/* For tests: a new key each `every` times that any context is told the time, or with 0, as it is at first, only when one is due. Answers how
+ * many there were for this since the last call. */
+static _Atomic uint32_t bq_hurry_every, bq_hurry_told, bq_hurry_made;
+uint32_t p2p_quic_tls_hurry(uint32_t every) {
+    atomic_store(&bq_hurry_every, every);
+    return atomic_exchange(&bq_hurry_made, 0);
+}
+static int bq_hurried(void) {
+    uint32_t every = atomic_load_explicit(&bq_hurry_every, memory_order_relaxed);
+    if (every == 0 || atomic_fetch_add_explicit(&bq_hurry_told, 1, memory_order_relaxed) % every != 0) return 0;
+    atomic_fetch_add_explicit(&bq_hurry_made, 1, memory_order_relaxed);
+    return 1;
+}
+
+/* Tells a context with sessions the time, and has it make a new key for tickets when that is due. Only while no connection of it is
+ * in its handshake on another thread, or getting a ticket there: see bq_resume. Without a key no ticket is made or taken. */
+void p2p_quic_tls_clock(void *tls_ctx, uint64_t unix_s) {
+    bq_tls_ctx *ctx = (bq_tls_ctx *)tls_ctx;
+    if (!ctx || !ctx->resume) return;
+    bq_resume *r = ctx->resume;
+    pthread_mutex_lock(&r->lock);
+    r->unix_s = unix_s;
+    if (!r->live || unix_s < r->key_at || unix_s - r->key_at >= BQ_TICKET_FOR_S || r->used_count >= BQ_USED_SOON || bq_hurried()) {
+        uint8_t keys[BQ_TICKET_KEYS];
+        r->live = RAND_bytes(keys, sizeof(keys)) == 1 && SSL_CTX_set_tlsext_ticket_keys(ctx->ssl_ctx, keys, sizeof(keys)) == 1;
+        OPENSSL_cleanse(keys, sizeof(keys));
+        r->key_at = unix_s;
+        r->used_count = 0;
+        memset(r->used, 0, sizeof(r->used));
+    }
+    pthread_mutex_unlock(&r->lock);
+}
+
+/* Has a new client connection offer a session from p2p_quic_conn_take_session. `who` is for Blood to judge once it is resumed. */
+int32_t p2p_quic_conn_resume(void *ptr, const uint8_t *session, size_t session_len, const uint8_t *who, size_t who_len) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || c->is_server || c->web || !c->tls_ctx->resume || !session || session_len == 0 || session_len > BQ_MAX_SESSION) return BQ_ERR_INVALID_ARG;
+    const unsigned char *p = session;
+    SSL_SESSION *s = d2i_SSL_SESSION(NULL, &p, (long)session_len);
+    int ok = s && p == session + session_len && bq_set_who(c, who, who_len) && SSL_set_session(c->ssl, s) == 1;
+    SSL_SESSION_free(s);
+    ERR_clear_error();
+    return ok ? BQ_OK : BQ_ERR_INTERNAL;
+}
+
+/* Gives a client whose handshake is over and who was accepted a ticket, with `who` it is in it. */
+int32_t p2p_quic_conn_give_ticket(void *ptr, const uint8_t *who, size_t who_len) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || !c->conn || !c->is_server || c->web || !c->handshake_completed || !c->peer_accepted || !c->tls_ctx->resume || !c->tls_ctx->resume->live) return BQ_ERR_INVALID_STATE;
+    if (!bq_set_who(c, who, who_len)) return BQ_ERR_INVALID_ARG;
+    int ok = SSL_new_session_ticket(c->ssl) == 1 && SSL_do_handshake(c->ssl) == 1;
+    ERR_clear_error();
+    return ok ? BQ_OK : BQ_ERR_TLS;
+}
+
+/* Takes one of the sessions that a client connection got, and how many seconds its listener gives it. 0 if there is none. */
+size_t p2p_quic_conn_take_session(void *ptr, uint8_t *out, size_t out_cap, uint64_t *life) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || !out || !life || c->session_count == 0) return 0;
+    uint32_t i = --c->session_count;
+    size_t len = c->session_lens[i];
+    *life = c->session_lives[i];
+    if (len <= out_cap) memcpy(out, c->sessions[i], len); else len = 0;
+    OPENSSL_cleanse(c->sessions[i], c->session_lens[i]);
+    free(c->sessions[i]);
+    c->sessions[i] = NULL;
+    return len;
+}
+
+/* For tests: notes up to `n` tickets as used, and says how many there are. */
+uint32_t p2p_quic_tls_fill_used(void *tls_ctx, uint32_t n) {
+    bq_resume *r = ((bq_tls_ctx *)tls_ctx)->resume;
+    if (!r) return 0;
+    pthread_mutex_lock(&r->lock);
+    for (uint64_t i = 1; i <= n; i++) (void)bq_use_once(r, i * 0x9e3779b97f4a7c15u);
+    uint32_t count = r->used_count;
+    pthread_mutex_unlock(&r->lock);
+    return count;
+}
+
+/* For tests: the key exchange that a connection used. */
+uint32_t p2p_quic_conn_group(void *ptr) { return (uint32_t)SSL_get_negotiated_group(((bq_conn *)ptr)->ssl) & 0xffffu; }
+
 static int32_t bq_transport_error(const bq_conn *c) {
     if (c->rng_failed) return BQ_ERR_INTERNAL;
     if (c->alpn_failed) return BQ_ERR_TLS;
@@ -1159,7 +1455,7 @@ static int bq_handshake_completed_cb(ngtcp2_conn *conn, void *user_data) {
      * A WebTransport client has none: it proves who it is in the session. */
     if (c->web && c->is_server) {
         c->peer_accepted = 1;
-    } else if (!c->peer_cert_seen) {
+    } else if (!c->peer_cert_seen && !bq_recall_peer(c)) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     if (!c->handshake_completed) {
@@ -2631,6 +2927,12 @@ void p2p_quic_conn_free(void *ptr) {
     while (c->dg_rx.head) bq_dgram_drop(&c->dg_rx);
     free(c->late);
     free(c->peer_cert);
+    free(c->who);
+    while (c->session_count > 0) {
+        c->session_count--;
+        OPENSSL_cleanse(c->sessions[c->session_count], c->session_lens[c->session_count]);
+        free(c->sessions[c->session_count]);
+    }
     free(c->events);
     free(c);
 }
@@ -3747,6 +4049,8 @@ void p2p_quic_conn_info(void *ptr, bq_conn_info *out) {
     out->scids_changed = c->scids_changed;
     out->peer_cert_len = c->peer_cert_len;
     out->web = c->web;
+    out->resumed = c->resumed;
+    out->sessions = c->session_count;
     out->pkt_sent = ci.pkt_sent;
     out->bytes_sent = ci.bytes_sent;
     out->pkt_recv = ci.pkt_recv;
@@ -3806,7 +4110,8 @@ size_t p2p_quic_conn_reset_tokens(void *ptr, uint8_t *out, size_t max) {
     return got;
 }
 
-/* p2p: copies the certificate the peer presented, for the libp2p checks. */
+/* p2p: copies the certificate the peer presented, for the libp2p checks. On a resumed connection it is what Blood wanted to
+ * remember of the peer when that had passed. */
 size_t p2p_quic_conn_peer_cert(void *ptr, uint8_t *out, size_t out_cap) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !out || !c->peer_cert || c->peer_cert_len > out_cap) return 0;

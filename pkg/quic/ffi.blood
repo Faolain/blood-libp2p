@@ -72,6 +72,8 @@ priv struct RawInfo {
     scids_changed: u32
     peer_cert_len: u32
     web: u32
+    resumed: u32
+    sessions: u32
     packets_sent: u64
     bytes_sent: u64
     packets_received: u64
@@ -112,6 +114,16 @@ pub shareable extern service Native {
     ) -> Option<std.ffi.MutPtr<u8>> = "p2p_quic_tls_new"
 
     priv fn tls_free(tls: std.ffi.MutPtr<u8>) = "p2p_quic_tls_free"
+
+    priv fn tls_resume(tls: std.ffi.MutPtr<u8>) -> i32 = "p2p_quic_tls_resume"
+
+    priv fn tls_clock(tls: std.ffi.MutPtr<u8>, unix_s: u64) = "p2p_quic_tls_clock"
+
+    priv fn conn_resume(conn: std.ffi.MutPtr<u8>, session: [u8], who: [u8]) -> i32 = "p2p_quic_conn_resume"
+
+    priv fn conn_give_ticket(conn: std.ffi.MutPtr<u8>, who: [u8]) -> i32 = "p2p_quic_conn_give_ticket"
+
+    priv fn conn_take_session(conn: std.ffi.MutPtr<u8>, mut out: [u8], mut life: u64) -> std.ffi.CSize = "p2p_quic_conn_take_session"
 
     priv fn route(datagram: [u8], mut out: RawRoute) -> i32 = "p2p_quic_route"
 
@@ -258,6 +270,9 @@ pub shareable extern service Native {
     // For tests
     priv fn tls_offer(tls: std.ffi.MutPtr<u8>, rust: u32) -> i32 = "p2p_quic_tls_offer"
     priv fn leave_error() = "p2p_quic_leave_error"
+    priv fn tls_group(tls: std.ffi.MutPtr<u8>, group: u32) -> i32 = "p2p_quic_tls_group"
+    priv fn tls_fill_used(tls: std.ffi.MutPtr<u8>, n: u32) -> u32 = "p2p_quic_tls_fill_used"
+    priv fn conn_group(conn: std.ffi.MutPtr<u8>) -> u32 = "p2p_quic_conn_group"
     priv fn conn_cipher(conn: std.ffi.MutPtr<u8>) -> u32 = "p2p_quic_conn_cipher"
 
     priv fn conn_limit_send(conn: std.ffi.MutPtr<u8>, most: u64) = "p2p_quic_conn_limit_send"
@@ -324,7 +339,7 @@ priv fn socket_addr_of(r: RawAddr) -> Option<std.sys.SocketAddr> {
 priv fn raw_info(conn: std.ffi.MutPtr<u8>) -> RawInfo needs { Native } {
     let info = RawInfo {
         smoothed_rtt_ns: 0, pto_ns: 0, streams_bidi_left: 0, tracked_streams: 0,
-        close_code: 0, close_is_app: 0, scids_changed: 0, peer_cert_len: 0, web: 0,
+        close_code: 0, close_is_app: 0, scids_changed: 0, peer_cert_len: 0, web: 0, resumed: 0, sessions: 0,
         packets_sent: 0, bytes_sent: 0, packets_received: 0, bytes_received: 0, packets_lost: 0, bytes_lost: 0, unsent: 0, congestion: 0
     }
     Native.conn_info(conn, mut info)

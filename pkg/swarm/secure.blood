@@ -17,8 +17,8 @@ priv fn Secure.is_noise(c: Secure) -> bool { !has_sockets() || c.tls.is_empty() 
 /// Whether there is no encryption and no proof of who is there
 priv fn Secure.is_bare(c: Secure) -> bool { has_sockets() && !c.bare.is_empty() }
 
-/// Starts the handshake of the protocol called `name`. `config` still holds the keys for it.
-pub fn Secure.start(mut c: Secure, name: str, side: Side, config: LinkConfig, seed: [u8; 32], unix_s: u64, mut tx: std.bytes.Bytes) fails { LinkError } {
+/// Starts the handshake of the protocol called `name`. `config` still holds the keys for it, and TLS resumes `session` if it can.
+pub fn Secure.start(mut c: Secure, name: str, side: Side, config: LinkConfig, move session: Option<p2p.tls.Session>, seed: [u8; 32], unix_s: u64, mut tx: std.bytes.Bytes) fails { LinkError } {
     let muxers: Vec<str> = muxers_of(config)
     if has_sockets() && config.insecure is .Some(_) {
         c.bare.push(p2p.plaintext.Channel.new(config.expect))
@@ -28,6 +28,7 @@ pub fn Secure.start(mut c: Secure, name: str, side: Side, config: LinkConfig, se
     if has_sockets() && name == p2p.tls.PROTOCOL && config.identity is .Some(id) {
         let role: p2p.tls.Role = if side is .Dialer { .Dialer } else { .Listener }
         c.tls.push(p2p.tls.Channel.with_identity(role, move id.duplicate(), config.expect.clone(), move muxers, config.tls.clone(), seed, unix_s))
+        if move session is .Some(s) { c.tls[0].offer(move s) }
         c.tls[0].start(mut tx) catch { e => fail LinkError.Tls(e) }
         return
     }
@@ -57,6 +58,13 @@ pub fn Secure.question(c: Secure) -> Option<p2p.noise.Question> { if c.noise.is_
 
 pub fn Secure.answer(mut c: Secure, signature: [u8]) fails { LinkError } {
     if !c.noise.is_empty() { c.noise[0].answer(signature) catch { e => fail LinkError.Noise(e) } }
+}
+
+/// The ticket that a dialer has shown us, on which the handshake waits
+pub fn Secure.asked_ticket(c: Secure) -> Option<[u8]> { if !has_sockets() || c.tls.is_empty() { .None } else { c.tls[0].asked_ticket() } }
+
+pub fn Secure.answer_ticket(mut c: Secure, move found: Option<p2p.tls.Remembered>, mut tx: std.bytes.Bytes) fails { LinkError } {
+    c.tls[0].answer_ticket(move found, mut tx) catch { e => fail LinkError.Tls(e) }
 }
 
 pub fn Secure.remote_peer(c: Secure) -> Option<p2p.peer.PeerId> {

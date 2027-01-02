@@ -1,7 +1,8 @@
 /// The part of an endpoint's work that can be shared out among threads. A [[Job]] is what one connection has to do with datagrams
 /// that have come, or to send, and touches nothing but that connection. [[Endpoint.lend_reads]] and [[Endpoint.lend_writes]] hand
-/// jobs out, [[Job.run]] does one on any thread, and [[Endpoint.take_reads]] and [[Endpoint.take_writes]] see to the rest. Until all
-/// are back the endpoint must not be used: [[p2p.engines]] holds a lock and the loop waits.
+/// jobs out, [[Job.run]] does one on any thread, and [[Endpoint.take_reads]] and [[Endpoint.take_write]] see to the rest. Until the jobs
+/// that read are back the endpoint must not be used. While others write it may be, but for questions about those connections: what the
+/// endpoint does of its own accord leaves them alone (`Link.lent`). [[p2p.engines]] sees to both.
 namespace p2p.quic
 
 /// What a packet of a handshake costs, as `Job.weight`
@@ -20,6 +21,10 @@ pub struct Job {
     pub now_ns: u64
     pub unix_s: u64
     pub expect: Option<p2p.peer.PeerId>
+    /// It may be with a thread that the loop doesn't wait for: it is open, and not one of WebTransport, which has more to it than this.
+    pub may_leave: bool
+    /// About how many bytes it has yet to send or to see acknowledged
+    pub owes: u64
     /// To read, and how many of them have been. What is left of one that was begun is still there.
     pub parts: Vec<Part>
     /// Our end, which is the same for all
@@ -47,6 +52,9 @@ pub struct Job {
 /// `buffers` hold the datagrams to read.
 pub fn Job.run(mut j: Job, buffers: Vec<std.bytes.Bytes>) needs { Native } { if j.most > 0 { write_job(mut j) } else { read_job(mut j, buffers) } }
 
+/// Whether all has been read and the connection can go on
+pub fn Job.is_over(j: Job) -> bool { j.taken == j.parts.len() && (j.code == RC_OK || j.code == RC_DISCARD) }
+
 priv fn part_bytes(p: Part, buffers: Vec<std.bytes.Bytes>) -> [u8] from { buffers } { buffers[p.buffer].view_range(p.from, p.to) }
 
 priv fn read_job(mut j: Job, buffers: Vec<std.bytes.Bytes>) needs { Native } {
@@ -63,7 +71,7 @@ priv fn read_job(mut j: Job, buffers: Vec<std.bytes.Bytes>) needs { Native } {
         if info.peer_cert_len == 0 { continue }
         // Nothing more is read until the certificate has passed.
         if info.web != 0 { return }
-        let judged = try judge(j.ptr, j.expect, info.peer_cert_len.to_u64(), j.unix_s)
+        let judged = try judge(j.ptr, j.expect, info, j.unix_s)
         let .Ok(who) = move judged else { return }
         j.who = .Some(who)
         Native.conn_accept_peer(j.ptr)
@@ -71,6 +79,7 @@ priv fn read_job(mut j: Job, buffers: Vec<std.bytes.Bytes>) needs { Native } {
 }
 
 priv fn write_job(mut j: Job) needs { Native } {
+    if j.out.len() < j.most * j.cap { j.out.resize(j.most * j.cap, 0) }
     let n = std.ffi.CSize.from_u64(0)
     let size = std.ffi.CSize.from_u64(0)
     let local = raw_addr_zero()
@@ -84,7 +93,7 @@ priv fn write_job(mut j: Job) needs { Native } {
 
 priv fn job_of(e: Endpoint, slot: u64, now_ns: u64) -> Job {
     Job {
-        conn: e.links[slot].id, weight: 0, ptr: e.links[slot].ptr, now_ns, unix_s: wall(e, now_ns), expect: e.links[slot].expect.clone(), parts: [], local: e.links[slot].path.local, taken: 0, opened: .None
+        conn: e.links[slot].id, weight: 0, ptr: e.links[slot].ptr, now_ns, unix_s: wall(e, now_ns), expect: e.links[slot].expect.clone(), may_leave: e.links[slot].connected && !e.links[slot].web, owes: e.links[slot].unsent, parts: [], local: e.links[slot].path.local, taken: 0, opened: .None
         fine: false, code: RC_OK, who: .None, out: std.bytes.Bytes.new(), most: 0, cap: e.cfg.max_datagram, len: 0, size: 0, path: .None, deadline: NEVER
     }
 }
@@ -164,31 +173,37 @@ priv fn first_cid(e: Endpoint, conn: u64) -> Vec<u8> {
 }
 
 /// Has the next connections in line write, up to `count` of them and each like [[Endpoint.transmit_train]]. None if something else has
-/// to go out first, or if only one waits. The jobs use the buffers in `spare`.
-pub fn Endpoint.lend_writes(mut e: Endpoint, count: u64, most: u64, room: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<Job> needs { Native } {
+/// to go out first, or if fewer than `least` wait. The jobs use the buffers in `spare`. [[Endpoint.tick]] leaves a connection alone until
+/// its job is back.
+pub fn Endpoint.lend_writes(mut e: Endpoint, count: u64, least: u64, most: u64, room: u64, mut spare: Vec<std.bytes.Bytes>, now: u64) -> Vec<Job> needs { Native } {
     let now_ns = clock(mut e, now)
     let jobs: Vec<Job> = []
-    if e.loose.len() > 0 || e.ready.len() < 2 { return jobs }
+    if e.loose.len() > 0 || e.ready.len() < std.num.max(least, 1) { return jobs }
     let cap: u64 = e.cfg.max_datagram
     let share: u64 = std.num.min(std.num.max(std.num.min(most, std.num.max(most * count / e.ready.len(), TRAIN_SHARE)), 1), std.num.max(room / cap, 1))
     while jobs.len() < count {
         let .Some(id) = e.ready.pop_front() else { break }
         let .Some(slot) = e.slots.lookup(id) else { continue }
         e.links[slot].queued = false
+        e.links[slot].lent = true
+        e.links[slot].deadline = NEVER
         let j: Job = job_of(e, slot, now_ns)
         j.most = share
         j.weight = std.num.min(share * cap, Native.conn_unsent(j.ptr))
         j.out = spare.try_pop() ?? std.bytes.Bytes.new()
-        if j.out.len() < share * cap { j.out.resize(share * cap, 0) }
         jobs.push(j)
     }
     jobs
 }
 
+/// A job that both read and wrote is home again. Call it before [[Endpoint.take_reads]] for what it read.
+pub fn Endpoint.come_home(mut e: Endpoint, conn: u64) { if e.slots.lookup(conn) is .Some(slot) { e.links[slot].lent = false } }
+
 /// Does what is left of a job that has written. Then its datagrams, if there are any, are to be sent.
 pub fn Endpoint.take_write(mut e: Endpoint, mut j: Job, now: u64) needs { Native } {
     let now_ns = clock(mut e, now)
     let .Some(slot) = e.slots.lookup(j.conn) else { return }
+    e.links[slot].lent = false
     if j.code != RC_OK {
         j.len = 0
         return fell(mut e, slot, j.code, now_ns)
@@ -198,6 +213,7 @@ pub fn Endpoint.take_write(mut e: Endpoint, mut j: Job, now: u64) needs { Native
         e.links[slot].deadline = j.deadline
         return
     }
+    e.links[slot].deadline = Native.conn_expiry(j.ptr)
     // To the back of the line: connections take turns.
     wake(mut e, slot)
     if j.path is .None { j.path = .Some(e.links[slot].path) }

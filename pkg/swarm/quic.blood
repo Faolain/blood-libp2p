@@ -193,6 +193,8 @@ pub struct QuicLimits {
     pub handshake_timeout_ns: u64
     /// Bytes of datagrams that may wait for the node on each connection, and a quarter of it to be sent. With 0 there are none.
     pub datagrams: u64 = 0
+    /// See [[Config]]`.tls_resume`
+    pub resume: bool = false
     /// Not a limit, but it goes the same way: [[Config.quic_congestion]].
     pub congestion: QuicCongestion = .Cubic
 }
@@ -217,7 +219,7 @@ pub struct QuicStats {
 
 /// Engines without sockets of their own, one for each UDP socket, named by number. Times are those
 /// of `std.sys.Clock`. A connection number is only good for the engine it came from.
-pub service Quic {
+pub shareable service Quic {
     /// How many entries each list of an engine has, by name. For [[Node.counts]].
     fn counts(engine: u64) -> Vec<(str, u64)>;
     /// For [[Node.metrics]]
@@ -261,6 +263,8 @@ pub service Quic {
     /// How many inbound QUIC connections to take from now on
     fn admit(_engine: u64, _inbound: u64) {}
     fn kind(_engine: u64, _conn: u64) -> QuicKind { .Quic }
+    /// Whether the peer is known from an earlier TLS session: see [[QuicLimits]]`.resume`
+    fn resumed(_engine: u64, _conn: u64) -> bool { false }
 
     // Several threads: see [[receive_all]]. The reactor asks for the first three, and only if there are any.
     fn threads() -> u64 { 1 }
@@ -270,11 +274,37 @@ pub service Quic {
     /// and sends what goes through `by` as it is.
     /// None if there is something else to send first, which [[Quic.transmit_train]] has.
     fn transmit_all(_engine: u64, _count: u64, _most: u64, _room: u64, _by: QuicOutlet, mut _spare: Vec<std.bytes.Bytes>, _now: u64) -> Vec<QuicParcel> { [] }
-    /// Hands out the work of those two. All of it must come back before anything else is asked of the engine.
+    /// Hands out the work of those two. What reads must come back before anything else is asked of the engine, and what writes before
+    /// anything is asked about its connection.
     fn lend_reads(_engine: u64, _buffers: Vec<std.bytes.Bytes>, _parts: Vec<QuicPart>, _local: std.sys.SocketAddr, _now: u64) -> (Vec<QuicWork>, Vec<QuicPart>) { ([], []) }
     fn take_reads(_engine: u64, move _work: Vec<QuicWork>, _rest: Vec<QuicPart>, _buffers: Vec<std.bytes.Bytes>, _local: std.sys.SocketAddr, _now: u64) {}
-    fn lend_writes(_engine: u64, _count: u64, _most: u64, _room: u64, mut _spare: Vec<std.bytes.Bytes>, _now: u64) -> Vec<QuicWork> { [] }
+    /// Nothing if fewer than `least` connections have something to send.
+    fn lend_writes(_engine: u64, _count: u64, _least: u64, _most: u64, _room: u64, mut _spare: Vec<std.bytes.Bytes>, _now: u64) -> Vec<QuicWork> { [] }
     fn take_writes(_engine: u64, move _work: Vec<QuicWork>, mut _spare: Vec<std.bytes.Bytes>, _now: u64) -> Vec<QuicParcel> { [] }
+
+    // Helpers that work beside the loop: see `p2p.engines.with_helpers`. A connection with one of them is away. Whatever is asked
+    // about it waits until it is home.
+    /// From now on there are helpers. False if there can be none, or there are already.
+    fn hire() -> bool { false }
+    fn is_hired() -> bool { false }
+    /// Does the work of one helper, until [[Quic.dismiss]].
+    fn help() {}
+    fn dismiss() {}
+    /// Does one piece of a helper's work in the loop, which has nothing else to do. False if there is none.
+    fn lend_a_hand(_engine: u64, _now: u64) -> bool { false }
+    /// The engine may send connections away, and rings when one is back.
+    fn attend(_engine: u64, move bell: std.sys.Waker) { std.sys.Waker.release(move bell) }
+    fn is_away(_engine: u64, _conn: u64) -> bool { false }
+    /// Takes home those that are done, and answers which have come since the last call.
+    fn come_home(_engine: u64, _now: u64) -> Vec<u64> { [] }
+    /// Waits until all are home.
+    fn call_home(_engine: u64, _now: u64) {}
+    /// Has datagrams read that were to go with a connection, if it hasn't left. Call it after sending.
+    fn catch_up(_engine: u64, _now: u64) {}
+    /// Puts a connection in line to send.
+    fn line_up(_engine: u64, _conn: u64) {}
+    /// Says that work from [[Quic.lend_writes]] is done, for those who read before they give it back.
+    fn unlend(_engine: u64, _conn: u64) {}
 
     /// Whether connections that were closed are still telling their peers.
     fn is_closing(_engine: u64) -> bool { false }

@@ -122,6 +122,80 @@ test "pushes go to so many peers at once, and to all of them in the end" {
     }
 }
 
+/// Lets time pass, while node 1 resets every push that comes, as go-libp2p does when it has had too many. Returns how many.
+priv fn turn_away(mut w: Crowd, ms: u64) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error } {
+    let sum: u64 = 0
+    for _ in 0..ms / 20 {
+        w.run(20)?
+        for s in 0..w.nodes[1].conns[0].streams.len() {
+            if !w.nodes[1].conns[0].streams[s].live || !(w.nodes[1].conns[0].streams[s].handler is .App) { continue }
+            let id: StreamId = stream_id(w.nodes[1], 0, s)
+            w.nodes[1].reset(id)?
+            sum += 1
+        }
+    }
+    sum
+}
+
+/// Node 1 leaves pushes to its application, or reads them itself.
+priv fn take_pushes(mut w: Crowd, yes: bool) fails { Error } {
+    let rules: ProtocolRules = w.nodes[1].rules(.Push)
+    rules.served = yes
+    if yes { w.nodes[1].unhandle(rules.name) }
+    w.nodes[1].set_rules(.Push, rules.clone())?
+    if !yes { w.nodes[1].handle(rules.name)? }
+}
+
+priv fn has_heard(w: Crowd, name: str) -> bool { w.nodes[1].conns[0].info is .Some(info) && info.protocols.contains(name) }
+
+test "a push that the peer resets goes out again after a while, but not for ever" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(3)
+        let w: Crowd = plain_crowd(2)?
+        for i in 0..2 { w.nodes[i].cfg.idle_timeout_ns = 0 }
+        take_pushes(mut w, false)?
+        w.join(1, 0)?
+        w.run(6000)?
+        w.nodes[0].handle("/one")?
+        assert turn_away(mut w, 4500)? == 1 && !has_heard(w, "/one")
+        // The next comes 5 to 7.5 seconds after the first, and the third 10 to 15 after that.
+        assert turn_away(mut w, 4000)? == 1
+        assert turn_away(mut w, 5000)? == 0
+        take_pushes(mut w, true)?
+        w.run(11_000)?
+        assert has_heard(w, "/one")
+        // It has got it, so that's all.
+        take_pushes(mut w, false)?
+        assert turn_away(mut w, 400_000)? == 0
+        // One that never takes any is left alone in the end, until there is something new.
+        w.nodes[0].handle("/two")?
+        assert turn_away(mut w, 600_000)? == 1 + PUSH_TRIES.to_u64()
+        assert turn_away(mut w, 600_000)? == 0 && w.nodes[0].owing_at == std.u64.MAX
+        w.nodes[0].handle("/three")?
+        assert turn_away(mut w, 2000)? == 1
+        take_pushes(mut w, true)?
+        w.run(8000)?
+        assert has_heard(w, "/two") && has_heard(w, "/three")
+    }
+}
+
+test "a push that finds no free stream goes out later" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(4)
+        let w: Crowd = plain_crowd(2)?
+        w.join(1, 0)?
+        w.run(6000)?
+        let room: u64 = w.nodes[0].cfg.limits.streams
+        w.nodes[0].cfg.limits.streams = 0
+        w.nodes[0].handle("/one")?
+        w.run(2000)?
+        assert !has_heard(w, "/one")
+        w.nodes[0].cfg.limits.streams = room
+        w.run(8000)?
+        assert has_heard(w, "/one")
+    }
+}
+
 test "what may not run on a limited connection doesn't, on either side" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
         for refuse in [false, true] {

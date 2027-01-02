@@ -69,6 +69,8 @@ pub struct LinkConfig {
     pub relayed: bool = false
     pub noise: p2p.noise.Options = p2p.noise.Options {}
     pub tls: p2p.tls.Options = p2p.tls.Options {}
+    /// For a dialer: a TLS session from before. It is dropped if the peer prefers Noise.
+    pub session: Option<p2p.tls.Session> = .None
     /// Speak WebSocket below everything else. Only a dialer needs its fields.
     pub ws: Option<p2p.ws.Config> = .None
     /// Encrypt everything above the WebSocket, or the socket, with the key of a private network.
@@ -332,7 +334,8 @@ priv fn select(
 
 priv fn start_channel(mut l: Link, name: str, unix_s: u64) fails { LinkError } {
     l.security = name.clone()
-    l.secure.start(name, l.side, l.cfg, l.seed, unix_s, mut l.tx.data)?
+    let session: Option<p2p.tls.Session> = std.mem.take(mut l.cfg.session)
+    l.secure.start(name, l.side, l.cfg, move session, l.seed, unix_s, mut l.tx.data)?
     forget_keys(mut l)
 }
 
@@ -341,7 +344,10 @@ priv fn forget_keys(mut l: Link) {
     l.cfg.key.zeroize()
     std.mem.volatile_zero(mut l.seed)
     if std.mem.take(mut l.cfg.identity) is .Some(id) { wipe_identity(move id) }
+    if std.mem.take(mut l.cfg.session) is .Some(s) { wipe_session(move s) }
 }
+
+priv fn wipe_session(move s: p2p.tls.Session) { s.wipe() }
 
 priv fn wipe_identity(move id: p2p.tls.Identity) { id.wipe() }
 
@@ -359,6 +365,18 @@ pub fn Link.question(l: Link) -> Option<p2p.noise.Question> { if l.stage is .Han
 /// Answers the question: with our signature, or with nothing if the peer's is good.
 pub fn Link.answer(mut l: Link, signature: [u8]) {
     if (try l.secure.answer(signature)) is .Err(e) { give_up(mut l, e) }
+}
+
+/// The ticket for a TLS session that a dialer has shown us. Nothing goes on before [[Link.answer_ticket]].
+pub fn Link.asked_ticket(l: Link) -> Option<[u8]> { if l.stage is .Handshake { l.secure.asked_ticket() } else { .None } }
+
+/// Says what the ticket is worth. Call [[Link.advance]] after it.
+pub fn Link.answer_ticket(mut l: Link, move found: Option<p2p.tls.Remembered>) {
+    if (try l.secure.answer_ticket(move found, mut l.tx.data)) is .Err(e) {
+        // The peer is told why.
+        wrap(mut l) ?? ()
+        give_up(mut l, e)
+    }
 }
 
 /// Ends a link whose peer couldn't prove who it is.

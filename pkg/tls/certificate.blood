@@ -55,7 +55,7 @@ pub struct Identity {
 pub fn Identity.generate(key: p2p.peer.Keypair, seed: [u8; 32], unix_s: u64) -> Identity fails { Error } {
     let scalar: [u8; 32] = [0; 32]
     expand_scalar(seed, "p2p cert key", mut scalar)
-    let der = certificate_new(key, scalar, seed, unix_s)?
+    let der = certificate_new(key, scalar, seed, unix_s, std.num.min(unix_s, CLOCK_MAX_S) + VALID_FOR_S)?
     Identity { der, scalar }
 }
 
@@ -156,18 +156,18 @@ priv fn host_message(spki: [u8]) -> Vec<u8> {
     message
 }
 
-priv fn certificate_new(key: p2p.peer.Keypair, scalar: [u8; 32], seed: [u8; 32], unix_s: u64) -> Vec<u8> fails { Error } {
+priv fn certificate_new(key: p2p.peer.Keypair, scalar: [u8; 32], seed: [u8; 32], unix_s: u64, until_s: u64) -> Vec<u8> fails { Error } {
     let spki = p256_spki(scalar)
     let extension: Vec<u8> = []
     der_put(mut extension, DER_OID_TAG, OID_LIBP2P)
     der_put(mut extension, DER_OCTETS, signed_key(key, spki)?)
-    certificate_with(scalar, seed, unix_s, spki, der_wrap(DER_SEQ, extension))
+    certificate_with(scalar, seed, unix_s, until_s, spki, der_wrap(DER_SEQ, extension))
 }
 
 /// The certificate itself, given the encoded Extensions. A positive 8-byte serial, and one
 /// serialNumber attribute as issuer and subject, since an issuer may not be empty (RFC 5280
 /// §4.1.2.4); our extension comes first.
-priv fn certificate_with(scalar: [u8; 32], seed: [u8; 32], unix_s: u64, spki: [u8], extensions: [u8]) -> Vec<u8> {
+priv fn certificate_with(scalar: [u8; 32], seed: [u8; 32], unix_s: u64, until_s: u64, spki: [u8], extensions: [u8]) -> Vec<u8> {
     let now = std.num.min(unix_s, CLOCK_MAX_S)
     let random: [u8; 16] = [0; 16]
     tls.hkdf_expand_label(tls.HashAlg.Sha256, seed, "p2p cert serial", "", mut random)
@@ -183,7 +183,7 @@ priv fn certificate_with(scalar: [u8; 32], seed: [u8; 32], unix_s: u64, spki: [u
     let name = der_wrap(DER_SEQ, der_wrap(DER_SET_TAG, der_wrap(DER_SEQ, attribute)))
     let validity: Vec<u8> = []
     der_put_time(mut validity, if now > VALID_BEFORE_S { now - VALID_BEFORE_S } else { 0 })
-    der_put_time(mut validity, now + VALID_FOR_S)
+    der_put_time(mut validity, until_s)
 
     let tbs: Vec<u8> = []
     der_put(mut tbs, tls.der_context(0, true), der_wrap(DER_INT, [2]))
@@ -209,16 +209,24 @@ priv fn certificate_with(scalar: [u8; 32], seed: [u8; 32], unix_s: u64, spki: [u
 
 /// Who a certificate proves the peer to be.
 @derive(Eq, Show)
-pub struct Peer { pub key: p2p.peer.PublicKey, pub id: p2p.peer.PeerId }
+pub struct Peer {
+    pub key: p2p.peer.PublicKey
+    pub id: p2p.peer.PeerId
+    /// When that was proven, and the last second at which the certificate is valid. They matter once a session is resumed.
+    priv proven_s: u64
+    priv until_s: u64
+}
 
 /// Applies every libp2p check to the peer's one certificate and answers who it proves. For a
 /// transport whose TLS library does the handshake. That library must still check that the peer
 /// sent exactly one certificate and signed the handshake with its key, and the caller must
 /// compare `id` with the peer it meant to reach.
 pub fn verify_peer_certificate(der: [u8], unix_s: u64) -> Peer fails { CertFault } {
-    let c = PeerCertificate.verify(der, unix_s)?
-    let id = c.peer_id()
-    Peer { key: c.host, id }
+    peer_proven(PeerCertificate.verify(der, unix_s)?, unix_s)
+}
+
+priv fn peer_proven(c: PeerCertificate, unix_s: u64) -> Peer {
+    Peer { key: c.host.clone(), id: c.peer_id(), proven_s: unix_s, until_s: c.until_s }
 }
 
 /// A peer certificate that passed every check.
@@ -228,6 +236,7 @@ pub struct PeerCertificate {
     priv der: Vec<u8>
     /// The certificate's own key, as ranges of `der`.
     priv leaf: tls.PublicKey
+    priv until_s: u64
 }
 
 /// The peer ID the certificate proves.
@@ -247,7 +256,7 @@ pub fn PeerCertificate.verify(der: [u8], unix_s: u64) -> PeerCertificate fails {
     tls.verify_signature(c.sig_alg, c.leaf, der, span_of(der, c.tbs), span_of(der, c.signature)) catch {
         tls.BadSignature { .. } => fail CertFault.BadSelfSignature
     }
-    PeerCertificate { host: host_of(der, c)?, der: std.slice.to_vec(der), leaf: c.leaf }
+    PeerCertificate { host: host_of(der, c)?, der: std.slice.to_vec(der), leaf: c.leaf, until_s: c.not_after.to_u64() }
 }
 
 /// The host key in the extension, once its signature over the certificate's key is checked.

@@ -392,6 +392,36 @@ test "a QUIC connection that holds too much without any stream to reset is close
     }
 }
 
+/// An engine whose connection is with a helper whenever anyone looks. If it `returns`, it has been home in between each time.
+priv layer Absent(returns: bool): Quic needs { Quic } {
+    fn is_hired() -> bool { true }
+    fn is_away(_engine: u64, _conn: u64) -> bool { true }
+    fn come_home(_engine: u64, _now: u64) -> Vec<u64> { if returns { [7] } else { [] } }
+    ..
+}
+
+test "a connection that is with a helper at every count is counted when it comes home" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers } {
+        for returns in [false, true] {
+            provide { Hoarder(1_000_000, 0), Absent(returns) } {
+                std.sim.Env.seed(1)
+                let n: Node = sim_node(1, Limits { conn_memory: 4_000_000 })?
+                n.listen(p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/udp/0/quic-v1")?)?
+                assert n.helped && admit_quic(mut n, 0, 7)
+                on_quic(mut n, 0, .Connected { conn: 7, peer: p2p.peer.Keypair.ed25519(test_seed(9)).peer_id(), inbound: false })
+                n.conns[0].used = 0
+                for _ in 0..5 {
+                    n.count_at = 1
+                    while n.poll(.Some(0))? is .Some(_) {}
+                    std.sim.Env.advance_ns(50 * MS)
+                }
+                assert (n.conns[0].used >= 1_000_000) == returns
+                n.kill()
+            }
+        }
+    }
+}
+
 test "a shutdown waits for what we have to say and for nothing else" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers } {
         for unsent in [0u64, 10] {

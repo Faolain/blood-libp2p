@@ -13,6 +13,7 @@ priv fn loopback() -> p2p.multi.Multiaddr fails { p2p.multi.AddrError } { p2p.mu
 
 /// Short lines about everything that happened, in order.
 priv fn note(mut log: Vec<str>, e: Event) {
+    if e is .Reach { addr: .None, reached: .Some(at), .. } { log.push("reached ${at.to_text()}") }
     log.push(match e {
         .Connected(c) => if c.side is .Dialer { "connected out" } else { "connected in" }
         .Judge(c) => "judge ${c.stage} ${c.side} ${c.peer.is_some()}"

@@ -1,0 +1,362 @@
+/// Redials that resume a session: who each side takes the other for, and when there is a full handshake instead.
+namespace p2p.quic
+
+priv fn resuming() -> Config { Config { resume: true } }
+
+priv fn resume_world(seed: u64) -> World needs { Native } fails { Error } { world_new(resuming(), resuming(), Weather {}, seed)? }
+
+/// Dials `b` from `a` as the peer `n`, waits until a ticket had time to come, and hangs up. Whether each side resumed a session.
+priv fn visit(mut w: World, n: u64) -> (bool, bool) needs { Native } fails { Error } {
+    let .Connected { conn: ours, peer, .. } = world_dial(mut w, .Some(id_of(n)))? else { fail Error.NoConnection }
+    let .Some(.Connected { conn: theirs, peer: dialer, .. }) = next_b(mut w, 2000) else { fail Error.NoConnection }
+    if peer != id_of(n) || dialer != id_of(1) { fail Error.NotReady }
+    if (w.a.remote(ours) ?? fail Error.NoConnection).id != peer || (w.b.remote(theirs) ?? fail Error.NoConnection).id != dialer { fail Error.NotReady }
+    world_run(mut w, 100)
+    let both = (w.a.is_resumed(ours), w.b.is_resumed(theirs))
+    // Resumed or not, it has to carry data.
+    let s = w.a.open(ours)?
+    let _ = w.a.write(ours, s, [7; 500])?
+    if !await_b(mut w, .Opened(s)) { fail Error.NotReady }
+    w.a.close(ours, 0, w.now)?
+    world_run(mut w, 2000)
+    if w.a.connection_count() + w.b.connection_count() > 0 { fail Error.NotReady }
+    w.a_events = std.VecDeque.new()
+    w.b_events = std.VecDeque.new()
+    both
+}
+
+/// The sessions that `a` has of `b`, as bytes, which it no longer has then.
+priv fn sessions_of(mut e: Endpoint, n: u64, unix_s: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while e.sessions.take(id_of(n), SESSION_SCOPE, unix_s) is .Some(s) {
+        out.push(s.secret().to_vec())
+        s.wipe()
+    }
+    out
+}
+
+priv fn now_s(w: World) -> u64 { wall(w.a, w.now) }
+
+test "a redial resumes the session, both know the other, and it goes on from there" {
+    provide { Native } {
+        let w = resume_world(1)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        for _ in 0..5 { assert visit(mut w, 2)? == (true, true) }
+        assert w.b.half_open == 0 && w.b.inbound == 0
+    }
+}
+
+test "on a bad line too" {
+    provide { Native } {
+        for seed in 1u64..6 {
+            let w = world_new(resuming(), resuming(), Weather { loss: 10, twice: 5, jitter_ms: 10, damage: 20 }, seed)?
+            defer world_end(move w)
+            let resumed: u64 = 0
+            for _ in 0..6 {
+                // A lost goodbye leaves the other end open for a while.
+                w.a_events = std.VecDeque.new()
+                let .Connected { conn, peer, .. } = world_dial(mut w, .Some(id_of(2)))? else { continue }
+                assert peer == id_of(2)
+                world_run(mut w, 1000)
+                if w.a.is_resumed(conn) { resumed += 1 }
+                w.a.close(conn, 0, w.now)?
+                world_run(mut w, 100)
+            }
+            assert resumed >= 3
+        }
+    }
+}
+
+test "a resumed connection has a new key exchange, the hybrid one, and sends no 0-RTT data" {
+    provide { Native } {
+        let w = resume_world(2)?
+        defer world_end(move w)
+        w.keep = true
+        for round in 0u64..3 {
+            let .Connected { conn, .. } = world_dial(mut w, .Some(id_of(2)))? else { fail Error.NoConnection }
+            world_run(mut w, 100)
+            assert w.a.is_resumed(conn) == (round > 0)
+            assert Native.conn_group(w.a.links[0].ptr) == 0x11ec && Native.conn_group(w.b.links[0].ptr) == 0x11ec
+            w.a.close(conn, 0, w.now)?
+            world_run(mut w, 2000)
+            w.a_events = std.VecDeque.new()
+        }
+        for f in w.log { assert f.bytes[0] & 0xf0 != 0xd0 }
+    }
+}
+
+test "the ticket is redeemed once also if the listener wants another key exchange first" {
+    provide { Native } {
+        let w = resume_world(3)?
+        defer world_end(move w)
+        assert Native.tls_group(w.b.tls, 0x17) == 1
+        assert visit(mut w, 2)? == (false, false)
+        for _ in 0..3 { assert visit(mut w, 2)? == (true, true) }
+    }
+}
+
+test "off on either side there are full handshakes" {
+    provide { Native } {
+        for (a, b) in [(true, false), (false, true), (false, false)] {
+            let w = world_new(Config { resume: a }, Config { resume: b }, Weather {}, 4)?
+            defer world_end(move w)
+            for _ in 0..3 { assert visit(mut w, 2)? == (false, false) }
+            assert w.a.sessions.len() == 0 && w.b.sessions.len() == 0
+        }
+    }
+}
+
+test "without a peer to expect no session is offered" {
+    provide { Native } {
+        let w = resume_world(5)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        let .Connected { conn, .. } = world_dial(mut w, .None)? else { fail Error.NoConnection }
+        assert !w.a.is_resumed(conn) && w.a.sessions.len() > 0
+    }
+}
+
+test "another identity at the same address: a full handshake, which tells them apart" {
+    provide { Native } {
+        let w = resume_world(6)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        std.mem.replace(mut w.b, test_endpoint(3, resuming())?).destroy()
+        assert w.a.sessions.len() == 1
+        assert reason_of(.Some(world_dial(mut w, .Some(id_of(2)))?)) == .Some(.PeerMismatch { found: id_of(3) })
+        world_run(mut w, 2000)
+        w.b_events = std.VecDeque.new()
+        assert visit(mut w, 3)? == (false, false) && visit(mut w, 3)? == (true, true)
+    }
+}
+
+test "a resumed session is held against the peer that was wanted" {
+    provide { Native } {
+        let w = resume_world(7)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        let _ = w.a.dial(a_to_b(), .Some(id_of(2)), w.now)?
+        // As if the session had been taken for somebody else
+        w.a.links[0].expect = .Some(id_of(3))
+        let ev = next_a(mut w, 2000)
+        assert reason_of(ev) == .Some(.PeerMismatch { found: id_of(2) })
+    }
+}
+
+test "a listener that was started again, or its twin, doesn't know the ticket, and there is a full handshake" {
+    provide { Native } {
+        let w = resume_world(8)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        std.mem.replace(mut w.b, test_endpoint(2, resuming())?).destroy()
+        assert w.a.sessions.len() == 1
+        assert visit(mut w, 2)? == (false, false)
+        assert visit(mut w, 2)? == (true, true)
+    }
+}
+
+test "a ticket works once" {
+    provide { Native } {
+        let w = resume_world(9)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        let all = sessions_of(mut w.a, 2, now_s(w))
+        assert all.len() == 1
+        let who = p2p.tls.verify_peer_certificate(p2p.tls.Identity.generate(test_key(2), test_seed(8), UNIX0)?.cert_der(), now_s(w))?
+        for round in 0u64..3 {
+            let _ = sessions_of(mut w.a, 2, now_s(w))
+            w.a.sessions.put(p2p.tls.Session.foreign(who, SESSION_SCOPE, all[0].clone(), 3600), now_s(w))
+            assert visit(mut w, 2)? == (round == 0, round == 0)
+        }
+    }
+}
+
+/// Lets time go by without a packet.
+priv fn wait_s(mut w: World, s: u64) needs { Native } {
+    w.now += s * 1_000 * MS
+    world_run(mut w, 1)
+}
+
+test "a ticket is good for an hour, on either side" {
+    provide { Native } {
+        let w = resume_world(10)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        wait_s(mut w, 3500)
+        assert visit(mut w, 2)? == (true, true)
+        // The listener has a new key by now.
+        wait_s(mut w, 3500)
+        assert visit(mut w, 2)? == (false, false)
+        let all = sessions_of(mut w.a, 2, now_s(w))
+        wait_s(mut w, 3700)
+        let who = p2p.tls.verify_peer_certificate(p2p.tls.Identity.generate(test_key(2), test_seed(8), UNIX0)?.cert_der(), now_s(w))?
+        w.a.sessions.put(p2p.tls.Session.foreign(who, SESSION_SCOPE, all[0].clone(), 3600), now_s(w))
+        assert visit(mut w, 2)? == (false, false)
+    }
+}
+
+test "a chain of tickets ends a day after the certificates were seen" {
+    provide { Native } {
+        let w = resume_world(11)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        let hops: u64 = 0
+        let full: u64 = 0
+        let last = w.now
+        while w.now < last + 90_000 * 1000 * MS {
+            wait_s(mut w, 600)
+            hops += 1
+            if visit(mut w, 2)?.1 { continue }
+            full += 1
+            // Only a new key of the listener's may break the chain before.
+            assert w.now - last > 3000 * 1000 * MS
+        }
+        assert hops > 100 && full < 30
+        // What both remember of the other is never older than a day.
+        assert w.a.sessions.take(id_of(2), SESSION_SCOPE, now_s(w) + 86_401) is .None
+    }
+}
+
+/// An endpoint whose certificate ends `left_s` after it starts
+priv fn short_lived(n: u64, start_s: u64, left_s: u64) -> Endpoint needs { Native } fails { Error } {
+    let made = p2p.tls.Identity.generate(test_key(n), test_seed(n + 50), start_s + left_s - 3_153_600_000) catch { _ => fail Error.BadConfig }
+    let secret = made.key_pkcs8() catch { _ => fail Error.BadConfig }
+    endpoint_with(made.cert_der(), secret, ALPN, resuming(), test_seed(n), T0, start_s)?
+}
+
+test "a certificate that has run out isn't good through a ticket, on either side" {
+    provide { Native } {
+        let start: u64 = 4_000_000_000
+        for short in [1u64, 2] {
+            let a = short_lived(1, start, if short == 1 { 600 } else { 90_000 })?
+            let w = world_of(move a, short_lived(2, start, if short == 2 { 600 } else { 90_000 })?, Weather {}, 12)
+            defer world_end(move w)
+            assert visit(mut w, 2)? == (false, false)
+            assert visit(mut w, 2)? == (true, true)
+            wait_s(mut w, 700)
+            let _ = w.a.dial(a_to_b(), .Some(id_of(2)), w.now)?
+            let failed = if short == 1 { next_b(mut w, 2000) } else { next_a(mut w, 2000) }
+            assert reason_of(failed) == .Some(.Certificate { fault: .Expired })
+        }
+    }
+}
+
+test "the certificate is looked at again after the handshake" {
+    provide { Native } {
+        let start: u64 = 4_000_000_000
+        for short in [1u64, 2] {
+            let a = short_lived(1, start, if short == 1 { 600 } else { 90_000 })?
+            let w = world_of(move a, short_lived(2, start, if short == 2 { 600 } else { 90_000 })?, Weather {}, 13)
+            defer world_end(move w)
+            assert visit(mut w, 2)? == (false, false)
+            let _ = w.a.dial(a_to_b(), .Some(id_of(2)), w.now)?
+            // Until the listener has taken the ticket
+            while w.b.links.len_linear() == 0 { let _ = world_step(mut w, w.now + 50 * MS) }
+            if short == 1 { w.b.start_unix_s += 700 } else { w.a.start_unix_s += 700 }
+            let failed = if short == 1 { next_b(mut w, 2000) } else { next_a(mut w, 2000) }
+            assert reason_of(failed) == .Some(.Certificate { fault: .Expired })
+        }
+    }
+}
+
+test "if only the listener finds that the certificates were seen too long ago, there is a full handshake" {
+    provide { Native } {
+        let w = resume_world(18)?
+        defer world_end(move w)
+        let .Connected { conn, .. } = world_dial(mut w, .Some(id_of(2)))? else { fail Error.NoConnection }
+        world_run(mut w, 100)
+        let _ = sessions_of(mut w.a, 2, now_s(w))
+        let memory = (w.b.remote(1) ?? fail Error.NoConnection).to_memory()
+        std.bytes.store_u64_be_slice(mut memory, 0, now_s(w) - 86_000)
+        assert Native.conn_give_ticket(w.b.links[0].ptr, memory) == RC_OK
+        wake(mut w.b, 0)
+        world_run(mut w, 100)
+        assert w.a.sessions.len() == 1
+        w.a.close(conn, 0, w.now)?
+        wait_s(mut w, 600)
+        w.b_events = std.VecDeque.new()
+        assert visit(mut w, 2)? == (false, false)
+    }
+}
+
+test "bytes that are no session, or one with a changed ticket, give a full handshake" {
+    provide { Native } {
+        let w = resume_world(14)?
+        defer world_end(move w)
+        let who = p2p.tls.verify_peer_certificate(p2p.tls.Identity.generate(test_key(2), test_seed(8), UNIX0)?.cert_der(), now_s(w))?
+        let rng = test_rng(5)
+        for round in 0u64..60 {
+            let _ = visit(mut w, 2)?
+            let good = sessions_of(mut w.a, 2, now_s(w))[0].clone()
+            let bad: Vec<u8> = if round == 0 { good[0..3].to_vec() } else { good.clone() }
+            // The second half is ticket, up to what OpenSSL notes behind it. The first, such as the listener's certificate, is for the
+            // dialer alone.
+            if round > 0 { bad[bad.len() / 2 + rng.below(bad.len() / 2 - 21)] ^= (1 + rng.below(255)).to_u8() }
+            w.a.sessions.put(p2p.tls.Session.foreign(who, SESSION_SCOPE, move bad, 3600), now_s(w))
+            let _ = world_dial(mut w, .Some(id_of(2)))?
+            for i in 0..w.a.links.len_linear() { assert raw_info(w.a.links[i].ptr).resumed == 0 }
+            world_run(mut w, 20)
+            while w.a.links.len_linear() > 0 { let conn = w.a.links[0].id; w.a.close(conn, 0, w.now)?; world_run(mut w, 2000) }
+            w.a_events = std.VecDeque.new()
+            w.b_events = std.VecDeque.new()
+        }
+    }
+}
+
+test "WebTransport beside it resumes nothing" {
+    provide { Native } {
+        let w = web_world_with(resuming(), Weather {}, 15)?
+        defer world_end(move w)
+        let (_, _, hash) = web_cert(1)?
+        for _ in 0..2 {
+            let (ours, theirs) = web_connect(mut w, [hash.clone()])?
+            world_run(mut w, 200)
+            assert !w.a.is_resumed(ours) && !w.b.is_resumed(theirs)
+            w.a.close(ours, 0, w.now)?
+            world_run(mut w, 2000)
+            w.a_events = std.VecDeque.new()
+            w.b_events = std.VecDeque.new()
+        }
+        assert w.a.sessions.len() == 0
+        assert visit(mut w, 2)? == (false, false)
+        assert visit(mut w, 2)? == (true, true)
+    }
+}
+
+test "a listener can't make a dialer keep more than a few tickets" {
+    provide { Native } {
+        let w = resume_world(17)?
+        defer world_end(move w)
+        let (ours, _) = match world_dial(mut w, .Some(id_of(2)))? {
+            .Connected { conn, peer, .. } => (conn, peer)
+            _ => fail Error.NoConnection
+        }
+        world_run(mut w, 100)
+        let who = w.b.remote(1) ?? fail Error.NoConnection
+        let seen: u64 = 0
+        for _ in 0..50 {
+            assert Native.conn_give_ticket(w.b.links[0].ptr, who.to_memory()) == RC_OK
+            wake(mut w.b, 0)
+            // As if the program took them away at once
+            world_run(mut w, 20)
+            seen += sessions_of(mut w.a, 2, now_s(w)).len()
+        }
+        assert seen == p2p.tls.MAX_PER_PEER && w.a.remote(ours).is_some()
+    }
+}
+
+test "used tickets take bounded memory: in time there is a new key" {
+    provide { Native } {
+        let w = resume_world(16)?
+        defer world_end(move w)
+        assert visit(mut w, 2)? == (false, false)
+        assert Native.tls_fill_used(w.b.tls, 16_383) == 16_383
+        // The next one makes a new key due, and has the first ticket of that.
+        assert visit(mut w, 2)? == (true, true) && Native.tls_fill_used(w.b.tls, 0) == 0
+        assert visit(mut w, 2)? == (true, true) && Native.tls_fill_used(w.b.tls, 0) == 1
+        // No more than there is room for
+        assert Native.tls_fill_used(w.b.tls, 100_000) == 24_576
+        assert visit(mut w, 2)? == (false, false) && visit(mut w, 2)? == (true, true)
+    }
+}

@@ -15,6 +15,7 @@ priv fn print_connected(c: p2p.swarm.Connection) needs { std.sys.Stdio } {
     l.str("key_exchange", c.key_exchange)
     l.str("muxer", c.muxer)
     l.bool("early_muxer", c.early_muxer)
+    l.bool("resumed", c.resumed)
     l.print()
 }
 
@@ -60,7 +61,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             let argv: Vec<str> = std.os.args()
             let threads: u64 = threads_of(argv)
             if threads > 1 {
-                provide { std.tasks.PoolTasks } { provide { p2p.swarm.SockCalls.Threaded(threads), p2p.engines.QuicThreads(threads) } { run(argv)? } }
+                provide { std.tasks.PoolTasks } { provide { p2p.swarm.SockCalls.Threaded(threads), p2p.engines.QuicThreads(threads) } {
+                    run_helped(argv)?
+                } }
             } else { run(argv)? }
             0
         } catch {
@@ -76,9 +79,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 }
 
 /// `--threads N`
-priv fn threads_of(argv: Vec<str>) -> u64 {
-    for i in 1..argv.len() { if argv[i - 1] == "--threads" { return std.num.parse_u64(argv[i]) ?? 1 } }
-    1
+priv fn threads_of(argv: Vec<str>) -> u64 { number_of(argv, "--threads", 1) }
+
+/// `--helpers N`, which write QUIC's packets beside the loop
+priv fn helpers_of(argv: Vec<str>) -> u64 { number_of(argv, "--helpers", 0) }
+
+priv fn number_of(argv: Vec<str>, name: str, without: u64) -> u64 {
+    for i in 1..argv.len() { if argv[i - 1] == name { return std.num.parse_u64(argv[i]) ?? without } }
+    without
 }
 
 priv fn tls_options(groups: str) -> p2p.tls.Options fails { Stop } {
@@ -90,6 +98,11 @@ priv fn tls_options(groups: str) -> p2p.tls.Options fails { Stop } {
         out.push(known[0])
     }
     p2p.tls.Options { groups: out }
+}
+
+priv fn run_helped(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, p2p.swarm.SockCalls, p2p.swarm.Quic, std.tasks.Tasks } fails { Stop } {
+    let done: Result<(), Stop> = p2p.engines.with_helpers(helpers_of(argv)) { try run(argv) }
+    done?
 }
 
 priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
@@ -114,6 +127,7 @@ priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.
             _ => [p2p.noise.PROTOCOL_ID]
         }
         tls: tls_options(a.groups)?
+        tls_resume: a.resume
         hole_punching: a.do == "dcutr"
         // On loopback there are only private addresses. Elsewhere the default holds. Never copy this to a public
         // node: it makes the node dial inside its own network whenever a peer asks.

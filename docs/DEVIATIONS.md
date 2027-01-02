@@ -242,7 +242,7 @@ Both are off unless the config asks for them.
 - **`held` includes ngtcp2's own memory** (about 27 KB at rest), counted through its allocator, because data behind a gap never reaches us until the gap closes.
 - **A late sender may catch up by more than RFC 9002's burst on very fast paths:** by what the pace sends in 0.1 ms, up to 64 KiB, instead of 10 packets. Below about 145 MB/s nothing changes.
 - **Our QUIC server picks AES-256 for rust-libp2p's clients**, which name ChaCha20 first, if our own processor has instructions for AES: ChaCha20 took about five times as long per packet, and rust sends that list on every machine. Only exactly rust's list counts. Any other client that prefers ChaCha20 gets it. A rust client on a processor without such instructions pays more for each byte.
-- **We don't resume TLS sessions**, over QUIC or TCP: each connection has the whole handshake and all certificate checks, as with go. rust-libp2p resumes over both when it dials a rust peer again, which makes such redials 40 to 85% faster. Why we leave it out: [SPEED.md](SPEED.md#opening-connections).
+- **We resume TLS sessions only if told to** (`Config.tls_resume`), over QUIC and TCP. go never does, rust always when it dials, and the libp2p TLS spec doesn't mention it. A resumed handshake has no certificate, so the peer is the one proven when the session began, at most 24 hours ago, and that certificate must still be good. Each ticket works once and for an hour at most, and there is no 0-RTT data. Off by default, because a ticket shows others which peer is being dialed, and stolen memory allows more with it ([details](../pkg/swarm/README.md#dialing-the-same-peers-again)).
 - **QUIC under random loss is 10 to 20% slower than go's** from 0.5% loss up. We keep RFC 9438's growth after a loss; go grows faster than that.
 - **CUBIC by default, BBR on request** (`Config.quic_congestion`, over QUIC and WebTransport). Where queues are short, BBR can take about 1.5 times the speed of a CUBIC connection beside it. From about 2% loss it slows down. [When to use it](../pkg/swarm/README.md#lines-that-lose-packets-cubic-or-bbr).
 - **Datagrams (RFC 9221) are off by default**, where go-libp2p announces them on every QUIC connection and uses none.
@@ -399,6 +399,7 @@ Both are off unless the config asks for them.
   A node behind a router that knows only such mappings needs a relay or hole punching to be reached.
 - **A mapped address is told to peers at once**, as go does, not only once somebody has got through. AutoNAT is asked separately.
 - **An identify push restarts a hole punch** only if it brings new addresses.
+- **A push that the peer resets goes out again**, after 5 to 7.5 seconds and then with growing pauses, seven times at most in all. go-libp2p resets pushes beyond ten at once from one /24 of IPv4, and doesn't repeat its own (read, 0.55.0).
 - **Closing doesn't wait for identify or ping**, only for data of the application.
 - **The QUIC receive window of a connection is far larger than go's or rust's**, so that unread streams can't stall the others. What bounds memory is `conn_memory`, which resets the largest stream. A QUIC connection still more than 2 MiB over it, not counting what we send, is closed. Identify data counts as memory.
 

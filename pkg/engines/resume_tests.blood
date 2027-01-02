@@ -1,0 +1,97 @@
+/// TLS sessions resumed over QUIC between whole nodes. The rules for a ticket have their tests in `p2p.quic`.
+namespace p2p.engines
+
+/// One that may resume sessions. Its `conns` and `log` tell of the connections, as in [[side]].
+priv fn resuming(n: u8, on: bool) -> Side needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([n; 32]), agent_version: "test", tls_resume: on }
+    Side { node: p2p.swarm.Node.new(move cfg, [n; 32])?, log: [], conns: [], streams: [] }
+}
+
+/// What both say when `b` dials `a`, and then hangs up: `resumed`, `full`, or that it didn't work.
+priv fn meets(mut a: Side, mut b: Side, at: p2p.multi.Multiaddr) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { std.sys.IoError, p2p.swarm.Error } {
+    b.node.dial_peer(a.node.peer_id(), [at.clone()])?
+    let (said, heard, pong): (str, str, bool) = ("", "", false)
+    let end: u64 = std.sys.Clock.now() + 20_000_000_000
+    while (!pong || heard.is_empty()) && std.sys.Clock.now() < end {
+        if a.node.poll(.Some(200_000))? is .Some(.Connected(c)) { heard = if c.peer != b.node.peer_id() { "wrong" } else if c.resumed { "resumed" } else { "full" } }
+        if b.node.poll(.Some(200_000))? is .Some(e) {
+            match e {
+                .Connected(c) => {
+                    said = if c.peer != a.node.peer_id() { "wrong" } else if c.resumed { "resumed" } else { "full" }
+                    b.node.ping(c.conn)?
+                }
+                .Pong { .. } => pong = true
+                .DialFailed { .. } | .Disconnected { .. } => return "refused $heard"
+                _ => {}
+            }
+        }
+    }
+    for id in b.node.connections(a.node.peer_id()) { b.node.disconnect(id)? }
+    while a.node.connection_count() + b.node.connection_count() > 0 && std.sys.Clock.now() < end {
+        let _ = a.node.poll(.Some(200_000))?
+        let _ = b.node.poll(.Some(200_000))?
+    }
+    if said == heard { said } else { "$said $heard" }
+}
+
+test "a node that dials again over QUIC resumes the session, if both want that" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        for (ours, theirs) in [(true, true), (true, false), (false, true), (false, false)] {
+            let a: Side = resuming(1, ours)?
+            let b: Side = resuming(2, theirs)?
+            let at: p2p.multi.Multiaddr = quic_at(mut a)?
+            assert meets(mut a, mut b, at)? == "full"
+            for _ in 0..3 { assert meets(mut a, mut b, at)? == (if ours && theirs { "resumed" } else { "full" }) }
+            a.node.kill()
+            b.node.kill()
+        }
+    }
+}
+
+test "sessions are resumed over QUIC with several threads as well" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.swarm.SockCalls.Threaded(4), p2p.quic.Native, p2p.webrtc.Native, QuicEngines(), QuicThreads(4) } {
+        let a: Side = resuming(1, true)?
+        let b: Side = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = quic_at(mut a)?
+        assert meets(mut a, mut b, at)? == "full"
+        for _ in 0..5 { assert meets(mut a, mut b, at)? == "resumed" }
+        a.node.kill()
+        b.node.kill()
+    }
+}
+
+test "a blocked peer doesn't get in over QUIC with a ticket, whoever dials" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let a: Side = resuming(1, true)?
+        let b: Side = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = quic_at(mut a)?
+        assert meets(mut a, mut b, at)? == "full"
+        a.node.block(.Peer(b.node.peer_id()))
+        // The listener never says that somebody is there.
+        assert meets(mut a, mut b, at)? == "refused "
+        assert a.node.connection_count() == 0
+        a.node.unblock(.Peer(b.node.peer_id()))
+        b.node.block(.Peer(a.node.peer_id()))
+        let _ = try b.node.dial_peer(a.node.peer_id(), [at.clone()])
+        for _ in 0..200 {
+            for e in [a.node.poll(.Some(200_000))?, b.node.poll(.Some(200_000))?] { if e is .Some(.Connected(c)) { assert c.conn != c.conn } }
+        }
+        a.node.kill()
+        b.node.kill()
+    }
+}
+
+test "a QUIC listener that starts again with the same identity takes the dialer in with a full handshake" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+        let a: Side = resuming(1, true)?
+        let b: Side = resuming(2, true)?
+        let at: p2p.multi.Multiaddr = quic_at(mut a)?
+        assert meets(mut a, mut b, at)? == "full" && meets(mut a, mut b, at)? == "resumed"
+        a.node.kill()
+        let again: Side = resuming(1, true)?
+        at = again.node.listen(at)?
+        assert meets(mut again, mut b, at)? == "full" && meets(mut again, mut b, at)? == "resumed"
+        again.node.kill()
+        b.node.kill()
+    }
+}

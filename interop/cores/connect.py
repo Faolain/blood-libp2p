@@ -5,7 +5,8 @@
 
 A peer is blood, go, rust or js, or the path of a Blood peer. Prints medians: connections per second, latency, and for each side the
 CPU time of a connection (in brackets that of the kernel) and how often its threads gave up the CPU. The pairs run by turns.
-STACK is quic/tls by default. CPUS is LISTENER:DIALER, 0,1:2,3 by default. PERF=dialer or PERF=listener records two seconds of the
+STACK is quic/tls by default. CPUS is LISTENER:DIALER, 0,1:2,3 by default. BENCH is another job that
+connects, such as redial. PERF=dialer or PERF=listener records two seconds of the
 last round in /tmp/connect-perf/perf.data.
 """
 import json, os, pathlib, statistics, subprocess, sys, threading
@@ -53,7 +54,7 @@ def one(dialer, listener, count, perf):
         addr = until(peers[0], "listening")["addr"]
         # A listener that prints each connection stops once the pipe is full.
         threading.Thread(target=peers[0].stdout.read, daemon=True).start()
-        peers.insert(0, start(dialer, CPUS[1], seed="02" * 32, mode="dial", peer=addr, bench="connect", count=count))
+        peers.insert(0, start(dialer, CPUS[1], seed="02" * 32, mode="dial", peer=addr, bench=os.environ.get("BENCH", "connect"), count=count))
         until(peers[0], "perf-start")
         before = [used(p.pid) for p in peers]
         if perf:

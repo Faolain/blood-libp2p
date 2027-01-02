@@ -86,6 +86,41 @@ pub fn Channel.start(mut c: Channel, mut tx: std.bytes.Bytes) fails { Error } {
     hand_over(mut c, mut tx)
 }
 
+/// Has a dialer resume this session if it can. Call it before [[Channel.start]].
+pub fn Channel.offer(mut c: Channel, move s: Session) { c.core.offer(move s) }
+
+/// The ticket that a listener with `Options.resume` was sent. [[Channel.handshake]] doesn't go on until [[Channel.answer_ticket]].
+pub fn Channel.asked_ticket(c: Channel) -> Option<[u8]> { c.core.asked_ticket() }
+
+/// Goes on with what [[Tickets.redeem]] says of the ticket. Call [[Channel.handshake]] after it. On a failure the alert is in `tx`.
+pub fn Channel.answer_ticket(mut c: Channel, move found: Option<Remembered>, mut tx: std.bytes.Bytes) fails { Error } {
+    if c.ended { fail .Closed }
+    try { c.core.answer_ticket(move found)? } catch {
+        e => {
+            end_with(mut c, e)
+            hand_over(mut c, mut tx)
+            fail e
+        }
+    }
+    run_events(mut c)
+    hand_over(mut c, mut tx)
+}
+
+/// Whether the peer is known from an earlier connection, once the handshake is done.
+pub fn Channel.is_resumed(c: Channel) -> bool { c.core.is_resumed() }
+
+/// Has a listener give the dialer a ticket for its next connection, if sessions are resumed. Only once it is sure that it wants to see
+/// this peer again.
+pub fn Channel.give_ticket(mut c: Channel, mut t: Tickets, unix_s: u64, mut tx: std.bytes.Bytes) {
+    if c.ended { return }
+    c.core.give_ticket(mut t, unix_s)
+    run_events(mut c)
+    hand_over(mut c, mut tx)
+}
+
+/// A session that a dialer got since the last call, for [[Sessions.put]].
+pub fn Channel.take_session(mut c: Channel) -> Option<Session> { c.core.take_session() }
+
 /// Reads whole records from `rx` and answers in `tx`; true once the peer is authenticated. What
 /// is left in `rx` then is application data for `open`. On a failure the alert is in `tx`: send it.
 ///
@@ -96,7 +131,7 @@ pub fn Channel.handshake(mut c: Channel, mut rx: std.bytes.Bytes, mut tx: std.by
     let scratch = std.bytes.Bytes.new()
     let at: u64 = 0
     try {
-        while !c.core.is_done() {
+        while !c.core.is_done() && c.core.asked_ticket().is_none() {
             if !take_record(mut c, rx, mut at, mut scratch)? { break }
             if c.peer_closed { fail Error.Alert { code: 0 } }
         }

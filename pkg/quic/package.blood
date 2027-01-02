@@ -18,7 +18,8 @@ Package {
     ffi: Ffi {
         symbols: [
             "p2p_quic_tls_new",
-            "p2p_quic_tls_free", "p2p_quic_tls_offer", "p2p_quic_leave_error", "p2p_quic_conn_cipher",
+            "p2p_quic_tls_free", "p2p_quic_tls_offer", "p2p_quic_leave_error", "p2p_quic_conn_cipher", "p2p_quic_conn_group", "p2p_quic_tls_group", "p2p_quic_tls_fill_used",
+            "p2p_quic_tls_resume", "p2p_quic_tls_clock", "p2p_quic_conn_resume", "p2p_quic_conn_give_ticket", "p2p_quic_conn_take_session",
             "p2p_quic_route",
             "p2p_quic_write_version_neg",
             "p2p_quic_initial_check",

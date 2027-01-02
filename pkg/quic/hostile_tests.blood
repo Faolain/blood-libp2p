@@ -263,6 +263,20 @@ test "a peer that lost its state ends the connection at once" {
         world_run(mut w, 100)
         assert w.a.connection_count() == 1 && w.a_events.len() == 0
 
+        // While another thread has the connection, nothing may touch it. It was heard too early, and the peer says it again.
+        let id = w.a.open(ours)?
+        let _ = w.a.write(ours, id, reset)?
+        let none: Vec<std.bytes.Bytes> = []
+        let jobs = w.a.lend_writes(1, 1, 1, 1200, mut none, w.now)
+        assert jobs.len() == 1
+        w.a.receive(reset, a_to_b(), w.now)
+        assert w.a.connection_count() == 1 && w.a.poll() is .None && (w.a.deadline() ?? std.u64.MAX) > w.now + 1_000_000_000
+        for j in move jobs {
+            j.run([])
+            assert j.len > 0
+            w.a.take_write(mut j, w.now)
+        }
+
         w.a.receive(reset, a_to_b(), w.now)
         assert reason_of(next_a(mut w, 1)) == .Some(.Remote { app: false, code: 0 })
         assert w.a.connection_count() == 0 && w.a.resets.len() == 0

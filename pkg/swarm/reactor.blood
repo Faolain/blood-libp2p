@@ -7,13 +7,16 @@ pub fn Node.poll(mut n: Node, timeout_ns: Option<u64>) -> Option<Event> needs { 
     read_clock(mut n)
     let until: u64 = if timeout_ns is .Some(ns) { n.now.saturating_add(ns) } else { std.u64.MAX }
     loop {
+        if has_sockets() && n.cfg.tls_resume { renew_tickets(mut n) }
         settle(mut n)
         if n.events.pop_front() is .Some(e) {
             saw_event(mut n, e)
             return .Some(e)
         }
         if n.down && n.connection_count() == 0 && n.router.is_empty() { return .None }
-        std.sys.Poll.wait(mut n.poller, mut n.ready, wait_ns(n, until))?
+        let pause: Option<u64> = wait_ns(n, until)
+        if has_sockets() && n.helped && !n.udp_busy && n.due.is_empty() && Quic.lend_a_hand(n.udp[0].engine, n.now) { pause = .Some(0) }
+        std.sys.Poll.wait(mut n.poller, mut n.ready, pause)?
         read_clock(mut n)
         for i in 0..n.ready.len() {
             let e: std.sys.PollEvent = n.ready[i]
@@ -57,6 +60,7 @@ priv fn wait_ns(n: Node, until: u64) -> Option<u64> needs { Quic } {
     next = std.num.min(next, std.num.min(doubts_due(n), std.num.min(judged_due(n), rank_due(n))))
     next = std.num.min(next, scrapes_due(n))
     if n.changed { next = std.num.min(next, n.push_at) }
+    next = std.num.min(next, n.owing_at)
     if n.count_at != 0 { next = std.num.min(next, n.count_at) }
     if next == std.u64.MAX { .None } else { .Some(next.saturating_sub(n.now)) }
 }
@@ -67,6 +71,7 @@ priv fn settle(mut n: Node) needs { std.sys.Net, std.sys.Random, std.sys.Poll, S
     run_rank(mut n)
     if !n.udp.is_empty() && has_transports() { run_engines(mut n) }
     let batch: Vec<u64> = std.mem.replace(mut n.due, [])
+    if has_sockets() && n.helped { batch = present(mut n, move batch) }
     if is_crewed() && !batch.is_empty() { turns(mut n, batch) } else { for c in batch { turn(mut n, c) } }
     if has_transports() {
         run_joining(mut n)
@@ -141,6 +146,8 @@ pub fn Node.shutdown(mut n: Node) needs { std.sys.Net, std.sys.Poll, SockCalls, 
     n.wss_own = 0
     n.wss_roots = 0
     session_forget(mut n)
+    n.tickets.wipe()
+    n.sessions.forget(.None)
     let ids: Vec<u64> = [d.id for d in n.dials]
     for id in ids { end_dial(mut n, id) }
     for c in 0..n.conns.len() {

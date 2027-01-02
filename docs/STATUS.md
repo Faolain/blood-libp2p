@@ -21,6 +21,8 @@ As of 30 December 2026, with Blood 0.0.28, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 | Port mapping (PCP, NAT-PMP, UPnP) behind a simulated router | all pass |
 | AutoTLS against a test authority, and with Let's Encrypt and `libp2p.direct` | certificates obtained and renewed, all dials right |
 | HTTP on streams and over HTTPS with go, js, node and curl | all pass with Blood as the client; `known()` in `interop/http/trials.py` names cases that fail elsewhere |
+| TLS sessions resumed, off by default, with go, rust and js over QUIC and TCP, also on several threads | all connect, and the peer is always the right one |
+| QUIC on several threads with helpers, off by default, with go, rust and js, and under ThreadSanitizer and AddressSanitizer | all 173 cases pass, no reports |
 | 24 hours with 345,589 peers that came and went | no crash, and memory levelled off at 17 to 39 MB |
 | 78 hours with 1,131,750 visits by Blood peers, ended on 2 January 2027, with a build from 29 December on Blood 0.0.25. One node was restarted from its saved state after 67 hours | no crash, all of these visits connected, and memory levelled off at 17 to 36 MB |
 
@@ -36,7 +38,7 @@ As of 30 December 2026, with Blood 0.0.28, go-libp2p 0.55.0, rust-libp2p 0.57.1 
 ### Browsers
 
 `web/test/verify.sh` runs 58 groups of tests in Chrome, Firefox and WebKit, among them js-libp2p's own tests. All pass, with the differences that [`known.mjs`](../web/test/known.mjs) lists.
-One of them, `behind`, floods a page with data and fails when the machine is overloaded, with js-libp2p in the page too.
+One of them, `behind`, floods a page with data and fails when the machine is overloaded, with js-libp2p in the page too. So may `hostile` and `slow`, which have limits in seconds.
 [The comparison](BROWSER-API.md) goes through js-libp2p's API member by member. Two of js-libp2p's examples and Helia run on it by changing imports.
 
 In three of the groups the peers misbehave: they stall, flood the page, name others than themselves, and send what is broken at every layer, one thing at a time and
@@ -47,7 +49,7 @@ fails or never answers, at each stage on each transport. These are our own tests
 
 - **Production.** Nobody has used it in an application for real yet.
 - **The QUIC shim under the sanitizers on macOS.** That check runs on Linux only.
-- **More than 78 hours** without a stop.
+- **More than 78 hours** without a stop, and any long run with [helpers](../pkg/swarm/README.md#helpers-for-quic) or with TLS sessions resumed.
 - **Two home networks**, with a hole punch between them.
 - **A router that really opens ports.** The one we asked offers none of the protocols. [You can help](FIELD-TESTS.md#1-router).
 - **More on an iPhone:** its own mobile data, a longer time in the background, WebTransport and WebRTC Direct. [You can help](FIELD-TESTS.md#2-iphone).
@@ -64,5 +66,4 @@ fails or never answers, at each stage on each transport. These are our own tests
 - Post-quantum key exchange with Noise as the others will have it. The specification is a draft, and so is ours, off by default. TLS over TCP, QUIC,
   WebTransport and WebRTC have it
 - Post-quantum signatures: no key type of libp2p has them yet
-- Resuming TLS sessions ([why](SPEED.md#opening-connections))
 - In a browser: what the [comparison](BROWSER-API.md) marks as different or missing

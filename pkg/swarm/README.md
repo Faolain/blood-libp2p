@@ -316,7 +316,8 @@ says what version our stream to a peer speaks.
 A refused stream says little: a peer may turn pubsub on a moment later. The node tries again when identify
 or a push lists a pubsub protocol, or the peer opens a stream itself, at most once per heartbeat and with
 growing pauses while the peer refuses. In the same way it follows peers that start or stop serving the DHT,
-and it pushes its own changes to everybody connected.
+and it pushes its own changes to everybody connected. A peer that resets a push gets it again, up to six times within some minutes:
+go-libp2p takes only so many from one network at a time.
 
 ## DHT
 
@@ -440,11 +441,29 @@ upgrade over a stream, and `Connection.limit` says what the relay allows it. Pub
 connections alone, and `dial_peer` with a direct address still works while only a relayed one exists.
 One relay behind another isn't supported.
 
+## Dialing the same peers again
+
+`Config.tls_resume` makes that cheaper over QUIC, and over TCP, WebSocket and relays with TLS: the listener gives out tickets, and with one of them
+neither side sends a certificate. Both nodes need the setting; rust-libp2p does it by itself, and go-libp2p not at all. `Connection.resumed` tells.
+It doesn't help with first contacts, nor with Noise.
+
+- The peer is the one whose certificate was checked when the session began: a day ago at most, and the certificate must still be good.
+  `block`, `allow_only` and the limits hold as for any connection.
+- Each ticket works once and for an hour at most, and at the node that made it until that stops. In all other cases there is a full handshake.
+- Who can read a node's memory gets tickets with their keys, and can pose as that node to the peers they are from: with each for an hour, and by way of
+  the tickets that follow for a day.
+  They can also pose as those peers to that node, and with a listener's key for tickets as anybody to that listener. Of these two the host key alone allows neither.
+- A ticket travels in the clear and begins with the name of its listener's key, the same for all tickets of an hour or so. Whoever is at the address that is
+  dialed, or looks on, and has a ticket from the same listener can tell by it which peer is meant, also if somebody else answers there. Without tickets
+  that stays hidden.
+
 ## Behind a NAT
 
 `Node.check_reach` asks connected peers whether our addresses can be reached (AutoNAT v2, or v1 for the
 node as a whole), and `Event.Reach` tells what they said, or `ReachUnknown` that one gave no verdict. That is one peer's word. The node goes on
-advertising the same addresses, so an application that believes it calls `add_external`.
+advertising the same addresses, so an application that believes it calls `add_external`. Its `reached` is the address where the peer got through.
+With v1 that can be one that the node doesn't know, such as the router's. It comes from that peer alone, which could name any address, also somebody
+else's: announce it only if several peers that you don't think work together name the same.
 A NAT or firewall that remembers QUIC traffic to that peer lets its test in for a while, and the answer is
 then yes although strangers can't connect.
 
@@ -503,6 +522,33 @@ It pays for bulk data over ten connections or more and for many handshakes. Over
 for 2.6 to 3.2 times the CPU time, and 2 CPUs 1.5 times as much down and twice as much up. That is level with go and rust.
 It does nothing for a single connection or for small messages, where the loop is what takes the time. More than 4 threads gained nothing on the machine we had.
 `interop/cores/load.py` measures all this.
+
+### Helpers for QUIC
+
+With the layers alone the loop stands still while others work, and QUIC downloads use about 2 of 4 CPUs. To have it go on, run the node in `with_helpers`, with one helper less than there are threads:
+
+```
+provide { std.tasks.PoolTasks } {
+    provide { p2p.swarm.SockCalls.Threaded(4), p2p.engines.QuicThreads(4) } { run_helped()? }
+}
+
+priv fn run_helped() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic, std.tasks.Tasks } fails { MyError } {
+    let end: Result<(), MyError> = p2p.engines.with_helpers(3) { try run() }
+    end?
+}
+```
+
+A QUIC connection with 12 KB or more to send then leaves the loop: a helper reads what has come for it, writes its packets and sends them, and brings it back
+(`pkg/engines/helpers.blood`). The loop serves the other connections meanwhile, and does a helper's work itself when it has nothing else to do. All that was said above
+still holds: whatever the loop wants to know of a connection that is away waits until it is back, so limits, counts and block rules go for it as for any other.
+Connections in their handshake, WebTransport, WebRTC and TCP stay as they were. Make the nodes inside of `with_helpers` and end them there, and call it in a function of its
+own, as above: Blood can't have it right inside of `provide` yet. Several nodes may share the helpers.
+
+Where the system can't cut trains (UDP segmentation, which the node uses only on Linux), such as on macOS, no connection leaves and helpers bring nothing.
+
+With 4 CPUs helpers made downloads over 10 connections 1.4 times as fast to go's clients and twice as fast to rust's. Over 100 it was 1.1 and 1.3 times, which is
+within the spread. All four are level with rust or better ([figures](../../docs/SPEED.md#quic-downloads-on-several-cpus)).
+Uploads, small messages, new connections and TCP stay as they were.
 
 While there is much to do the node keeps up to 10 MB more in buffers, and each busy connection up to 256 KB of its own for sending, or half of that once all of them together could
 take a quarter of `Limits.memory`. Empty buffers are not part of `Limits.memory`, and the node gives them back within ten seconds.

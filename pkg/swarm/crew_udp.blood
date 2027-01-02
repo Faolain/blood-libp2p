@@ -20,6 +20,9 @@ pub struct QuicWork {
     pub now: u64
     pub unix_s: u64
     pub expect: Option<p2p.peer.PeerId>
+    /// Whether the connection may be with a helper, and about how many bytes it has yet to send or to see acknowledged
+    pub may_leave: bool
+    pub owes: u64
     pub parts: Vec<QuicPart>
     pub local: std.sys.SocketAddr
     pub taken: u64
@@ -130,10 +133,11 @@ priv fn send_all(mut n: Node, u: u64, threads: u64) -> bool needs { std.sys.Net,
 }
 
 /// Sends what the jobs haven't sent themselves, if it needs no other size at the socket. The rest is for [[send_train]].
-priv fn send_parcels(mut n: Node, u: u64, move ready: Vec<QuicParcel>) needs { std.sys.Net, SockCalls } {
+priv fn send_parcels(mut n: Node, u: u64, move ready: Vec<QuicParcel>) needs { std.sys.Net, SockCalls, Quic } {
     let fd: i32 = n.udp[u].fd
     for p in ready {
         if p.sent || p.len <= p.size || p.size == n.udp[u].cut { continue }
+        cut_quiet(n, u)
         if SockCalls.segment(fd, p.size) { n.udp[u].cut = p.size }
         break
     }
@@ -141,6 +145,43 @@ priv fn send_parcels(mut n: Node, u: u64, move ready: Vec<QuicParcel>) needs { s
         if p.sent || (QuicOutlet { fd, cut: n.udp[u].cut }).send(p.to, p.out.view_of()[0..p.len], p.size) { keep_buffer(mut n, move p) } else { n.udp[u].later.push(p) }
     }
 }
+
+/// Before the socket cuts at another size: a helper that sends just now still counts on the old one.
+priv fn cut_quiet(n: Node, u: u64) needs { Quic } { if has_sockets() && n.helped { Quic.call_home(n.udp[u].engine, n.now) } }
+
+/// Takes home the connections that helpers have done with, and sees to what had to wait for that.
+priv fn welcome(mut n: Node, u: u64) needs { Quic } {
+    let home: Vec<u64> = Quic.come_home(n.udp[u].engine, n.now)
+    if home.is_empty() { return }
+    for c in std.mem.take(mut n.late) { n.due.push(c) }
+    for conn in home {
+        let .Some(c) = n.udp[u].by_conn.lookup(conn) else { continue }
+        if n.conns[c].missed {
+            n.conns[c].missed = false
+            account(mut n, c)
+        }
+        unstick(mut n, c)
+    }
+}
+
+/// Whether [[unstick]] may have something to do
+priv fn is_stuck(n: Node, c: u64) -> bool { !(n.conns[c].state is .Free) && (!n.conns[c].choked.is_empty() || n.conns[c].state is .Draining || !n.conns[c].waiting.is_empty()) }
+
+/// An acknowledgement may have made room for a stream, or finished what a closing connection had to say, and neither makes an event.
+priv fn unstick(mut n: Node, c: u64) needs { Quic } {
+    if !n.conns[c].choked.is_empty() { unchoke(mut n, c) }
+    if n.conns[c].state is .Draining || !n.conns[c].waiting.is_empty() { wake(mut n, c) }
+}
+
+/// Of the connections that are due, those that are here. The others get their turn when they come home.
+priv fn present(mut n: Node, move batch: Vec<u64>) -> Vec<u64> needs { Quic } {
+    let here: Vec<u64> = []
+    for c in batch { if is_away(n, c) { n.late.push(c) } else { here.push(c) } }
+    here
+}
+
+/// Whether a helper has the connection
+priv fn is_away(n: Node, c: u64) -> bool needs { Quic } { has_sockets() && n.helped && n.conns[c].quic is .Some(q) && Quic.is_away(q.engine, q.conn) }
 
 priv fn unpack(mut n: Node, u: u64, move p: QuicParcel) {
     let QuicParcel { out, len, size, to, .. } = move p

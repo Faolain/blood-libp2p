@@ -1,0 +1,56 @@
+/// Resuming TLS sessions, see [[Config]]`.tls_resume`. The node keeps the keys for the tickets it gives out, and the sessions it got as a
+/// dialer, and both are gone with it. A link asks for what it needs, because links can be at work on other threads. QUIC's engines do the
+/// same for themselves.
+///
+/// What a ticket is worth is decided in `p2p.tls`. Here, a dialer gets one only once the connection is open, so after all that the node
+/// has to say about the peer, and a resumed connection goes through the same checks as any other.
+namespace p2p.swarm
+
+/// A ticket works for the transport that it came over, and for no other.
+priv fn resume_scope(ws: bool, relayed: bool) -> str { if relayed { "relay" } else if ws { "ws" } else { "tcp" } }
+
+/// Gets a connection to come ready for it.
+priv fn prepare_resume(mut n: Node, side: Side, mut c: LinkConfig) {
+    c.tls.resume = .None
+    if !n.cfg.tls_resume || c.identity is .None { return }
+    let transport: str = resume_scope(c.ws is .Some(_), c.relayed)
+    if side is .Dialer && c.expect is .Some(peer) {
+        let alpn: Vec<str> = muxers_of(c)
+        alpn.push("libp2p")
+        c.session = n.sessions.take(peer, p2p.tls.session_scope(transport, alpn), n.unix_s)
+    }
+    c.tls.resume = .Some(transport)
+}
+
+/// Has a new key for tickets when it is time.
+priv fn renew_tickets(mut n: Node) needs { std.sys.Random } {
+    if !n.tickets.wants_key(n.unix_s) { return }
+    if fresh_seed() is .Some(seed) { n.tickets.add_key(seed, n.unix_s) }
+}
+
+/// Looks up the ticket that a dialer has shown.
+priv fn redeem(mut n: Node, c: u64) {
+    let found: Option<p2p.tls.Remembered> = .None
+    if n.conns[c].link.asked_ticket() is .Some(ticket) && n.conns[c].link.cfg.tls.resume is .Some(transport) {
+        found = n.tickets.redeem(ticket, transport, n.unix_s)
+    } else { return }
+    n.conns[c].link.answer_ticket(move found)
+    n.conns[c].link.advance(n.now, n.unix_s)
+    // `pull` left what came through a relay in the meantime.
+    if n.conns[c].via is .Some(_) { wake(mut n, c) }
+}
+
+/// Keeps what a listener gave us for the next time.
+priv fn keep_sessions(mut n: Node, c: u64) {
+    while n.conns[c].link.take_session() is .Some(s) { n.sessions.put(move s, n.unix_s) }
+}
+
+pub fn Link.take_session(mut l: Link) -> Option<p2p.tls.Session> { if l.secure.tls.is_empty() { .None } else { l.secure.tls[0].take_session() } }
+
+/// Whether the peer is known from an earlier TLS session
+pub fn Link.is_resumed(l: Link) -> bool { has_sockets() && !l.secure.tls.is_empty() && l.secure.tls[0].is_resumed() }
+
+/// Gives the dialer a ticket for its next connection.
+pub fn Link.give_ticket(mut l: Link, mut t: p2p.tls.Tickets, unix_s: u64) {
+    if !l.secure.tls.is_empty() { l.secure.tls[0].give_ticket(mut t, unix_s, mut l.tx.data) }
+}

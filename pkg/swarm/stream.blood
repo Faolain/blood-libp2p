@@ -4,6 +4,9 @@ namespace p2p.swarm
 
 /// How long a stream we have finished with may take to wind down.
 priv const CLOSE_NS: u64 = 30_000_000_000
+/// The first pause before a push that the peer reset goes out again, each twice as long as the last, and how often it does
+priv const PUSH_AGAIN_NS: u64 = 5_000_000_000
+priv const PUSH_TRIES: u8 = 6
 
 /// Who a stream belongs to.
 priv enum Handler {
@@ -691,7 +694,7 @@ priv fn heard(mut n: Node, c: u64, info: p2p.proto.identify.Info, push: bool) {
     known_met(mut n, c, all)
     // A push may have nothing new for a direct connection.
     if is_punching(n) && (!push || punch_places(n, before) != punch_places(n, .Some(all.clone()))) { start_climb(mut n, c, all) }
-    if n.conns[c].owed { push_to(mut n, c) }
+    if n.conns[c].owed && n.now >= n.conns[c].push_at { push_to(mut n, c) }
     n.events.push_back(.Identified { conn: conn_id(n, c), info: all, push })
 }
 
@@ -769,14 +772,24 @@ priv fn push_changes(mut n: Node) {
         n.owing = true
         n.push_at = n.now.saturating_add(n.rules.push.every_ns)
         // One that hasn't identified itself yet hears of it afterwards.
-        for c in 0..n.conns.len() { if n.conns[c].state is .Open { n.conns[c].owed = true } }
+        for c in 0..n.conns.len() {
+            if !(n.conns[c].state is .Open) { continue }
+            n.conns[c].owed = true
+            n.conns[c].push_fails = 0
+            n.conns[c].push_at = 0
+        }
     }
-    if !n.owing { return }
+    if !n.owing && n.now < n.owing_at { return }
     n.owing = false
+    n.owing_at = std.u64.MAX
     let room: u64 = n.rules.push.parallel
     for c in 0..n.conns.len() { if pushes(n, c) { room = room.saturating_sub(1) } }
     for c in 0..n.conns.len() {
         if !(n.conns[c].state is .Open) || !n.conns[c].owed || n.conns[c].info is .None { continue }
+        if n.now < n.conns[c].push_at {
+            n.owing_at = std.num.min(n.owing_at, n.conns[c].push_at)
+            continue
+        }
         if room == 0 || pushes(n, c) {
             n.owing = true
             continue
@@ -797,10 +810,23 @@ priv fn push_to(mut n: Node, c: u64) {
     if n.rules.push.parallel == 0 || !info.protocols.contains(n.rules.push.name) || !rules_allow(n, n.rules.push, c) { return }
     let remote: p2p.multi.Multiaddr = n.conns[c].addr.clone()
     let m: p2p.proto.identify.Message = about_us(mut n, remote)
-    let .Some(s) = start_stream(mut n, c, [n.rules.push.name.clone()], .Drain) else { return }
+    let .Some(s) = start_stream(mut n, c, [n.rules.push.name.clone()], .Drain) else { return push_later(mut n, c) }
     n.conns[c].streams[s].small = true
+    n.conns[c].pushed = .Some(stream_id(n, c, s))
     saw_told(mut n, m.protocols.len())
     n.conns[c].streams[s].handler = .IdentifySend(p2p.proto.identify.Sender.start(m, mut n.conns[c].streams[s].io.tx, n.now, n.rules.push.timeout_ns))
+}
+
+/// The peer hasn't taken our push, so it gets it again after a while. go-libp2p takes ten at once from all of a /24 of IPv4 or a /56 of
+/// IPv6 together, and then one every five seconds, and resets the others. The pauses differ, or those turned away together would come back together.
+priv fn push_later(mut n: Node, c: u64) {
+    n.conns[c].pushed = .None
+    if !(n.conns[c].state is .Open) || n.conns[c].push_fails == PUSH_TRIES { return }
+    let pause: u64 = PUSH_AGAIN_NS << n.conns[c].push_fails.to_u64()
+    n.conns[c].push_fails += 1
+    n.conns[c].owed = true
+    n.conns[c].push_at = n.now.saturating_add(pause + n.rng.below(pause / 2))
+    n.owing_at = std.num.min(n.owing_at, n.conns[c].push_at)
 }
 
 /// go and js allow a thousand streams. A default rust peer drops the connection above 512, so only
@@ -922,6 +948,7 @@ priv fn lose_stream(mut n: Node, c: u64, s: u64, by_peer: bool) {
         rest => other = .Some(rest)
     }
     free_stream(mut n, c, s)
+    if by_peer && n.conns[c].pushed == .Some(id) { push_later(mut n, c) }
     if move other is .Some(rest) {
         if is_for_reach(rest) {
             if has_autonat() { reach_stream_lost(mut n, move rest, c, id, heard) }

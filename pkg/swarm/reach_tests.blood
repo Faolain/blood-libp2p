@@ -183,6 +183,8 @@ test "older peers test the node as a whole, and only at the address they see" {
         w.run(16_000)?
         assert w.count(0, "reach true Verdict.Unknown") == 2 && w.count(0, "reach true Verdict.Public") == 1
         for i in 1..4 { assert w.nodes[i].connection_count() == 1 && w.count(i, "connected out") == 0 }
+        // And the application hears which one that was.
+        assert w.count(0, "reached /ip4/127.0.0.1/tcp/${w.at[0].port() ?? 0}") == 3
         // Bad news comes only when the time for dialing is over.
         let q: Crowd = testers(1, loopback()?)?
         q.nodes[0].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/7777")?

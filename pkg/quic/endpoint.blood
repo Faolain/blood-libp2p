@@ -24,6 +24,10 @@ priv const RESETS_PER_S: u64 = 256
 /// go-libp2p's label for the same key
 priv const RESET_INFO: str = "libp2p quic stateless reset key"
 priv const NEVER: u64 = std.u64.MAX
+/// For [[p2p.tls.Sessions]]: a ticket from QUIC is for QUIC. There is only one ALPN name.
+priv const SESSION_SCOPE: str = "quic libp2p"
+/// As the shim has it
+priv const MAX_SESSION: u64 = 8192
 /// RFC 9000 §20.1.
 priv const CONNECTION_REFUSED: u64 = 0x02
 priv const INVALID_TOKEN: u64 = 0x0b
@@ -54,6 +58,8 @@ priv linear struct Link {
     proven: bool
     /// Waiting in `Endpoint.ready`.
     queued: bool
+    /// With a job that writes, maybe on another thread: nothing here may touch `ptr`.
+    lent: bool
     deadline: u64
     /// Every connection ID routed here.
     cids: Vec<Vec<u8>>
@@ -129,6 +135,8 @@ pub linear struct Endpoint {
     priv past: Traffic
     /// Bytes written on all connections and not acknowledged
     priv unsent: u64
+    /// See [[Config]]`.resume`
+    priv sessions: p2p.tls.Sessions
 }
 
 // ---- opening and closing ----
@@ -163,6 +171,10 @@ priv fn endpoint_with(certs: [u8], key: [u8], alpn: str, cfg: Config, seed: [u8;
     let raw = config_raw(cfg)?
     let rng = p2p.multi.Prng.new(seed)
     let tls = tls_with(certs, key, alpn, false)?
+    if cfg.resume && Native.tls_resume(tls) != RC_OK {
+        Native.tls_free(tls)
+        fail .Native { detail: "TLS can't resume sessions" }
+    }
     let hash_key: [u8; 16] = [0; 16]
     rng.fill(mut hash_key)
     let reset_key: [u8; 16] = [0; 16]
@@ -182,7 +194,7 @@ priv fn endpoint_with(certs: [u8], key: [u8], alpn: str, cfg: Config, seed: [u8;
         ready: std.VecDeque.new()
         loose: std.VecDeque.new()
         punches: []
-        events: std.VecDeque.new(), hushed: Set.new(), past: Traffic {}, unsent: 0
+        events: std.VecDeque.new(), hushed: Set.new(), past: Traffic {}, unsent: 0, sessions: p2p.tls.Sessions.new()
     }
 }
 
@@ -197,7 +209,8 @@ priv fn tls_with(certs: [u8], key: [u8], alpn: str, web: bool) -> std.ffi.MutPtr
 /// Frees everything without a word to any peer. To part politely, [[Endpoint.close]] each
 /// connection and [[Endpoint.transmit]] first.
 pub fn Endpoint.destroy(move e: Endpoint) needs { Native } {
-    let Endpoint { tls, web_tls, web_client, links, .. } = move e
+    let Endpoint { tls, web_tls, web_client, links, sessions, .. } = move e
+    sessions.forget(.None)
     for link in move links { link_free(move link) }
     Native.tls_free(tls)
     if web_tls is .Some(t) { Native.tls_free(t) }
@@ -220,7 +233,31 @@ pub fn Endpoint.dial(mut e: Endpoint, path: Path, expect: Option<p2p.peer.PeerId
     ) else {
         fail .Native { detail: native_text(text, text_len) }
     }
+    if e.cfg.resume && expect is .Some(peer) && e.sessions.take(peer, SESSION_SCOPE, wall(e, now_ns)) is .Some(s) {
+        // If it is of no use there is a whole handshake.
+        let _ = Native.conn_resume(ptr, s.secret(), s.peer().to_memory())
+        s.wipe()
+    }
     dialed(mut e, ptr, path, expect)
+}
+
+/// Whether the peer is known from an earlier session: see [[Config]]`.resume`
+pub fn Endpoint.is_resumed(e: Endpoint, conn: u64) -> bool needs { Native } {
+    if e.slots.lookup(conn) is .Some(slot) { raw_info(e.links[slot].ptr).resumed != 0 } else { false }
+}
+
+/// Keeps what a listener has given us for the next time.
+priv fn sessions_keep(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
+    let .Some(who) = e.links[slot].who.clone() else { return }
+    loop {
+        let raw = std.bytes.Bytes.zeroed(MAX_SESSION)
+        let life: u64 = 0
+        let n = Native.conn_take_session(e.links[slot].ptr, mut raw.slice_mut(0, MAX_SESSION), mut life).to_u64()
+        if n == 0 { return }
+        let s = p2p.tls.Session.foreign(who, SESSION_SCOPE, raw.view_range(0, n).to_vec(), life)
+        raw.truncate_zeroize(0)
+        e.sessions.put(move s, wall(e, now_ns))
+    }
 }
 
 priv fn dialed(mut e: Endpoint, ptr: std.ffi.MutPtr<u8>, path: Path, expect: Option<p2p.peer.PeerId>) -> u64 needs { Native } {
@@ -370,7 +407,7 @@ priv fn link_add(mut e: Endpoint, ptr: std.ffi.MutPtr<u8>, path: Path, dialed: b
     e.links.push_linear(Link {
         id, ptr, path, dialed, expect: expect.clone(), who: .None, connected: false, proven: false
         web: false, hashes: [], cert: [], server: .None, pending: !dialed
-        queued: false, deadline: NEVER, cids: [], first_cid, resets: [], unsent: 0
+        queued: false, lent: false, deadline: NEVER, cids: [], first_cid, resets: [], unsent: 0
     })
     e.slots.insert(id, slot)
     slot
@@ -431,6 +468,9 @@ priv fn wake(mut e: Endpoint, slot: u64) {
     let id = e.links[slot].id
     e.ready.push_back(id)
 }
+
+/// The same for a connection by its number, if it is still there
+pub fn Endpoint.line_up(mut e: Endpoint, conn: u64) { if e.slots.lookup(conn) is .Some(slot) { wake(mut e, slot) } }
 
 priv fn loose_add(mut e: Endpoint, path: Path, move bytes: Vec<u8>) {
     if e.loose.len() < MAX_LOOSE { e.loose.push_back(Loose { path, bytes }) }
@@ -590,8 +630,10 @@ priv fn closing_heard(mut e: Endpoint, id: u64) {
     e.closing.insert(id, move c)
 }
 
-/// Has a connection read datagrams that are [[Native.alike]], and answers how many bytes of them it has.
+/// Has a connection read datagrams that are [[Native.alike]], and answers how many bytes of them it has. What comes while it is lent is
+/// lost, as datagrams may be.
 priv fn feed(mut e: Endpoint, slot: u64, data: [u8], size: u64, path: Path, now_ns: u64) -> u64 needs { Native } {
+    if e.links[slot].lent { return data.len() }
     let conn = e.links[slot].id
     let r = read_train(e.links[slot].ptr, data, size, path, now_ns)
     if r.fine { settle(mut e, slot, now_ns) }
@@ -649,6 +691,7 @@ priv fn opens(mut e: Endpoint, datagram: [u8], path: Path, move dcid: Vec<u8>, n
 
     let text: [u8; 256] = [0; 256]
     let text_len = std.ffi.CSize.from_u64(0)
+    if e.cfg.resume { Native.tls_clock(e.tls, wall(e, now_ns)) }
     let ptr = Native.conn_server_new(
         e.tls, e.web_tls, e.secret, datagram, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, address_key(e, path.local), mut text, mut text_len,
     )?
@@ -747,7 +790,7 @@ priv fn settle(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
             }
         }
     } else if info.peer_cert_len > 0 {
-        let judged = try judge(ptr, e.links[slot].expect, info.peer_cert_len.to_u64(), wall(e, now_ns))
+        let judged = try judge(ptr, e.links[slot].expect, info, wall(e, now_ns))
         match move judged {
             .Ok(who) => {
                 e.links[slot].who = .Some(who)
@@ -759,6 +802,7 @@ priv fn settle(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
             }
         }
     }
+    if info.sessions > 0 { sessions_keep(mut e, slot, now_ns) }
     let local = raw_addr_zero()
     let remote = raw_addr_zero()
     if Native.conn_path(ptr, mut local, mut remote) == RC_OK {
@@ -770,9 +814,15 @@ priv fn settle(mut e: Endpoint, slot: u64, now_ns: u64) needs { Native } {
 }
 
 /// The libp2p checks (specs/tls/tls.md) on the one certificate the peer sent. That it is the only
-/// one, and that the peer signed the handshake with its key, is checked natively.
-priv fn judge(ptr: std.ffi.MutPtr<u8>, expect: Option<p2p.peer.PeerId>, len: u64, unix_s: u64) -> p2p.tls.Peer needs { Native } fails { Reason } {
-    let who = p2p.tls.verify_peer_certificate(peer_cert(ptr, len), unix_s) catch { fault => fail Reason.Certificate { fault } }
+/// one, and that the peer signed the handshake with its key, is checked natively. On a resumed connection there is instead what was
+/// remembered when that certificate had passed.
+priv fn judge(ptr: std.ffi.MutPtr<u8>, expect: Option<p2p.peer.PeerId>, info: RawInfo, unix_s: u64) -> p2p.tls.Peer needs { Native } fails { Reason } {
+    let shown = peer_cert(ptr, info.peer_cert_len.to_u64())
+    let who = if info.resumed != 0 {
+        p2p.tls.resumed_peer(shown, unix_s) catch { fault => fail Reason.Certificate { fault } }
+    } else {
+        p2p.tls.verify_peer_certificate(shown, unix_s) catch { fault => fail Reason.Certificate { fault } }
+    }
     if expect is .Some(want) && who.id != want { fail Reason.PeerMismatch { found: who.id.clone() } }
     who
 }
@@ -858,6 +908,11 @@ priv fn connected(mut e: Endpoint, slot: u64) needs { Native } {
     e.links[slot].connected = true
     settled(mut e, slot)
     e.punches.retain { p => p.path.remote != remote }
+    if inbound && e.cfg.resume {
+        // Without one the next connection is a whole handshake.
+        Native.tls_clock(e.tls, wall(e, e.clock_ns))
+        let _ = Native.conn_give_ticket(e.links[slot].ptr, who.to_memory())
+    }
     e.events.push_back(.Connected { conn, peer: who.id, inbound })
 }
 

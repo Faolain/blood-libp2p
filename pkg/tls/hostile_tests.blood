@@ -206,13 +206,16 @@ fn t_message_ok(whole: [u8]) -> bool {
     let body = whole[4..]
     let r = try {
         match whole[0] {
-            HS_CLIENT_HELLO => { let _ = read_client_hello(body)? }
+            HS_CLIENT_HELLO => {
+                let _ = read_client_hello(body)?
+                let _ = read_offer(body)?
+            }
             HS_SERVER_HELLO => { let _ = read_server_hello(body)? }
             HS_ENCRYPTED_EXTENSIONS => { let _ = read_encrypted_extensions(body)? }
             HS_CERTIFICATE_REQUEST => { let _ = read_certificate_request(body)? }
             HS_CERTIFICATE => { let _ = read_certificate(body)? }
             HS_CERTIFICATE_VERIFY => { let _ = read_certificate_verify(body)? }
-            HS_NEW_SESSION_TICKET => check_ticket(body)?
+            HS_NEW_SESSION_TICKET => { let _ = read_new_ticket(body)? }
             _ => fail broken(.UnexpectedMessage)
         }
     }
@@ -235,12 +238,14 @@ fn t_message_all(whole: [u8]) needs { std.test.Asserts } {
 }
 
 test "every value at every byte of a ClientHello" {
-    t_message_all(write_client_hello(t_seed(1), t_seed(2), [X25519, P256], [t_x25519_share()], ["/yamux/1.0.0", "libp2p"], "a cookie"))
+    t_message_all(write_client_hello(t_seed(1), t_seed(2), [X25519, P256], [t_x25519_share()], ["/yamux/1.0.0", "libp2p"], "a cookie", ""))
+    t_message_all(write_client_hello(t_seed(1), t_seed(2), [X25519], [t_x25519_share()], ["libp2p"], "", resume_extensions("a ticket", 7, 32)))
 }
 
 test "every value at every byte of a ServerHello and a HelloRetryRequest" {
-    t_message_all(write_server_hello(t_seed(1), t_seed(2), .Aes128GcmSha256, X25519, t_seed(3)))
-    t_message_all(write_server_hello(RETRY_RANDOM, t_seed(2), .Aes128GcmSha256, P256, ""))
+    t_message_all(write_server_hello(t_seed(1), t_seed(2), .Aes128GcmSha256, X25519, t_seed(3), false))
+    t_message_all(write_server_hello(t_seed(1), t_seed(2), .Aes128GcmSha256, X25519, t_seed(3), true))
+    t_message_all(write_server_hello(RETRY_RANDOM, t_seed(2), .Aes128GcmSha256, P256, "", false))
 }
 
 test "every value at every byte of the messages after the hellos" {

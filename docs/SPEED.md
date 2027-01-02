@@ -60,10 +60,17 @@ measured over a real network card. `interop/bench` repeats them.
 
 Blood leads everywhere but in opening connections: over QUIC it is level with go and behind rust, and over TCP with TLS it is ahead of go and level with rust.
 
-rust-libp2p resumes the TLS session when it dials a rust peer again, which leaves out certificates and signatures. go and Blood do the whole handshake each time, so the
+rust-libp2p resumes the TLS session when it dials a rust peer again, which leaves out certificates and signatures. go and Blood do the whole handshake each time here, so the
 job compares unequal work; the tables have rust without resumption too.
 
-Blood doesn't resume sessions, on purpose for now: [the footnote](#footnotes) says why.
+Blood can resume them too, if [`Config.tls_resume`](../pkg/swarm/README.md#dialing-the-same-peers-again) is on. It is off by default: [the footnote](#footnotes) says why. Measured on
+2 January 2027, Blood with itself, two CPUs a side, 15 rounds by turns, medians (range). Each connection has a ping, so compare only within this table:
+
+| Redials a second | Resuming off | On |
+|---|---|---|
+| QUIC | 304 (221 to 362) | 353 (236 to 405) |
+| QUIC, once more | 379 (307 to 421) | 438 (292 to 491) |
+| TCP with TLS | 565 (418 to 994) | 1,144 (599 to 1,640) |
 
 ## What the post-quantum key exchange costs
 
@@ -98,10 +105,24 @@ The same source built with both, by turns, 8 rounds, and 15 for connections over
 
 ## Where Blood isn't ahead
 
-- **Several CPUs.** A node is one loop, and [threads](../pkg/swarm/README.md), off by default, take work off it. With a server on 4 CPUs it is about level with go and rust over TCP. QUIC downloads
-  to go's clients are level with go and behind rust.
+- **Several CPUs.** A node is one loop, and [threads](../pkg/swarm/README.md), off by default, take work off it. With a server on 4 CPUs it is about level with go and rust over TCP. For QUIC
+  downloads it takes helpers as well: [below](#quic-downloads-on-several-cpus). On macOS these gain nothing.
 - **Random loss on QUIC.** From 0.5% loss up, transfers are 10 to 20% slower than go's. Blood keeps to RFC 9438's growth after a loss.
 - **Pings over TCP** with one CPU a side are close to rust's and go's.
+
+## QUIC downloads on several CPUs
+
+With [helpers](../pkg/swarm/README.md#helpers-for-quic), off by default, threads write QUIC's packets while the loop goes on. Measured on 2 January 2027, server on 4 CPUs, clients on 4 others, 7 rounds
+with go's clients and 5 with rust's, by turns, median MB/s (range):
+
+| Server | go's clients, 10 | go's, 100 | rust's clients, 10 | rust's, 100 |
+|---|---|---|---|---|
+| Blood, 4 threads and 3 helpers | 1,859 (1,120 to 2,948) | 788 (347 to 1,015) | 3,905 (3,063 to 5,995) | 1,606 (917 to 1,761) |
+| Blood, 4 threads | 1,322 (610 to 1,798) | 732 (426 to 964) | 1,849 (1,728 to 2,991) | 1,280 (834 to 1,466) |
+| rust | 1,887 (973 to 2,768) | 727 (589 to 1,052) | 2,220 (1,904 to 2,887) | 1,572 (1,292 to 1,675) |
+| go | 1,177 (693 to 1,498) | 689 (485 to 1,011) | 2,009 (1,587 to 2,598) | 1,430 (1,123 to 1,708) |
+
+The ranges are wide, and over 100 connections to go's clients the gain is within them. Uploads, small requests, new connections and TCP stay as they were. No long run with helpers has been done yet.
 
 ## Calls that change networks
 
@@ -110,7 +131,9 @@ silent for 4 to 9 s each time, in 21 of 22 changes; once it was lost and dialed 
 
 ## Footnotes
 
-**¹ Resuming sessions.** rust-libp2p does it when it dials a rust peer again, Blood and go don't.
+**¹ Resuming sessions.** Since 2 January 2027 Blood can do it too, off by default, with the safety checks that the prototype below left out, and after a security review of our own. This was written before, and is why it stays off:
+
+rust-libp2p does it when it dials a rust peer again, Blood and go don't.
 
 **Why not:**
 - **It rarely helps.** Resuming only speeds up dialing a peer you've connected to before. Keeping that connection open and reusing it is faster still.

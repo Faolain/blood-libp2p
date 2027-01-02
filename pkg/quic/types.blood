@@ -47,6 +47,10 @@ pub struct Config {
     /// included, and four times as many as may wait to be sent. With 0 we announce no support for them, except on
     /// WebTransport connections, where the peer insists on it and those that come are dropped.
     pub datagrams: u64 = 0
+    /// Resumes TLS sessions: an endpoint gives each peer that connects a ticket, and redeems those it gets when it dials the peer again. Then
+    /// neither sends a certificate, and the peer is the one that was proven when the session began. `p2p.tls` says what a
+    /// ticket is good for. There is no 0-RTT data.
+    pub resume: bool = false
 }
 
 /// What decides how fast to send.
