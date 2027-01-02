@@ -356,7 +356,8 @@ async function broken (t, breaks) {
   const start = Date.now()
   const back = await until(async () => {
     const now = await Promise.all(t.pages.map(p => p.state()))
-    return now.every(s => s.longest > 1000) && flowing(t.pages)
+    // A native node that has moved knows it at once, and may have its call back in less than a second.
+    return now.every(s => s.longest > 500) && flowing(t.pages)
   }, 60000)
   const now = await Promise.all(t.pages.map(p => p.state()))
   return { silence: now.map(s => s.longest), after: Date.now() - start, faults: [...fault('not back', back), ...kept(t, now), ...renewed(was, now)] }
