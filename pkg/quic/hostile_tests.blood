@@ -265,7 +265,10 @@ test "a peer that lost its state ends the connection at once" {
 
         w.a.receive(reset, a_to_b(), w.now)
         assert reason_of(next_a(mut w, 1)) == .Some(.Remote { app: false, code: 0 })
-        assert w.a.connection_count() == 0 && w.a.resets.len() == 0 && w.a.routes.len() == 0
+        assert w.a.connection_count() == 0 && w.a.resets.len() == 0
+        // Remembered for three probe timeouts, and silent.
+        world_run(mut w, 4000)
+        assert w.a.routes.len() == 0
     }
 }
 

@@ -319,7 +319,7 @@ pub fn Endpoint.close(mut e: Endpoint, conn: u64, code: u64, now: u64) needs { N
     let _ = Native.conn_close(e.links[slot].ptr, std.num.min(code, VARINT_MAX), mut packet.slice_mut(0, REPLY_MAX), now_ns, mut n)
     packet.truncate(n.to_u64())
     if !e.events.is_empty() { let _ = e.hushed.insert(conn) }
-    retire(mut e, slot, packet.into_vec(), now_ns)
+    retire(mut e, slot, packet.into_vec(), false, now_ns)
 }
 
 /// Sends random datagrams to `path.remote` for five seconds, or until a connection with it stands,
@@ -438,13 +438,14 @@ priv fn loose_add(mut e: Endpoint, path: Path, move bytes: Vec<u8>) {
 
 // ---- endings ----
 
-/// Drops a connection. With a close packet, keeps that for three probe timeouts.
-priv fn retire(mut e: Endpoint, slot: u64, move packet: Vec<u8>, now_ns: u64) needs { Native } {
+/// Drops a connection. With a close packet, keeps that for three probe timeouts. One that the `peer_left` is remembered as long,
+/// so that what is still on its way from there gets no stateless reset: nothing may be sent then (RFC 9000 §10.2.2).
+priv fn retire(mut e: Endpoint, slot: u64, move packet: Vec<u8>, peer_left: bool, now_ns: u64) needs { Native } {
     let id = e.links[slot].id
     let path = e.links[slot].path
     let linger = 3 * std.num.min(raw_info(e.links[slot].ptr).pto_ns, 1_000_000_000)
     let cids = link_drop(mut e, slot)
-    if packet.len() == 0 || e.closing.len() >= MAX_CLOSING {
+    if packet.len() == 0 && !peer_left || e.closing.len() >= MAX_CLOSING {
         unroute(mut e, cids)
     } else {
         e.closing.insert(id, Closing { packet: packet.clone(), path, until: std.u64.saturating_add(now_ns, linger), heard: 0, cids })
@@ -473,7 +474,7 @@ priv fn abort(mut e: Endpoint, slot: u64, alert: u32, move reason: Option<Reason
         .None => Reason.Failed { code }
     }
     tell_ended(mut e, slot, move why)
-    retire(mut e, slot, packet.into_vec(), now_ns)
+    retire(mut e, slot, packet.into_vec(), false, now_ns)
 }
 
 /// Ends a connection for a native failure.
@@ -492,7 +493,7 @@ priv fn fell(mut e: Endpoint, slot: u64, rc: i32, now_ns: u64) needs { Native } 
     }
     let .Some(reason) = move silent else { return abort(mut e, slot, 0, .None, now_ns) }
     tell_ended(mut e, slot, move reason)
-    retire(mut e, slot, [], now_ns)
+    retire(mut e, slot, [], rc == RC_DRAINING, now_ns)
 }
 
 // ---- datagrams in ----
@@ -581,11 +582,11 @@ priv fn version_reply(mut e: Endpoint, datagram: [u8], path: Path) needs { Nativ
     loose_add(mut e, path, out.into_vec())
 }
 
-/// Repeats the close packet, after ever more packets.
+/// Repeats the close packet, if it was we who closed, after ever more packets.
 priv fn closing_heard(mut e: Endpoint, id: u64) {
     let .Some(c) = e.closing.remove(id) else { return }
     c.heard += 1
-    if c.heard & (c.heard - 1) == 0 { loose_add(mut e, c.path, c.packet.clone()) }
+    if c.packet.len() > 0 && c.heard & (c.heard - 1) == 0 { loose_add(mut e, c.path, c.packet.clone()) }
     e.closing.insert(id, move c)
 }
 
@@ -662,7 +663,7 @@ priv fn opened_badly(mut e: Endpoint, slot: u64, rc: i32, checked: i32, datagram
     if rc != RC_DISCARD && rc != RC_RETRY { return fell(mut e, slot, rc, now_ns) }
     let dcid: Vec<u8> = e.links[slot].first_cid.clone()
     // Garbage in the shape of an Initial, or a ClientHello that doesn't begin in this datagram.
-    retire(mut e, slot, [], now_ns)
+    retire(mut e, slot, [], false, now_ns)
     if rc == RC_RETRY && !ahead_add(mut e, move dcid, path, datagram, now_ns) && checked == 0 { initial_reply(mut e, datagram, path, 0, now_ns) }
 }
 

@@ -16,6 +16,7 @@ user with an empty environment. Nothing here runs them on the Mac.
   TLS or QUIC compare with `rust-full` too, the rust peer without that (`peers/rust-full/build`). A job that opens many connections to one rust peer flatters rust in the same way. `analyze` runs bandage and `blood lint --dead`.
 - `quic/turns.py` compares builds with each other, with the jobs of `bench`. `quic/relay.c` with `quic/lossrun.py` and
   `quic/sum.py` does so over paths with delay, jitter and loss, and `quic/crowd.sh` with many connections at once.
+- `quic/restart.py` kills a QUIC listener, starts it again and takes the time until go, rust, js and Blood notice.
 - `cores/` measures one server with 1 to 8 CPUs under many clients: `load.py`, with `all.sh` to run it in the VM and `prof.sh` for a
   profile. `cores/threaded.sh` runs the test suites of the node with threads.
 - `webtransport/` tries WebTransport against go, Chrome and Firefox: see the head of its `run.sh`, and of `datagrams/run.sh` for datagrams. `browser/own.mjs` has a browser that a person opens, such as Safari on a Mac, try it through `browser/tunnel.py`.
