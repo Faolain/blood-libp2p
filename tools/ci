@@ -81,8 +81,9 @@ if __name__ == "__main__":
         case ["shim"]:
             sys.exit(subprocess.run(["sh", str(ROOT / "interop/quic/check.sh")]).returncode)
         case ["web"]:
-            lock = subprocess.run(["blood", "pkg", "lock"], cwd=ROOT).returncode
-            sys.exit(lock or subprocess.run(["sh", str(ROOT / "web/build.sh")]).returncode)
+            env = os.environ | {"PATH": f"{pathlib.Path.home()}/.blood/bin:{os.environ['PATH']}"}
+            lock = subprocess.run(["blood", "pkg", "lock"], cwd=ROOT, env=env).returncode
+            sys.exit(lock or subprocess.run(["sh", str(ROOT / "web/build.sh")], env=env).returncode)
         case ["list"]:
             for g, packages in GROUPS.items():
                 print(f"{g}: {' '.join(packages)}")
