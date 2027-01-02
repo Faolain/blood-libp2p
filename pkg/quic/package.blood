@@ -23,6 +23,7 @@ Package {
             "p2p_quic_write_version_neg",
             "p2p_quic_initial_check",
             "p2p_quic_initial_reply",
+            "p2p_quic_write_reset",
             "p2p_quic_conn_client_new",
             "p2p_quic_conn_server_new",
             "p2p_quic_conn_free",

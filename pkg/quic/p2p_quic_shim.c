@@ -131,6 +131,7 @@
 /* p2p: of a server whose certificate comes from an authority */
 #define BQ_MAX_PEER_CHAIN         65536u
 #define BQ_MAX_PEER_CHAIN_CERTS   16
+#define BQ_RESET_KEY              32u /* p2p: see p2p_quic_write_reset */
 #define BQ_RETRY_TOKEN_LIFE       (10u * NGTCP2_SECONDS) /* p2p */
 
 /* -------------------------------------------------------------------------- */
@@ -611,6 +612,7 @@ typedef struct {
     uint64_t pkt_recv;        /* ngtcp2's counts after the last packet read */
     uint64_t pkt_discarded;
     uint64_t send_limit;      /* see p2p_quic_conn_limit_send */
+    uint8_t reset_key[BQ_RESET_KEY]; /* p2p: what the reset tokens of our IDs are made with */
     uint64_t tx_unacked;      /* the sum over all streams */
     bq_early *early;          /* oldest first, until the handshake is over: see bq_keep_early */
     uint32_t early_count;
@@ -1104,7 +1106,8 @@ static int bq_get_new_cid_cb(
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     cid->datalen = cidlen;
-    if (RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) {
+    /* p2p: made from the ID, so that an endpoint that has lost its state can still say so */
+    if (ngtcp2_crypto_generate_stateless_reset_token(token, c->reset_key, BQ_RESET_KEY, cid) != 0) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     c->scids_changed = 1;
@@ -2500,11 +2503,6 @@ static int bq_apply_settings_and_params(
     if (cfg->datagrams > 0) params->max_datagram_frame_size = 65535;
     if (is_server) {
         params->disable_active_migration = 1;
-        if (RAND_bytes(params->stateless_reset_token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) {
-            params->stateless_reset_token_present = 0;
-            return -1;
-        }
-        params->stateless_reset_token_present = 1;
     }
     return 0;
 }
@@ -2643,6 +2641,8 @@ void *p2p_quic_conn_client_new(
     uint32_t web,        /* p2p: speak HTTP/3, and with 2 take a chain of certificates */
     const uint8_t *name, /* p2p: the server name to ask for, or none */
     size_t name_len,
+    const uint8_t *reset_key, /* p2p: BQ_RESET_KEY bytes */
+    size_t reset_key_len,
     uint8_t *err_buf,
     size_t err_cap,
     size_t *err_len
@@ -2650,7 +2650,7 @@ void *p2p_quic_conn_client_new(
     if (err_len) *err_len = 0;
     bq_tls_ctx *tctx = (bq_tls_ctx *)tls_ctx_ptr;
     char host[256];
-    if (!tctx || !local || !remote || !cfg || name_len >= sizeof(host) || (name_len > 0 && !name)) {
+    if (!tctx || !local || !remote || !cfg || !reset_key || reset_key_len != BQ_RESET_KEY || name_len >= sizeof(host) || (name_len > 0 && !name)) {
         bq_set_err(err_buf, err_cap, err_len, "invalid client connection arguments");
         return NULL;
     }
@@ -2660,6 +2660,7 @@ void *p2p_quic_conn_client_new(
         bq_set_err(err_buf, err_cap, err_len, "invalid address or out of memory");
         return NULL;
     }
+    memcpy(c->reset_key, reset_key, BQ_RESET_KEY);
 
     c->ssl = SSL_new(tctx->ssl_ctx);
     if (!c->ssl) {
@@ -2858,13 +2859,15 @@ void *p2p_quic_conn_server_new(
     const bq_addr *remote,
     const bq_transport_cfg *cfg,
     uint64_t now_ns,
+    const uint8_t *reset_key, /* p2p: BQ_RESET_KEY bytes */
+    size_t reset_key_len,
     uint8_t *err_buf,
     size_t err_cap,
     size_t *err_len
 ) {
     if (err_len) *err_len = 0;
     bq_tls_ctx *tctx = (bq_tls_ctx *)tls_ctx_ptr;
-    if (!tctx || !secret || !initial_pkt || initial_len < NGTCP2_MAX_UDP_PAYLOAD_SIZE ||
+    if (!tctx || !secret || !reset_key || reset_key_len != BQ_RESET_KEY || !initial_pkt || initial_len < NGTCP2_MAX_UDP_PAYLOAD_SIZE ||
         !local || !remote || !cfg) {
         bq_set_err(err_buf, err_cap, err_len, "invalid server connection arguments or Initial < 1200B");
         return NULL;
@@ -2902,6 +2905,7 @@ void *p2p_quic_conn_server_new(
         bq_set_err(err_buf, err_cap, err_len, "invalid address or out of memory");
         return NULL;
     }
+    memcpy(c->reset_key, reset_key, BQ_RESET_KEY);
 
     c->ssl = SSL_new(tctx->ssl_ctx);
     if (!c->ssl) {
@@ -2950,6 +2954,13 @@ void *p2p_quic_conn_server_new(
         settings.max_window -= c->web_credit;
     }
     settings.rand_ctx.native_handle = c;
+    /* p2p: see bq_get_new_cid_cb */
+    if (ngtcp2_crypto_generate_stateless_reset_token(params.stateless_reset_token, c->reset_key, BQ_RESET_KEY, &scid) != 0) {
+        bq_set_err(err_buf, err_cap, err_len, "no stateless reset token");
+        p2p_quic_conn_free(c);
+        return NULL;
+    }
+    params.stateless_reset_token_present = 1;
     params.original_dcid = hd.dcid;
     params.original_dcid_present = 1;
     if (token == 1) {
@@ -4072,6 +4083,22 @@ int32_t p2p_quic_write_version_neg(
     );
     if (n < 0) return bq_map_ngtcp2_err((int)n);
     *written_out = (size_t)n;
+    return BQ_OK;
+}
+
+/* p2p: a stateless reset (RFC 9000 section 10.3) of `out_len` bytes, for whoever sent a packet to one of our
+ * IDs that we no longer know: random bytes in the shape of a short header, and the ID's token. */
+int32_t p2p_quic_write_reset(const uint8_t *key, size_t key_len, const uint8_t *id, size_t id_len, uint8_t *out, size_t out_len) {
+    if (!key || key_len != BQ_RESET_KEY || !id || id_len != BQ_SCID_LEN || !out || out_len < 5u + NGTCP2_STATELESS_RESET_TOKENLEN) {
+        return BQ_ERR_INVALID_ARG;
+    }
+    ngtcp2_cid cid;
+    ngtcp2_cid_init(&cid, id, id_len);
+    size_t head = out_len - NGTCP2_STATELESS_RESET_TOKENLEN;
+    if (RAND_bytes(out, (int)head) != 1 || ngtcp2_crypto_generate_stateless_reset_token(out + head, key, key_len, &cid) != 0) {
+        return BQ_ERR_INTERNAL;
+    }
+    out[0] = (uint8_t)((out[0] & 0x3fu) | 0x40u);
     return BQ_OK;
 }
 

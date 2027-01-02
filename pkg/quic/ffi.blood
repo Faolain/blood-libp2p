@@ -120,6 +120,8 @@ pub shareable extern service Native {
         mut written: std.ffi.CSize,
     ) -> i32 = "p2p_quic_write_version_neg"
 
+    priv fn write_reset(key: [u8], id: [u8], mut out: [u8]) -> i32 = "p2p_quic_write_reset"
+
     priv fn initial_check(
         secret: [u8],
         datagram: [u8],
@@ -145,6 +147,7 @@ pub shareable extern service Native {
         now_ns: u64,
         web: u32,
         name: [u8],
+        reset_key: [u8],
         mut err_buf: [u8],
         mut err_len: std.ffi.CSize,
     ) -> Option<std.ffi.MutPtr<u8>> = "p2p_quic_conn_client_new"
@@ -158,6 +161,7 @@ pub shareable extern service Native {
         remote: RawAddr,
         cfg: RawConfig,
         now_ns: u64,
+        reset_key: [u8],
         mut err_buf: [u8],
         mut err_len: std.ffi.CSize,
     ) -> Option<std.ffi.MutPtr<u8>> = "p2p_quic_conn_server_new"
