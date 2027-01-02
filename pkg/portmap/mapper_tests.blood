@@ -24,6 +24,8 @@ priv struct Fake {
     started: u64 = 0
     /// Nothing gets an answer.
     dead: bool = false
+    /// How long a request over TCP takes
+    slow: u64 = 0
     rows: Vec<Row> = []
     /// The longest lease it gives
     most: u32 = 1_000_000
@@ -188,6 +190,12 @@ priv fn serve(mut b: Bench) {
                 b.r.requests += 1
                 assert to.with_port(PMP_PORT) == b.r.router()
                 if b.r.dead || to.port() != b.port { b.m.answered(id, [], true, b.now) } else {
+                    if b.r.slow > 0 {
+                        b.now += b.r.slow
+                        b.m.tick(b.now)
+                        // We have hung up before the router had it all.
+                        if !(b.m.work is .Some(w) && w.id == id) { continue }
+                    }
                     let answer: Vec<u8> = on_request(mut b, request)
                     b.m.answered(id, answer, false, b.now)
                 }
@@ -261,7 +269,7 @@ test "a router that answers nothing costs a few packets, less and less often" {
     b.m.stop(b.now)
     serve(mut b)
     assert !b.m.is_done()
-    pass(mut b, 3 * SECOND)
+    pass(mut b, STOP_NS)
     assert b.m.is_done() && b.r.datagrams <= asked + 4 && b.log.len() == 3
 }
 
@@ -627,7 +635,93 @@ test "answers made up at random change nothing for the worse" {
         pass(mut b, 7300 * SECOND)
         assert b.m.mappings().len() == 2
         b.m.stop(b.now)
-        pass(mut b, 3 * SECOND)
+        pass(mut b, STOP_NS)
         assert b.m.is_done()
+    }
+}
+
+/// A node with both ports whose router has said nothing for so long that the mapper has given its way up
+priv fn left_in_silence(move r: Fake) -> Bench {
+    let b = bench(move r, Config {})
+    b.m.set_ports([TCP, UDP])
+    pass(mut b, 20 * SECOND)
+    assert b.r.rows.len() == 2
+    b.r.dead = true
+    let steps: u64 = 0
+    while b.m.way is .Some(_) {
+        pass(mut b, 100 * MILLI)
+        steps += 1
+        assert steps < 1000
+    }
+    assert b.m.mappings().len() == 2
+    b
+}
+
+test "a router that missed a question still hears that the end has come" {
+    let kinds: Vec<Fake> = all_kinds()
+    for x in firewalls() { kinds.push(x.clone()) }
+    for kind in kinds {
+        let b = left_in_silence(kind.clone())
+        b.r.dead = false
+        b.m.stop(b.now)
+        serve(mut b)
+        assert b.m.is_done() && b.r.rows.is_empty() && b.r.deleted == 2
+    }
+}
+
+test "a router that stays silent holds up the end for no longer than it may" {
+    for kind in all_kinds() {
+        let b = left_in_silence(kind.clone())
+        b.m.stop(b.now)
+        pass(mut b, STOP_NS)
+        assert b.m.is_done() && b.r.rows.len() == 2
+    }
+}
+
+test "what was mapped in one way is taken back in that way, also if the router is known by another since" {
+    let b = left_in_silence(Fake { pmp: true })
+    b.r.dead = false
+    b.r.pmp = false
+    b.r.upnp = .Some(1)
+    let steps: u64 = 0
+    while b.m.way != .Some(.Upnp) {
+        pass(mut b, 100 * MILLI)
+        steps += 1
+        assert steps < 1000
+    }
+    // Both are mapped over UPnP now, or are about to be. Give one the older way.
+    for s in mut b.m.slots { if s.held is .Some(h) { s.held = .Some(Held { way: .Pmp, ..h }) } }
+    b.r.pmp = true
+    b.m.stop(b.now)
+    pass(mut b, STOP_NS)
+    assert b.m.is_done() && b.r.rows.is_empty()
+}
+
+test "the end is no trouble if the router's description is of no use any more" {
+    let b = left_in_silence(Fake { upnp: .Some(1) })
+    b.r.dead = false
+    b.r.says = "<root></root>"
+    let steps: u64 = 0
+    while !b.m.services.is_empty() {
+        pass(mut b, SECOND)
+        steps += 1
+        assert steps < 1000
+    }
+    b.m.stop(b.now)
+    pass(mut b, STOP_NS)
+    assert b.m.is_done()
+}
+
+test "two ports are taken back from a router that takes its time" {
+    for kind in all_kinds() {
+        if kind.upnp is .None { continue }
+        let b = bench(kind.clone(), Config {})
+        b.m.set_ports([TCP, UDP])
+        pass(mut b, 20 * SECOND)
+        // To connect and to ask, over a line that takes 300 ms
+        b.r.slow = 600 * MILLI
+        b.m.stop(b.now)
+        pass(mut b, STOP_NS)
+        assert b.m.is_done() && b.r.rows.is_empty() && b.r.deleted == 2
     }
 }

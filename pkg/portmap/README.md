@@ -17,7 +17,7 @@ for our IPv6 address, by PCP or UPnP (WANIPv6FirewallControl:1). A state machine
   address, for the search, because the router answers from an address of the same kind. For a `Fetch`, connect from our address, send the request and
   pass the answer to `answered`, until `Cancel` or the end. Call `tick` at `deadline()`, and drain `poll()` after every call.
 - `Mapped` and `Unmapped` tell what the router says. That is no proof that anybody gets through.
-- At the end call `stop` and go on until `is_done`: two seconds at most.
+- At the end call `stop` and go on until `is_done`: `STOP_NS`, 5 seconds, at most, and far less if the router answers.
 
 ## How it goes about it
 

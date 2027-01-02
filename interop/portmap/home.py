@@ -253,6 +253,25 @@ def case_none(_):
         count(f'none, {how}: {n} packets in a minute, {(int(cpu[13]) + int(cpu[14])) * 10} ms of CPU', n < 60, n)
         t = node.end(); count(f'none, {how}: ends within {t:.2f} s', t < 1.5); plain.end(); rules('all')
 
+def case_silent(way):
+    """The router misses a few questions, and is well again when the node is told to stop."""
+    r = Router(way); node = blood('a', '3600/5')
+    try:
+        node.wait('"mapped".*"udp"'); node.wait('"mapped".*"tcp"'); time.sleep(1)
+        r.p.send_signal(signal.SIGSTOP); time.sleep(15); r.p.send_signal(signal.SIGCONT); time.sleep(2); had = len(opened())
+        t = node.end(); time.sleep(1); left = opened()
+        count(f'{way}: a node that stops after its router was silent for 15 s closes its ports, in {t:.2f} s', had == 2 and not left, (had, left, node.text()))
+    finally: r.p.send_signal(signal.SIGCONT); node.p.kill(); r.end()
+
+def case_slow(way):
+    """The router takes 300 ms for every answer."""
+    r = Router(way); at('r', 'tc qdisc add dev lan root netem delay 300ms'); node = blood('a')
+    try:
+        node.wait('"mapped".*"udp"', 40); node.wait('"mapped".*"tcp"', 40); time.sleep(1); had = len(opened())
+        t = node.end(); time.sleep(2); left = opened()
+        count(f'{way}: a node behind a router that is 300 ms away closes its ports, in {t:.2f} s', had == 2 and not left, (had, left, node.text()))
+    finally: node.p.kill(); r.end(); at('r', 'tc qdisc del dev lan root', False)
+
 STRANGER = r'''
 import socket, struct, sys, threading
 own = '192.168.7.66'

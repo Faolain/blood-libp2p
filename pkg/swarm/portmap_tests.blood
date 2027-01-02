@@ -335,7 +335,7 @@ test "with routers for both families the ports are closed at the end, also if on
     }
 }
 
-test "two routers that both fall silent hold up the end for two seconds at most" {
+test "two routers that both fall silent hold up the end for no longer than one may" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NoQuic } {
         provide { BothWays } {
             std.sim.Env.seed(1)
@@ -354,7 +354,7 @@ test "two routers that both fall silent hold up the end for two seconds at most"
             }
             assert open.len() == 1 && holes.len() == 1
             n.shutdown()
-            for _ in 0..300 {
+            for _ in 0..p2p.portmap.STOP_NS / (10 * MS) + 50 {
                 spin(mut n, mut w)?
                 std.sim.Env.advance_ns(10 * MS)
             }

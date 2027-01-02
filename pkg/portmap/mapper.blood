@@ -26,8 +26,9 @@ priv const LONGEST_PAUSE: u64 = 3600 * SECOND
 priv const LEAST_RENEW: u64 = 5 * SECOND
 /// With a shorter lease, in seconds, a mapping would come and go.
 priv const LEAST_LEASE: u32 = 10
-/// How long taking things back may hold up the end.
-priv const STOP_NS: u64 = 2 * SECOND
+/// How long taking things back may hold up the end. Over UPnP each port takes two requests, one after the other, and a slow router needs half a
+/// second and more for one.
+pub const STOP_NS: u64 = 5 * SECOND
 priv const MAX_PORTS: u64 = 16
 /// Other ports tried in one go if somebody has the one we want
 priv const CLASHES: u64 = 4
@@ -228,7 +229,7 @@ pub fn Mapper.set_ports(mut m: Mapper, ports: Vec<Port>) {
     go_on(mut m)
 }
 
-/// Takes everything back. Go on until [[Mapper.is_done]], which takes two seconds at most.
+/// Takes everything back. Go on until [[Mapper.is_done]], which takes [[STOP_NS]] at most.
 pub fn Mapper.stop(mut m: Mapper, now_ns: u64) {
     m.now = std.num.max(m.now, now_ns)
     if m.stop_by is .Some(_) { return }
@@ -453,6 +454,8 @@ priv fn renew_one(mut m: Mapper) { if next_held(mut m) is .Some(i) { m.slots[i].
 priv fn give_back(mut m: Mapper, i: u64) -> bool {
     let held: Option<Held> = m.slots[i].held
     let way: Option<Way> = if held is .Some(h) && h.own { .Some(h.way) } else { .None }
+    // At the end there is no time to look for the router again. It gets its question in the way that worked last, even if it has missed some since.
+    if m.stop_by is .Some(_) && way is .Some(w) && (w != .Upnp || m.service < m.services.len()) { m.way = way }
     // What isn't ours stays, and what was made in another way than the router speaks now runs out by itself.
     if way is .None || way != m.way {
         dropped(mut m, i)

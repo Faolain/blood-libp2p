@@ -465,7 +465,7 @@ priv fn dial_stop(failures: Vec<p2p.swarm.AddrFailure>) -> Stop {
 priv fn close(mut n: p2p.swarm.Node) needs { std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
     let mapped: bool = !n.port_mappings().is_empty()
     n.shutdown()
-    let end: u64 = std.sys.Clock.now() + if mapped { 2_500_000_000 } else { 1_000_000_000 }
+    let end: u64 = std.sys.Clock.now() + if mapped { p2p.portmap.STOP_NS + 500_000_000 } else { 1_000_000_000 }
     while n.is_busy() && std.sys.Clock.now() < end { if next(mut n, end)? is .Some(.PortUnmapped(m)) { print_mapping("unmapped", m) } }
     n.kill()
 }

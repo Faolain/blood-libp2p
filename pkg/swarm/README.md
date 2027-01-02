@@ -429,7 +429,7 @@ only the router that the system sends through. The routing table says which that
 
 The two go side by side and know nothing of each other. `PortMapped`, `PortUnmapped` and `NoPortMapping`, which names the family, tell how it goes, and
 `addresses` has the new addresses, so peers, AutoNAT and hole punching learn of them. A mapping is only what the router says:
-`Node.check_reach` finds out whether it's true, over IPv6 too. After `Node.shutdown` poll while `Node.is_busy`, two seconds at most, or the
+`Node.check_reach` finds out whether it's true, over IPv6 too. After `Node.shutdown` poll while `Node.is_busy`, `p2p.portmap.STOP_NS` (5 seconds) at most, or the
 ports stay open until their lease ends, an hour by default. [Its README](../portmap/README.md) has the rest.
 
 `Node.serve_autonat` answers others. In version 1 it dials only the IP address that the peer is seen at. In
