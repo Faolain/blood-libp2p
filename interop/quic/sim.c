@@ -44,6 +44,7 @@ static int sim_encrypt(uint8_t *dest, const ngtcp2_crypto_aead *aead, const ngtc
 #define ngtcp2_crypto_encrypt_cb sim_encrypt
 #include SHIM
 #undef ngtcp2_crypto_encrypt_cb
+static const uint8_t reset_key[BQ_RESET_KEY] = {2};
 
 #define MS 1000000ull
 #define FLOWS 16
@@ -66,7 +67,6 @@ static bq_transport_cfg cfg = {.max_idle_timeout_ns = 60000 * MS, .initial_max_d
     .initial_max_stream_data_bidi_remote = 524288, .initial_max_streams_bidi = 256, .max_udp_payload_size = 1452, .handshake_timeout_ns = 10000 * MS,
     .max_window = 15728640, .max_stream_window = 10485760, .send_buffer = 8388608};
 static void *tls;
-static const uint8_t reset_key[32] = {2};
 
 static void sim_log(void *user, const char *fmt, ...) {
     if (user != flow[0].c[0] && user != flow[0].c[1]) return;
