@@ -66,6 +66,7 @@ static bq_transport_cfg cfg = {.max_idle_timeout_ns = 60000 * MS, .initial_max_d
     .initial_max_stream_data_bidi_remote = 524288, .initial_max_streams_bidi = 256, .max_udp_payload_size = 1452, .handshake_timeout_ns = 10000 * MS,
     .max_window = 15728640, .max_stream_window = 10485760, .send_buffer = 8388608};
 static void *tls;
+static const uint8_t reset_key[32] = {2};
 
 static void sim_log(void *user, const char *fmt, ...) {
     if (user != flow[0].c[0] && user != flow[0].c[1]) return;
@@ -196,7 +197,7 @@ static void make_tls(void) {
 static void start(int k, uint64_t bytes) {
     Flow *f = &flow[k]; memset(f, 0, sizeof *f); f->size = bytes; uint8_t err[256]; size_t el;
     for (int s = 0; s < 2; s++) { f->a[s].family = 4; f->a[s].ip[0] = 10; f->a[s].ip[3] = (uint8_t)(1 + s); f->a[s].port = (uint16_t)(4001 + k); }
-    f->c[0] = p2p_quic_conn_client_new(tls, &f->a[0], &f->a[1], &cfg, now, 0, NULL, 0, err, sizeof err, &el);
+    f->c[0] = p2p_quic_conn_client_new(tls, &f->a[0], &f->a[1], &cfg, now, 0, NULL, 0, reset_key, sizeof reset_key, err, sizeof err, &el);
     if (!f->c[0]) { printf("client: %.*s\n", (int)el, err); exit(1); }
     turn(k, 0);
 }
@@ -205,7 +206,7 @@ static void learn(P *p) {
 }
 static void arrive(P *p) {
     Flow *f = &flow[p->flow]; int side = !p->dir; bq_addr from = f->a[!side]; if (side) from.port = (uint16_t)p->port; static const uint8_t secret[32] = {1}; uint8_t err[256]; size_t el;
-    if (!f->c[side]) f->c[side] = p2p_quic_conn_server_new(tls, NULL, secret, 32, p->b, (size_t)p->len, &f->a[1], &from, &cfg, now, err, sizeof err, &el);
+    if (!f->c[side]) f->c[side] = p2p_quic_conn_server_new(tls, NULL, secret, 32, p->b, (size_t)p->len, &f->a[1], &from, &cfg, now, reset_key, sizeof reset_key, err, sizeof err, &el);
     if (!f->c[side]) { printf("server: %.*s\n", (int)el, err); exit(1); }
     int32_t rv = p2p_quic_conn_read_pkt(f->c[side], p->b, (size_t)p->len, &f->a[side], &from, now);
     if (rv != BQ_OK && rv != BQ_ERR_DISCARD) { printf("read: %d, seed %llu\n", rv, (unsigned long long)seed); exit(1); }
