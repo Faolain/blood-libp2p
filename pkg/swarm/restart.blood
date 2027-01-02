@@ -75,6 +75,7 @@ priv fn doubt(mut n: Node, c: u64) {
 /// The peer has connected again, as connection `c`. If it has started anew, those before are dead, and over QUIC nothing would tell
 /// us for 30 seconds: a dialer's stateless reset is of no use to a listener on ngtcp2. A relayed one before a direct one is normal.
 priv fn doubt_older(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    if !has_transports() { return }
     for id in n.connections(peer) {
         let old: u64 = id.raw & SLOT_MASK
         if old != c && (n.conns[old].via is .None || n.conns[c].via is .Some(_)) { doubt(mut n, old) }

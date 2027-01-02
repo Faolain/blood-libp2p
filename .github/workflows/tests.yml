@@ -34,6 +34,7 @@ jobs:
           - { name: node, run: test node }
           - { name: native, run: test native }
           - { name: examples, run: examples }
+          - { name: web, run: web }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,6 +56,12 @@ jobs:
           key: native-ubuntu-24.04-${{ hashFiles('interop/setup/native') }}
       - if: matrix.name == 'native' || matrix.name == 'examples'
         run: NATIVE_STAGE="$HOME/native" interop/setup/native
+      # No package's install script is run.
+      - if: matrix.name == 'web'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy llvm-18 lld-18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          npm ci --prefix web --ignore-scripts --no-audit --no-fund
       - run: tools/ci ${{ matrix.run }}
       - if: ${{ !cancelled() && matrix.name == 'native' }}
         run: tools/ci shim
