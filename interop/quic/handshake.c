@@ -76,18 +76,18 @@ static void read_all(bq_conn *c, const Flight *f, const bq_addr *l, const bq_add
 }
 
 static void handshakes(void *tls, const bq_transport_cfg *cfg) {
-    uint8_t secret[32] = {7}, err[256];
+    uint8_t secret[32] = {7}, reset_key[32] = {8}, err[256];
     size_t el;
     bq_addr a = {.ip = {127, 0, 0, 1}, .port = 1000, .family = 4}, b = {.ip = {127, 0, 0, 1}, .port = 2000, .family = 4};
     static Flight f, g;
     for (int i = 0; i < count; i++) {
         uint64_t t = ns();
-        bq_conn *c = p2p_quic_conn_client_new(tls, &a, &b, cfg, ns(), 0, NULL, 0, err, sizeof(err), &el);
+        bq_conn *c = p2p_quic_conn_client_new(tls, &a, &b, cfg, ns(), 0, NULL, 0, reset_key, sizeof(reset_key), err, sizeof(err), &el);
         if (!c) die("client");
         took("dialer: a new connection", t);
         t = ns(); write_all(c, &f); took("dialer: writes ClientHello", t);
         t = ns();
-        bq_conn *s = p2p_quic_conn_server_new(tls, NULL, secret, 32, f.b[0], f.len[0], &b, &a, cfg, ns(), err, sizeof(err), &el);
+        bq_conn *s = p2p_quic_conn_server_new(tls, NULL, secret, 32, f.b[0], f.len[0], &b, &a, cfg, ns(), reset_key, sizeof(reset_key), err, sizeof(err), &el);
         if (!s) die("server");
         took("listener: a new connection", t);
         t = ns(); read_all(s, &f, &b, &a); took("listener: reads ClientHello, signs", t);
