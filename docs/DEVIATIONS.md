@@ -393,7 +393,10 @@ Both are off unless the config asks for them.
   anywhere on the network, and names.
 - **We ask for holes in an IPv6 firewall**, by PCP and then UPnP. Of the others only js does, by UPnP. We open one only for a public address that the system keeps, and only at the default gateway.
 - **A pinhole is renewed with `AddPinhole`, not `UpdatePinhole`**, and before `DeletePinhole` its number is asked for again, because a number may belong to somebody else once the router has started anew.
+- **A mapping lasts an hour** and is renewed after half of that; go asks for 60 seconds and renews every 20. RFC 6886 recommends two hours. A node that ends in the normal way takes its mappings back.
+  After a crash the port may stay open until the hour is over, unless the node runs again and takes them up. `Config.lease_s` sets another time.
 - **No mapping without an end** unless `Config.permanent` is set: UPnP version 1 allows them, and go falls back to them.
+  A node behind a router that knows only such mappings needs a relay or hole punching to be reached.
 - **A mapped address is told to peers at once**, as go does, not only once somebody has got through. AutoNAT is asked separately.
 - **An identify push restarts a hole punch** only if it brings new addresses.
 - **Closing doesn't wait for identify or ping**, only for data of the application.
