@@ -36,6 +36,15 @@ for our IPv6 address, by PCP or UPnP (WANIPv6FirewallControl:1). A state machine
   before the internet. It is asked again later.
 - A router that knows only mappings without an end is used only with `Config.permanent`.
 
+## Which settings to choose
+
+- **`lease_s`: keep the hour, unless an open port after a crash worries you.** It is open for nothing then, as a rule: no program listens behind it. It matters
+  if another one comes to use the same port. A node that runs again takes its mapping up, and one that ends in the normal way closes it.
+- **For a VPN or the like we suggest `lease_s: 600`**, renewed every 5 minutes. We advise against the 60 seconds that go uses: a router that is silent for
+  a moment could then close a port in use, and it is asked every 20 seconds. go's own source calls that perhaps outdated. This is advice from reading, not from a trial.
+- **`permanent`: leave it off.** A crash would leave the port open for good. Nodes behind a router that knows nothing else are still reached through hole punching
+  or a relay. If somebody needs more, make it a choice of theirs, with a warning.
+
 ## Holes for IPv6
 
 The same machine, with these differences:
