@@ -86,6 +86,12 @@ test "connections, streams, dials, identify and pubsub are counted on both sides
     }
 }
 
+test "connections have go-libp2p's names for transports" {
+    let of: Vec<(str, str)> = [("/ip4/1.2.3.4/tcp/1/ws", "websocket"), ("/dns/a.b/tcp/1/tls/ws", "websocket"), ("/ip4/1.2.3.4/tcp/1", "tcp"), ("/ip4/1.2.3.4/udp/1/quic-v1", "quic-v1"), ("/ip4/1.2.3.4/udp/1/quic-v1/webtransport", "webtransport"), ("/ip4/1.2.3.4/udp/1/webrtc-direct", "webrtc-direct")]
+    for (addr, name) in of { assert conn_name(transport_name(p2p.multi.Multiaddr.parse(addr)?), false) == name }
+    assert conn_name("other", false) == "tcp" && conn_name("other", true) == "other"
+}
+
 test "a node that isn't told to count keeps nothing, and one that is counts what is already open" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
         std.sim.Env.seed(2)

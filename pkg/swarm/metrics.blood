@@ -522,10 +522,16 @@ priv fn ip_name(addr: p2p.multi.Multiaddr) -> str {
     match addr.ip() { .Some(.V4(_)) => "ip4", .Some(.V6(_)) => "ip6", .None => "unknown" }
 }
 
-/// Where the system doesn't say who has called us, it was over TCP.
-priv fn conn_transport(n: Node, c: u64) -> str {
-    let name: str = transport_name(n.conns[c].addr)
-    if name == "other" && n.conns[c].quic is .None { "tcp" } else { name }
+/// Where the system doesn't say who has called us, it was over TCP. go has one name for WebSocket here, but not for addresses that
+/// couldn't be dialed.
+priv fn conn_transport(n: Node, c: u64) -> str { conn_name(transport_name(n.conns[c].addr), n.conns[c].quic is .Some(_)) }
+
+priv fn conn_name(name: str, engine: bool) -> str {
+    match name {
+        "ws" | "wss" => "websocket"
+        "other" if !engine => "tcp"
+        _ => name.clone()
+    }
 }
 
 /// As the protocol is called in addresses

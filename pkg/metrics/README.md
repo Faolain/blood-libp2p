@@ -48,7 +48,7 @@ let all = n.metrics()                                                     // for
 ### Names, and dashboards for go-libp2p
 
 Where the meaning is go-libp2p's, name and labels are too, and so are the bounds of histograms, down to how they are written, so that Prometheus can add up nodes
-in Go and ours. `transport` has multicodec names. A dashboard of go's works as far as this table goes.
+in Go and ours. `transport` has multicodec names, and for a connection over WebSocket `websocket`, with TLS or without. A dashboard of go's works as far as this table goes.
 
 | Ours, after `libp2p_` | go | rust | js | What differs |
 |---|---|---|---|---|
