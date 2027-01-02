@@ -65,7 +65,8 @@ package takes it, and otherwise the system's, which works as well but costs more
 
 - OpenSSL draws its own randomness, so a run is not repeatable from `seed` alone.
 - After a restart, old peers are told with a stateless reset. One that had accepted the connection may still have to wait for
-  its idle timeout: a client gives no token for its first ID, and ngtcp2 as a listener stays with that one. quic-go changes to another.
+  its idle timeout: a client gives no token for its first ID, and ngtcp2 as a listener stays with that one. quic-go changes to another. `p2p.swarm` ends the
+  old connection three seconds after such a dialer is back.
 - The peer's transport parameters, frames and TLS messages are parsed by ngtcp2 and OpenSSL. The mutation tests here change
   datagrams, which decryption mostly rejects before that.
 - draft-29 (`/quic`) is not here, and of WebTransport only what QUIC has to do for it.

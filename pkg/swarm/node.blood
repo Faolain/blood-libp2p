@@ -689,7 +689,8 @@ pub fn Node.unhandle(mut n: Node, protocol: str) {
     changed(mut n)
 }
 
-/// Every open connection to `peer`: direct ones first, then those through relays, each oldest first.
+/// Every open connection to `peer`: direct ones first, then those through relays, each oldest first. When a peer connects again, the
+/// older ones are asked for a sign of life, and end after three seconds without any. Meanwhile [[Node.open_stream]] uses the new one.
 pub fn Node.connections(n: Node, peer: p2p.peer.PeerId) -> Vec<ConnId> {
     n.peers.get_cloned(peer.to_bytes()) ?? []
 }
@@ -709,7 +710,7 @@ pub fn Node.peer_of(n: Node, conn: ConnId) -> Option<p2p.peer.PeerId> {
 pub fn Node.open_stream(mut n: Node, peer: p2p.peer.PeerId, protocols: Vec<str>) -> StreamId fails { Error } {
     let ids: Vec<ConnId> = n.connections(peer)
     if ids.is_empty() { fail .NotConnected }
-    n.open_stream_on(ids[0], protocols)?
+    n.open_stream_on(chosen(n, ids), protocols)?
 }
 
 pub fn Node.open_stream_on(mut n: Node, conn: ConnId, protocols: Vec<str>) -> StreamId fails { Error } {

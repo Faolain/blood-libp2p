@@ -1,0 +1,82 @@
+/// A peer that connects again, because it has started anew or because it wants two connections.
+namespace p2p.swarm
+
+/// Two nodes with the key of peer 2 have dialed `a`, the second one later.
+priv struct Again { a: Node, first: Node, second: Node, seen: Vec<Watch> }
+
+priv fn again(muxer: str) -> Again needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl
+} fails { std.sys.IoError, Error, p2p.multi.AddrError } {
+    std.sim.Env.seed(5)
+    let w = Again { a: sim_node(1, Limits {})?, first: sim_node(2, Limits {})?, second: sim_node(2, Limits {})?, seen: [new_watch(), new_watch(), new_watch()] }
+    w.a.cfg.muxers = [muxer.clone()]
+    w.first.cfg.muxers = [muxer.clone()]
+    w.second.cfg.muxers = [muxer.clone()]
+    w.a.handle("/echo/1")?
+    let at: p2p.multi.Multiaddr = w.a.listen(loopback()?)?
+    w.first.dial_peer(w.a.peer_id(), [at.clone()])?
+    w.run(1000, true)?
+    assert w.seen[0].conns.len() == 1
+    w.second.dial_peer(w.a.peer_id(), [at])?
+    w
+}
+
+/// `both`: the first one is alive too.
+priv fn Again.run(mut w: Again, ms: u64, both: bool) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, SockCalls, Quic, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    for _ in 0..ms / 5 {
+        spin(mut w.a, mut w.seen[0])?
+        if both { spin(mut w.first, mut w.seen[1])? }
+        spin(mut w.second, mut w.seen[2])?
+        std.sim.Env.advance_ns(5 * MS)
+    }
+}
+
+test "when a peer comes back, its dead connection ends soon, and new streams don't go there" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        let w: Again = again(p2p.yamux.PROTOCOL)?
+        let peer = w.first.peer_id()
+        w.run(500, false)?
+        let all: Vec<ConnId> = w.a.connections(peer)
+        assert all == w.seen[0].conns && all.len() == 2 && w.a.doubts.len() == 1 && w.a.doubts[0].conn == all[0]
+        let s: StreamId = w.a.open_stream(peer, ["/echo/1"])?
+        let (c, _) = stream_at(w.a, s) ?? (99, 0)
+        assert conn_id(w.a, c) == all[1]
+        w.run(2000, false)?
+        assert w.a.connections(peer).len() == 2
+        w.run(1000, false)?
+        assert w.a.connections(peer) == [all[1]] && w.a.doubts.is_empty()
+    }
+}
+
+test "a second connection leaves a healthy first one alone" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for muxer in [p2p.yamux.PROTOCOL, p2p.mplex.PROTOCOL] {
+            let w: Again = again(muxer)?
+            let peer = w.first.peer_id()
+            w.run(500, true)?
+            let all: Vec<ConnId> = w.a.connections(peer)
+            assert all.len() == 2 && w.a.doubts.is_empty() && chosen(w.a, all) == all[0]
+            w.run(10_000, true)?
+            assert w.a.connections(peer) == all
+        }
+    }
+}
+
+test "a connection in doubt whose socket still makes room gets more time, and no more without" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        let w: Again = again(p2p.yamux.PROTOCOL)?
+        let peer = w.first.peer_id()
+        w.run(500, false)?
+        let c: u64 = w.a.connections(peer)[0].raw & SLOT_MASK
+        // What comes after room that was there all along says nothing.
+        saw_room(mut w.a, c, 100, false)
+        assert !w.a.conns[c].took
+        saw_room(mut w.a, c, 0, true)
+        saw_room(mut w.a, c, 100, true)
+        assert w.a.conns[c].took
+        w.run(4000, false)?
+        assert w.a.connections(peer).len() == 2 && !w.a.conns[c].took
+        w.run(2500, false)?
+        assert w.a.connections(peer).len() == 1
+    }
+}

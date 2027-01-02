@@ -259,7 +259,7 @@ priv fn go(mut n: Node, i: u64) {
         }
     }
     let ids: Vec<ConnId> = n.connections(point)
-    if !ids.is_empty() && conn_slot(n, ids[0]) is .Some(c) { return ask_point(mut n, i, c) }
+    if !ids.is_empty() && conn_slot(n, chosen(n, ids)) is .Some(c) { return ask_point(mut n, i, c) }
     let addrs: Vec<p2p.multi.Multiaddr> = n.errands[i].addrs.clone()
     n.errands[i].state = .Dialing
     n.errands[i].next_at = n.now.saturating_add(ERRAND_NS).saturating_add(n.cfg.dial_timeout_ns)

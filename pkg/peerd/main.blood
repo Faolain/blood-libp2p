@@ -7,6 +7,7 @@ pub struct Stop { stage: str, message: str }
 priv fn print_connected(c: p2p.swarm.Connection) needs { std.sys.Stdio } {
     let l = Line.new("connected")
     l.str("peer", c.peer.to_text())
+    l.str("conn", "${c.conn.number()}")
     l.str("direction", if c.side is .Dialer { "outbound" } else { "inbound" })
     l.str("addr", c.addr.to_text())
     l.bool("relayed", c.relayed)
@@ -391,6 +392,12 @@ priv const SIGNAL_CHECK_NS: u64 = 50_000_000
 priv fn report(e: p2p.swarm.Event) needs { std.sys.Stdio } {
     match e {
         .Connected(c) => print_connected(c)
+        .Disconnected { conn, why, .. } => {
+            let l = Line.new("disconnected")
+            l.str("conn", "${conn.number()}")
+            l.str("why", "$why")
+            l.print()
+        }
         .Identified { info, .. } => print_identify(info)
         .GossipSubscribed { peer, topic } => print_subscribed(peer, topic)
         .Punched { peer, .. } => print_punched("punched", peer)

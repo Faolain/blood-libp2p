@@ -155,7 +155,7 @@ priv fn give_back(mut n: Node, move w: LinkWork) {
         n.conns[c].heft = count
         n.conns[c].grown += count
         if count > 0 { n.conns[c].spoke = true }
-    }
+    } else { saw_room(mut n, c, count, flow is .Blocked) }
     if flow is .Failed || take && flow is .Ended {
         n.conns[c].ending = .Some(.Remote)
         n.conns[c].drain_by = 0

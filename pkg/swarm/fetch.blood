@@ -58,7 +58,7 @@ pub fn Node.fetch(mut n: Node, peer: p2p.peer.PeerId, key: [u8], max: u64) -> St
     if key.len() + 8 > p2p.proto.fetch.MAX_REQUEST || max > n.cfg.limits.conn_memory / 2 { fail .Limit }
     let ids: Vec<ConnId> = n.connections(peer)
     if ids.is_empty() { fail .NotConnected }
-    let .Some(c) = conn_slot(n, ids[0]) else { fail .NotConnected }
+    let .Some(c) = conn_slot(n, chosen(n, ids)) else { fail .NotConnected }
     let .Some(s) = start_stream(mut n, c, [n.rules.fetch.name.clone()], .Drain) else { fail .Limit }
     let most: u64 = max + FETCH_AROUND
     let m = p2p.proto.fetch.Client.start(key, most, mut n.conns[c].streams[s].io.tx, n.now, n.rules.fetch.timeout_ns)

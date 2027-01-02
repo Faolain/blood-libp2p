@@ -105,6 +105,9 @@ priv struct Conn {
     uncounted: u64
     /// Something has come from the peer since [[doubt]]
     spoke: bool
+    /// The socket had no room when last asked, and whether it has made some since [[doubt]]: then the peer has acknowledged something.
+    full: bool
+    took: bool
     /// The dial it belongs to, or 0.
     dial: u64
     /// The dial that wants to call the peer over this relayed connection, and at which address
@@ -230,6 +233,8 @@ priv fn place(mut n: Node, fd: i32, quic: Option<QuicRef>, side: Side, addr: p2p
         used: 0
         grown: 0
         spoke: false
+        full: false
+        took: false
         uncounted: 0
         dial
         caller: .None
@@ -468,6 +473,12 @@ priv fn idle_limit(n: Node, c: u64) -> u64 {
     n.conns[c].idle_since.saturating_add(n.cfg.idle_timeout_ns)
 }
 
+/// The socket took `count` bytes, and has no more room if `full`.
+priv fn saw_room(mut n: Node, c: u64, count: u64, full: bool) {
+    if count > 0 && n.conns[c].full { n.conns[c].took = true }
+    n.conns[c].full = full
+}
+
 /// Writes as much as the socket takes.
 priv fn send(mut n: Node, c: u64) needs { std.sys.Net, SockCalls } {
     if n.conns[c].via is .Some(_) {
@@ -489,8 +500,12 @@ priv fn send(mut n: Node, c: u64) needs { std.sys.Net, SockCalls } {
             .Moved(count) => {
                 if wrapped { n.conns[c].link.outer_tx.sent(count) } else { n.conns[c].link.tx.sent(count) }
                 saw_bytes(mut n, 1, count)
+                saw_room(mut n, c, count, false)
             }
-            .Blocked | .Ended => break
+            .Blocked | .Ended => {
+                saw_room(mut n, c, 0, true)
+                break
+            }
             .Failed => {
                 n.conns[c].ending = .Some(.Remote)
                 n.conns[c].drain_by = 0
@@ -506,8 +521,12 @@ priv fn send_wire(mut n: Node, c: u64) needs { std.sys.Net } {
             .Moved(count) => {
                 n.conns[c].wire_tx.sent(count)
                 saw_bytes(mut n, 1, count)
+                saw_room(mut n, c, count, false)
             }
-            .Blocked | .Ended => break
+            .Blocked | .Ended => {
+                saw_room(mut n, c, 0, true)
+                break
+            }
             .Failed => {
                 if n.conns[c].ending is .None { n.conns[c].ending = .Some(.Remote) }
                 n.conns[c].drain_by = 0
@@ -596,6 +615,7 @@ priv fn on_open(mut n: Node, c: u64) needs { std.sys.Net, std.sys.Poll, SockCall
     if is_gossiping(n) { gossip_meet(mut n, c, peer) }
     if !n.errands.is_empty() && has_rendezvous() { errands_met(mut n, c, peer) }
     rank_met(mut n, c, peer)
+    if n.conns[c].side is .Listener { doubt_older(mut n, c, peer) }
     if n.conns[c].via is .Some(_) {
         if caller is .Some((id, _)) && find_dial(n, id) is .Some(d) && n.dials[d].relayed_too { n.dials[d].reached = true }
         if caller is .Some((id, addr)) && find_dial(n, id) is .Some(_) && has_transports() && ask_call(mut n, c, id, addr) is .Some(why) { dial_failed(mut n, id, addr, why) }

@@ -68,7 +68,28 @@ priv fn doubt(mut n: Node, c: u64) {
     let .Some(s) = start_stream(mut n, c, [n.rules.ping.name.clone()], .Drain) else { return }
     n.conns[c].streams[s].small = true
     n.conns[c].spoke = false
+    n.conns[c].took = false
     n.doubts.push(Doubt { conn: id, stream: stream_id(n, c, s), until: n.now.saturating_add(DOUBT_NS) })
+}
+
+/// The peer has connected again, as connection `c`. If it has started anew, those before are dead, and over QUIC nothing would tell
+/// us for 30 seconds: a dialer's stateless reset is of no use to a listener on ngtcp2. A relayed one before a direct one is normal.
+priv fn doubt_older(mut n: Node, c: u64, peer: p2p.peer.PeerId) {
+    for id in n.connections(peer) {
+        let old: u64 = id.raw & SLOT_MASK
+        if old != c && (n.conns[old].via is .None || n.conns[c].via is .Some(_)) { doubt(mut n, old) }
+    }
+}
+
+/// Which of a peer's connections `ids` gets a new stream: the first, or the next of its kind while that one is in doubt
+priv fn chosen(n: Node, ids: Vec<ConnId>) -> ConnId {
+    if n.doubts.is_empty() { return ids[0] }
+    let direct: bool = n.conns[ids[0].raw & SLOT_MASK].via is .None
+    for id in ids {
+        if direct && n.conns[id.raw & SLOT_MASK].via is .Some(_) { break }
+        if !n.doubts.any({ d => d.conn == id }) { return id }
+    }
+    ids[0]
 }
 
 priv fn doubts_due(n: Node) -> u64 {
@@ -84,6 +105,10 @@ priv fn run_doubts(mut n: Node) {
             drop_stream(mut n, d.stream)
         } else if n.now < d.until {
             n.doubts.push(d)
+        } else if n.conns[c].took {
+            // On a slow line the question may still be waiting behind what was queued before it.
+            n.conns[c].took = false
+            n.doubts.push(Doubt { until: n.now.saturating_add(DOUBT_NS), ..d })
         } else {
             cut(mut n, c)
             wake(mut n, c)

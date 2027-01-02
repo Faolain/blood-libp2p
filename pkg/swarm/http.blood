@@ -416,7 +416,7 @@ priv fn send_ask(mut n: Node, id: u64, ask: HttpAsk, target: str, authorization:
     let .Some(peer) = n.http[0].calls[k].expect.clone() else { return false }
     let ids: Vec<ConnId> = n.connections(peer)
     if ids.is_empty() { return false }
-    let c: u64 = ids[0].raw & SLOT_MASK
+    let c: u64 = chosen(n, ids).raw & SLOT_MASK
     let .Some(s) = start_stream(mut n, c, [p2p.http.PROTOCOL], .Http(id)) else { return false }
     n.conns[c].streams[s].io.tx.push_bytes(head)
     n.http[0].calls[k].x = x

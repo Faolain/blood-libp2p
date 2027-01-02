@@ -17,6 +17,7 @@ user with an empty environment. Nothing here runs them on the Mac.
 - `quic/turns.py` compares builds with each other, with the jobs of `bench`. `quic/relay.c` with `quic/lossrun.py` and
   `quic/sum.py` does so over paths with delay, jitter and loss, and `quic/crowd.sh` with many connections at once.
 - `quic/restart.py` kills a QUIC listener, starts it again and takes the time until go, rust, js and Blood notice.
+- `quic/comeback.py` does the same for a dialer, over QUIC, TCP and WebSocket, and checks on slow and lossy lines that two live connections of one peer stay.
 - `cores/` measures one server with 1 to 8 CPUs under many clients: `load.py`, with `all.sh` to run it in the VM and `prof.sh` for a
   profile. `cores/threaded.sh` runs the test suites of the node with threads.
 - `webtransport/` tries WebTransport against go, Chrome and Firefox: see the head of its `run.sh`, and of `datagrams/run.sh` for datagrams. `browser/own.mjs` has a browser that a person opens, such as Safari on a Mac, try it through `browser/tunnel.py`.
@@ -124,6 +125,7 @@ has `event` and `impl`. Extra fields are welcome.
 |---|---|
 | `listening` | `peer`, `addr` (with the real port, ending in `/p2p/ID`). One per address, never the relayed one |
 | `connected` | `peer`, `direction` (`inbound`, `outbound`), `addr`, `relayed` |
+| `disconnected` | `conn`, which `connected` names too, and `why` (Blood) |
 | `identify` | `peer`, `protocol_version`, `agent_version`, `protocols`, `listen_addrs`, `observed_addr`, `signed_record` |
 | `ping` | `peer`, `rtt_us` (integer) |
 | `reservation` | `relay`, `addr` (the full relayed address to dial) |
