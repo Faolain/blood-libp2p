@@ -36,6 +36,8 @@ pub struct Args {
     pub vanish: u64 = 4
     /// Whether each has an address of its own, from 45.0.0.0 up
     pub spread: u64 = 0
+    /// How both send over QUIC and WebTransport
+    pub congestion: p2p.swarm.QuicCongestion = .Cubic
 }
 
 pub struct Usage { pub message: str }
@@ -55,6 +57,11 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
             "--state" => a.state = v
             "--to" => a.to = v
             "--acts" => a.acts = v
+            "--congestion" => a.congestion = match v {
+                "cubic" => .Cubic
+                "bbr" => .Bbr
+                _ => fail Usage { message: "--congestion needs cubic or bbr" }
+            }
             _ => {
                 let n: u64 = std.num.parse_u64(v) catch { _ => fail Usage { message: "$name needs a number" } }
                 match name {

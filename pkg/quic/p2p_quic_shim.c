@@ -180,6 +180,7 @@ typedef struct {
     uint64_t pkt_lost;
     uint64_t bytes_lost;
     uint64_t unsent;        /* as p2p_quic_conn_unsent answers */
+    uint64_t congestion;    /* the ngtcp2_cc_algo that the connection was made with */
 } bq_conn_info;
 
 /* p2p: the version-independent header (RFC 8999). */
@@ -667,6 +668,8 @@ typedef struct {
     uint8_t web_params[255]; /* our transport parameters, which OpenSSL reads from here */
     bq_tls_ctx *web_tls;     /* what a client that offers HTTP/3 gets, or NULL */
     int last_err;            /* the ngtcp2 error p2p_quic_conn_abort answers */
+    uint32_t congestion;     /* the ngtcp2_cc_algo that ngtcp2 was given */
+    uint64_t bbr_burst;      /* bytes sent since bq_pace_bbr last told ngtcp2 */
     uint64_t paced_to;       /* when the bytes sent so far were due, at the pace of bq_pace */
     uint64_t resume_at;      /* send nothing before this, or UINT64_MAX */
     uint64_t dg_max;         /* the most bytes in dg_rx, see also bq_dgram_tx_max */
@@ -2723,6 +2726,7 @@ void *p2p_quic_conn_client_new(
         bq_web_params(c, &params);
     }
     settings.rand_ctx.native_handle = c;
+    c->congestion = (uint32_t)settings.cc_algo;
 
     ngtcp2_path path;
     path.local.addr = (struct sockaddr *)&c->local_ss;
@@ -2954,6 +2958,7 @@ void *p2p_quic_conn_server_new(
         settings.max_window -= c->web_credit;
     }
     settings.rand_ctx.native_handle = c;
+    c->congestion = (uint32_t)settings.cc_algo;
     /* p2p: see bq_get_new_cid_cb */
     if (ngtcp2_crypto_generate_stateless_reset_token(params.stateless_reset_token, c->reset_key, BQ_RESET_KEY, &scid) != 0) {
         bq_set_err(err_buf, err_cap, err_len, "no stateless reset token");
@@ -3397,7 +3402,10 @@ static uint64_t bq_usable_window(const bq_conn *c, const ngtcp2_conn_info *ci) {
  * sender may fall behind it by an initial window, the burst RFC 9002 section 7.7 allows, or by what the
  * pace sends in a tenth of a millisecond, up to 64 KiB. On a very fast path a turn of our loop takes longer
  * than an initial window does, so with that alone the loop would set the speed. BBR allows a whole
- * millisecond, but at 20 ms with packets that change places that made transfers slower. */
+ * millisecond, but at 20 ms with packets that change places that made transfers slower.
+ *
+ * All that is for CUBIC. BBR measures what the path carries and sets its own pace by it, a little more or less in turns,
+ * with a window of twice that only as a limit: see bq_pace_bbr. */
 static void bq_pace(bq_conn *c, size_t sent, uint64_t now_ns) {
     if (!c->handshake_completed) return;
     ngtcp2_conn_info ci;
@@ -3418,6 +3426,16 @@ static void bq_pace(bq_conn *c, size_t sent, uint64_t now_ns) {
         uint64_t extra = slack / 2 < NGTCP2_MILLISECONDS ? slack / 2 : NGTCP2_MILLISECONDS;
         c->resume_at = c->paced_to + extra;
     }
+}
+
+/* p2p: BBR's own pace, which ngtcp2 works out on every acknowledgement. Without it a whole window would go out at once, and fill
+ * the queues that BBR is there to keep short. ngtcp2 holds packets back until the time it sets here, and that is in its expiry.
+ * It wants to hear of it after every burst: when there have been enough bytes for one, or there is no more to send. */
+static void bq_pace_bbr(bq_conn *c, size_t sent, uint64_t now_ns) {
+    c->bbr_burst += sent;
+    if (c->bbr_burst == 0 || (sent > 0 && c->bbr_burst < ngtcp2_conn_get_send_quantum2(c->conn))) return;
+    c->bbr_burst = 0;
+    ngtcp2_conn_update_pkt_tx_time(c->conn, now_ns);
 }
 
 int32_t p2p_quic_conn_write_pkt(
@@ -3447,7 +3465,8 @@ int32_t p2p_quic_conn_write_pkt(
         *written_out = 0;
         return bq_transport_error(c);
     }
-    if (*written_out > 0) bq_pace(c, *written_out, now_ns);
+    if (c->congestion == NGTCP2_CC_ALGO_BBR) bq_pace_bbr(c, *written_out, now_ns);
+    else if (*written_out > 0) bq_pace(c, *written_out, now_ns);
     return rv;
 }
 
@@ -3735,6 +3754,7 @@ void p2p_quic_conn_info(void *ptr, bq_conn_info *out) {
     out->pkt_lost = ci.pkt_lost;
     out->bytes_lost = ci.bytes_lost;
     out->unsent = c->tx_unacked;
+    out->congestion = c->congestion;
 }
 
 /* p2p: bytes buffered for one stream: received and not read, and written but not acknowledged. For all of

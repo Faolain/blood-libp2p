@@ -17,6 +17,8 @@ test "options are read, and wrong ones are named" {
     assert parse_error(["other"]) == "node or churn"
     assert parse_error(["node", "--port", "x"]) == "--port needs a number"
     assert parse_error(["node", "--nothing", "1"]) == "unknown option --nothing"
+    assert a.congestion is .Cubic && Args.parse(["node", "--congestion", "bbr"])?.congestion is .Bbr
+    assert parse_error(["node", "--congestion", "reno"]) == "--congestion needs cubic or bbr"
 }
 
 test "guests have addresses of their own, spread over networks" {

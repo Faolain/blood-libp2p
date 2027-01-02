@@ -22,3 +22,16 @@ test "packets, losses and round trips are counted, and stay when a connection go
         assert after.rtts.is_empty() && after.packets_sent >= a.packets_sent && after.packets_lost == a.packets_lost
     }
 }
+
+test "each side sends by its own congestion control, and CUBIC unless told" {
+    provide { Native } {
+        let plain: Congestion = Config.default().congestion
+        for (ours, theirs) in [(plain, plain), (Congestion.Bbr, plain), (plain, Congestion.Bbr)] {
+            let w = world_new(Config { congestion: ours }, Config { congestion: theirs }, Weather {}, 91)?
+            defer world_end(move w)
+            let _ = world_connect(mut w)?
+            assert w.a.traffic().bbr == (if ours is .Bbr { 1 } else { 0 })
+            assert w.b.traffic().bbr == (if theirs is .Bbr { 1 } else { 0 })
+        }
+    }
+}

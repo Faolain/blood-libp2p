@@ -9,7 +9,7 @@
  *   tail=1      exponential delays with that mean instead of even ones
  *   rate=KB/S queue=PACKETS    a bottleneck on the way up
  *   flows=N     N connections share the path and its queue, each sending BYTES; gap=MS between their starts
- *   cc=0|1|2    Reno, CUBIC, BBR
+ *   cc=0|1|2    Reno, CUBIC, BBR; other=0|1|2 is for every second flow
  *   both=1      as much comes back on the same stream at the same time, and a run ends with the later of the two
  *   check=1     stops if a stream's bytes are wrong, or an acknowledgement names a packet that ngtcp2 did not read, by its log
  *   dup=PCT     so many datagrams come again, half of them at once and half up to a second later; bad=PCT come damaged
@@ -20,7 +20,8 @@
  *   warm=0      without the stream of a tenth of the size that goes first, untimed, as in peerd's perf
  *   trace=FILE  time, window, threshold, bytes in flight, latest, smoothed and smallest round trip, lost packets, for flow 0
  *   log=FILE    ngtcp2's own log of flow 0, sender (S) and receiver (R)
- * One line a run: seconds until the receiver has all, the longest time in ms without anything new for it, packets sent, dropped on the way, and declared lost, and bytes that went back. */
+ * One line a run: seconds until the receiver has all, the longest time in ms without anything new for it, packets sent, dropped on the way, and declared lost, bytes that went back,
+ * and how many ms a packet stood in the queue of the bottleneck on average. */
 #define _GNU_SOURCE
 #include <math.h>
 #include <stdarg.h>
@@ -61,8 +62,8 @@ static Flow flow[FLOWS];
 #define NUMBERS (1u << 20)
 static uint8_t known[NUMBERS]; static Said said; static size_t shorter; /* with forget=1: what the sender has heard, and the frame being written */
 static uint8_t was_read[2][NUMBERS]; static int64_t reading[2]; static long acks, named; /* with check=1, of flow 0 */
-static double rtt = 100, jit = 0, loss = 0, gust = 0, rate = 0, gap = 0, dup = 0, bad = 0, keys = 0, nat = 0; static int order, tail, both, warm = 1, queue = 1000, flows = 1, cc = NGTCP2_CC_ALGO_CUBIC;
-static uint64_t now, seed, keys_at, back_bytes, cnt[2], dropped, over, last_at[2], free_at, burst, full_until;
+static double rtt = 100, jit = 0, loss = 0, gust = 0, rate = 0, gap = 0, dup = 0, bad = 0, keys = 0, nat = 0; static int order, tail, both, warm = 1, queue = 1000, flows = 1, cc = NGTCP2_CC_ALGO_CUBIC, other = -1;
+static uint64_t now, seed, keys_at, back_bytes, cnt[2], dropped, over, last_at[2], free_at, burst, full_until, queued, stood;
 static bq_transport_cfg cfg = {.max_idle_timeout_ns = 60000 * MS, .initial_max_data = 786432, .initial_max_stream_data_bidi_local = 524288,
     .initial_max_stream_data_bidi_remote = 524288, .initial_max_streams_bidi = 256, .max_udp_payload_size = 1452, .handshake_timeout_ns = 10000 * MS,
     .max_window = 15728640, .max_stream_window = 10485760, .send_buffer = 8388608};
@@ -132,6 +133,7 @@ static void launch(int f, int d, const uint8_t *b, size_t len) {
     if (d == 0 && rate > 0) {
         if (free_at < now) free_at = now;
         if ((double)(free_at - now) > 1.4e9 / rate * queue) { over++; return; }
+        queued++; stood += free_at - now;
         at = free_at += (uint64_t)((double)len * 1e6 / rate);
     }
     P *p = malloc(sizeof *p); p->flow = f; p->dir = d; p->len = (int)len; p->seq = seq++; p->said = said; memcpy(p->b, b, len);
@@ -195,7 +197,7 @@ static void make_tls(void) {
     if (!tls) { printf("tls: %.*s\n", (int)el, err); exit(1); }
 }
 static void start(int k, uint64_t bytes) {
-    Flow *f = &flow[k]; memset(f, 0, sizeof *f); f->size = bytes; uint8_t err[256]; size_t el;
+    Flow *f = &flow[k]; memset(f, 0, sizeof *f); f->size = bytes; uint8_t err[256]; size_t el; cfg.congestion = (uint64_t)(other >= 0 && k % 2 ? other : cc);
     for (int s = 0; s < 2; s++) { f->a[s].family = 4; f->a[s].ip[0] = 10; f->a[s].ip[3] = (uint8_t)(1 + s); f->a[s].port = (uint16_t)(4001 + k); }
     f->c[0] = p2p_quic_conn_client_new(tls, &f->a[0], &f->a[1], &cfg, now, 0, NULL, 0, reset_key, sizeof reset_key, err, sizeof err, &el);
     if (!f->c[0]) { printf("client: %.*s\n", (int)el, err); exit(1); }
@@ -233,8 +235,8 @@ static void arrive_joined(P *p) {
 }
 static void run(uint64_t bytes) {
     memset(known, 0, sizeof known); memset(was_read, 0, sizeof was_read); reading[0] = reading[1] = -1; keys_at = 1000 * MS + (uint64_t)(keys * 1e6);
-    now = 1000 * MS; back_bytes = seq = dropped = over = free_at = full_until = 0; rand_state = seed; memset(cnt, 0, sizeof cnt); memset(last_at, 0, sizeof last_at); memset(flow, 0, sizeof flow);
-    cfg.congestion = (uint64_t)cc; int up = 0, left = flows;
+    now = 1000 * MS; back_bytes = seq = dropped = over = free_at = full_until = queued = stood = 0; rand_state = seed; memset(cnt, 0, sizeof cnt); memset(last_at, 0, sizeof last_at); memset(flow, 0, sizeof flow);
+    int up = 0, left = flows;
     while (left > 0) {
         while (up < flows && now >= 1000 * MS + (uint64_t)(gap * 1e6) * (uint64_t)up) start(up++, bytes);
         uint64_t next = hn ? h[0]->at : UINT64_MAX; int who = -1;
@@ -252,8 +254,8 @@ static void run(uint64_t bytes) {
     }
     for (int k = 0; k < flows; k++) {
         ngtcp2_conn_info i; ngtcp2_conn_get_conn_info2(flow[k].c[0]->conn, &i);
-        printf("rtt=%g jit=%g loss=%g size=%llu seed=%llu flow=%d s=%.3f pause=%.1f sent=%llu dropped=%llu over=%llu declared=%llu back=%llu cwnd=%llu\n", rtt, jit, loss, (unsigned long long)bytes, (unsigned long long)seed, k,
-            (double)(flow[k].ended - flow[k].began) / 1e9, (double)flow[k].pause / 1e6, (unsigned long long)i.pkt_sent, (unsigned long long)dropped, (unsigned long long)over, (unsigned long long)i.pkt_lost, (unsigned long long)back_bytes, (unsigned long long)i.cwnd);
+        printf("rtt=%g jit=%g loss=%g size=%llu seed=%llu flow=%d s=%.3f pause=%.1f sent=%llu dropped=%llu over=%llu declared=%llu back=%llu cwnd=%llu wait=%.1f\n", rtt, jit, loss, (unsigned long long)bytes, (unsigned long long)seed, k,
+            (double)(flow[k].ended - flow[k].began) / 1e9, (double)flow[k].pause / 1e6, (unsigned long long)i.pkt_sent, (unsigned long long)dropped, (unsigned long long)over, (unsigned long long)i.pkt_lost, (unsigned long long)back_bytes, (unsigned long long)i.cwnd, queued ? (double)stood / (double)queued / 1e6 : 0);
         p2p_quic_conn_free(flow[k].c[0]); p2p_quic_conn_free(flow[k].c[1]);
     }
     while (hn) free(pop());
@@ -267,7 +269,7 @@ int main(int argc, char **v) {
         if (!strcmp(v[i], "order")) order = (int)n; else if (!strcmp(v[i], "check")) check = (int)n; else if (!strcmp(v[i], "burst")) burst = (uint64_t)n; else if (!strcmp(v[i], "forget")) forget = (int)n; else if (!strcmp(v[i], "dup")) dup = n; else if (!strcmp(v[i], "bad")) bad = n;
         else if (!strcmp(v[i], "keys")) keys = n; else if (!strcmp(v[i], "nat")) nat = n; else if (!strcmp(v[i], "both")) both = (int)n; else if (!strcmp(v[i], "tail")) tail = (int)n; else if (!strcmp(v[i], "gust")) gust = n; else if (!strcmp(v[i], "warm")) warm = (int)n;
         else if (!strcmp(v[i], "rate")) rate = n; else if (!strcmp(v[i], "queue")) queue = (int)n; else if (!strcmp(v[i], "flows")) flows = (int)n;
-        else if (!strcmp(v[i], "gap")) gap = n; else if (!strcmp(v[i], "train")) train = (uint64_t)n; else if (!strcmp(v[i], "cc")) cc = (int)n;
+        else if (!strcmp(v[i], "gap")) gap = n; else if (!strcmp(v[i], "train")) train = (uint64_t)n; else if (!strcmp(v[i], "cc")) cc = (int)n; else if (!strcmp(v[i], "other")) { other = (int)n; cfg.keep_alive_ns = 5000 * MS; /* the faster flow waits long */ }
         else if (!strcmp(v[i], "trace")) trace_file = fopen(x, "w"); else if (!strcmp(v[i], "log")) log_file = fopen(x, "w"); else return 2;
     }
     make_tls();

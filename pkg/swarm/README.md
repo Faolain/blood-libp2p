@@ -194,6 +194,40 @@ for them, so nothing says which one a datagram belongs to: begin them with a mar
 - go-libp2p gives out the `quic.Conn` and the `webtransport.Session` below a connection (`conn.As`), on which its
   applications can do the same. js-libp2p doesn't.
 
+## Lines that lose packets: CUBIC or BBR
+
+`Config.quic_congestion` decides how fast the node sends over QUIC and WebTransport. CUBIC, the default, takes every lost packet for a sign that the
+line is full, and slows down. `.Bbr` measures what the line carries and sends at that pace, as long as less than about 2% is lost.
+
+```
+Config { key, quic_congestion: .Bbr }
+```
+
+It goes for all such connections, dialed or accepted, and only for what this node sends. So set it on the side that sends, or on both. The peer needn't
+know: go and rust take it like any other sender. It changes nothing for TCP, where the operating system decides, nor for WebRTC, which has rules of its own.
+
+One stream from Blood to Blood over a line without a speed limit that loses packets at random, in Mbit/s (medians of 5 runs, uploads):
+
+| Round trip, loss | CUBIC, 10 MB | BBR, 10 MB | BBR, 100 MB |
+|---|---|---|---|
+| 20 ms, none | 333 | 383 | 1274 |
+| 20 ms, 0.1% | 74 | 361 | 996 |
+| 20 ms, 1% | 7.1 | 301 | 411 |
+| 20 ms, 3% | 3.8 | 54 | 16 |
+| 100 ms, 1% | 1.6 | 78 | 212 |
+
+Downloads, and go and rust as receivers, are much the same. BBR's single runs differ widely, now and then by six times.
+[`congestion.sh`](../../interop/quic/congestion.sh) measures all of this again.
+
+- **Use it** where packets get lost though the line isn't full, as on radio links and some long ones, and where the line is yours or has room to spare.
+- **Don't use it** for a node that shares a busy line with others, or as a default for programs that run on other people's networks. Beside one CUBIC connection on a line
+  of 100 Mbit/s with a short queue it was 1.4 to 1.6 times as fast in our tests, and with the shortest queue three times as many packets were dropped as with two CUBIC
+  connections. With a very long queue it is the other way round: CUBIC fills it, and BBR gets little more than a third.
+- From about 2% loss on it takes the losses for a full line too. The longer the transfer, the slower it gets, down to four times CUBIC's speed at 3%.
+- On a full line without loss it is no faster, but it leaves the queue almost empty: pings took 21 ms instead of 107 on a line of 20 ms with room for 1000 packets.
+
+Measure on your own line before you choose. `peerd` has `--congestion bbr` for that, and [`congestion.py`](../../interop/quic/congestion.py) makes such lines on one machine.
+
 ## WebRTC
 
 `/udp/PORT/webrtc-direct` listens like any address, also on the port of a QUIC listener. What `listen` and

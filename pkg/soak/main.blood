@@ -98,7 +98,7 @@ priv fn Tally.hear(mut t: Tally, e: p2p.swarm.Event) {
 }
 
 priv fn node(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, p2p.swarm.SockCalls, p2p.swarm.Quic, Heap } fails { Stop } {
-    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(seed_of(a.seed)), agent_version: "soak" }
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(seed_of(a.seed)), agent_version: "soak", quic_congestion: a.congestion }
     // The hash of this certificate is part of the address for WebRTC Direct, which guests go on using.
     let paper: str = "${a.state}.certificate"
     if !a.state.is_empty() { cfg.web_certificate = read_certificate(paper) }

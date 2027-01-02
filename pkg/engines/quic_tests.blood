@@ -463,3 +463,35 @@ test "one port serves IPv4 and IPv6, over TCP and QUIC alike" {
         }
     }
 }
+
+test "a node's choice of congestion control reaches the connections it dials and accepts, and CUBIC is the default" {
+    let plain: p2p.swarm.QuicCongestion = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([1; 32]) }.quic_congestion
+    assert plain is .Cubic
+    for at in ["/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/127.0.0.1/udp/0/quic-v1/webtransport"] {
+        for (listens, dials) in [(plain, plain), (p2p.swarm.QuicCongestion.Bbr, plain), (plain, p2p.swarm.QuicCongestion.Bbr)] {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
+                let a: Side = sending(1, listens)?
+                let b: Side = sending(2, dials)?
+                let to: p2p.multi.Multiaddr = a.node.listen(p2p.multi.Multiaddr.parse(at)?)?
+                b.node.dial_peer(a.node.peer_id(), [to])?
+                let end: u64 = std.sys.Clock.now() + 60_000_000_000
+                while (a.conns.is_empty() || b.conns.is_empty()) && std.sys.Clock.now() < end {
+                    step(mut a)?
+                    step(mut b)?
+                }
+                // Engines are numbered as they start: the listener's, then the dialer's.
+                let (one, two) = (p2p.swarm.Quic.stats(1), p2p.swarm.Quic.stats(2))
+                assert one.rtts.len() == 1 && two.rtts.len() == 1
+                assert one.bbr == (if listens is .Bbr { 1 } else { 0 })
+                assert two.bbr == (if dials is .Bbr { 1 } else { 0 })
+                a.node.kill()
+                b.node.kill()
+            }
+        }
+    }
+}
+
+priv fn sending(n: u8, quic_congestion: p2p.swarm.QuicCongestion) -> Side needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519([n; 32]), agent_version: "test", quic_congestion }
+    Side { node: p2p.swarm.Node.new(move cfg, [n; 32])?, log: [], conns: [], streams: [] }
+}

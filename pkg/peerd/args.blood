@@ -61,6 +61,8 @@ pub struct Args {
     pub names: str = ""
     pub token: u64 = 3600
     pub metrics: str = ""
+    /// How to send over QUIC and WebTransport
+    pub congestion: p2p.swarm.QuicCongestion = .Cubic
 }
 
 pub struct Usage { pub message: str }
@@ -116,6 +118,11 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { Usage } {
             "--names" => a.names = v
             "--token" => a.token = number(name, v)?
             "--metrics" => a.metrics = v
+            "--congestion" => a.congestion = match v {
+                "cubic" => .Cubic
+                "bbr" => .Bbr
+                _ => fail Usage { message: "--congestion needs cubic or bbr" }
+            }
             "--private" => a.private = v == "1"
             "--webrtc-restart" => a.restart = v == "1"
             "--msgid" => {

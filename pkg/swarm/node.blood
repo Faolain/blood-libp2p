@@ -117,6 +117,9 @@ pub struct Config {
     /// Whether to send and take datagrams over QUIC and WebTransport: see [[Node.send_datagram]]. Nothing in libp2p uses
     /// them, so they are for programs that know each other.
     pub datagrams: bool = false
+    /// How fast to send on every connection over QUIC and WebTransport, dialed or accepted. It is about what we send only: the
+    /// peer decides for its side. `.Bbr` is for lines that lose packets without being full, and not fair to others everywhere: see the README.
+    pub quic_congestion: QuicCongestion = .Cubic
     /// Have the home router let others reach this node without a relay: pass our ports on over IPv4, and open its firewall for
     /// our own address over IPv6. Off by default, because it opens the router to the whole internet at these ports. It asks only the
     /// router that the system sends through, by PCP, NAT-PMP or UPnP, for every listener that isn't on loopback, and takes everything

@@ -74,7 +74,7 @@ priv fn heap_line() -> str needs { Heap } {
 priv fn guest(a: Args, to: p2p.multi.Multiaddr, i: u64, turn: u64, now: u64) -> Guest needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, p2p.swarm.SockCalls, p2p.swarm.Quic } fails { Stop } {
     // With `hole_punching` a dial comes from the address that we listen on.
     let security: Vec<str> = [if turn % 5 == 4 { "/tls/1.0.0" } else { "/noise" }]
-    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(random_seed()?), agent_version: "soak-guest", security, hole_punching: a.spread > 0 }
+    let cfg = p2p.swarm.Config { key: p2p.peer.Keypair.ed25519(random_seed()?), agent_version: "soak-guest", security, hole_punching: a.spread > 0, quic_congestion: a.congestion }
     let n: p2p.swarm.Node = p2p.swarm.Node.new(move cfg, random_seed()?) catch { _ => fail stop("no node") }
     errdefer n.kill()
     let ip: str = if a.spread > 0 { guest_ip(i) } else { "127.0.0.1" }

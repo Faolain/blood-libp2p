@@ -79,6 +79,7 @@ priv struct RawInfo {
     packets_lost: u64
     bytes_lost: u64
     unsent: u64
+    congestion: u64
 }
 
 @derive(Copy)
@@ -324,7 +325,7 @@ priv fn raw_info(conn: std.ffi.MutPtr<u8>) -> RawInfo needs { Native } {
     let info = RawInfo {
         smoothed_rtt_ns: 0, pto_ns: 0, streams_bidi_left: 0, tracked_streams: 0,
         close_code: 0, close_is_app: 0, scids_changed: 0, peer_cert_len: 0, web: 0,
-        packets_sent: 0, bytes_sent: 0, packets_received: 0, bytes_received: 0, packets_lost: 0, bytes_lost: 0, unsent: 0
+        packets_sent: 0, bytes_sent: 0, packets_received: 0, bytes_received: 0, packets_lost: 0, bytes_lost: 0, unsent: 0, congestion: 0
     }
     Native.conn_info(conn, mut info)
     info

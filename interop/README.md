@@ -16,6 +16,8 @@ user with an empty environment. Nothing here runs them on the Mac.
   TLS or QUIC compare with `rust-full` too, the rust peer without that (`peers/rust-full/build`). A job that opens many connections to one rust peer flatters rust in the same way. `analyze` runs bandage and `blood lint --dead`.
 - `quic/turns.py` compares builds with each other, with the jobs of `bench`. `quic/relay.c` with `quic/lossrun.py` and
   `quic/sum.py` does so over paths with delay, jitter and loss, and `quic/crowd.sh` with many connections at once.
+- `quic/congestion.py` measures CUBIC and BBR through whole nodes over slow and lossy lines, alone and side by side, with the delay that others feel meanwhile.
+  `quic/simtable.py` does the like with `quic/sim.c`, in virtual time.
 - `quic/restart.py` kills a QUIC listener, starts it again and takes the time until go, rust, js and Blood notice.
 - `quic/comeback.py` does the same for a dialer, over QUIC, TCP and WebSocket, and checks on slow and lossy lines that two live connections of one peer stay.
 - `cores/` measures one server with 1 to 8 CPUs under many clients: `load.py`, with `all.sh` to run it in the VM and `prof.sh` for a
@@ -76,6 +78,7 @@ at `peers/blood/bin/peer` or set `BLOOD_PEER`. Every option takes a value.
 | `--psk` | | 64 hex digits: join a private network (checks only) |
 | `--count` | `3` | pings to send, or operations to time |
 | `--threads` | `1` | how many CPUs may help the node (Blood only) |
+| `--congestion` | `cubic` | how to send over QUIC and WebTransport: `cubic` or `bbr` (Blood only) |
 | `--timeout` | `30` | seconds before the peer gives up |
 | `--bench`, `--bytes`, `--streams` | `upload`, `1048576`, `1` | `--do perf` only, below |
 

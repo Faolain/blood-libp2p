@@ -270,6 +270,7 @@ what it means to turn each on.
 | HTTP | [`start_http`](../pkg/swarm/README.md#http), then `http_ask` or `http_serve` |
 | A web certificate, by AutoTLS | [`start_autotls`](../pkg/swarm/README.md#a-certificate-from-autotls), with `Config.web_roots`. Your peer ID goes on public record |
 | Datagrams | [`Config.datagrams`](../pkg/swarm/README.md#datagrams), on both sides |
+| Speed on lines that lose packets | [`Config.quic_congestion`](../pkg/swarm/README.md#lines-that-lose-packets-cubic-or-bbr), for QUIC. Not fair to others on a busy line |
 | Metrics for Prometheus | [`serve_metrics`](../pkg/metrics/README.md#what-a-node-tells), as in [`watched.blood`](../pkg/examples/watched.blood) |
 | Being a relay | [`serve_relay`](../pkg/swarm/README.md#relays) |
 | Hole punching | [`Config.hole_punching`](../pkg/swarm/README.md#behind-a-nat), on both sides |

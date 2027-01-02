@@ -54,10 +54,13 @@ pub struct Config {
 pub enum Congestion {
     /// Shares a full link fairly with other traffic. Random loss makes it slow on long links.
     Cubic
-    /// Hardly minds random loss, but takes several times its share beside CUBIC, and loses far more packets
-    /// where queues are short.
+    /// Hardly minds random loss below 2%, and keeps queues short. But it can take twice the share of a CUBIC connection beside it, and
+    /// loses more packets where queues are short.
     Bbr
 }
+
+/// ngtcp2's number for it (`ngtcp2_cc_algo`)
+priv fn congestion_number(c: Congestion) -> u64 { match c { .Cubic => 1, .Bbr => 2 } }
 
 pub fn Config.default() -> Config { Config {} }
 
@@ -186,7 +189,7 @@ priv fn config_raw(c: Config) -> RawConfig fails { Error } {
         max_window: std.num.max(c.max_connection_window, c.connection_window)
         max_stream_window: std.num.max(c.max_stream_window, c.stream_window)
         send_buffer: c.send_buffer
-        congestion: match c.congestion { .Cubic => 1, .Bbr => 2 }
+        congestion: congestion_number(c.congestion)
         datagrams: c.datagrams
     }
 }

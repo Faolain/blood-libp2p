@@ -79,6 +79,7 @@ priv fn engine_limits(n: Node, listening: bool) -> QuicLimits {
         // The rest of the memory is for what is received, and for what ngtcp2 keeps of each packet.
         send_memory: n.cfg.limits.memory / 2
         handshake_timeout_ns: n.cfg.stage_timeout_ns
+        congestion: n.cfg.quic_congestion
     }
 }
 

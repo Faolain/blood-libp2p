@@ -165,6 +165,15 @@ pub struct QuicTrain {
     pub size: u64
 }
 
+/// What decides how fast a node sends over QUIC and WebTransport
+@derive(Copy, Eq, Show)
+pub enum QuicCongestion {
+    /// Shares a full line with other traffic. Packets lost at random make it slow.
+    Cubic
+    /// Hardly minds such losses, but can push other traffic aside. See "CUBIC or BBR" in the README.
+    Bbr
+}
+
 @derive(Copy)
 pub struct QuicLimits {
     /// Inbound connections, unfinished ones included.
@@ -184,6 +193,8 @@ pub struct QuicLimits {
     pub handshake_timeout_ns: u64
     /// Bytes of datagrams that may wait for the node on each connection, and a quarter of it to be sent. With 0 there are none.
     pub datagrams: u64 = 0
+    /// Not a limit, but it goes the same way: [[Config.quic_congestion]].
+    pub congestion: QuicCongestion = .Cubic
 }
 
 /// What an engine has done over QUIC and WebTransport, connections that have ended included
@@ -200,6 +211,8 @@ pub struct QuicStats {
     pub failed: u64 = 0
     /// The round trip of each connection that stands now, in nanoseconds
     pub rtts: Vec<u64> = []
+    /// How many of those connections send by [[QuicCongestion.Bbr]]
+    pub bbr: u64 = 0
 }
 
 /// Engines without sockets of their own, one for each UDP socket, named by number. Times are those

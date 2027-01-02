@@ -120,6 +120,7 @@ priv fn run(argv: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.
         punch_private: a.private || (a.do == "dcutr" && (a.listen.is_empty() || a.listen.contains("/127.")))
         webrtc: a.transport == "webrtc" && (a.mode == "listen" || !a.relay.is_empty())
         webrtc_restart: a.restart
+        quic_congestion: a.congestion
         stun_servers: stun_servers(a)?
         turn_servers: turn_servers(a.turn)?
         serve_perf: if a.do == "perf" && a.mode == "listen" { std.u64.MAX } else { 0 }

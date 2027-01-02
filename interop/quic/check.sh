@@ -24,4 +24,9 @@ sim 0.3 0 0.3 20000000 60-80 forget=1 check=1 burst=20 train=400
 sim 0.3 0.1 0.3 20000000 1-20 forget=1 check=1 burst=20 train=200
 sim 20 4 1 2000000 1-10 forget=1 check=1 both=1 dup=1 bad=1 keys=50 nat=300
 sim 20 4 1 2000000 1-10 check=1 both=1 dup=1 bad=1 keys=50 nat=300
+
+# BBR is there to leave the queue of a line nearly empty. Without its own pace a whole window would stand in it, here 50 ms.
+echo "BBR's queue"
+"$out/sim" 50 0 0 20000000 1-3 rate=2500 queue=200 cc=2 > "$out/said" || { tail -3 "$out/said"; exit 1; }
+awk -F'wait=' '/wait=/ { if ($2 > most) most = $2; n++ } END { printf "  %d runs, %.1f ms in the queue at most\n", n, most; exit !(n > 0 && most < 20) }' "$out/said"
 echo ok

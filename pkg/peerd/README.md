@@ -28,6 +28,7 @@ stays registered in the namespace `--key` at the point in `--peer`, for `--ttl` 
 keeps `--count` of the peers connected; it prints `rendezvous` as a dialer does, and `no_rendezvous` with the reason when something fails.
 `--do http` serves and asks over HTTP, on streams or over HTTPS, with the options in `interop/http/README.md`.
 `--metrics IP:PORT` serves `/metrics` on loopback and prints `metrics` with its `url`; `on` counts without telling anybody.
+`--congestion bbr` sends over QUIC and WebTransport by BBR instead of CUBIC.
 `--seed @FILE` reads the identity from a file, so that it isn't on the command line.
 Private addresses are punched only when listening on none or on loopback. Any other behaviour ends with an `error` event of stage `unsupported`. Both message ID schemes of
 `--msgid` are the same here.

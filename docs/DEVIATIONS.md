@@ -218,7 +218,7 @@ Both are off unless the config asks for them.
   libp2p needs both sides to present a certificate.
 - **STOP_SENDING** is reported on its own and never treated as a reset.
 - **A reset** ends both directions, as in the other libp2p muxers.
-- **Our own pacing** (`bq_pace` in the shim), not ngtcp2's. ngtcp2 1.27 works its pace out again only
+- **Our own pacing** (`bq_pace` in the shim), not ngtcp2's, except with BBR. ngtcp2 1.27 works its pace out again only
   when an acknowledgement finds the congestion window full (`ngtcp2_cc.c`). Light traffic never fills
   it, so a connection keeps the pace of its handshake, whose round trip includes the peer's certificate
   work. Some connections to rust and js ran ten times slower for their whole life. Ours follows the
@@ -244,7 +244,7 @@ Both are off unless the config asks for them.
 - **Our QUIC server picks AES-256 for rust-libp2p's clients**, which name ChaCha20 first, if our own processor has instructions for AES: ChaCha20 took about five times as long per packet, and rust sends that list on every machine. Only exactly rust's list counts. Any other client that prefers ChaCha20 gets it. A rust client on a processor without such instructions pays more for each byte.
 - **We don't resume TLS sessions**, over QUIC or TCP: each connection has the whole handshake and all certificate checks, as with go. rust-libp2p resumes over both when it dials a rust peer again, which makes such redials 40 to 85% faster. Why we leave it out: [SPEED.md](SPEED.md#opening-connections).
 - **QUIC under random loss is 10 to 20% slower than go's** from 0.5% loss up. We keep RFC 9438's growth after a loss; go grows faster than that.
-- **CUBIC, not BBR**, which took several times its share beside other traffic. `Config.congestion` switches.
+- **CUBIC by default, BBR on request** (`Config.quic_congestion`, over QUIC and WebTransport). Where queues are short, BBR can take about 1.5 times the speed of a CUBIC connection beside it. From about 2% loss it slows down. [When to use it](../pkg/swarm/README.md#lines-that-lose-packets-cubic-or-bbr).
 - **Datagrams (RFC 9221) are off by default**, where go-libp2p announces them on every QUIC connection and uses none.
 - **Packets begin with datagrams and with stream data by turns**; the RFC leaves the order to us. quic-go fills every packet with datagrams first, and with streams what is left.
 

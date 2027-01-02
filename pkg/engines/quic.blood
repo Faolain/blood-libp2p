@@ -92,6 +92,7 @@ pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Nati
             send_memory: limits.send_memory
             handshake_timeout_ns: limits.handshake_timeout_ns
             datagrams: std.num.min(limits.datagrams, 1 << 32)
+            congestion: match limits.congestion { .Cubic => .Cubic, .Bbr => .Bbr }
         }
         let rng = p2p.multi.Prng.new(seed)
         match move (try p2p.quic.Endpoint.new(key, config, rng.next_seed(), now, unix_s)) {
@@ -123,7 +124,7 @@ pub layer QuicEngines(): p2p.swarm.Quic needs { p2p.quic.Native, p2p.webrtc.Nati
             let t = all.list[i].quic.traffic()
             p2p.swarm.QuicStats {
                 packets_sent: t.packets_sent, bytes_sent: t.bytes_sent, packets_received: t.packets_received, bytes_received: t.bytes_received
-                packets_lost: t.packets_lost, bytes_lost: t.bytes_lost, refused: t.refused, failed: t.failed, rtts: t.rtts.clone()
+                packets_lost: t.packets_lost, bytes_lost: t.bytes_lost, refused: t.refused, failed: t.failed, rtts: t.rtts.clone(), bbr: t.bbr
             }
         }
     }

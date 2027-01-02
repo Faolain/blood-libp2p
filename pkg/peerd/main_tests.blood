@@ -67,3 +67,9 @@ test "gossip controls are read" {
     assert c.mesh == 3 && c.filter == "a*" && c.gater && c.batch == 2 && !c.relay && c.validate == 0
     assert (try Controls.parse("mash=3")).is_err() && (try Controls.parse("mesh=x")).is_err()
 }
+
+test "--congestion is cubic or bbr, and cubic without it" {
+    assert Args.parse([])?.congestion is .Cubic && Args.parse(["--congestion", "cubic"])?.congestion is .Cubic
+    assert Args.parse(["--congestion", "bbr"])?.congestion is .Bbr
+    assert (try Args.parse(["--congestion", "reno"])) is .Err(_)
+}

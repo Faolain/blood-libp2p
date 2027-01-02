@@ -1,7 +1,7 @@
 /// Packets, bytes and round trips of all connections of an endpoint, as ngtcp2 counts them.
 namespace p2p.quic
 
-/// All but `rtts` only grow, and go on counting connections that have ended.
+/// All but `rtts` and `bbr` only grow, and go on counting connections that have ended.
 @derive(Eq, Show)
 pub struct Traffic {
     pub packets_sent: u64 = 0
@@ -16,6 +16,8 @@ pub struct Traffic {
     pub failed: u64 = 0
     /// The smoothed round trip of each connection that stands now, in nanoseconds
     pub rtts: Vec<u64> = []
+    /// How many of those send by [[Congestion.Bbr]]. The others have CUBIC.
+    pub bbr: u64 = 0
 }
 
 pub fn Endpoint.traffic(e: Endpoint) -> Traffic needs { Native } {
@@ -23,7 +25,10 @@ pub fn Endpoint.traffic(e: Endpoint) -> Traffic needs { Native } {
     for i in 0..e.links.len_linear() {
         let info = raw_info(e.links[i].ptr)
         count_link(mut out, info)
-        if e.links[i].connected { out.rtts.push(info.smoothed_rtt_ns) }
+        if e.links[i].connected {
+            out.rtts.push(info.smoothed_rtt_ns)
+            if info.congestion == congestion_number(.Bbr) { out.bbr += 1 }
+        }
     }
     out
 }
