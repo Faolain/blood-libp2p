@@ -268,3 +268,90 @@ test "a peer that lost its state ends the connection at once" {
         assert w.a.connection_count() == 0 && w.a.resets.len() == 0 && w.a.routes.len() == 0
     }
 }
+
+priv fn reborn(n: u64) -> Endpoint needs { Native } fails { Error } { Endpoint.new(test_key(n), Config.default(), test_seed(n + 500), T0, UNIX0)? }
+
+test "after a listener restarts, the old dialer hears of it at once" {
+    provide { Native } {
+        let w = world_new(Config.default(), Config.default(), Weather { delay_ms: 10 }, 91)?
+        defer world_end(move w)
+        let (ours, _) = world_connect(mut w)?
+        world_run(mut w, 1000)
+        w.a_events = std.VecDeque.new()
+        let old = std.mem.replace(mut w.b, reborn(2)?)
+        old.destroy()
+        let s = w.a.open(ours)?
+        let _ = w.a.write(ours, s, [7; 500])?
+        world_run(mut w, 100)
+        assert reason_of(next_a(mut w, 1)) == .Some(.Remote { app: false, code: 0 })
+        assert w.a.connection_count() == 0
+    }
+}
+
+test "a reset answers only what may be from a lost connection, and is the shorter" {
+    provide { Native } {
+        let e = reborn(2)?
+        defer e.destroy()
+        let out = std.bytes.Bytes.new()
+        let packet: Vec<u8> = Vec.filled(1200, 0x35)
+        for (first, len, want) in [(0x5au8, 1200u64, 42u64), (0x5a, 43, 42), (0x5a, 42, 21), (0x5a, 22, 21), (0x5a, 21, 0), (0x1a, 1200, 0), (0xda, 100, 0)] {
+            packet[0] = first
+            e.receive(packet[0..len], b_to_a(), T0)
+            let sent: u64 = 0
+            while e.transmit(mut out, T0) is .Some(p) {
+                assert p == b_to_a() && out.byte(0) & 0xc0 == 0x40
+                sent += out.len()
+            }
+            assert sent == want
+        }
+    }
+}
+
+test "the token is the ID's and the address's, and the same after a restart" {
+    provide { Native } {
+        let x = reborn(2)?
+        defer x.destroy()
+        let y = test_endpoint(2, Config.default())?
+        defer y.destroy()
+        let other = reborn(3)?
+        defer other.destroy()
+        let packet: Vec<u8> = Vec.filled(100, 0x55)
+        let token = token_for(mut x, packet, b_to_a())
+        assert token.len() == 16 && token == token_for(mut x, packet, b_to_a()) && token == token_for(mut y, packet, b_to_a())
+        assert token != token_for(mut other, packet, b_to_a())
+        assert token != token_for(mut x, packet, Path { local: addr_a(), remote: addr_a() })
+        packet[16] ^= 1
+        assert token != token_for(mut x, packet, b_to_a())
+    }
+}
+
+priv fn token_for(mut e: Endpoint, packet: [u8], path: Path) -> Vec<u8> needs { Native } {
+    let out = std.bytes.Bytes.new()
+    e.receive(packet, path, T0)
+    if e.transmit(mut out, T0) is .None { return [] }
+    out.view_of()[out.len() - 16..out.len()].to_vec()
+}
+
+test "resets have a limit, and two that know nothing fall silent" {
+    provide { Native } {
+        let x = reborn(2)?
+        defer x.destroy()
+        let y = reborn(3)?
+        defer y.destroy()
+        let packet: Vec<u8> = Vec.filled(1200, 0x55)
+        let out = std.bytes.Bytes.new()
+        let n: u64 = 0
+        for _ in 0u64..1000 {
+            x.receive(packet, b_to_a(), T0)
+            while x.transmit(mut out, T0) is .Some(_) { n += 1 }
+        }
+        assert n == RESETS_PER_S
+        let later: u64 = T0 + 1_000_000_000
+        x.receive(packet, b_to_a(), later)
+        assert x.transmit(mut out, later) is .Some(_) && out.len() == 42
+        y.receive(out, a_to_b(), later)
+        assert y.transmit(mut out, later) is .Some(_) && out.len() == 21
+        x.receive(out, b_to_a(), later)
+        assert x.transmit(mut out, later) is .None
+    }
+}

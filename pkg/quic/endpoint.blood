@@ -18,6 +18,11 @@ priv const REPLY_MAX: u64 = 1200
 /// A stateless reset token, and the least a packet that ends in one can measure (RFC 9000 §10.3).
 priv const RESET_TOKEN: u64 = 16
 priv const RESET_MIN: u64 = 21
+/// What we answer longer packets with, as quic-go does, and how many of them in a second
+priv const RESET_LEN: u64 = 42
+priv const RESETS_PER_S: u64 = 256
+/// go-libp2p's label for the same key
+priv const RESET_INFO: str = "libp2p quic stateless reset key"
 priv const NEVER: u64 = std.u64.MAX
 /// RFC 9000 §20.1.
 priv const CONNECTION_REFUSED: u64 = 0x02
@@ -107,6 +112,11 @@ pub linear struct Endpoint {
     /// costs little and its time tells nothing about a token.
     priv resets: Map<u64, u64>
     priv reset_key: std.crypto.SipKey
+    /// Makes the tokens of our own IDs: see [[address_key]]. It comes from the host key, so it outlives a restart.
+    priv own_resets: [u8; 32]
+    /// The second that is under way, and the resets sent in it
+    priv reset_second: u64
+    priv reset_count: u64
     priv closing: std.OrderedMap<u64, Closing>
     priv ready: std.VecDeque<u64>
     priv loose: std.VecDeque<Loose>
@@ -135,7 +145,15 @@ pub fn Endpoint.new(key: p2p.peer.Keypair, config: Config, seed: [u8; 32], now_n
     std.mem.volatile_zero(mut secret)
     identity.wipe()
     match move made {
-        .Ok(e) => e
+        .Ok(e) => {
+            let host = key.to_data()
+            let prk = std.crypto.hkdf_sha256_extract([], host)
+            // It fails only for more than 8160 bytes.
+            std.crypto.hkdf_sha256_expand_into(prk, std.bytes.of_str(RESET_INFO), mut e.own_resets) ?? ()
+            std.mem.volatile_zero(mut host)
+            std.mem.volatile_zero(mut prk)
+            e
+        }
         .Err(why) => fail why
     }
 }
@@ -150,6 +168,7 @@ priv fn endpoint_with(certs: [u8], key: [u8], alpn: str, cfg: Config, seed: [u8;
     let reset_key: [u8; 16] = [0; 16]
     rng.fill(mut reset_key)
     let secret = rng.next_seed()
+    let own_resets = rng.next_seed()
     Endpoint {
         tls, web_tls: .None, web_client: .None, web_roots: .None, raw, rng, secret, cfg: cfg.clone()
         start_unix_s: unix_s, start_ns: now_ns, clock_ns: now_ns
@@ -158,7 +177,7 @@ priv fn endpoint_with(certs: [u8], key: [u8], alpn: str, cfg: Config, seed: [u8;
         slots: Map.new()
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(hash_key))
         resets: Map.new()
-        reset_key: std.crypto.SipKey.from_bytes(reset_key)
+        reset_key: std.crypto.SipKey.from_bytes(reset_key), own_resets, reset_second: 0, reset_count: 0
         closing: std.OrderedMap.new()
         ready: std.VecDeque.new()
         loose: std.VecDeque.new()
@@ -197,7 +216,7 @@ pub fn Endpoint.dial(mut e: Endpoint, path: Path, expect: Option<p2p.peer.PeerId
     let text: [u8; 256] = [0; 256]
     let text_len = std.ffi.CSize.from_u64(0)
     let .Some(ptr) = Native.conn_client_new(
-        e.tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, 0, b"", mut text, mut text_len,
+        e.tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, 0, b"", address_key(e, path.local), mut text, mut text_len,
     ) else {
         fail .Native { detail: native_text(text, text_len) }
     }
@@ -257,7 +276,7 @@ priv fn web_dialed(mut e: Endpoint, path: Path, name: str, web: u32, now: u64) -
     let text: [u8; 256] = [0; 256]
     let text_len = std.ffi.CSize.from_u64(0)
     let .Some(ptr) = Native.conn_client_new(
-        tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, web, std.bytes.of_str(name), mut text, mut text_len,
+        tls, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, web, std.bytes.of_str(name), address_key(e, path.local), mut text, mut text_len,
     ) else {
         fail .Native { detail: native_text(text, text_len) }
     }
@@ -506,19 +525,50 @@ priv fn receive_some(mut e: Endpoint, data: [u8], size: u64, path: Path, now_ns:
     } else if route.kind == 1 {
         accept(mut e, datagram, path, dcid.to_vec(), now_ns)
     } else {
-        reset_heard(mut e, datagram, path, now_ns)
+        if !reset_heard(mut e, datagram, path, now_ns) { reset_send(mut e, datagram, dcid, path, now_ns) }
     }
     datagram.len()
 }
 
 /// A packet for no connection may be a stateless reset (RFC 9000 §10.3): the peer lost its state, as after
-/// a restart, and has only the token left to say so. The connection then ends like one the peer closed.
-priv fn reset_heard(mut e: Endpoint, datagram: [u8], path: Path, now_ns: u64) needs { Native } {
-    if datagram.len() < RESET_MIN || datagram[0] & 0x80 != 0 || e.resets.len() == 0 { return }
+/// a restart, and has only the token left to say so. The connection then ends like one the peer closed. False if it is none.
+priv fn reset_heard(mut e: Endpoint, datagram: [u8], path: Path, now_ns: u64) -> bool needs { Native } {
+    if datagram.len() < RESET_MIN || datagram[0] & 0x80 != 0 || e.resets.len() == 0 { return false }
     let key = e.reset_key.hash24(datagram[datagram.len() - RESET_TOKEN..datagram.len()])
-    let .Some(id) = e.resets.lookup(key) else { return }
+    let .Some(id) = e.resets.lookup(key) else { return false }
     // ngtcp2 compares the token itself, in constant time, and the address.
     if e.slots.lookup(id) is .Some(slot) { let _ = feed(mut e, slot, datagram, datagram.len(), path, now_ns) }
+    true
+}
+
+/// Tells whoever sends to a connection that we don't have, as after a restart, that it is gone.
+///
+/// The answer is always the shorter, so it amplifies nothing. What a short packet gets is too short for an answer, so two
+/// that both know nothing of a connection soon fall silent.
+priv fn reset_send(mut e: Endpoint, datagram: [u8], id: [u8], path: Path, now_ns: u64) needs { Native } {
+    // Only a short header with the fixed bit can be from a connection that was open.
+    if datagram.len() <= RESET_MIN || datagram[0] & 0xc0 != 0x40 { return }
+    let second = now_ns / 1_000_000_000
+    if second != e.reset_second {
+        e.reset_second = second
+        e.reset_count = 0
+    }
+    if e.reset_count >= RESETS_PER_S { return }
+    e.reset_count += 1
+    let out = std.bytes.Bytes.zeroed(if datagram.len() > RESET_LEN { RESET_LEN } else { RESET_MIN })
+    if Native.write_reset(address_key(e, path.local), id, mut out.slice_mut(0, out.len())) != RC_OK { return }
+    loose_add(mut e, path, out.into_vec())
+}
+
+/// The key for the reset tokens of connections at one of our addresses. With the same key for all, anyone who sees a
+/// connection's ID could send it to another socket of this host, and end the connection with the answer.
+priv fn address_key(e: Endpoint, local: std.sys.SocketAddr) -> [u8; 32] {
+    let raw = raw_addr_of(local)
+    let text = std.bytes.Bytes.with_capacity(19)
+    text.push_byte(raw.family)
+    text.push_u16_be(raw.port)
+    text.push_bytes(raw.ip)
+    std.crypto.hmac_sha256(e.own_resets, text)
 }
 
 priv fn version_reply(mut e: Endpoint, datagram: [u8], path: Path) needs { Native } {
@@ -599,7 +649,7 @@ priv fn opens(mut e: Endpoint, datagram: [u8], path: Path, move dcid: Vec<u8>, n
     let text: [u8; 256] = [0; 256]
     let text_len = std.ffi.CSize.from_u64(0)
     let ptr = Native.conn_server_new(
-        e.tls, e.web_tls, e.secret, datagram, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, mut text, mut text_len,
+        e.tls, e.web_tls, e.secret, datagram, raw_addr_of(path.local), raw_addr_of(path.remote), e.raw, now_ns, address_key(e, path.local), mut text, mut text_len,
     )?
     let slot = link_add(mut e, ptr, path, false, .None, move dcid)
     e.links[slot].proven = checked != 0
