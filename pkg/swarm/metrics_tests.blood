@@ -101,6 +101,162 @@ test "a node that isn't told to count keeps nothing, and one that is counts what
     }
 }
 
+// Histograms of what peers and connections have
+
+/// Whether `s`, one less the other, is just these values.
+priv fn leaves(s: Shift, bounds: [f64], values: Vec<u64>) -> bool {
+    let all: p2p.metrics.Histogram = p2p.metrics.Histogram.new(bounds)
+    for v in values { if v != 0 { all.observe(v.to_f64()) } }
+    let (now, was, want): (Vec<(f64, u64)>, Vec<(f64, u64)>, Vec<(f64, u64)>) = (s.now.cumulative(), s.was.cumulative(), all.cumulative())
+    for i in 0..want.len() { if now[i].1 != was[i].1 + want[i].1 { return false } }
+    s.now.total() == s.was.total() + all.total() && s.now.sum() - s.was.sum() == all.sum()
+}
+
+/// Whether the histograms tell what a look at all connections does.
+priv fn adds_up(n: Node) -> bool {
+    let (keys, conns): (Vec<Vec<u8>>, Vec<u64>) = ([], [])
+    let sums: [Vec<u64>; 3] = [[], [], []]
+    for c in 0..n.conns.len() {
+        if n.conns[c].state is .Free { continue }
+        conns.push(n.conns[c].used)
+        if n.conns[c].hidden || !(n.conns[c].state is .Open | .Draining) { continue }
+        let .Some(peer) = n.conns[c].peer.clone() else { return false }
+        let key: Vec<u8> = peer.to_bytes()
+        let i: u64 = keys.find_index({ k => k == key }) ?? keys.len()
+        if i == keys.len() {
+            keys.push(key)
+            for k in 0..3 { sums[k].push(0) }
+        }
+        for st in n.conns[c].streams { if st.live { sums[way_of(st.side)][i] += 1 } }
+        sums[2][i] += n.conns[c].used
+    }
+    let st: Stats = n.stats[0]
+    leaves(st.peer_streams[0], STREAM_BOUNDS, sums[0]) && leaves(st.peer_streams[1], STREAM_BOUNDS, sums[1]) && leaves(st.peer_memory, MEMORY_BOUNDS, sums[2]) && leaves(st.conn_memory, MEMORY_BOUNDS, conns)
+        && st.seats.len() == keys.len() && st.peers.len() == keys.len() + st.spare.len()
+}
+
+/// A bucket of a histogram of go-libp2p's less that of its `previous_` one, as its dashboards do it
+priv fn bucket(n: Node, name: str, labels: str) -> i64 needs { Quic } { metric(n, "libp2p_rcmgr_${name}_bucket{$labels}") - metric(n, "libp2p_rcmgr_previous_${name}_bucket{$labels}") }
+
+test "streams are counted for a peer, not for its connections, and each change leaves two marks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(11)
+        let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+        for i in 0..2 {
+            let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+            n.start_metrics(MetricsConfig {})?
+            n.handle("/any/1")?
+            w.at.push(n.listen(loopback()?)?)
+            w.nodes.push(move n)
+            w.seen.push(new_watch())
+        }
+        w.join(0, 1)?
+        w.run(500)?
+        let _ = w.nodes[0].dial_anew(w.at[1])?
+        w.run(500)?
+        let ids: Vec<ConnId> = w.nodes[0].connections(w.nodes[1].peer_id())
+        // Identify is over, and both have told it: three times each, as there were two connections.
+        assert ids.len() == 2 && adds_up(w.nodes[0]) && adds_up(w.nodes[1])
+        assert bucket(w.nodes[0], "peer_streams", "dir=\"outbound\",le=\"+Inf\"") == 0
+        assert metric(w.nodes[0], "libp2p_identify_protocols_count") == inbound_protocols(w.nodes[0]).len().to_i64()
+        // A push names one more.
+        let told: i64 = metric(w.nodes[0], "libp2p_identify_protocols_count")
+        w.nodes[0].handle("/late/1")?
+        w.run(2000)?
+        assert metric(w.nodes[0], "libp2p_identify_protocols_count") == told + 1
+        let begun: u64 = w.nodes[0].stats[0].peer_streams[1].now.total()
+        let open: Vec<StreamId> = []
+        for i in 0..3 { open.push(w.nodes[0].open_stream_on(ids[i % 2], ["/any/1"])?) }
+        let there: Vec<ConnId> = w.nodes[1].connections(w.nodes[0].peer_id())
+        let back: StreamId = w.nodes[1].open_stream_on(there[1], ["/any/1"])?
+        w.run(300)?
+        // One peer with three streams, and not one with two and one with one
+        for (i, dir) in [(0u64, "outbound"), (1, "inbound")] {
+            assert bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"2.0\"") == 0 && bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"3.0\"") == 1 && bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"+Inf\"") == 1
+        }
+        assert bucket(w.nodes[0], "peer_streams", "dir=\"inbound\",le=\"1.0\"") == 1 && bucket(w.nodes[1], "peer_streams", "dir=\"outbound\",le=\"1.0\"") == 1
+        // 1, 2, 3 on the one side and 1, 2 on the other: a 0 is never counted.
+        let (now, was): (u64, u64) = (w.nodes[0].stats[0].peer_streams[1].now.total(), w.nodes[0].stats[0].peer_streams[1].was.total())
+        assert now == begun + 3 && was == begun + 2
+        w.nodes[0].reset(open[2])?
+        w.run(100)?
+        assert bucket(w.nodes[0], "peer_streams", "dir=\"outbound\",le=\"2.0\"") == 1 && adds_up(w.nodes[0]) && adds_up(w.nodes[1])
+        // Its other connection still has one.
+        close_conn(mut w.nodes[0], ids[0].raw & SLOT_MASK, .Local)
+        w.run(300)?
+        assert w.nodes[0].connections(w.nodes[1].peer_id()).len() == 1 && bucket(w.nodes[0], "peer_streams", "dir=\"outbound\",le=\"1.0\"") == 1
+        assert adds_up(w.nodes[0]) && adds_up(w.nodes[1])
+        w.nodes[1].reset(back)?
+        w.nodes[1].disconnect(w.nodes[1].connections(w.nodes[0].peer_id())[0])?
+        w.run(500)?
+        for i in 0..2 {
+            let st: Stats = w.nodes[i].stats[0]
+            assert w.nodes[i].connection_count() == 0 && adds_up(w.nodes[i]) && st.seats.is_empty() && st.spare.len() == st.peers.len()
+            for name in ["peer_memory", "conn_memory"] { assert bucket(w.nodes[i], name, "le=\"+Inf\"") == 0 && metric(w.nodes[i], "libp2p_rcmgr_${name}_count") > 0 }
+            for dir in ["inbound", "outbound"] { assert bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"+Inf\"") == 0 }
+        }
+    }
+}
+
+test "memory moves between buckets as data waits and is read, and is added up for a peer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(12)
+        let w: Crowd = Crowd.new(2, gossip_cfg())?
+        w.nodes[1].handle("/any/1")?
+        w.join(0, 1)?
+        w.run(300)?
+        let _ = w.nodes[0].dial_anew(w.at[1])?
+        w.run(300)?
+        let ids: Vec<ConnId> = w.nodes[0].connections(w.nodes[1].peer_id())
+        let data: Vec<u8> = [7 for _ in 0..30_000]
+        let open: Vec<StreamId> = []
+        for i in 0..2 {
+            open.push(w.nodes[0].open_stream_on(ids[i], ["/any/1"])?)
+            assert w.nodes[0].write(open[i], data)? == data.len()
+        }
+        w.run(300)?
+        // Whoever begins to count now finds all that as it is.
+        w.nodes[1].start_metrics(MetricsConfig {})?
+        assert adds_up(w.nodes[1]) && w.nodes[1].stats[0].conn_memory.was.total() == 0
+        // Each has less than 32 KiB unread, or little more, and the peer as much as both.
+        assert bucket(w.nodes[1], "conn_memory", "le=\"4096.0\"") == 0 && bucket(w.nodes[1], "conn_memory", "le=\"1048576.0\"") == 2
+        assert bucket(w.nodes[1], "peer_memory", "le=\"32768.0\"") == 0 && bucket(w.nodes[1], "peer_memory", "le=\"1048576.0\"") == 1
+        assert w.nodes[1].stats[0].peers[0].memory == w.nodes[1].used
+        for i in 0..2 { w.nodes[0].reset(open[i])? }
+        w.run(300)?
+        for c in 0..w.nodes[1].conns.len() { if !(w.nodes[1].conns[c].state is .Free) { account(mut w.nodes[1], c) } }
+        assert adds_up(w.nodes[1]) && bucket(w.nodes[1], "peer_memory", "le=\"32768.0\"") == 1
+        w.nodes[0].kill()
+        w.run(500)?
+        assert w.nodes[1].connection_count() == 0 && adds_up(w.nodes[1]) && w.nodes[1].stats[0].peer_memory.now.total() == w.nodes[1].stats[0].peer_memory.was.total()
+    }
+}
+
+test "peers that come and go leave no places behind" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
+        std.sim.Env.seed(13)
+        let w: Crowd = Crowd { nodes: [], seen: [], at: [] }
+        for i in 0..6 {
+            let n: Node = sim_node((i + 1).to_u8(), Limits {})?
+            w.at.push(n.listen(loopback()?)?)
+            w.nodes.push(move n)
+            w.seen.push(new_watch())
+        }
+        w.nodes[0].start_metrics(MetricsConfig {})?
+        let lines: u64 = 0
+        for round in 0..20 {
+            for i in 1..4 { w.join(1 + (round + i) % 5, 0)? }
+            w.run(200)?
+            assert adds_up(w.nodes[0]) && w.nodes[0].stats[0].seats.len() == 3
+            for i in 1..4 { for id in w.nodes[1 + (round + i) % 5].connections(w.nodes[0].peer_id()) { w.nodes[1 + (round + i) % 5].disconnect(id)? } }
+            w.run(300)?
+            assert adds_up(w.nodes[0]) && w.nodes[0].stats[0].seats.is_empty() && w.nodes[0].stats[0].peers.len() == 3
+            if round == 0 { lines = series_count(w.nodes[0]) }
+        }
+        assert series_count(w.nodes[0]) == lines
+    }
+}
+
 test "a stranger can't add series: not with protocols, topics, versions or failures" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, SockCalls.Unknown, NoQuic } {
         std.sim.Env.seed(3)

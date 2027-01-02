@@ -37,6 +37,7 @@ user with an empty environment. Nothing here runs them on the Mac.
   `mlkem/tls/run.py` connects Blood to OpenSSL over TLS with a choice of key exchanges, and `mlkem/cost.py` measures what the hybrid ones cost.
 - `groups.py` says which key exchange Blood agrees on with go, rust and js.
 - `metrics` has the real Prometheus and promtool read what a Blood node tells of itself.
+- `usage` does the same to a go and a Blood node, and compares what both tell Prometheus of their peers' streams and memory.
 - `setup/` installs what the VM needs. `vectors/` holds the data files.
 
 `versions.json` names the exact releases. The references can be wrong: a failed Blood cell that also

@@ -59,8 +59,10 @@ Where the meaning is go-libp2p's, name and labels are too, with multicodec names
 | `swarm_close_reasons_total`, `swarm_handshake_errors_total`, `swarm_connections_refused_total` | (`rcmgr_blocked_resources` for the last) | `swarm_connections_incoming_error` | `libp2p_connection_manager_dials_inbound_errors_total`, `…_outbound_errors_total` | |
 | `identify_identify_total`, `identify_identify_push_total` | the same | `identify_received_total`, `identify_sent_total`, `identify_pushed_total` | | as in go, `dir` is that of the stream: identify `outbound` and pushes `inbound` are what we received |
 | `identify_protocols_received`, `identify_addrs_received` | the same | | | |
+| `identify_protocols_count` | the same | | | how many protocols our last identify message named, 0 before the first |
 | `ping_rtt_seconds`, `ping_errors_total` | | `ping_rtt`, `ping_failure` | | |
 | `rcmgr_connections`, `rcmgr_streams`, `rcmgr_memory`, `rcmgr_limit` | the same | | | scopes `system` and, for streams, `protocol`; no `transient`, and `memory` is what `Limits.memory` counts |
+| `rcmgr_peer_streams`, `rcmgr_peer_memory`, `rcmgr_conn_memory`, and `rcmgr_previous_…` of each | the same, with the same buckets | | | what counts as memory: see [below](#what-peers-and-connections-hold) |
 | `rcmgr_memory_resets_total` | `rcmgr_blocked_resources{resource="memory"}` | | | |
 | `protocol_streams_opened_total`, `protocol_bytes_total` | (bandwidth counter, not in Prometheus) | `bandwidth_total` | `libp2p_protocol_streams_total`, `libp2p_data_transfer_bytes_total` | with the few bytes in which both agree on the protocol |
 | `transport_bytes_total` | | `bandwidth_total` | `libp2p_data_transfer_bytes_total` | on the wire, for `tcp` and `quic` |
@@ -79,6 +81,31 @@ Where the meaning is go-libp2p's, name and labels are too, with multicodec names
 | `node_entries{list}` | | | | everything of `Node.counts`: a list that grows for days is a leak |
 
 `grafana.json` shows these. Import it and choose the Prometheus that scrapes the node.
+
+### What peers and connections hold
+
+`rcmgr_peer_streams`, `rcmgr_peer_memory` and `rcmgr_conn_memory` take down each new value whenever one changes, and `rcmgr_previous_peer_streams`
+and so on the value before, neither of them a 0. So they only grow, and the first less the second is how many peers or connections are in each bucket now.
+That is how go-libp2p does it, and its dashboards subtract them. A peer is one peer, however many connections it has.
+
+- **Streams** mean the same as in go: from the moment one is opened until it is gone, whether it has come to a protocol or not.
+- **Memory doesn't.** go counts what its parts set aside beforehand, such as the windows of yamux or 8 KiB for an identify message, whether that is used or not. Over TCP
+  it books all that on the peer and nothing on the connection, so go's `conn_memory` stays empty there. We count the bytes that are there, as against `Limits.memory`: what came and waits to
+  be read, what waits to go out, and what the peer says of itself in identify. So a connection holds a little even when nothing happens, its peer holds the sum of
+  its connections, and the same traffic lands in other buckets than with go.
+- **When we look.** Connections over QUIC and WebRTC are counted every 10 ms while anything goes on, so what comes and goes in between isn't seen. Over TCP and WebSocket what arrives is added at each turn,
+  but what has been read is only taken off once 256 KiB have come and gone, so an idle connection can show up to that much too much. `rcmgr_memory` is the sum of the same numbers.
+
+A program with a page of its own finds them in `n.metrics()`, next to all others:
+
+```blood
+for f in n.metrics() {
+    if f.name != "libp2p_rcmgr_peer_streams" { continue }
+    for s in f.samples {
+        if s.value is .Spread(h) { show(s.labels, h.cumulative(), h.sum(), h.total()) }   // ("dir", "inbound"), then (upper bound, values up to it)
+    }
+}
+```
 
 ### Not there
 

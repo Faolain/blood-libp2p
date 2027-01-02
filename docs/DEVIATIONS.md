@@ -475,6 +475,7 @@ reasons: js-libp2p is at fault or ignores its own option (b), it only shows in p
 - **`connection.streams` leaves out the streams of GossipSub**, which the swarm reads and writes. js-libp2p lists them.
 - **Without a muxer a node still connects to a peer that names some in its Noise handshake.** Its streams then fail with `MuxerUnavailableError`. js-libp2p fails the handshake.
 - **`metricsRegister` of GossipSub gets some 26 of js-libp2p's metrics**: messages by topic and outcome, meshes, peers, scores and RPCs. The rest are about its own insides, such as the sizes of its caches. At most 1000 topics are counted one by one.
+- **`rcmgr_peer_memory` and `rcmgr_conn_memory` count bytes that are held**, as `Limits.memory` does. go-libp2p counts what its parts reserve, so the same traffic lands in other buckets, and its `conn_memory` stayed empty in our comparison with 0.55.0 (`interop/usage`).
 - **The swarm counts its handshakes for Noise, but no packets.** On connections that the page carries itself, all is counted as in js-libp2p. With `noise()` and `noiseHFS()` in one node,
   a handshake that fails counts for the first of them, as the swarm doesn't say on which one the peers had agreed.
 - **`noiseHFS()` is a draft in js-libp2p too**, and ours takes its name, the protocol ID aside. It refuses the option `kem`, for another ML-KEM: ours is the only one. `connection.encryption` tells which Noise a connection has.

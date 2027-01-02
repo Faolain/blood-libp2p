@@ -758,6 +758,7 @@ priv fn close_conn(mut n: Node, c: u64, why: Reason) needs { std.sys.Net, std.sy
     n.conns[c].used = 0
     n.conns[c].grown = 0
     n.conns[c].uncounted = 0
+    saw_gone(mut n, c)
     n.conns[c].state = .Free
     n.free.push(c)
     if dial != 0 { dial_failed(mut n, dial, addr, why) }

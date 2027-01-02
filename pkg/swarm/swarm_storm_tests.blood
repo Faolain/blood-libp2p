@@ -263,6 +263,8 @@ priv fn storm(seed: u64, foes: u64, rounds: u64) -> (str, u64) needs {
             bad[i].run(mut rng, ids[0], ids, at, if detour { around } else { straight })?
         }
         if round == 50 { n.reserve(ids[1]) ?? () }
+        // Some count from the start and some from the middle, and [[sound]] compares that with what is there.
+        if round == 300 * (seed % 3) && seed % 3 < 2 { n.start_metrics(MetricsConfig {})? }
         // What the application of the node does meanwhile
         let who: p2p.peer.PeerId = ids[1 + rng.below(ids.len() - 1)].clone()
         match rng.below(24) {

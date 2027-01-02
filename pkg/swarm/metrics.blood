@@ -24,9 +24,37 @@ priv struct ProtocolRow {
     sent: u64 = 0
 }
 
-/// When a connection began, and when it was open
+/// What is known of a connection: when it began, when it was open, the memory that was counted last, and where its peer is in
+/// `Stats.peers`, or [[NO_PEER]] before it is open and for those that [[Node.connections]] doesn't show.
 @derive(Copy)
-priv struct Since { began: u64 = 0, open: u64 = 0 }
+priv struct Since { began: u64 = 0, open: u64 = 0, memory: u64 = 0, peer: u64 = NO_PEER }
+
+priv const NO_PEER: u64 = std.u64.MAX
+
+/// What a peer has on all its open connections together. The place is used again when the last of them is gone.
+priv struct PeerUse {
+    key: Vec<u8>
+    conns: u64 = 0
+    /// By side
+    streams: [u64; 2] = [0; 2]
+    memory: u64 = 0
+}
+
+/// How often a number became each size, and how often it was that before, the way go-libp2p counts: the difference between the two is how
+/// many have that size now. Nothing is counted for 0.
+priv struct Shift { now: p2p.metrics.Histogram, was: p2p.metrics.Histogram }
+
+priv fn Shift.new(bounds: [f64]) -> Shift { Shift { now: p2p.metrics.Histogram.new(bounds), was: p2p.metrics.Histogram.new(bounds) } }
+
+priv fn Shift.tell(mut s: Shift, old: u64, new: u64) {
+    if old == new { return }
+    if old != 0 { s.was.observe(old.to_f64()) }
+    if new != 0 { s.now.observe(new.to_f64()) }
+}
+
+/// go-libp2p's bounds
+priv const STREAM_BOUNDS: [f64; 15] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 16.0, 32.0, 64.0, 128.0, 256.0]
+priv const MEMORY_BOUNDS: [f64; 10] = [1024.0, 4096.0, 32768.0, 1048576.0, 33554432.0, 268435456.0, 536870912.0, 1073741824.0, 2147483648.0, 4294967296.0]
 
 priv struct Marks {
     opened: p2p.metrics.Metric
@@ -72,10 +100,20 @@ priv struct Stats {
     unagreed: [u64; 2] = [0; 2]
     /// By slot in the table of connections
     since: Vec<Since> = []
+    /// Peers with an open connection, and where each is by its ID. `spare` are the places that are free.
+    peers: Vec<PeerUse> = []
+    seats: std.SecureMap<Vec<u8>, u64>
+    spare: Vec<u64> = []
+    /// Inbound and outbound
+    peer_streams: [Shift; 2]
+    peer_memory: Shift
+    conn_memory: Shift
     /// Bytes that came and went over TCP
     wire: [u64; 2] = [0; 2]
     /// What QUIC engines have counted that are gone
     engines: QuicStats = QuicStats {}
+    /// Protocols in our last identify message
+    told: u64 = 0
     /// Queries of the DHT and when they were asked
     asked: Vec<(u64, u64)> = []
     /// The application's own, served along with ours
@@ -94,11 +132,24 @@ pub fn Node.start_metrics(mut n: Node, config: MetricsConfig) fails { Error } {
     let kept = p2p.metrics.Registry.new()
     let m: Marks = marks(mut kept) catch { _ => fail .Limit }
     let first = ProtocolRow { name: p2p.metrics.OTHER.clone() }
-    n.stats.push(Stats { cfg: MetricsConfig { topics: config.topics.clone(), ..config }, kept, m, rows: [first] })
+    let seats: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(sip_key(mut n.rng))
+    n.stats.push(Stats {
+        cfg: MetricsConfig { topics: config.topics.clone(), ..config }
+        kept
+        m
+        rows: [first]
+        seats
+        peer_streams: [Shift.new(STREAM_BOUNDS), Shift.new(STREAM_BOUNDS)]
+        peer_memory: Shift.new(MEMORY_BOUNDS)
+        conn_memory: Shift.new(MEMORY_BOUNDS)
+    })
     for c in 0..n.conns.len() {
-        if n.conns[c].state is .Free || n.conns[c].hidden { continue }
+        if n.conns[c].state is .Free { continue }
         saw_place(mut n, c)
-        if n.conns[c].state is .Open | .Draining { count_open(mut n, c) }
+        saw_memory(mut n, c)
+        if n.conns[c].hidden || !(n.conns[c].state is .Open | .Draining) { continue }
+        count_open(mut n, c)
+        for s in 0..n.conns[c].streams.len() { if n.conns[c].streams[s].live { saw_stream_begin(mut n, c, n.conns[c].streams[s].side) } }
     }
     count_our_topics(mut n)
 }
@@ -182,6 +233,7 @@ priv fn conn_labels(n: Node, c: u64) -> Vec<str> {
 priv fn count_open(mut n: Node, c: u64) {
     let labels: Vec<str> = conn_labels(n, c)
     n.stats[0].since[c].open = n.now
+    take_seat(mut n, c)
     labels.insert(0, dir_name(n.conns[c].side)) ?? ()
     tell_one(mut n, n.stats[0].m.opened, labels)
 }
@@ -210,6 +262,74 @@ priv fn saw_close(mut n: Node, c: u64, why: Reason) {
     tell_one(mut n, n.stats[0].m.closed, labels)
     tell_one(mut n, n.stats[0].m.reasons, [dir.clone(), reason_name(why)])
     observe_one(mut n, n.stats[0].m.lasted, [dir, transport], seconds(n.now - n.stats[0].since[c].open))
+}
+
+// Peers and memory
+
+/// An open connection counts for its peer from now on, with what it holds.
+priv fn take_seat(mut n: Node, c: u64) {
+    let .Some(peer) = n.conns[c].peer.clone() else { return }
+    let key: Vec<u8> = peer.to_bytes()
+    let p: u64 = n.stats[0].seats.get_cloned(key) ?? NO_PEER
+    if p == NO_PEER {
+        p = n.stats[0].spare.try_pop() ?? n.stats[0].peers.len()
+        let fresh: PeerUse = PeerUse { key: key.clone() }
+        if p == n.stats[0].peers.len() { n.stats[0].peers.push(move fresh) } else { n.stats[0].peers[p] = move fresh }
+        n.stats[0].seats.insert(move key, p)
+    }
+    n.stats[0].peers[p].conns += 1
+    n.stats[0].since[c].peer = p
+    count_peer_memory(mut n, p, 0, n.stats[0].since[c].memory)
+}
+
+/// A connection is gone, after its streams and its memory.
+priv fn saw_gone(mut n: Node, c: u64) {
+    if !counting(n) { return }
+    saw_memory(mut n, c)
+    let p: u64 = n.stats[0].since[c].peer
+    if p == NO_PEER { return }
+    n.stats[0].since[c].peer = NO_PEER
+    n.stats[0].peers[p].conns -= 1
+    if n.stats[0].peers[p].conns > 0 { return }
+    let key: Vec<u8> = std.mem.take(mut n.stats[0].peers[p].key)
+    let _ = n.stats[0].seats.remove(key)
+    n.stats[0].spare.push(p)
+}
+
+/// The books say something else about what a connection holds. Call it after each change of `used`.
+priv fn saw_memory(mut n: Node, c: u64) {
+    if !counting(n) { return }
+    let (old, new): (u64, u64) = (n.stats[0].since[c].memory, n.conns[c].used)
+    if old == new { return }
+    n.stats[0].since[c].memory = new
+    n.stats[0].conn_memory.tell(old, new)
+    let p: u64 = n.stats[0].since[c].peer
+    if p != NO_PEER { count_peer_memory(mut n, p, old, new) }
+}
+
+/// One connection of this peer had `old` and has `new`.
+priv fn count_peer_memory(mut n: Node, p: u64, old: u64, new: u64) {
+    let had: u64 = n.stats[0].peers[p].memory
+    n.stats[0].peers[p].memory = had - old + new
+    n.stats[0].peer_memory.tell(had, had - old + new)
+}
+
+/// A stream is there, whether it has come to a protocol or not.
+priv fn saw_stream_begin(mut n: Node, c: u64, side: Side) {
+    if !counting(n) { return }
+    let p: u64 = n.stats[0].since[c].peer
+    if p == NO_PEER { return }
+    let (w, had): (u64, u64) = (way_of(side), n.stats[0].peers[p].streams[way_of(side)])
+    n.stats[0].peers[p].streams[w] = had + 1
+    n.stats[0].peer_streams[w].tell(had, had + 1)
+}
+
+priv fn saw_stream_gone(mut n: Node, c: u64, side: Side) {
+    let p: u64 = n.stats[0].since[c].peer
+    if p == NO_PEER { return }
+    let (w, had): (u64, u64) = (way_of(side), n.stats[0].peers[p].streams[way_of(side)])
+    n.stats[0].peers[p].streams[w] = had - 1
+    n.stats[0].peer_streams[w].tell(had, had - 1)
 }
 
 priv fn saw_refused(mut n: Node, why: str) { if counting(n) { tell_one(mut n, n.stats[0].m.refused, [why.clone()]) } }
@@ -263,6 +383,7 @@ priv fn saw_stream_end(mut n: Node, c: u64, s: u64) {
     n.stats[0].rows[row].got += n.conns[c].streams[s].got
     n.stats[0].rows[row].sent += n.conns[c].streams[s].sent
     if !n.conns[c].streams[s].agreed { n.stats[0].unagreed[way_of(n.conns[c].streams[s].side)] += 1 }
+    saw_stream_gone(mut n, c, n.conns[c].streams[s].side)
 }
 
 priv fn saw_memory_reset(mut n: Node) { if counting(n) { tell_one(mut n, n.stats[0].m.memory, []) } }
@@ -327,6 +448,9 @@ priv fn saw_query_end(mut n: Node, e: p2p.kad.Event) {
 }
 
 priv fn saw_slow_peer(mut n: Node) { if counting(n) { tell_one(mut n, n.stats[0].m.slow, []) } }
+
+/// An identify message of ours begins its way, with so many protocols.
+priv fn saw_told(mut n: Node, protocols: u64) { if counting(n) { n.stats[0].told = protocols } }
 
 // Events
 

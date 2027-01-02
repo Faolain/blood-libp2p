@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Do the same to a go-libp2p node and to a Blood node, and compare what both tell Prometheus of the streams and the memory of their peers, in the VM.
+
+  interop/usage --peer FILE [--out DIR]
+
+FILE is a built `p2p.peerd`; `interop/build` has to have run. A go peer connects twice, opens three streams, resets one and leaves, over TCP
+and QUIC. After each step the seven metrics are read. What has to be the same: names, types, labels and buckets, and how many streams are open
+in each direction, which is a histogram less its `previous_` one. Memory may differ, as go counts what it sets aside and we count what is there
+(pkg/metrics/README.md), but on both nothing may be left at the end.
+
+Exit code 0 when everything passed.
+"""
+import argparse, json, pathlib, re, subprocess, sys, tempfile, time
+
+ROOT = pathlib.Path(__file__).resolve().parent
+USAGE = ROOT / "peers/go/bin/usage"
+GAUGE = "libp2p_identify_protocols_count"
+PAIRS = ["peer_streams", "peer_memory", "conn_memory"]
+NAMES = [GAUGE] + [f"libp2p_rcmgr_{b}{p}" for p in PAIRS for b in ("", "previous_")]
+# Open streams of the peer that the steps leave, inbound
+STEPS = {"0-nobody": 0, "1-connected": 0, "2-twice": 0, "3-two-streams": 2, "4-three-streams": 3, "5-one-reset": 2, "6-one-connection-gone": 1, "7-all-gone": 0}
+bad = []
+
+
+def check(what, good, why=""):
+    print(f"{'ok  ' if good else 'FAIL'} {what}{'' if good else f': {why}'}", flush=True)
+    if not good:
+        bad.append(what)
+
+
+def read(page):
+    """The type of each metric, and its values by labels, with bounds as numbers"""
+    kinds, values = {}, {}
+    for line in page.read_text().splitlines():
+        if line.startswith("# TYPE "):
+            kinds[line.split()[2]] = line.split()[3]
+        elif m := re.match(r"(\w+)(?:\{(.*)\})? (\S+)$", line):
+            labels = dict(re.findall(r'(\w+)="([^"]*)"', m[2] or ""))
+            if "le" in labels:
+                labels["le"] = float(labels["le"])
+            values[m[1], tuple(sorted(labels.items()))] = float(m[3])
+    return {n: kinds.get(n) for n in NAMES}, values
+
+
+def shape(values):
+    """Every series of the seven, without its value"""
+    return {k for k in values if re.sub("_(bucket|sum|count)$", "", k[0]) in NAMES or k[0] == GAUGE}
+
+
+def spread(values, name, **labels):
+    """How many are in each bucket, by its upper bound, without the empty ones"""
+    rows = sorted((dict(k[1])["le"], v) for k, v in values.items() if k[0] == f"libp2p_rcmgr_{name}_bucket" and labels.items() <= dict(k[1]).items())
+    return {le: v - (rows[i - 1][1] if i else 0) for i, (le, v) in enumerate(rows)}
+
+
+def left(values, name, **labels):
+    now, was = spread(values, name, **labels), spread(values, f"previous_{name}", **labels)
+    return {le: int(now[le] - was[le]) for le in now if now[le] != was[le]}
+
+
+def start(transport, out):
+    at = {"tcp": "/ip4/127.0.0.1/tcp/0", "quic": "/ip4/127.0.0.1/udp/0/quic-v1"}[transport]
+    nodes = {
+        "go": [str(USAGE), "listen", at],
+        "blood": [str(a.peer), "--mode", "listen", "--do", "ping", "--transport", transport, "--listen", at, "--timeout", "60", "--metrics", "127.0.0.1:0"],
+    }
+    procs, where = [], {}
+    for who, cmd in nodes.items():
+        log = out / f"{who}-{transport}.log"
+        procs.append(subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT))
+    for who in nodes:
+        for _ in range(100):
+            text = (out / f"{who}-{transport}.log").read_text()
+            if who == "go" and "/metrics" in text:
+                where[who] = text.split()
+            elif who == "blood" and '"metrics"' in text and '"listening"' in text:
+                said = {x["event"]: x for x in map(json.loads, text.splitlines())}
+                where[who] = [said["listening"]["addr"], said["metrics"]["url"]]
+            if who in where:
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit(f"{who} didn't start: {text}")
+    return procs, where
+
+
+def trial(transport, out):
+    procs, where = start(transport, out)
+    try:
+        drives = [subprocess.Popen([str(USAGE), "drive", *where[who], str(out / f"{who}-{transport}")]) for who in where]
+        for who, d in zip(where, drives):
+            check(f"{transport}: the steps with {who}", d.wait(90) == 0)
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
+    if bad:
+        return
+    for step, streams in STEPS.items():
+        pages = {who: read(out / f"{who}-{transport}.{step}") for who in where}
+        check(f"{transport} {step}: types", pages["go"][0] == pages["blood"][0], pages)
+        check(f"{transport} {step}: names, labels and buckets", shape(pages["go"][1]) == shape(pages["blood"][1]), shape(pages["go"][1]) ^ shape(pages["blood"][1]))
+        want = {"inbound": {float(streams): 1} if streams else {}, "outbound": {}}
+        for who, (_, values) in pages.items():
+            got = {d: left(values, "peer_streams", dir=d) for d in want}
+            check(f"{transport} {step}: {who} has one peer with {streams} streams", got == want, got)
+            memory = {n: left(values, n) for n in ("peer_memory", "conn_memory")}
+            marks = {n: int(values[f"libp2p_rcmgr_{n}_count", ()]) for n in memory}
+            print(f"     {who}: peers and connections by memory {memory}, values so far {marks}, protocols {values[GAUGE, ()]:.0f}")
+            if step in ("0-nobody", "7-all-gone"):
+                check(f"{transport} {step}: {who} has nothing left", not any(memory.values()), memory)
+
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--peer", type=pathlib.Path, required=True)
+parser.add_argument("--out", type=pathlib.Path, help="keep the pages here")
+a = parser.parse_args()
+with tempfile.TemporaryDirectory() as t:
+    for transport in ("tcp", "quic"):
+        trial(transport, a.out or pathlib.Path(t))
+print("all passed" if not bad else f"{len(bad)} failed")
+sys.exit(bool(bad))

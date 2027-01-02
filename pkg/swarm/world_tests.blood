@@ -44,6 +44,7 @@ priv fn sound(n: Node) -> str {
     if inbound != n.inbound { return "inbound count" }
     if upgrading != n.upgrading { return "upgrading count" }
     if used > n.cfg.limits.connections { return "too many connections" }
+    if counting(n) && !adds_up(n) { return "histograms" }
     "ok"
 }
 

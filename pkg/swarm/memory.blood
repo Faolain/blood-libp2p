@@ -39,6 +39,7 @@ priv fn tally(mut n: Node, c: u64) needs { Quic } {
     n.conns[c].used = sum
     n.used += n.conns[c].grown
     n.conns[c].grown = 0
+    saw_memory(mut n, c)
 }
 
 /// How often QUIC connections are counted while anything goes on. What can come in between is bounded by
@@ -77,6 +78,7 @@ priv fn account(mut n: Node, c: u64) needs { Quic } {
     n.conns[c].used = now
     n.conns[c].grown = 0
     n.conns[c].uncounted = 0
+    saw_memory(mut n, c)
 }
 
 /// Bytes of ours that the peer has yet to take, as far as they have left their streams

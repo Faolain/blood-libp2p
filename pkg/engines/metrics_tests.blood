@@ -8,6 +8,16 @@ priv fn metric(n: p2p.swarm.Node, name: str) -> i64 needs { p2p.swarm.Quic } {
     -1
 }
 
+/// How many values a histogram of the resource manager has, less those of its `previous_` one, read as another program would
+priv fn left(n: p2p.swarm.Node, name: str) -> i64 needs { p2p.swarm.Quic } {
+    let out: i64 = 0
+    for f in n.metrics() {
+        let sign: i64 = if f.name == "libp2p_rcmgr_$name" { 1 } else if f.name == "libp2p_rcmgr_previous_$name" { -1 } else { continue }
+        for s in f.samples { if s.value is .Spread(h) { out += sign * h.total().to_i64() } }
+    }
+    out
+}
+
 test "connections, streams and packets over QUIC are counted, and stay so when the connection is gone" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, p2p.swarm.HostSockets, p2p.quic.Native, p2p.webrtc.Native, QuicEngines() } {
         let a: Side = side(1, p2p.swarm.Limits {})?
@@ -31,6 +41,8 @@ test "connections, streams and packets over QUIC are counted, and stay so when t
             step(mut a)?
             step(mut b)?
         }
+        // The engines hold something for each connection, and the last stream is still open.
+        for name in ["peer_streams", "peer_memory", "conn_memory"] { assert left(a.node, name) == 1 && left(b.node, name) == 1 }
         let out: i64 = metric(b.node, "libp2p_transport_bytes_total{dir=\"outbound\",protocol=\"quic\"}")
         assert out > 1200 && metric(b.node, "libp2p_quic_packets_total{dir=\"inbound\"}") > 2 && metric(b.node, "libp2p_transport_bytes_total{dir=\"outbound\",protocol=\"tcp\"}") == 0
         b.node.disconnect(b.conns[0])?
@@ -41,6 +53,7 @@ test "connections, streams and packets over QUIC are counted, and stay so when t
         assert metric(b.node, "libp2p_transport_bytes_total{dir=\"outbound\",protocol=\"quic\"}") >= out
         assert metric(a.node, "libp2p_swarm_connections_closed_total{dir=\"inbound\",$labels}") == 1
         assert metric(a.node, "libp2p_protocol_streams_opened_total{dir=\"inbound\",protocol=\"/any/1\"}") == 1
+        for name in ["peer_streams", "peer_memory", "conn_memory"] { assert left(a.node, name) == 0 && left(b.node, name) == 0 }
         a.node.kill()
         b.node.kill()
     }

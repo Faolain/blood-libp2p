@@ -153,6 +153,7 @@ priv fn add_stream(mut n: Node, c: u64, id: u64, side: Side, protocols: Vec<str>
     }
     if id != 0 { n.conns[c].by_id.insert(id, s) }
     n.conns[c].live += 1
+    saw_stream_begin(mut n, c, side)
     queue_stream(mut n, c, s)
     s
 }
@@ -460,6 +461,7 @@ priv fn serve(mut n: Node, c: u64, s: u64, name: str, peer: p2p.peer.PeerId) -> 
         mark_small(mut n, c, s)
         let remote: p2p.multi.Multiaddr = n.conns[c].addr.clone()
         let m: p2p.proto.identify.Message = about_us(mut n, remote)
+        saw_told(mut n, m.protocols.len())
         return .Some(.IdentifySend(p2p.proto.identify.Sender.start(m, mut n.conns[c].streams[s].io.tx, n.now, n.rules.identify.timeout_ns)))
     }
     if name == n.rules.push.name {
@@ -732,6 +734,7 @@ priv fn keep_info(mut n: Node, c: u64, info: p2p.proto.identify.Info, size: u64)
     n.conns[c].said = size
     n.conns[c].used += more
     n.used += more
+    saw_memory(mut n, c)
 }
 
 /// About what `info` takes, with the copy of its record that is kept for pubsub
@@ -796,6 +799,7 @@ priv fn push_to(mut n: Node, c: u64) {
     let m: p2p.proto.identify.Message = about_us(mut n, remote)
     let .Some(s) = start_stream(mut n, c, [n.rules.push.name.clone()], .Drain) else { return }
     n.conns[c].streams[s].small = true
+    saw_told(mut n, m.protocols.len())
     n.conns[c].streams[s].handler = .IdentifySend(p2p.proto.identify.Sender.start(m, mut n.conns[c].streams[s].io.tx, n.now, n.rules.push.timeout_ns))
 }
 

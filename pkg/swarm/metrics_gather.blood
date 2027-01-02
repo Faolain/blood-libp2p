@@ -10,6 +10,7 @@ pub fn Node.metrics(n: Node) -> Vec<p2p.metrics.Family> needs { Quic } {
     add_told(n, mut out)
     add_limits(n, mut out)
     add_protocols(n, mut out)
+    add_use(n, mut out)
     add_wire(n, mut out)
     add_relays(n, mut out)
     add_reach(n, mut out)
@@ -30,6 +31,9 @@ priv fn add_told(n: Node, mut out: Vec<p2p.metrics.Family>) {
         let .Some(r) = n.stats[0].rows.find_index({ y => y.name == x.2 }) else { continue }
         out[f].count([("dir", x.1.clone())], n.stats[0].rows[r].opened[x.3])
     }
+    let told = p2p.metrics.gauge("libp2p_identify_protocols_count", "Protocols in the last identify message that we sent")
+    told.count([], n.stats[0].told)
+    out.push(told)
 }
 
 /// The names of go-libp2p's resource manager
@@ -89,6 +93,28 @@ priv fn add_protocols(n: Node, mut out: Vec<p2p.metrics.Family>) {
     out.push(refused)
     out.push(bytes)
     out.push(failed)
+}
+
+/// go-libp2p's histograms of its peers and connections. Each has a second one to subtract, so that what remains is how it is now.
+priv fn add_use(n: Node, mut out: Vec<p2p.metrics.Family>) {
+    let (now, was): (p2p.metrics.Family, p2p.metrics.Family) = (p2p.metrics.histogram("libp2p_rcmgr_peer_streams", "How many streams a peer has, counted at each change"), p2p.metrics.histogram("libp2p_rcmgr_previous_peer_streams", "How many streams a peer had before each change, to be subtracted from peer_streams"))
+    for w in 0..2 {
+        now.spread([("dir", way_name(w))], n.stats[0].peer_streams[w].now)
+        was.spread([("dir", way_name(w))], n.stats[0].peer_streams[w].was)
+    }
+    out.push(now)
+    out.push(was)
+    add_shift(n.stats[0].peer_memory, "peer_memory", "How many bytes a peer holds, counted at each change", mut out)
+    add_shift(n.stats[0].conn_memory, "conn_memory", "How many bytes a connection holds, counted at each change", mut out)
+}
+
+priv fn add_shift(s: Shift, name: str, help: str, mut out: Vec<p2p.metrics.Family>) {
+    let now = p2p.metrics.histogram("libp2p_rcmgr_$name", help)
+    now.spread([], s.now)
+    let was = p2p.metrics.histogram("libp2p_rcmgr_previous_$name", "What was there before each change, to be subtracted from $name")
+    was.spread([], s.was)
+    out.push(now)
+    out.push(was)
 }
 
 priv fn way_name(w: u64) -> str { if w == 0 { "inbound" } else { "outbound" } }
