@@ -170,6 +170,7 @@ priv fn start_climb(mut n: Node, c: u64, info: p2p.proto.identify.Info) {
     if n.conns[c].via is .None || n.conns[c].side is .Dialer { return }
     if direct(n, info.peer) is .Some(_) || find_climb(n, info.peer) is .Some(_) || is_calling(n, info.peer) { return }
     if punch_spent(n, info.peer) {
+        saw_punch(mut n, .Dialer, 0, false)
         n.events.push_back(.PunchFailed { peer: info.peer.clone() })
         return
     }
@@ -194,10 +195,12 @@ priv fn climb(mut n: Node, peer: p2p.peer.PeerId) {
             }
             .OpenStream(_) => if !lead(mut n, n.climbs[i].conn, peer) { n.climbs[i].plan.failed() }
             .Upgraded => {
+                saw_climbed(mut n, n.climbs[i].plan.rounds(), true)
                 n.climbs.retain { x => x.peer != peer }
                 if direct(n, peer) is .Some(c) { n.events.push_back(.Punched { peer: peer.clone(), conn: conn_id(n, c) }) }
             }
             .GaveUp => {
+                saw_climbed(mut n, n.climbs[i].plan.rounds(), false)
                 n.climbs.retain { x => x.peer != peer }
                 n.events.push_back(.PunchFailed { peer: peer.clone() })
             }
@@ -208,6 +211,7 @@ priv fn climb(mut n: Node, peer: p2p.peer.PeerId) {
 priv fn climb_failed(mut n: Node, peer: p2p.peer.PeerId) {
     let .Some(i) = find_climb(n, peer) else { return }
     n.climbs[i].dial = 0
+    if n.climbs[i].plan.rounds() == 0 { saw_climbed(mut n, 0, false) }
     n.climbs[i].plan.failed()
     climb(mut n, peer)
 }
@@ -292,6 +296,7 @@ priv fn punch_tick(mut n: Node) {
         let side: Side = if p.what.role is .Dialer { .Dialer } else { .Listener }
         let dial: u64 = punch_dial(mut n, p.peer, p.what.addrs, side, PUNCH_NS)
         if !p.leading {
+            if dial != 0 { saw_following(mut n, p.peer, dial) }
             if dial != 0 && conn_slot(n, p.conn) is .Some(c) { n.conns[c].punched += 1 }
             continue
         }
@@ -328,6 +333,7 @@ priv fn count_punch(mut n: Node, peer: p2p.peer.PeerId, window_ns: u64) {
 
 /// Something better than a punch is under way with this peer.
 priv fn stop_climb(mut n: Node, peer: p2p.peer.PeerId) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    if counting(n) { n.stats[0].following.retain { f => f.0 != peer } }
     n.climbs.retain { x => x.peer != peer }
     n.punches.retain { p => p.peer != peer }
     let spare: Vec<u64> = [d.id for d in n.dials if d.quiet && d.back is .None && d.peer == .Some(peer.clone())]
@@ -336,6 +342,7 @@ priv fn stop_climb(mut n: Node, peer: p2p.peer.PeerId) needs { std.sys.Net, std.
 
 /// A quiet dial has come to nothing.
 priv fn punch_missed(mut n: Node, dial: u64, peer: Option<p2p.peer.PeerId>) {
+    saw_missed(mut n, dial)
     let .Some(who) = peer else { return }
     if has_punching() && find_climb(n, who) is .Some(i) && n.climbs[i].dial == dial { climb_failed(mut n, who) }
 }
@@ -343,6 +350,7 @@ priv fn punch_missed(mut n: Node, dial: u64, peer: Option<p2p.peer.PeerId>) {
 /// There is a direct connection to `peer`, whoever dialed it.
 @inline(never)
 priv fn punch_met(mut n: Node, peer: p2p.peer.PeerId) needs { std.sys.Net, std.sys.Poll, SockCalls, Quic } {
+    saw_met(mut n, peer)
     n.punches.retain { p => p.peer != peer }
     let spare: Vec<u64> = [d.id for d in n.dials if d.quiet && d.back is .None && d.peer == .Some(peer.clone())]
     for id in spare { end_dial(mut n, id) }

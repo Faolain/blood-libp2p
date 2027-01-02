@@ -47,13 +47,14 @@ let all = n.metrics()                                                     // for
 
 ### Names, and dashboards for go-libp2p
 
-Where the meaning is go-libp2p's, name and labels are too, with multicodec names for `transport`. A dashboard of go's works as far as this table goes.
+Where the meaning is go-libp2p's, name and labels are too, and so are the bounds of histograms, down to how they are written, so that Prometheus can add up nodes
+in Go and ours. `transport` has multicodec names. A dashboard of go's works as far as this table goes.
 
 | Ours, after `libp2p_` | go | rust | js | What differs |
 |---|---|---|---|---|
-| `swarm_connections_opened_total`, `swarm_connections_closed_total` | the same | `swarm_connections_established`, `swarm_connections_duration_count` | `libp2p_connection_manager_connections` (open now) | Over QUIC we fill in `security` and `muxer`, which go leaves empty |
-| `swarm_connection_duration_seconds` | the same | `swarm_connections_duration` | | labels only `dir`, `transport` |
-| `swarm_handshake_latency_seconds` | the same | `swarm_connections_establishment_duration` | | other buckets. TCP: from the connected socket on. QUIC: only connections of ours |
+| `swarm_connections_opened_total`, `swarm_connections_closed_total` | the same | `swarm_connections_established`, `swarm_connections_duration_count` | `libp2p_connection_manager_connections` (open now) | As in go `security` and `muxer` are empty over QUIC, WebTransport and WebRTC |
+| `swarm_connection_duration_seconds` | the same | `swarm_connections_duration` | | |
+| `swarm_handshake_latency_seconds` | the same | `swarm_connections_establishment_duration` | | TCP: from the connected socket on, in go from the dial on. QUIC: only connections of ours |
 | `swarm_dials_per_peer_total`, `swarm_dial_latency_seconds` | the same | `swarm_dial_attempt` | `libp2p_connection_manager_dials_total` | |
 | `swarm_dial_errors_total` | the same | `swarm_outgoing_connection_error` | `libp2p_connection_manager_dial_errors_total` | `error` has our reasons |
 | `swarm_close_reasons_total`, `swarm_handshake_errors_total`, `swarm_connections_refused_total` | (`rcmgr_blocked_resources` for the last) | `swarm_connections_incoming_error` | `libp2p_connection_manager_dials_inbound_errors_total`, `…_outbound_errors_total` | |
@@ -73,7 +74,7 @@ Where the meaning is go-libp2p's, name and labels are too, with multicodec names
 | `autonat_reachability_status` | the same | | | |
 | `host_addrs{status}` | `host_addrs_reachable`, `_unreachable`, `_unknown` | `autonat…` | | |
 | `autonatv2_client_requests_completed_total`, `autonatv2_requests_completed_total` | the same | | | labels only the outcome |
-| `holepunch_outcomes_total` | the same | `dcutr_events` | | labels only `side`, always `initiator`, and `outcome` |
+| `holepunch_outcomes_total`, `holepunch_direct_dials_total` | the same | `dcutr_events` | | no `no_suitable_address`: that is `failed` here, and `num_attempts` is `0` if we didn't even try, because of a limit |
 | `kad_requests_total`, `kad_responses_total` | `rpc_inbound_messages`, `rpc_outbound_requests` (go-libp2p-kad-dht, by OpenTelemetry) | `kad_inbound_requests_total` | `libp2p_kad_dht_…_inbound_rpc_requests_total`, `…_outbound_rpc_requests_total` | |
 | `kad_queries_total`, `kad_query_duration_seconds`, `kad_routing_table_peers` | | `kad_query_result_…`, `kad_query_result_duration` | `libp2p_kad_dht_…_operations_total`, `…_routing_table_size` | |
 | `gossipsub_mesh_peers`, `gossipsub_topic_peers`, `gossipsub_messages_received_total`, `gossipsub_message_results_total`, `gossipsub_messages_published_total` | (go-libp2p-pubsub has a tracer, no Prometheus) | `gossipsub_mesh_peer_counts`, `…topic_peers_counts`, `…topic_msg_recv_counts_unfiltered`, `…accepted_messages_per_topic`, `…rejected_messages_per_topic` and so on, `…topic_msg_published` | `gossipsub_mesh_peer_count`, `gossipsub_topic_peer_count`, … | |
@@ -111,6 +112,6 @@ for f in n.metrics() {
 
 - Round trips and retransmissions of TCP, which the operating system knows and Blood's `std` doesn't ask for, and the CPU time and memory of the process.
 - The time of inbound QUIC handshakes: the node hears of a client only once it is through. Failed ones are in `quic_handshake_errors_total`.
-- Hole punches by the side that dials the relayed address, which is told of none, and by number of attempts.
+- `holepunch_address_outcomes_total`, hole punches by address.
 - Which reservations are renewals. go counts them apart.
 - A push gateway, OTLP, or exemplars.

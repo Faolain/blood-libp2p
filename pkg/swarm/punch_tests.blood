@@ -53,6 +53,7 @@ test "when dialing fails, both sides dial at the moment they agree on, up to thr
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
         std.sim.Env.seed(2)
         let w: Crowd = climbers(loopback()?, true)?
+        for i in 1..3 { w.nodes[i].start_metrics(MetricsConfig {})? }
         w.run(200)?
         w.nodes[1].reserve(w.nodes[0].peer_id())?
         w.run(200)?
@@ -62,8 +63,13 @@ test "when dialing fails, both sides dial at the moment they agree on, up to thr
         assert w.near() && w.count(1, "punched") == 1
         let c: u64 = direct(w.nodes[2], w.nodes[1].peer_id()) ?? 0
         assert w.nodes[2].conns[c].side is .Dialer
+        let (initiator, receiver): (str, str) = ("libp2p_holepunch_outcomes_total{side=\"initiator\",num_attempts=", "libp2p_holepunch_outcomes_total{side=\"receiver\",num_attempts=\"1\",outcome=")
+        // Its own dial of the first round was refused at once, so it was in the second when the other got through.
+        assert metric(w.nodes[1], "$initiator\"2\",outcome=\"success\"}") == 1 && metric(w.nodes[2], "$receiver\"success\"}") == 1
+        assert metric(w.nodes[1], "libp2p_holepunch_direct_dials_total{outcome=\"failed\"}") == 1
         // Nobody can reach anybody.
         let p: Crowd = climbers(loopback()?, true)?
+        for i in 1..3 { p.nodes[i].start_metrics(MetricsConfig {})? }
         p.nodes[1].listeners[0].addr = p2p.multi.Multiaddr.parse("/ip4/127.0.0.1/tcp/9")?
         p.run(200)?
         p.nodes[1].reserve(p.nodes[0].peer_id())?
@@ -74,6 +80,9 @@ test "when dialing fails, both sides dial at the moment they agree on, up to thr
         assert p.nodes[1].dials.is_empty() && p.nodes[2].dials.is_empty() && p.nodes[1].punches.is_empty()
         // The leader's plain dial and three attempts, of which the other side took part in each.
         assert p.nodes[1].punched.len() == 4 && p.nodes[2].punched.len() == 3
+        // go counts all rounds of the one that leads as one, and each of the other's.
+        assert metric(p.nodes[1], "$initiator\"3\",outcome=\"failed\"}") == 1 && metric(p.nodes[1], "$initiator\"1\",outcome=\"failed\"}") == -1
+        assert metric(p.nodes[2], "$receiver\"failed\"}") == 3 && p.nodes[2].stats[0].following.is_empty()
         // The relayed connection is as good as ever.
         assert p.nodes[1].connections(p.nodes[2].peer_id()).len() == 1
         // One that hasn't turned this on is left alone.

@@ -32,7 +32,7 @@ test "connections, streams and packets over QUIC are counted, and stay so when t
             step(mut a)?
             step(mut b)?
         }
-        let labels: str = "transport=\"quic-v1\",security=\"/tls/1.0.0\",muxer=\"/quic-v1\",early_muxer=\"false\",ip_version=\"ip4\""
+        let labels: str = "transport=\"quic-v1\",security=\"\",muxer=\"\",early_muxer=\"false\",ip_version=\"ip4\""
         assert metric(a.node, "libp2p_swarm_connections_opened_total{dir=\"inbound\",$labels}") == 1
         assert metric(b.node, "libp2p_swarm_handshake_latency_seconds_count{$labels}") == 1 && metric(a.node, "libp2p_swarm_handshake_latency_seconds_count{$labels}") == -1
         let s: p2p.swarm.StreamId = b.node.open_stream(a.node.peer_id(), ["/any/1"])?

@@ -72,7 +72,14 @@ test "connections, streams, dials, identify and pubsub are counted on both sides
         for i in 0..2 { assert opened_less_closed(w.nodes[i]) == 0 && w.nodes[i].connection_count() == 0 }
         assert metric(w.nodes[0], "libp2p_swarm_close_reasons_total{dir=\"outbound\",reason=\"local\"}") == 1
         assert metric(w.nodes[1], "libp2p_swarm_close_reasons_total{dir=\"inbound\",reason=\"remote\"}") == 1
-        assert metric(w.nodes[1], "libp2p_swarm_connection_duration_seconds_count{dir=\"inbound\",transport=\"tcp\"}") == 1
+        // The simulated network doesn't say who calls.
+        assert metric(w.nodes[1], "libp2p_swarm_connection_duration_seconds_count{dir=\"inbound\",${labels.replace("ip4", "unknown")}}") == 1
+        // The bounds are go-libp2p's, which a dashboard for both needs: the second, the last, and how many there are.
+        let want: Vec<(str, str, str, u64)> = [("swarm_handshake_latency_seconds", "0.0013", "7.48", 36), ("swarm_connection_duration_seconds", "0.125", "1.048576e+06", 26), ("swarm_dial_latency_seconds", "0.01", "2", 12), ("identify_protocols_received", "2", "100", 37), ("identify_addrs_received", "2", "100", 37)]
+        for (name, second, last, count) in want {
+            let bounds: Vec<str> = [line.clone() for line in metrics_text(w.nodes[0]).lines() if line.starts_with("libp2p_${name}_bucket")]
+            assert bounds.len() == count && bounds[1].contains("le=\"$second") && bounds[count - 2].contains("le=\"$last")
+        }
         // Nobody is named, neither by peer ID nor by address.
         for i in 0..3 { assert !metrics_text(w.nodes[1]).contains(w.nodes[i].peer_id().to_text()) }
         assert !metrics_text(w.nodes[1]).contains("127.0.0.1")
@@ -172,19 +179,19 @@ test "streams are counted for a peer, not for its connections, and each change l
         w.run(300)?
         // One peer with three streams, and not one with two and one with one
         for (i, dir) in [(0u64, "outbound"), (1, "inbound")] {
-            assert bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"2.0\"") == 0 && bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"3.0\"") == 1 && bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"+Inf\"") == 1
+            assert bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"2\"") == 0 && bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"3\"") == 1 && bucket(w.nodes[i], "peer_streams", "dir=\"$dir\",le=\"+Inf\"") == 1
         }
-        assert bucket(w.nodes[0], "peer_streams", "dir=\"inbound\",le=\"1.0\"") == 1 && bucket(w.nodes[1], "peer_streams", "dir=\"outbound\",le=\"1.0\"") == 1
+        assert bucket(w.nodes[0], "peer_streams", "dir=\"inbound\",le=\"1\"") == 1 && bucket(w.nodes[1], "peer_streams", "dir=\"outbound\",le=\"1\"") == 1
         // 1, 2, 3 on the one side and 1, 2 on the other: a 0 is never counted.
         let (now, was): (u64, u64) = (w.nodes[0].stats[0].peer_streams[1].now.total(), w.nodes[0].stats[0].peer_streams[1].was.total())
         assert now == begun + 3 && was == begun + 2
         w.nodes[0].reset(open[2])?
         w.run(100)?
-        assert bucket(w.nodes[0], "peer_streams", "dir=\"outbound\",le=\"2.0\"") == 1 && adds_up(w.nodes[0]) && adds_up(w.nodes[1])
+        assert bucket(w.nodes[0], "peer_streams", "dir=\"outbound\",le=\"2\"") == 1 && adds_up(w.nodes[0]) && adds_up(w.nodes[1])
         // Its other connection still has one.
         close_conn(mut w.nodes[0], ids[0].raw & SLOT_MASK, .Local)
         w.run(300)?
-        assert w.nodes[0].connections(w.nodes[1].peer_id()).len() == 1 && bucket(w.nodes[0], "peer_streams", "dir=\"outbound\",le=\"1.0\"") == 1
+        assert w.nodes[0].connections(w.nodes[1].peer_id()).len() == 1 && bucket(w.nodes[0], "peer_streams", "dir=\"outbound\",le=\"1\"") == 1
         assert adds_up(w.nodes[0]) && adds_up(w.nodes[1])
         w.nodes[1].reset(back)?
         w.nodes[1].disconnect(w.nodes[1].connections(w.nodes[0].peer_id())[0])?
@@ -219,13 +226,13 @@ test "memory moves between buckets as data waits and is read, and is added up fo
         w.nodes[1].start_metrics(MetricsConfig {})?
         assert adds_up(w.nodes[1]) && w.nodes[1].stats[0].conn_memory.was.total() == 0
         // Each has less than 32 KiB unread, or little more, and the peer as much as both.
-        assert bucket(w.nodes[1], "conn_memory", "le=\"4096.0\"") == 0 && bucket(w.nodes[1], "conn_memory", "le=\"1048576.0\"") == 2
-        assert bucket(w.nodes[1], "peer_memory", "le=\"32768.0\"") == 0 && bucket(w.nodes[1], "peer_memory", "le=\"1048576.0\"") == 1
+        assert bucket(w.nodes[1], "conn_memory", "le=\"4096\"") == 0 && bucket(w.nodes[1], "conn_memory", "le=\"1.048576e+06\"") == 2
+        assert bucket(w.nodes[1], "peer_memory", "le=\"32768\"") == 0 && bucket(w.nodes[1], "peer_memory", "le=\"1.048576e+06\"") == 1
         assert w.nodes[1].stats[0].peers[0].memory == w.nodes[1].used
         for i in 0..2 { w.nodes[0].reset(open[i])? }
         w.run(300)?
         for c in 0..w.nodes[1].conns.len() { if !(w.nodes[1].conns[c].state is .Free) { account(mut w.nodes[1], c) } }
-        assert adds_up(w.nodes[1]) && bucket(w.nodes[1], "peer_memory", "le=\"32768.0\"") == 1
+        assert adds_up(w.nodes[1]) && bucket(w.nodes[1], "peer_memory", "le=\"32768\"") == 1
         w.nodes[0].kill()
         w.run(500)?
         assert w.nodes[1].connection_count() == 0 && adds_up(w.nodes[1]) && w.nodes[1].stats[0].peer_memory.now.total() == w.nodes[1].stats[0].peer_memory.was.total()

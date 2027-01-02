@@ -18,10 +18,18 @@ test "both formats, as Prometheus reads them" {
     h.spread([("k", "v")], s)
     let all: Vec<Family> = [c, g, h]
     let bucket: str = "c_seconds_bucket{k=\"v\",le="
-    let tail: str = "$bucket\"0.001\"} 2\n$bucket\"0.5\"} 3\n$bucket\"2.0\"} 3\n$bucket\"+Inf\"} 4\nc_seconds_sum{k=\"v\"} 9.2515\nc_seconds_count{k=\"v\"} 4\n"
+    let tail = "$bucket\"0.001\"} 2\n$bucket\"0.5\"} 3\n$bucket\"2\"} 3\n$bucket\"+Inf\"} 4\nc_seconds_sum{k=\"v\"} 9.2515\nc_seconds_count{k=\"v\"} 4\n"
     let lines: str = "a_total{dir=\"in\\\"\\\\\\n\",x=\"ü\"} 3\na_total 18446744073709551615\n"
     assert text(all, .Prometheus) == "# HELP a_total Lines\\nand \\\\ and \"\n# TYPE a_total counter\n$lines# HELP b_bytes B\n# TYPE b_bytes gauge\nb_bytes 0.5\n# HELP c_seconds C\n# TYPE c_seconds histogram\n$tail"
-    assert text(all, .OpenMetrics) == "# HELP a Lines\\nand \\\\ and \\\"\n# TYPE a counter\n$lines# HELP b_bytes B\n# TYPE b_bytes gauge\n# UNIT b_bytes bytes\nb_bytes 0.5\n# HELP c_seconds C\n# TYPE c_seconds histogram\n# UNIT c_seconds seconds\n$tail# EOF\n"
+    assert text(all, .OpenMetrics) == "# HELP a Lines\\nand \\\\ and \\\"\n# TYPE a counter\n$lines# HELP b_bytes B\n# TYPE b_bytes gauge\n# UNIT b_bytes bytes\nb_bytes 0.5\n# HELP c_seconds C\n# TYPE c_seconds histogram\n# UNIT c_seconds seconds\n${tail.replace("\"2\"", "\"2.0\"")}# EOF\n"
+}
+
+test "bounds are written as Go's client does" {
+    for (x, plain, open) in [(0.0625f64, "0.0625", "0.0625"), (1.0, "1", "1.0"), (100.0, "100", "100.0"), (524288.0, "524288", "524288.0"), (1000000.0, "1e+06", "1e+06"), (1048576.0, "1.048576e+06", "1.048576e+06"), (68719476736.0, "6.8719476736e+10", "6.8719476736e+10")] {
+        assert bound_text(x, .Prometheus) == plain && bound_text(x, .OpenMetrics) == open
+    }
+    // What go-libp2p's bounds of a handshake come to, which aren't round
+    assert bound_text(exponential(0.001, 1.3, 35)[34], .Prometheus) == "7.482969557828619"
 }
 
 test "numbers of every size are written so that they read the same" {

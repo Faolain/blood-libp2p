@@ -256,6 +256,8 @@ priv enum Phase { Direct, Attempt(u64), Over }
 /// work, then up to `attempts` hole punches.
 pub struct Upgrade {
     priv attempts: u64
+    /// The hole punch that it came to, 0 if none was needed yet
+    priv round: u64 = 0
     priv phase: Phase
     priv steps: std.VecDeque<Step> = std.VecDeque.new()
 }
@@ -293,9 +295,13 @@ pub fn Upgrade.connected(mut u: Upgrade) {
     u.steps.push_back(.Upgraded)
 }
 
+/// How many hole punches it has begun, still so when it is over
+pub fn Upgrade.rounds(u: Upgrade) -> u64 { u.round }
+
 pub fn Upgrade.poll(mut u: Upgrade) -> Option<Step> { u.steps.pop_front() }
 
 priv fn Upgrade.attempt(mut u: Upgrade, n: u64) {
+    u.round = n
     u.phase = .Attempt(n)
     u.steps.push_back(.OpenStream(n))
 }

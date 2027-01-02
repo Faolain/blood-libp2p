@@ -50,7 +50,7 @@ pub fn encode(families: [Family], format: Format, mut out: std.bytes.Bytes) {
         for s in f.samples {
             let labels: str = labels_text(s.labels)
             if rows.contains(labels) || !fits(f.kind, s.value) { continue }
-            sample(f.name, labels, s.value, mut out)
+            sample(f.name, labels, s.value, format, mut out)
             let _ = rows.insert(labels)
         }
     }
@@ -104,13 +104,13 @@ priv fn escape(text: str, quotes: bool, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn sample(name: str, labels: str, value: Value, mut out: std.bytes.Bytes) {
+priv fn sample(name: str, labels: str, value: Value, format: Format, mut out: std.bytes.Bytes) {
     match value {
         .Count(n) => line(name, labels, std.text.show(n), mut out)
         .Number(x) => line(name, labels, number(x), mut out)
         .Spread(h) => {
             let more: str = if labels.is_empty() { "" } else { "$labels," }
-            for (bound, n) in h.cumulative() { line("${name}_bucket", "${more}le=\"${number(bound)}\"", std.text.show(n), mut out) }
+            for (bound, n) in h.cumulative() { line("${name}_bucket", "${more}le=\"${bound_text(bound, format)}\"", std.text.show(n), mut out) }
             line("${name}_bucket", "${more}le=\"+Inf\"", std.text.show(h.total()), mut out)
             line("${name}_sum", labels, number(h.sum()), mut out)
             line("${name}_count", labels, std.text.show(h.total()), mut out)
@@ -128,6 +128,20 @@ priv fn line(name: str, labels: str, value: str, mut out: std.bytes.Bytes) {
     out.push_byte(' ')
     out.push_str(value)
     out.push_byte('\n')
+}
+
+/// A bucket's bound as Go's Prometheus client writes it in this format, or nobody could add up the buckets of nodes in Go and ours: `2` and
+/// `1.048576e+06`, but in OpenMetrics `2.0`.
+priv fn bound_text(x: f64, format: Format) -> str {
+    let plain: str = number(x)
+    if !plain.ends_with(".0") { return plain }
+    let whole: str = plain[..plain.len() - 2].clone()
+    if x < 1000000.0 { return if format is .OpenMetrics { plain } else { whole } }
+    let digits: [u8] = std.bytes.of_str(whole)
+    let end: u64 = digits.len()
+    while end > 1 && digits[end - 1] == '0' { end -= 1 }
+    let tens: u64 = digits.len() - 1
+    "${whole[..1]}${if end > 1 { "." } else { "" }}${whole[1..end]}e+${if tens < 10 { "0" } else { "" }}$tens"
 }
 
 priv fn number(x: f64) -> str {

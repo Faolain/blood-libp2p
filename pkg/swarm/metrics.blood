@@ -82,6 +82,7 @@ priv struct Marks {
     circuits: p2p.metrics.Metric
     circuit_bytes: p2p.metrics.Metric
     punches: p2p.metrics.Metric
+    direct: p2p.metrics.Metric
     probes: p2p.metrics.Metric
     probed: p2p.metrics.Metric
     queries: p2p.metrics.Metric
@@ -116,6 +117,8 @@ priv struct Stats {
     told: u64 = 0
     /// Queries of the DHT and when they were asked
     asked: Vec<(u64, u64)> = []
+    /// Hole punches that a peer leads, each with our dial for it
+    following: Vec<(p2p.peer.PeerId, u64)> = []
     /// The application's own, served along with ours
     extra: Vec<p2p.metrics.Family> = []
 }
@@ -161,19 +164,20 @@ pub fn Node.add_metrics(mut n: Node, families: Vec<p2p.metrics.Family>) fails { 
     n.stats[0].extra = [f.clone() for f in families if !f.name.starts_with("libp2p_")]
 }
 
-/// Names go-libp2p's where it has the same: see the README.
+/// Names go-libp2p's where it has the same, with its labels and bounds: see the README.
 priv fn marks(mut r: p2p.metrics.Registry) -> Marks fails { p2p.metrics.Error } {
     let conn: Vec<str> = ["dir", "transport", "security", "muxer", "early_muxer", "ip_version"]
     let hand: Vec<str> = ["transport", "security", "muxer", "early_muxer", "ip_version"]
-    let sizes: Vec<f64> = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 100.0]
-    let dialing: Vec<f64> = [0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0, 60.0]
+    // 1 to 20, then 25, 30 and so on to 100
+    let sizes: Vec<f64> = [if i < 20 { (i + 1).to_f64() } else { (5 * i - 75).to_f64() } for i in 0u64..36]
+    let dialing: Vec<f64> = [0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.0]
     let slow: Vec<f64> = p2p.metrics.exponential(0.0625, 2.0, 12)
     Marks {
         opened: r.counter("libp2p_swarm_connections_opened_total", "Connections opened", conn, CONN_SERIES)?
         closed: r.counter("libp2p_swarm_connections_closed_total", "Connections closed", conn, CONN_SERIES)?
         reasons: r.counter("libp2p_swarm_close_reasons_total", "Connections closed, by reason", ["dir", "reason"], FEW)?
-        lasted: r.histogram("libp2p_swarm_connection_duration_seconds", "How long closed connections had been open", ["dir", "transport"], FEW, p2p.metrics.exponential(0.0625, 4.0, 13))?
-        handshakes: r.histogram("libp2p_swarm_handshake_latency_seconds", "Time from a connected socket, or over QUIC the first packet, to an open connection", hand, CONN_SERIES, p2p.metrics.exponential(0.001, 2.0, 14))?
+        lasted: r.histogram("libp2p_swarm_connection_duration_seconds", "How long closed connections had been open", conn, CONN_SERIES, p2p.metrics.exponential(0.0625, 2.0, 25))?
+        handshakes: r.histogram("libp2p_swarm_handshake_latency_seconds", "Time from a connected socket, or over QUIC the first packet, to an open connection", hand, CONN_SERIES, p2p.metrics.exponential(0.001, 1.3, 35))?
         handshake_errors: r.counter("libp2p_swarm_handshake_errors_total", "Connections that ended before they were open", ["dir", "transport", "reason"], CONN_SERIES)?
         refused: r.counter("libp2p_swarm_connections_refused_total", "Inbound connections closed at once, by the limit that was reached", ["reason"], FEW)?
         dial_errors: r.counter("libp2p_swarm_dial_errors_total", "Addresses that couldn't be dialed", ["transport", "error", "ip_version"], CONN_SERIES)?
@@ -193,7 +197,8 @@ priv fn marks(mut r: p2p.metrics.Registry) -> Marks fails { p2p.metrics.Error } 
         hops: r.counter("libp2p_relaysvc_responses_total", "Answers to those who want a reservation or a connection of this relay", ["status"], FEW)?
         circuits: r.counter("libp2p_relaysvc_connections_total", "Relayed connections", ["type"], FEW)?
         circuit_bytes: r.counter("libp2p_relaysvc_data_transferred_bytes_total", "Bytes passed on between peers", [], 1)?
-        punches: r.counter("libp2p_holepunch_outcomes_total", "Attempts to replace a relayed connection by a direct one", ["side", "outcome"], FEW)?
+        punches: r.counter("libp2p_holepunch_outcomes_total", "Hole punches, by which one of several it was", ["side", "num_attempts", "outcome"], FEW)?
+        direct: r.counter("libp2p_holepunch_direct_dials_total", "Plain dials of peers that came through a relay, before any hole punch", ["outcome"], FEW)?
         probes: r.counter("libp2p_autonatv2_client_requests_completed_total", "What peers said about our addresses", ["outcome"], FEW)?
         probed: r.counter("libp2p_autonatv2_requests_completed_total", "Addresses of others that we have dialed for them", ["dial_status"], FEW)?
         queries: r.counter("libp2p_kad_queries_total", "Queries of the DHT that are over", ["type", "outcome"], FEW)?
@@ -224,10 +229,12 @@ priv fn saw_place(mut n: Node, c: u64) {
     n.stats[0].since[c] = Since { began: n.now }
 }
 
-/// `security`, `muxer` and the rest of what go-libp2p tells connections apart by, all but the direction
+/// `security`, `muxer` and the rest of what go-libp2p tells connections apart by, all but the direction. As in go the two are empty where
+/// the transport brings its own, or the same series would have other labels here.
 priv fn conn_labels(n: Node, c: u64) -> Vec<str> {
     let about: Connection = describe(n, c, n.me)
-    [conn_transport(n, c), about.security.clone(), about.muxer.clone(), if about.early_muxer { "true" } else { "false" }, ip_name(n.conns[c].addr)]
+    let (security, muxer): (str, str) = if n.conns[c].quic is .Some(_) { ("", "") } else { (about.security.clone(), about.muxer.clone()) }
+    [conn_transport(n, c), security, muxer, if about.early_muxer { "true" } else { "false" }, ip_name(n.conns[c].addr)]
 }
 
 priv fn count_open(mut n: Node, c: u64) {
@@ -260,8 +267,8 @@ priv fn saw_close(mut n: Node, c: u64, why: Reason) {
     let labels: Vec<str> = conn_labels(n, c)
     labels.insert(0, dir.clone()) ?? ()
     tell_one(mut n, n.stats[0].m.closed, labels)
-    tell_one(mut n, n.stats[0].m.reasons, [dir.clone(), reason_name(why)])
-    observe_one(mut n, n.stats[0].m.lasted, [dir, transport], seconds(n.now - n.stats[0].since[c].open))
+    tell_one(mut n, n.stats[0].m.reasons, [dir, reason_name(why)])
+    observe_one(mut n, n.stats[0].m.lasted, labels, seconds(n.now - n.stats[0].since[c].open))
 }
 
 // Peers and memory
@@ -353,6 +360,36 @@ priv fn saw_dialed(mut n: Node, began: u64, tries: u64, quiet: bool, good: bool)
     let labels: Vec<str> = [if good { "success" } else { "failed" }, if tries > 5 { ">=6" } else { "$tries" }]
     tell_one(mut n, n.stats[0].m.dials, labels)
     observe_one(mut n, n.stats[0].m.dial_time, labels, seconds(n.now - began))
+}
+
+// Hole punches
+
+/// One is over. The peer that was reached through the relay leads, whom go-libp2p calls the initiator: that is `.Dialer` here.
+priv fn saw_punch(mut n: Node, side: Side, round: u64, good: bool) {
+    if !counting(n) { return }
+    let who: str = if side is .Dialer { "initiator" } else { "receiver" }
+    tell_one(mut n, n.stats[0].m.punches, [who, if round > 5 { "> 5" } else { "$round" }, if good { "success" } else { "failed" }])
+}
+
+/// A peer that came through a relay has a direct connection, or won't get one. Before the first round there was a plain dial only.
+priv fn saw_climbed(mut n: Node, rounds: u64, good: bool) {
+    if !counting(n) { return }
+    if rounds == 0 { tell_one(mut n, n.stats[0].m.direct, [if good { "success" } else { "failed" }]) } else { saw_punch(mut n, .Dialer, rounds, good) }
+}
+
+/// We dial because a peer leads. Like go, we call each of them the first: the peer doesn't say which it is.
+priv fn saw_following(mut n: Node, peer: p2p.peer.PeerId, dial: u64) { if counting(n) { n.stats[0].following.push((peer.clone(), dial)) } }
+
+priv fn saw_missed(mut n: Node, dial: u64) {
+    if !counting(n) || n.stats[0].following.find_index({ f => f.1 == dial }) is .None { return }
+    n.stats[0].following.retain { f => f.1 != dial }
+    saw_punch(mut n, .Listener, 1, false)
+}
+
+priv fn saw_met(mut n: Node, peer: p2p.peer.PeerId) {
+    if !counting(n) || n.stats[0].following.find_index({ f => f.0 == peer }) is .None { return }
+    n.stats[0].following.retain { f => f.0 != peer }
+    saw_punch(mut n, .Listener, 1, true)
 }
 
 // Streams
@@ -466,9 +503,6 @@ priv fn saw_event(mut n: Node, e: Event) {
         .IdentifyFailed { why, .. } => tell_one(mut n, n.stats[0].m.identify_errors, [fault_name(why)])
         .Pong { rtt_ns, .. } => observe_one(mut n, n.stats[0].m.ping, [], seconds(rtt_ns))
         .PingFailed { why, .. } => tell_one(mut n, n.stats[0].m.ping_errors, [fault_name(why)])
-        // We are the one that was reached through the relay, whom go-libp2p calls the initiator.
-        .Punched { .. } => tell_one(mut n, n.stats[0].m.punches, ["initiator", "success"])
-        .PunchFailed { .. } => tell_one(mut n, n.stats[0].m.punches, ["initiator", "failed"])
         .Reach { reachable, .. } => tell_one(mut n, n.stats[0].m.probes, [if reachable { "reachable" } else { "unreachable" }])
         .ReachUnknown { .. } => tell_one(mut n, n.stats[0].m.probes, ["unknown"])
         .Kad(found) => saw_query_end(mut n, found)
