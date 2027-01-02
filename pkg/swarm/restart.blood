@@ -102,10 +102,14 @@ priv fn doubts_due(n: Node) -> u64 {
 priv fn run_doubts(mut n: Node) {
     for d in std.mem.replace(mut n.doubts, []) {
         let .Some((c, s)) = stream_at(n, d.stream) else { continue }
-        if n.conns[c].streams[s].agreed || (n.conns[c].spoke && n.now >= d.until) {
+        // The peer of a call comes back to repair it, too, and what got lost meanwhile may take long to be sent again. If that
+        // fails, the call ends by its own silence.
+        if n.conns[c].streams[s].agreed || (n.conns[c].spoke && n.now >= d.until) || n.restarts.any({ r => r.conn == d.conn }) {
             drop_stream(mut n, d.stream)
         } else if n.now < d.until {
             n.doubts.push(d)
+        } else if restart_unnamed(n, c) is .Some(until) {
+            n.doubts.push(Doubt { until, ..d })
         } else if n.conns[c].took {
             // On a slow line the question may still be waiting behind what was queued before it.
             n.conns[c].took = false
@@ -115,6 +119,14 @@ priv fn run_doubts(mut n: Node) {
             wake(mut n, c)
         }
     }
+}
+
+/// Until when the peer of connection `c` may say which call it wants to restart, if it has opened a stream for that.
+priv fn restart_unnamed(n: Node, c: u64) -> Option<u64> {
+    for r in n.restarts {
+        if r.conn.raw == 0 && n.now < r.until && r.stream is .Some(id) && stream_at(n, id) is .Some((at, _)) && n.conns[at].peer == n.conns[c].peer { return .Some(r.until) }
+    }
+    .None
 }
 
 /// Whether the peer has said that it restarts calls.

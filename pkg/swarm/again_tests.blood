@@ -80,3 +80,52 @@ test "a connection in doubt whose socket still makes room gets more time, and no
         assert w.a.connections(peer).len() == 1
     }
 }
+
+/// A restart as [[want_restart]] and [[may_restart]] note it, which does nothing by itself for as long as the test takes
+priv fn restart_of(n: Node, conn: ConnId, stream: Option<StreamId>, ms: u64) -> Restart {
+    let until: u64 = n.now + ms * MS
+    Restart { conn, stream, answering: stream is .Some(_), begun: false, at: until, until, dial_at: 0 }
+}
+
+test "a call that we are restarting isn't ended because its peer connects again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for restarting in [true, false] {
+            let w: Again = again(p2p.yamux.PROTOCOL)?
+            let peer = w.first.peer_id()
+            let call: ConnId = w.a.connections(peer)[0]
+            if restarting { w.a.restarts.push(restart_of(w.a, call, .None, 20_000)) }
+            w.run(500, false)?
+            assert w.a.connections(peer).len() == 2 && w.a.doubts.is_empty() == restarting
+            w.run(5000, false)?
+            assert w.a.connections(peer).contains(call) == restarting
+        }
+    }
+}
+
+test "a call that its peer wants to restart has until the peer has said which one, and is out of doubt from then on" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, NearPeers, NoQuic } {
+        for named in [true, false] {
+            let w: Again = again(p2p.yamux.PROTOCOL)?
+            let peer = w.first.peer_id()
+            w.run(500, false)?
+            let all: Vec<ConnId> = w.a.connections(peer)
+            assert w.a.doubts.len() == 1 && w.a.doubts[0].conn == all[0]
+            w.run(2000, false)?
+            // The stream on which the peer will name the call
+            w.second.handle("/echo/1")?
+            let on: StreamId = w.a.open_stream_on(all[1], ["/echo/1"])?
+            w.a.restarts.push(restart_of(w.a, ConnId { raw: 0 }, .Some(on), 4000))
+            w.run(2000, false)?
+            assert w.a.connections(peer) == all && w.a.doubts.len() == 1
+            if named {
+                w.a.restarts[0].conn = all[0]
+                w.run(100, false)?
+                assert w.a.doubts.is_empty()
+                // It has worked, or not: no matter.
+                w.a.restarts = []
+            }
+            w.run(6000, false)?
+            assert w.a.connections(peer).contains(all[0]) == named
+        }
+    }
+}

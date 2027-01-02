@@ -194,8 +194,9 @@ class Net {
       add rule inet cut out meta oifname eth0 udp sport { ${ports.join()} } drop; add rule inet cut in meta iifname eth0 udp dport { ${ports.join()} } drop`)
   }
   unblock (x) { sudo('ip', 'netns', 'exec', this.name + x, 'nft', 'delete table inet cut') }
+  // Without a bus every Firefox would use the D-Bus daemon that the first one starts. It goes with that one's namespace, and then they all end.
   run (x, ...cmd) {
-    return spawn('sudo', ['-n', 'ip', 'netns', 'exec', this.name + x, 'sudo', '-n', '-u', user, 'env', `HOME=${process.env.HOME}`, `PATH=${process.env.PATH}`, `BLOOD_PEER=${process.env.BLOOD_PEER ?? ''}`, ...cmd], { stdio: ['pipe', 'pipe', 'inherit'] })
+    return spawn('sudo', ['-n', 'ip', 'netns', 'exec', this.name + x, 'sudo', '-n', '-u', user, 'env', 'DBUS_SESSION_BUS_ADDRESS=disabled:', `HOME=${process.env.HOME}`, `PATH=${process.env.PATH}`, `BLOOD_PEER=${process.env.BLOOD_PEER ?? ''}`, ...cmd], { stdio: ['pipe', 'pipe', 'inherit'] })
   }
   // With whatever still runs there
   remove () {
